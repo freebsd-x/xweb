@@ -848,14 +848,17 @@ private:
         resolveSpacing(b, cb_width);
         const float frame = b.frameWidth();
 
-        // Width (10.3.3). A table takes what its content wants, not all there is.
+        // Width (10.3.3). A table takes what its content wants, not all there is; so does a
+        // <button> made a block or a flex box (developer.mozilla.org's search button, centred
+        // by its auto margins).
         float content;
         const bool width_auto = s.width.is_auto;
+        const bool fits = b.isTable() || s.width_keyword != ComputedStyle::WidthKeyword::None || (b.node && b.node->isHtml("button"));
         if (!width_auto) {
             content = s.width.resolve(cb_width);
             if (s.border_box) content -= frame;
             content = std::max(0.0f, content);
-        } else if (b.isTable() || s.width_keyword != ComputedStyle::WidthKeyword::None) {
+        } else if (fits) {
             content = shrinkToFit(b, std::max(0.0f, cb_width - frame - b.margin[Left] - b.margin[Right]));
         } else {
             content = std::max(0.0f, cb_width - frame - b.margin[Left] - b.margin[Right]);
@@ -866,7 +869,7 @@ private:
         // Auto margins share what's left.
         const float free_space = cb_width - b.width - frame;
         const bool ml_auto = s.margin[Left].is_auto, mr_auto = s.margin[Right].is_auto;
-        if (!width_auto || !s.max_width.is_auto || b.isTable() || s.width_keyword != ComputedStyle::WidthKeyword::None) {
+        if (!width_auto || !s.max_width.is_auto || fits) {
             if (ml_auto && mr_auto) {
                 b.margin[Left] = b.margin[Right] = std::max(0.0f, free_space / 2);
             } else if (ml_auto) {

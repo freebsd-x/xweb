@@ -250,6 +250,19 @@ TEST(Forms, SelectWithoutAppearanceHasNoArrow) {
     EXPECT_EQ(arrows, 2);
 }
 
+TEST(Block, BlockButtonsShrinkToFit) {
+    // developer.mozilla.org's search: a display:flex <button> with margin: 0 auto is as wide
+    // as its text, centred; with a width it has that.
+    const auto r = layout("<button id=f style='display:flex;margin:0 auto;padding:0;border:0'>abc</button>"
+                          "<button id=b style='display:block;padding:0;border:0'>abc</button>"
+                          "<button id=w style='display:block;width:100%;padding:0;border:0'>abc</button>");
+    EXPECT_LT(r.box("f").w, 100);
+    EXPECT_NEAR(r.box("f").x, (400 - r.box("f").w) / 2, 0.5);
+    EXPECT_LT(r.box("b").w, 100);
+    EXPECT_FLOAT_EQ(r.box("b").x, 0);
+    EXPECT_FLOAT_EQ(r.box("w").w, 400);
+}
+
 TEST(Paint, BackgroundsBordersLinksAndCanvas) {
     const auto r = layout("<style>body{background:#00f}</style><div style='background:red;height:5px'></div><p><a href=/x>go</a></p>");
     EXPECT_EQ(r.page.canvas, (Color{0, 0, 255, 255}));
