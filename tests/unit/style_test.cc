@@ -51,6 +51,16 @@ TEST(Cascade, SpecificityThenOrder) {
     EXPECT_EQ(s.of("e").color, kBlue);
 }
 
+TEST(Cascade, ExpensiveSelectorFailsAlone) {
+    // cnn.com: a :has() over a whole page's section ran out of matching steps, and every rule
+    // after it went unmatched for that element (`*` with box-sizing: inherit among them).
+    std::string many;
+    for (int i = 0; i < 30000; ++i) many += "<i></i>";
+    const auto s = style("<style>html{box-sizing:border-box} *{box-sizing:inherit} .w:not(:has(.none)){padding-top:3px}</style>"
+                         "<section id=w class=w>" + many + "</section>");
+    EXPECT_TRUE(s.of("w").border_box);
+}
+
 TEST(Cascade, ImportantInlineAndHints) {
     const auto s = style("<style>#a{color:red!important} #b{color:red} #c{background-color:red}</style>"
                          "<div id=a style='color:blue'></div><div id=b style='color:blue'></div>"

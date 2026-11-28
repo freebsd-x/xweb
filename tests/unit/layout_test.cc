@@ -225,6 +225,19 @@ TEST(Block, MinWidthFitContentBeatsMaxWidth) {
     EXPECT_FLOAT_EQ(r.box("w").w, 400);   // no wider than the room, but no narrower either
 }
 
+TEST(Block, MinMaxClampWithPercentages) {
+    // cnn.com's sidebar track is max(340px, calc(33.33% - 24px)): worked out against the
+    // base, not taken as its first argument.
+    const auto r = layout("<div id=a style='width:max(50px, 50%)'></div><div id=b style='width:min(300px, 50%)'></div>"
+                          "<div id=c style='width:min(100px, 50%)'></div><div id=d style='width:clamp(10px, 80%, 250px)'></div>"
+                          "<div id=e style='display:grid;grid-template-columns:1fr max(50px, calc(50% - 20px))'><i></i><i id=t></i></div>");
+    EXPECT_FLOAT_EQ(r.box("a").w, 200);
+    EXPECT_FLOAT_EQ(r.box("b").w, 200);
+    EXPECT_FLOAT_EQ(r.box("c").w, 100);
+    EXPECT_FLOAT_EQ(r.box("d").w, 250);
+    EXPECT_FLOAT_EQ(r.box("t").w, 180);
+}
+
 TEST(Paint, BackgroundsBordersLinksAndCanvas) {
     const auto r = layout("<style>body{background:#00f}</style><div style='background:red;height:5px'></div><p><a href=/x>go</a></p>");
     EXPECT_EQ(r.page.canvas, (Color{0, 0, 255, 255}));

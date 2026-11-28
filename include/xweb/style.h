@@ -29,15 +29,25 @@ struct Color {
 
 // A length as computed: pixels plus a share of what percentages resolve against
 // (so calc(100% - 20px) needs nothing more), or auto.
+// min(), max() or clamp() of lengths some of which are percentages: kept whole until the
+// base is known (lengthExpr), the first ("preferred") argument standing in elsewhere.
+struct Length;
+[[nodiscard]] float resolveLengthExpr(uint16_t expr, float base) noexcept;
+
 struct Length {
     bool is_auto = false;
+    uint16_t expr = 0;   // a min()/max()/clamp() over the base (0: none): px/percent are then its first argument
     float px = 0;
     float percent = 0;
-    [[nodiscard]] float resolve(float base) const noexcept { return px + percent * base / 100.0f; }
-    [[nodiscard]] bool hasPercent() const noexcept { return percent != 0; }
+    [[nodiscard]] float resolve(float base) const noexcept { return expr ? resolveLengthExpr(expr, base) : px + percent * base / 100.0f; }
+    [[nodiscard]] bool hasPercent() const noexcept { return percent != 0 || expr != 0; }
     static Length autoLength() noexcept { Length l; l.is_auto = true; return l; }
     static Length pixels(float v) noexcept { Length l; l.px = v; return l; }
+    static Length percentage(float v) noexcept { Length l; l.percent = v; return l; }
 };
+// The comparison of `args` (min, max: two; clamp: three) as an expression, 0 if the table is full.
+enum class LengthOp : uint8_t { Min = 1, Max, Clamp };
+[[nodiscard]] uint16_t lengthExpr(LengthOp op, const Length* args, size_t count) noexcept;
 
 // One function of a filter: list (filter: blur(4px) grayscale(1) ...).
 struct Filter {
@@ -125,7 +135,7 @@ struct Gradient {
     float angle = 180;
     int to_x = 0, to_y = 0;   // -1, 0, 1: "to left top" is (-1, -1); both 0 means the angle
     // Radial and conic: the centre, and radial's size.
-    Length center_x = Length{false, 0, 50}, center_y = Length{false, 0, 50};
+    Length center_x = Length::percentage(50), center_y = Length::percentage(50);
     bool circle = false;
     enum class Extent { ClosestSide, ClosestCorner, FarthestSide, FarthestCorner } extent = Extent::FarthestCorner;
     bool explicit_size = false;
@@ -221,7 +231,7 @@ struct ComputedStyle {
     float opacity = 1;
     // A picture's fit in its box: fill, contain, cover, none, scale-down; and where.
     enum class Fit : uint8_t { Fill, Contain, Cover, None, ScaleDown } object_fit = Fit::Fill;
-    Length object_x{false, 0, 50}, object_y{false, 0, 50};
+    Length object_x = Length::percentage(50), object_y = Length::percentage(50);
 
     // Inherited
     Color color{0, 0, 0, 255};
@@ -313,7 +323,7 @@ struct ComputedStyle {
     std::shared_ptr<const struct MotionDecls> motion;   // those properties as set, while it's being worked out
     float rotate_deg = 0;
     float scale_prop[2] = {1, 1};
-    Length transform_origin[2] = {Length{false, 0, 50}, Length{false, 0, 50}};
+    Length transform_origin[2] = {Length::percentage(50), Length::percentage(50)};
     // A transform (even one only moving it, or none at all: translate3d(0, 0, 0)), a
     // will-change of one, or isolation: isolate: it's a stacking context, so its negative
     // z-index descendants paint over its ancestors' backgrounds (11st.co.kr's banner

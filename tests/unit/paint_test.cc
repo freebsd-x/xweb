@@ -164,8 +164,8 @@ TEST(Gradient, LinearEndsAndMiddle) {
 
 TEST(Gradient, HardStopsAndRepeating) {
     Gradient g;   // to bottom, red to 50% then blue
-    GradientStop a{{255, 0, 0, 255}, true, Length{false, 0, 50}};
-    GradientStop b{{0, 0, 255, 255}, true, Length{false, 0, 50}};
+    GradientStop a{{255, 0, 0, 255}, true, Length::percentage(50)};
+    GradientStop b{{0, 0, 255, 255}, true, Length::percentage(50)};
     g.stops = {a, b};
     const Raster r = renderGradient(g, 10, 100, 10, 100);
     EXPECT_EQ(at(r, 5, 40).r, 255);

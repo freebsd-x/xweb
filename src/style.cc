@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdio>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -19,6 +20,51 @@
 #include "xweb/url.h"
 
 namespace fbx::xweb {
+
+// min()/max()/clamp() with percentages, by number: written once, never moved, so reading one
+// needs no lock (a style is resolved on whichever thread; the count is published after).
+namespace {
+struct LengthExprEntry {
+    LengthOp op;
+    Length args[3];
+};
+constexpr size_t kMaxLengthExprs = 16384;
+LengthExprEntry* lengthExprTable() {
+    static LengthExprEntry* table = new LengthExprEntry[kMaxLengthExprs + 1];
+    return table;
+}
+}  // namespace
+
+uint16_t lengthExpr(LengthOp op, const Length* args, size_t count) noexcept {
+    static std::mutex mu;
+    static std::atomic<size_t> used{0};
+    static std::unordered_map<std::string, uint16_t> known;
+    std::string key(1, static_cast<char>(op));
+    for (size_t k = 0; k < count; ++k) {
+        key.append(reinterpret_cast<const char*>(&args[k].px), sizeof(float));
+        key.append(reinterpret_cast<const char*>(&args[k].percent), sizeof(float));
+    }
+    std::lock_guard<std::mutex> lock(mu);
+    if (const auto it = known.find(key); it != known.end()) return it->second;
+    const size_t n = used.load(std::memory_order_relaxed) + 1;
+    if (n > kMaxLengthExprs) return 0;
+    LengthExprEntry& e = lengthExprTable()[n];
+    e.op = op;
+    for (size_t k = 0; k < count && k < 3; ++k) e.args[k] = args[k];
+    used.store(n, std::memory_order_release);
+    known.emplace(std::move(key), static_cast<uint16_t>(n));
+    return static_cast<uint16_t>(n);
+}
+
+float resolveLengthExpr(uint16_t expr, float base) noexcept {
+    const LengthExprEntry& e = lengthExprTable()[expr];
+    const auto at = [&](int k) { return e.args[k].px + e.args[k].percent * base / 100.0f; };
+    switch (e.op) {
+        case LengthOp::Min: return std::min(at(0), at(1));
+        case LengthOp::Max: return std::max(at(0), at(1));
+        default: return std::max(at(0), std::min(at(1), at(2)));
+    }
+}
 
 // transition's and animation's longhands, each a list, while they're being gathered.
 struct MotionDecls {
@@ -590,6 +636,7 @@ public:
                 all_numbers = all_numbers && rhs_number;
                 out.px += minus ? -rhs.px : rhs.px;
                 out.percent += minus ? -rhs.percent : rhs.percent;
+                out.expr = 0;   // (a sum with a min()/max() in it: its preferred argument, as before)
                 continue;
             }
             if (unitless) *unitless = all_numbers;
@@ -620,6 +667,7 @@ private:
             if (i_ < v_.size() && v_[i_].type == TokenType::Delim && (v_[i_].text == "*" || v_[i_].text == "/")) {
                 const bool divide = v_[i_].text == "/";
                 ++i_;
+                out.expr = 0;
                 Length rhs;
                 bool rhs_number = false;
                 double rn = 0;
@@ -710,7 +758,12 @@ private:
             // is the usual "preferred" one, so take it.
             const bool any_percent = std::any_of(args.begin(), args.end(), [](const Length& l) { return l.hasPercent(); });
             if (any_percent) {
+                // Whole, to be worked out against the base (cnn.com's sidebar is
+                // max(340px, calc(33.33% - 24px))); nested ones or longer lists: the preferred.
                 out = fn == "clamp" && args.size() == 3 ? args[1] : args[0];
+                const bool flat = std::none_of(args.begin(), args.end(), [](const Length& l) { return l.expr != 0 || l.is_auto; });
+                const LengthOp op = fn == "min" ? LengthOp::Min : fn == "max" ? LengthOp::Max : LengthOp::Clamp;
+                if (flat && args.size() == (op == LengthOp::Clamp ? 3u : 2u)) out.expr = lengthExpr(op, args.data(), args.size());
                 return true;
             }
             float r = args[0].px;
@@ -3287,6 +3340,10 @@ private:
         const bool filtered = bloomCovers(el);
         for (const IndexedSelector& e : list) {
             if (filtered && !mayMatch(e)) continue;
+            // Each selector its own budget: one that runs out (a :has() over a whole page's
+            // section on cnn.com) fails alone, not every rule after it (there, `*` with
+            // box-sizing: inherit, so the page's wrapper came out 64px too wide).
+            fuel_ = kSelectorFuel;
             if (!matchComplex(el, *e.selector)) continue;
             if (!e.rule->containers.empty() && !containersMatch(el, *e.rule)) continue;
             for (const Declaration& d : e.rule->declarations)
@@ -4942,17 +4999,17 @@ private:
         }
         if (p == "transform-origin") {
             // One or two of: a length, a percentage, or a keyword.
-            Length o[2] = {Length{false, 0, 50}, Length{false, 0, 50}};
+            Length o[2] = {Length::percentage(50), Length::percentage(50)};
             int axis = 0;
             for (size_t start : valueStarts(v)) {
                 if (axis > 1) break;
                 const Token& t = v[start];
                 if (t.type == TokenType::Ident) {
                     const std::string k = lower(t.text);
-                    if (k == "left") o[0] = Length{false, 0, 0};
-                    else if (k == "right") o[0] = Length{false, 0, 100};
-                    else if (k == "top") o[1] = Length{false, 0, 0};
-                    else if (k == "bottom") o[1] = Length{false, 0, 100};
+                    if (k == "left") o[0] = Length::percentage(0);
+                    else if (k == "right") o[0] = Length::percentage(100);
+                    else if (k == "top") o[1] = Length::percentage(0);
+                    else if (k == "bottom") o[1] = Length::percentage(100);
                     else if (k != "center") return;
                     if (k == "top" || k == "bottom") axis = 2;
                     else ++axis;
