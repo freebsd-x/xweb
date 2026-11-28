@@ -3315,14 +3315,32 @@ private:
 
     // The size of the nearest container (of that name) an element's in, if there is one
     // and it's been laid out. (Its ancestors are styled by now.)
+    static const Node* upward(const Node* n) { return n->parent && n->parent->shadow_host ? n->parent->shadow_host : n->parent; }
+    // The nearest container at or above n, remembered for all on the way (each container
+    // query asked the styles of every ancestor: cnn.com's, a twentieth of styling it).
+    const Node* nearestContainer(const Node* n) const {
+        const Node* found = nullptr;
+        std::vector<const Node*> path;
+        for (; n && n->isElement(); n = upward(n)) {
+            if (const auto it = nearest_container_.find(n); it != nearest_container_.end()) {
+                found = it->second;
+                break;
+            }
+            path.push_back(n);
+            const auto st = out_.styles_.find(n);
+            if (st != out_.styles_.end() && st->second->container_type) {
+                found = n;
+                break;
+            }
+        }
+        for (const Node* p : path) nearest_container_[p] = found;
+        return found;
+    }
     std::optional<std::pair<float, float>> containerSize(const Node* el, const std::string& name) const {
         if (!out_.media_.containers) return std::nullopt;
-        for (const Node* n = el;;) {
-            n = n->parent && n->parent->shadow_host ? n->parent->shadow_host : n->parent;
-            if (!n || !n->isElement()) return std::nullopt;
-            const auto st = out_.styles_.find(n);
-            if (st == out_.styles_.end() || !st->second->container_type) continue;
+        for (const Node* n = nearestContainer(upward(el)); n; n = nearestContainer(upward(n))) {
             if (!name.empty()) {
+                const auto st = out_.styles_.find(n);
                 const auto& names = st->second->container_names;
                 if (!names || std::find(names->begin(), names->end(), name) == names->end()) continue;
             }
@@ -3330,6 +3348,7 @@ private:
             if (size == out_.media_.containers->end()) return std::nullopt;
             return size->second;
         }
+        return std::nullopt;
     }
     bool containersMatch(const Node* el, const css::Rule& rule) const {
         return std::all_of(rule.containers.begin(), rule.containers.end(), [&](const css::Rule::Container& c) {
@@ -5939,8 +5958,23 @@ private:
         h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
         return h * 0x100000001B3ull;
     }
+    // Eight bytes a step (a byte a step was the most of styling cnn.com again: its class
+    // lists and URLs, in every element's print).
     static uint64_t mixText(uint64_t h, std::string_view t) {
-        for (const char c : t) h = (h ^ static_cast<uint8_t>(c)) * 0x100000001B3ull;
+        const char* p = t.data();
+        size_t n = t.size();
+        for (; n >= 8; p += 8, n -= 8) {
+            uint64_t w;
+            std::memcpy(&w, p, 8);
+            h = (h ^ w) * 0x9E3779B97F4A7C15ull;
+            h ^= h >> 29;
+        }
+        if (n) {
+            uint64_t w = 0;
+            std::memcpy(&w, p, n);
+            h = (h ^ w) * 0x9E3779B97F4A7C15ull;
+            h ^= h >> 29;
+        }
         return mix(h, t.size());
     }
 
@@ -6573,6 +6607,7 @@ private:
     size_t order_ = 0;
     size_t import_count_ = 0;
     int fuel_ = 0;
+    mutable std::unordered_map<const Node*, const Node*> nearest_container_;   // (nearestContainer)
     int element_fuel_ = kElementFuel;
     const Node* has_anchor_ = nullptr;   // the element a :has() is being asked about
     bool border_none_[4] = {true, true, true, true};
