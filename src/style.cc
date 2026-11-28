@@ -90,7 +90,9 @@ using Tokens = std::vector<Token>;
 
 namespace {
 
-constexpr int kSelectorFuel = 20000;          // match steps per element
+constexpr int kSelectorFuel = 20000;          // match steps for one selector at one element
+constexpr int kElementFuel = 100000;         // for all of an element's selectors
+constexpr int kLeastSelectorFuel = 64;        // each still gets, the element's spent: enough for `*`, `.a .b`
 constexpr size_t kMaxContextCompounds = 256;   // :has() compounds asked for another element, tried per anchor restyled
 constexpr size_t kMaxVarTokens = 4096;        // tokens one value can expand to
 constexpr int kMaxVarDepth = 16;
@@ -3343,8 +3345,14 @@ private:
             // Each selector its own budget: one that runs out (a :has() over a whole page's
             // section on cnn.com) fails alone, not every rule after it (there, `*` with
             // box-sizing: inherit, so the page's wrapper came out 64px too wide).
-            fuel_ = kSelectorFuel;
-            if (!matchComplex(el, *e.selector)) continue;
+            // (and every one at least a little, the element's own budget gone: cnn.com's
+            // thousands of :has() selectors at each of thousands of elements otherwise
+            // matched for minutes)
+            fuel_ = std::min(kSelectorFuel, std::max(kLeastSelectorFuel, element_fuel_));
+            const int before = fuel_;
+            const bool hit = matchComplex(el, *e.selector);
+            element_fuel_ -= before - std::max(0, fuel_);
+            if (!hit) continue;
             if (!e.rule->containers.empty() && !containersMatch(el, *e.rule)) continue;
             for (const Declaration& d : e.rule->declarations)
                 out.push_back({&d, d.important, e.origin, e.selector->specificity.key(), e.order});
@@ -5564,6 +5572,7 @@ private:
 
     void collect(const Node* el, const Buckets& buckets, std::vector<MatchedDecl>& matched) {
         fuel_ = kSelectorFuel;
+        element_fuel_ = kElementFuel;
         const auto lookup = [&](const auto& table, const std::string& key) {
             const auto it = table.find(key);
             if (it != table.end()) gather(el, it->second, matched);
@@ -6564,6 +6573,7 @@ private:
     size_t order_ = 0;
     size_t import_count_ = 0;
     int fuel_ = 0;
+    int element_fuel_ = kElementFuel;
     const Node* has_anchor_ = nullptr;   // the element a :has() is being asked about
     bool border_none_[4] = {true, true, true, true};
 };

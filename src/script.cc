@@ -1905,26 +1905,6 @@ bool PageScript::runSome(double ms) {
     s.ready_state = "complete";
     s.fire(s.doc.root(), u"readystatechange", false, false);
     s.fire(nullptr, u"load", false, false);
-    // XWEB_PROBE=<expression>: for finding what a page is up to, its value 15 seconds on
-    // (XWEB_PROBE_MS: so many milliseconds), as a console line.
-    if (const char* probe = std::getenv("XWEB_PROBE")) {
-        std::string quoted = "\"";
-        for (const char c : std::string(probe)) {
-            if (c == '"' || c == '\\') quoted += '\\';
-            if (c == '\n') { quoted += "\\n"; continue; }
-            quoted += c;
-        }
-        quoted += "\"";
-        // (Straight to stderr: a page may have made console.log nothing.)
-        s.rt.method(s.rt.global(), u"__xwebProbe", 1, [](Runtime& rt, const Value&, Args a) {
-            std::fprintf(stderr, "[page log] probe: %s\n", js::utf8(*rt.toString(arg(a, 0))).c_str());
-            return Value::undefined();
-        });
-        (void)s.rt.evaluate("setTimeout(function () { try { __xwebProbe('probe: ' + String((0, eval)(" + quoted +
-                                "))); } catch (e) { __xwebProbe('probe threw: ' + e); } }, " +
-                                std::string(std::getenv("XWEB_PROBE_MS") ? std::getenv("XWEB_PROBE_MS") : "15000") + ");",
-                            "probe");
-    }
     s.collect();
     return true;
 }
@@ -2097,6 +2077,9 @@ std::optional<double> PageScript::dueIn() const {
     const double now = impl_->now();
     for (const Impl::Timer& t : s.timers) in = std::min(in.value_or(1e9), t.due - now);
     if (!s.frames.empty()) in = std::min(in.value_or(1e9), s.last_frames + 16 - now);
+    // XWEB_PROBE's time (see tick), on a page with nothing else to do.
+    static const bool probing = std::getenv("XWEB_PROBE") != nullptr;
+    if (probing && !s.probe_done) in = std::min(in.value_or(1e9), s.probe_at == 0 ? 0.0 : s.probe_at - now);
     if (in) in = std::max(0.0, *in);
     return in;
 }
@@ -2106,6 +2089,28 @@ bool PageScript::framesDue() const { return !impl_->frames.empty() && impl_->now
 void PageScript::tick(bool draw) {
     Impl& s = *impl_;
     const double now = s.now();
+    // XWEB_PROBE=<expression>: for finding what a page is up to, its value 15 seconds on
+    // (XWEB_PROBE_MS: so many milliseconds) as a "probe:" line on stderr. Worked out here,
+    // not by a page timer: pages clear every timer, never get to load, or quiet the console.
+    static const char* probe = std::getenv("XWEB_PROBE");
+    if (probe && !s.probe_done) {
+        if (s.probe_at == 0) s.probe_at = now + std::atof(std::getenv("XWEB_PROBE_MS") ? std::getenv("XWEB_PROBE_MS") : "15000");
+        else if (now >= s.probe_at) {
+            s.probe_done = true;
+            s.rt.method(s.rt.global(), u"__xwebProbe", 1, [](Runtime& rt, const Value&, Args a) {
+                std::fprintf(stderr, "[page log] probe: %s\n", js::utf8(*rt.toString(arg(a, 0))).c_str());
+                return Value::undefined();
+            });
+            std::string text;
+            try {
+                const auto r = s.rt.evaluate(probe, "probe", true);
+                text = r.ok ? "probe: " + js::utf8(*s.rt.toString(r.value)) : "probe threw: " + r.error + r.where;
+            } catch (...) {
+                text = "probe threw";
+            }
+            std::fprintf(stderr, "[page log] probe: %s\n", text.c_str());
+        }
+    }
     // XWEB_DEBUG_PERF: a timer or frame callback that held the page up, by its name and text.
     static const bool perf = std::getenv("XWEB_DEBUG_PERF") != nullptr;
     const auto timed = [&](const char* what, const Value& fn, auto&& run) {
@@ -2175,7 +2180,11 @@ void PageScript::tick(bool draw) {
     s.collect();
 }
 
-bool PageScript::busy() const { return !impl_->timers.empty() || !impl_->tasks.empty() || !impl_->frames.empty() || !impl_->sheet_events.empty(); }
+bool PageScript::busy() const {
+    static const bool probing = std::getenv("XWEB_PROBE") != nullptr;
+    return !impl_->timers.empty() || !impl_->tasks.empty() || !impl_->frames.empty() || !impl_->sheet_events.empty() ||
+           (probing && !impl_->probe_done);
+}
 
 bool PageScript::dirty() const { return impl_->dirty; }
 

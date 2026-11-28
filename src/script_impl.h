@@ -172,6 +172,8 @@ inline const char* kStyleProperties[] = {
 using namespace script_detail;
 
 struct PageScript::Impl {
+    double probe_at = 0;      // XWEB_PROBE: when (page time, ms)
+    bool probe_done = false;
     Impl(Document& d, Host h) : doc(d), host(std::move(h)), start(std::chrono::steady_clock::now()) {
         // What the page holds outside the engine, for every collection (including one
         // mid-script, while an event handler or timer runs).
