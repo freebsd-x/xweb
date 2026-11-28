@@ -4158,6 +4158,10 @@ private:
     }
 
     void paintFrame(const Box& b, float x, float y, float opacity) {
+        // The picture (or control) inside a block-level replaced element: its block has the
+        // frame, outline and shadows; drawn again here they were a second box around the
+        // content (twitch.tv's display:flex search field, its border an inset shadow).
+        if (b.picture_inside) return;
         if (b.style && b.style->outline) paintOutline(b, x, y, opacity);
         const ComputedStyle& s = *b.style;
         const float w = b.outerWidth(), h = b.outerHeight();

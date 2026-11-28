@@ -263,6 +263,19 @@ TEST(Block, BlockButtonsShrinkToFit) {
     EXPECT_FLOAT_EQ(r.box("w").w, 400);
 }
 
+TEST(Forms, BlockInputHasOneFrame) {
+    // twitch.tv's search: a display:flex <input> with its border an inset shadow; the
+    // control inside its block drew that again, a second box around the text.
+    for (const char* display : {"block", "flex", "inline-block"}) {
+        const auto r = layout(std::string("<input style='display:") + display + ";box-shadow:inset 0 0 0 1px red;border:0;padding:6px 12px'>"
+                              "<img src=wide.png style='display:block;box-shadow:inset 0 0 0 2px blue;border:1px solid'>");
+        int insets = 0;
+        for (const auto& op : r.page.ops)
+            if (op.kind == PaintKind::Box && op.box->part == BoxPaint::Part::InsetShadow) ++insets;
+        EXPECT_EQ(insets, 2) << display;
+    }
+}
+
 TEST(Paint, BackgroundsBordersLinksAndCanvas) {
     const auto r = layout("<style>body{background:#00f}</style><div style='background:red;height:5px'></div><p><a href=/x>go</a></p>");
     EXPECT_EQ(r.page.canvas, (Color{0, 0, 255, 255}));
