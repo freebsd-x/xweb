@@ -276,6 +276,18 @@ TEST(Forms, BlockInputHasOneFrame) {
     }
 }
 
+TEST(Inline, RightToLeftStartsAtTheRight) {
+    // dir="rtl": text-align: start is the right; an explicit left stays left; end, the left.
+    const auto r = layout("<p id=a dir=rtl style=margin:0><span id=t>ab</span></p>"
+                          "<p dir=rtl style='margin:0;text-align:left'><span id=l>ab</span></p>"
+                          "<div dir=rtl><p style='margin:0;text-align:end'><span id=e>ab</span></p></div>"
+                          "<p dir=rtl style='margin:0;direction:ltr'><span id=d>ab</span></p>");
+    EXPECT_NEAR(r.box("t").x + r.box("t").w, 400, 0.5);
+    EXPECT_FLOAT_EQ(r.box("l").x, 0);
+    EXPECT_FLOAT_EQ(r.box("e").x, 0);
+    EXPECT_FLOAT_EQ(r.box("d").x, 0);
+}
+
 TEST(Paint, BackgroundsBordersLinksAndCanvas) {
     const auto r = layout("<style>body{background:#00f}</style><div style='background:red;height:5px'></div><p><a href=/x>go</a></p>");
     EXPECT_EQ(r.page.canvas, (Color{0, 0, 255, 255}));

@@ -243,6 +243,8 @@ struct ComputedStyle {
     float line_height = 0;             // px; 0 with a zero factor means "normal"
     float line_height_factor = 0;      // a unitless line-height inherits as the number
     TextAlign text_align = TextAlign::Left;
+    uint8_t text_align_logical = 1;   // text-align: 1 start (the initial), 2 end, 0 one of its own: worked out by `rtl`
+    bool rtl = false;                 // direction: rtl (dir="rtl")
     // text-align: -webkit-center / -webkit-right (as <center> and align= give it): block
     // children are aligned too. 0 none, 1 centre, 2 right. Inherited; `parent_block_align`
     // is the parent's, which is what places this box.

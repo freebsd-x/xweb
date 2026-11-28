@@ -18,6 +18,8 @@ th { font-weight: bold; text-align: center; }
 head, link, meta, script, style, title, template, area, base, basefont, datalist, noembed, noframes, param, rp,
 source, track, option, dialog:not([open]), [hidden] { display: none; }
 slot { display: contents; }
+[dir=rtl i] { direction: rtl; }
+[dir=ltr i] { direction: ltr; }
 dialog { position: absolute; inset-inline: 0; width: fit-content; height: fit-content; margin: auto; border: solid; padding: 1em;
          color: black; background-color: white; }
 dialog:modal { position: fixed; inset-block: 0; max-width: calc(100% - 6px - 2em); max-height: calc(100% - 6px - 2em);

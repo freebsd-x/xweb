@@ -4217,7 +4217,10 @@ private:
             to.line_height_factor = from.line_height_factor;
         } else if (p == "text-align") {
             to.text_align = from.text_align;
+            to.text_align_logical = from.text_align_logical;
             to.block_align = from.block_align;
+        } else if (p == "direction") {
+            to.rtl = from.rtl;
         }
         else if (p == "text-transform") to.text_transform = from.text_transform;
         else if (p == "word-break") to.word_break = from.word_break;
@@ -5324,7 +5327,15 @@ private:
             if (kw == "left" || kw == "start" || kw == "justify" || kw == "-webkit-auto") s.text_align = TextAlign::Left;
             else if (kw == "right" || kw == "end" || kw == "-webkit-right") s.text_align = TextAlign::Right;
             else if (kw == "center" || kw == "-webkit-center") s.text_align = TextAlign::Center;
+            if (kw == "left" || kw == "right" || kw == "center" || kw == "-webkit-center" || kw == "-webkit-right" || kw == "-webkit-left") s.text_align_logical = 0;
+            else if (kw == "start" || kw == "justify" || kw == "-webkit-auto" || kw == "initial") s.text_align_logical = 1;
+            else if (kw == "end") s.text_align_logical = 2;
             s.block_align = kw == "-webkit-center" ? 1 : kw == "-webkit-right" ? 2 : 0;
+            return;
+        }
+        if (p == "direction") {
+            if (kw == "rtl") s.rtl = true;
+            else if (kw == "ltr") s.rtl = false;
             return;
         }
         if (p == "word-break") {
@@ -5437,6 +5448,8 @@ private:
         s.line_height = parent.line_height;
         s.line_height_factor = parent.line_height_factor;
         s.text_align = parent.text_align;
+        s.text_align_logical = parent.text_align_logical;
+        s.rtl = parent.rtl;
         s.block_align = parent.block_align;
         s.parent_block_align = parent.block_align;
         s.text_transform = parent.text_transform;
@@ -5586,6 +5599,9 @@ private:
             s.z_index = std::numeric_limits<int>::max();
             s.z_set = true;
         }
+        // text-align: start and end, by its own direction (dir="rtl" paragraphs to the right).
+        if (s.text_align_logical == 1) s.text_align = s.rtl ? TextAlign::Right : TextAlign::Left;
+        else if (s.text_align_logical == 2) s.text_align = s.rtl ? TextAlign::Left : TextAlign::Right;
         if (shareable) shared_styles_.emplace(share_key, &s);
     }
 
