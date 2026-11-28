@@ -4550,6 +4550,7 @@ private:
             clipped([&] {
                 if (!label.empty()) text(cx, cy + (b.height - line_h) / 2, label, s.color);
             });
+            if (s.appearance_none) return;
             auto p = std::make_shared<BoxPaint>();
             p->part = BoxPaint::Part::SelectArrow;
             p->w = arrow;

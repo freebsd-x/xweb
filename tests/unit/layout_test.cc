@@ -238,6 +238,18 @@ TEST(Block, MinMaxClampWithPercentages) {
     EXPECT_FLOAT_EQ(r.box("t").w, 180);
 }
 
+TEST(Forms, SelectWithoutAppearanceHasNoArrow) {
+    // netflix.com's language menu: appearance: none and an icon of its own; a border or a
+    // background alone keeps the arrow, as in Chrome.
+    const auto r = layout("<select><option>a</option></select><select style='appearance:none'><option>b</option></select>"
+                          "<select style='-webkit-appearance:none'><option>c</option></select>"
+                          "<select style='border:1px solid red;background:white'><option>d</option></select>");
+    int arrows = 0;
+    for (const auto& op : r.page.ops)
+        if (op.kind == PaintKind::Box && op.box->part == BoxPaint::Part::SelectArrow) ++arrows;
+    EXPECT_EQ(arrows, 2);
+}
+
 TEST(Paint, BackgroundsBordersLinksAndCanvas) {
     const auto r = layout("<style>body{background:#00f}</style><div style='background:red;height:5px'></div><p><a href=/x>go</a></p>");
     EXPECT_EQ(r.page.canvas, (Color{0, 0, 255, 255}));

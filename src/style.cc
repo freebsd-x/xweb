@@ -5649,6 +5649,9 @@ private:
             return false;
         });
         if (all_reset) s.native_look = false;
+        s.appearance_none = all_reset;
+        for (const MatchedDecl& m : matched)   // (in cascade order: the last one counts)
+            if (m.decl->name == "appearance" || m.decl->name == "-webkit-appearance") s.appearance_none = keyword(m.decl->value) == "none";
         s.ua_margin_top = !setByPage("margin-top");
         s.ua_margin_bottom = !setByPage("margin-bottom");
 

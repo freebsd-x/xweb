@@ -334,6 +334,7 @@ struct ComputedStyle {
                rotate_deg != 0 || scale_prop[0] != 1 || scale_prop[1] != 1;
     }
     bool ua_margin_top = true, ua_margin_bottom = true;   // not set by the page
+    bool appearance_none = false;   // appearance: none: a <select> without its arrow (netflix.com's language menu draws its own)
     bool native_look = true;   // a form control the page hasn't given a border, background or appearance: drawn as Chromium's
     Float float_side = Float::None;
     Clear clear = Clear::None;
