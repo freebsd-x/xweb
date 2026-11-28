@@ -34,6 +34,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <condition_variable>
 #include <optional>
 #include <set>
 #include <string>
@@ -77,6 +78,40 @@ constexpr uint64_t kMaxRasterCachePixels = 32'000'000;   // SVG, gradients and m
 constexpr size_t kMaxLocalFile = 32u << 20;
 constexpr auto kRelayoutEvery = std::chrono::milliseconds(200);
 constexpr size_t kFontWorkers = 4;
+constexpr int kImagesInFlight = 6;            // a page's pictures being fetched at once, its batches together
+constexpr int kImagesInFlightWithFonts = 2;   // while a web font comes: text first (brunch.co.kr's fonts shared
+                                              // its CDN with a dozen 1 MB thumbnails, and took 8 s instead of 1)
+
+// How many fetches of each kind are on their way: pictures wait their turn behind fonts, as
+// Chrome holds back its low-priority requests while the page's text is still coming.
+struct NetGate {
+    std::mutex mutex;
+    std::condition_variable changed;
+    int images = 0, fonts = 0;
+    static NetGate& get() {
+        static NetGate gate;
+        return gate;
+    }
+    // A picture's turn (false: the page went first, so nothing more is wanted).
+    template <typename Live> bool enterImage(Live live) {
+        std::unique_lock<std::mutex> lock(mutex);
+        while (images >= (fonts > 0 ? kImagesInFlightWithFonts : kImagesInFlight)) {
+            if (!live()) return false;
+            changed.wait_for(lock, std::chrono::milliseconds(100));
+        }
+        ++images;
+        return true;
+    }
+    void leaveImage() {
+        { std::lock_guard<std::mutex> lock(mutex); --images; }
+        changed.notify_all();
+    }
+    void enterFont() { std::lock_guard<std::mutex> lock(mutex); ++fonts; }
+    void leaveFont() {
+        { std::lock_guard<std::mutex> lock(mutex); --fonts; }
+        changed.notify_all();
+    }
+};
 
 std::string lowerCase(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(), [](char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c; });
@@ -3421,7 +3456,9 @@ private:
                     // XWEB_DEBUG_IMAGES=1: what each image came to, for finding why one's missing.
                     static const bool debug = std::getenv("XWEB_DEBUG_IMAGES") != nullptr;
                     if (debug) std::fprintf(stderr, "[image] fetching %s\n", url.c_str());
+                    if (!NetGate::get().enterImage([&] { return generation_.load() == mine; })) return;
                     Resource got = load(url, web::sameSite(page->url, url), referrerFor(page->url, url));
+                    NetGate::get().leaveImage();
                     // Said to the page's scripts, as an "error" at its <img>s.
                     const auto failed = [this, page, url, mine] {
                         XApplication::post([this, page, url, mine] {
@@ -3498,7 +3535,9 @@ private:
                         work->queue.pop_front();
                     }
                     for (const std::string& url : sources) {
+                        NetGate::get().enterFont();
                         Resource got = load(url, web::sameSite(page->url, url), referrerFor(page->url, url));
+                        NetGate::get().leaveFont();
                         if (!got.ok || got.http_status >= 400) continue;
                         auto bytes = std::make_shared<const std::string>(std::move(got.body));
                         if (!web::webFontUsable(bytes)) continue;

@@ -119,8 +119,12 @@ const FontData* dataFor(const WebFontFace& f) {
 
 // This face as the font manager has it, opened for this weight and style.
 std::string webFaceFamily(const WebFontFace& f, const FontData& data, int weight, bool italic, uint32_t cp) {
-    const std::string name = "xweb:" + std::to_string(data.id);
-    const auto* face = FontManager::addMemoryFace(name, weightOf(weight), styleOf(italic), data.bytes, weightOf(std::clamp(weight, f.weight_min, f.weight_max)));
+    // The weight its axis is set to: the one asked for, within the face's range. One
+    // variable font under several families each of a weight (tistory.com's Pretendard-Black
+    // is PretendardVariable at 900) is a face for each: the name says which.
+    const int axis = std::clamp(weight, f.weight_min, f.weight_max);
+    const std::string name = "xweb:" + std::to_string(data.id) + (axis != weight ? "@" + std::to_string(axis) : "");
+    const auto* face = FontManager::addMemoryFace(name, weightOf(weight), styleOf(italic), data.bytes, weightOf(axis));
     if (!face || !FT_Get_Char_Index(face->ft_face_, cp)) return {};
     return name;
 }
