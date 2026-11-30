@@ -345,6 +345,15 @@ TEST(Inline, NoBreakBeforeEllipsisOrClosingPunctuation) {
     }
 }
 
+TEST(Flex, PictureWidthFromPercentHeight) {
+    // etnews.com: a 200x100 picture, width: fit-content and height: 100% of a 50px flex box,
+    // is 100 wide, centred (not its natural 200, which centred it 50px too far left).
+    const auto r = layout("<a style='display:flex;justify-content:center;width:120px;height:50px;overflow:hidden'>"
+                          "<img id=p src=wide.png style='width:fit-content;height:100%'></a>");
+    EXPECT_FLOAT_EQ(r.box("p").w, 100);
+    EXPECT_FLOAT_EQ(r.box("p").x, 10);
+}
+
 TEST(Paint, BackgroundsBordersLinksAndCanvas) {
     const auto r = layout("<style>body{background:#00f}</style><div style='background:red;height:5px'></div><p><a href=/x>go</a></p>");
     EXPECT_EQ(r.page.canvas, (Color{0, 0, 255, 255}));

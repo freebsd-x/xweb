@@ -53,6 +53,7 @@ struct Box {
     float static_y = 0;            // where an absolutely positioned box would have gone
     float static_x = 0;            // across, for one that was inline-level (else 0)
     float pref_width = -1;         // max-content width, once computed
+    float intrinsic_hint = -1;     // the cb_height_hint those were worked out with (a picture of a percentage height)
     float min_content = -1;        // min-content width, once computed
     int list_number = 0;
     const Box* deco_parent = nullptr;   // an inline: the next out
@@ -1444,7 +1445,19 @@ private:
     // ── Intrinsic widths ──────────────────────────────────────────────────────
 
     // The width the content would take with nowhere to wrap.
+    // A picture whose height is a percentage is as wide as that height makes it: its widths
+    // worked out with one containing block height don't hold for another (etnews.com's
+    // headline picture, measured before the height was known, stayed its natural 690px).
+    static void checkIntrinsicHint(Box& b) {
+        if ((b.kind != BoxKind::Replaced && !b.replaced_outer) || !b.style || !b.style->height.hasPercent()) return;   // (or its block, when it's one)
+        if (b.intrinsic_hint != b.cb_height_hint) {
+            b.pref_width = b.min_content = -1;
+            b.intrinsic_hint = b.cb_height_hint;
+        }
+    }
+
     float preferredWidth(Box& b) {
+        checkIntrinsicHint(b);
         if (b.pref_width >= 0) return b.pref_width;
         const ComputedStyle& s = *b.style;
         if (!s.width.is_auto && !s.width.hasPercent()) {
@@ -1466,6 +1479,7 @@ private:
 
     // The narrowest it can go: its longest word.
     float minContentWidth(Box& b) {
+        checkIntrinsicHint(b);
         if (b.min_content >= 0) return b.min_content;
         b.min_content = std::min(intrinsicWidth(b, false), kUnbounded);
         return b.min_content;
