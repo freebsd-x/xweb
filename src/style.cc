@@ -4684,6 +4684,40 @@ private:
         }
         const Tokens& v = *vp;
         const std::string kw = keyword(v);
+        // border-block, border-inline and their -width, -style and -color: the two sides of an
+        // axis (Tailwind v4's border-y-4 is border-block-width: hankookilbo.com's ▸ bullets, a
+        // border triangle). Two values for -width/-style/-color are start and end.
+        if (p.starts_with("border-block") || p.starts_with("border-inline")) {
+            const bool block = p.starts_with("border-block");
+            const std::string part = p.substr(block ? 12 : 13);   // "", "-width", "-style", "-color"
+            if (part.empty() || part == "-width" || part == "-style" || part == "-color") {
+                const char* first = block ? "border-top" : "border-left";
+                const char* second = block ? "border-bottom" : "border-right";
+                Tokens a = v, b = v;
+                if (!part.empty()) {
+                    // Split at the top-level whitespace between two values, if there are two.
+                    std::vector<Tokens> values(1);
+                    int depth = 0;
+                    for (const Token& t : v) {
+                        if (t.type == TokenType::Function || t.type == TokenType::LeftParen) ++depth;
+                        if (t.type == TokenType::RightParen) --depth;
+                        if (t.type == TokenType::Whitespace && depth == 0) {
+                            if (!values.back().empty()) values.emplace_back();
+                            continue;
+                        }
+                        values.back().push_back(t);
+                    }
+                    if (values.back().empty()) values.pop_back();
+                    if (values.size() == 2) {
+                        a = values[0];
+                        b = values[1];
+                    }
+                }
+                apply(s, parent, std::string(first) + part, a);
+                apply(s, parent, std::string(second) + part, b);
+                return;
+            }
+        }
         {
             const std::string_view bare = std::string_view(p).starts_with("-webkit-") ? std::string_view(p).substr(8) : std::string_view(p);
             if (bare.starts_with("transition") || bare.starts_with("animation")) {

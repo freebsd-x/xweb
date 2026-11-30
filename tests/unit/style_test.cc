@@ -69,6 +69,20 @@ TEST(Cascade, GapInherit) {
     EXPECT_FLOAT_EQ(s.of("u").row_gap, 24);
 }
 
+TEST(Cascade, LogicalBorderAxes) {
+    // Tailwind v4's border-y-4 / border-x-2: border-block-width, border-inline-*.
+    const auto s = style("<style>#a{border-style:solid;border-block-width:4px;border-inline-width:2px 6px;border-block-color:red}"
+                         "#b{border-block:3px solid blue}</style><p id=a></p><p id=b></p>");
+    EXPECT_FLOAT_EQ(s.of("a").border_width[0], 4);
+    EXPECT_FLOAT_EQ(s.of("a").border_width[2], 4);
+    EXPECT_FLOAT_EQ(s.of("a").border_width[3], 2);   // inline-start: left
+    EXPECT_FLOAT_EQ(s.of("a").border_width[1], 6);
+    EXPECT_EQ(s.of("a").border_color[0].r, 255);
+    EXPECT_FLOAT_EQ(s.of("b").border_width[0], 3);
+    EXPECT_FLOAT_EQ(s.of("b").border_width[2], 3);
+    EXPECT_FLOAT_EQ(s.of("b").border_width[1], 0);
+}
+
 TEST(Cascade, ImportantInlineAndHints) {
     const auto s = style("<style>#a{color:red!important} #b{color:red} #c{background-color:red}</style>"
                          "<div id=a style='color:blue'></div><div id=b style='color:blue'></div>"
