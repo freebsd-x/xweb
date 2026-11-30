@@ -4326,6 +4326,10 @@ private:
         if (p.starts_with("grid-row") || p.starts_with("grid-column")) return;
         if (p == "justify-items") { to.justify_items = from.justify_items; return; }
         if (p == "justify-self") { to.justify_self = from.justify_self; return; }
+        // gap: inherit (WordPress's navigation lists take their nav's: techcrunch.com's menu)
+        if (p == "gap" || p == "grid-gap" || p == "row-gap" || p == "grid-row-gap") to.row_gap = p == "column-gap" ? to.row_gap : from.row_gap;
+        if (p == "gap" || p == "grid-gap" || p == "column-gap" || p == "grid-column-gap") to.column_gap = from.column_gap;
+        if (p == "gap" || p == "grid-gap" || p == "row-gap" || p == "column-gap" || p == "grid-row-gap" || p == "grid-column-gap") return;
         if (copyInherited(to, from, p)) return;
         const auto sides = [&](auto& dst, const auto& src, std::string_view base) {
             if (p == base) std::copy(std::begin(src), std::end(src), std::begin(dst));

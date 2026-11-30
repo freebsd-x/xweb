@@ -61,6 +61,14 @@ TEST(Cascade, ExpensiveSelectorFailsAlone) {
     EXPECT_TRUE(s.of("w").border_box);
 }
 
+TEST(Cascade, GapInherit) {
+    // techcrunch.com's WordPress menu: the list's gap is inherit, its nav's gap from :root :where(...).
+    const auto s = style("<style>:root{--g:24px}:root :where(.n){gap:var(--g)}.n ul{gap:inherit}</style><nav class=n id=n><ul id=u></ul></nav>");
+    EXPECT_FLOAT_EQ(s.of("n").column_gap, 24);
+    EXPECT_FLOAT_EQ(s.of("u").column_gap, 24);
+    EXPECT_FLOAT_EQ(s.of("u").row_gap, 24);
+}
+
 TEST(Cascade, ImportantInlineAndHints) {
     const auto s = style("<style>#a{color:red!important} #b{color:red} #c{background-color:red}</style>"
                          "<div id=a style='color:blue'></div><div id=b style='color:blue'></div>"

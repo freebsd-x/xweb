@@ -1394,6 +1394,9 @@ public:
                 }
         }
         if (want("letter-spacing")) out["letter-spacing"] = s->letter_spacing == 0 ? std::string("normal") : px(s->letter_spacing);
+        if (want("column-gap")) out["column-gap"] = s->column_gap == 0 ? std::string("normal") : px(s->column_gap);
+        if (want("row-gap")) out["row-gap"] = s->row_gap == 0 ? std::string("normal") : px(s->row_gap);
+        if (want("gap")) out["gap"] = (s->row_gap == 0 ? std::string("normal") : px(s->row_gap)) + (s->row_gap == s->column_gap ? std::string() : " " + (s->column_gap == 0 ? std::string("normal") : px(s->column_gap)));
         if (want("flex-direction")) out["flex-direction"] = std::string(s->flex_column ? "column" : "row") + (s->flex_reverse ? "-reverse" : "");
         if (want("flex-wrap")) out["flex-wrap"] = s->flex_wrap ? "wrap" : "nowrap";
         static const char* kAlign[] = {"normal", "flex-start", "flex-end", "center", "stretch", "baseline", "space-between", "space-around", "space-evenly"};
