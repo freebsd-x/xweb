@@ -354,6 +354,17 @@ TEST(Flex, PictureWidthFromPercentHeight) {
     EXPECT_FLOAT_EQ(r.box("p").x, 10);
 }
 
+TEST(Flex, HiddenLabelLeavesTheDotItsWidth) {
+    // kbs.co.kr's carousel dots: a 16px flex link whose label is pushed off with
+    // text-indent: -1000em, and a 12px ::after; the label's run takes no room.
+    const auto r = layout("<style>a{display:flex;width:16px;height:16px;text-indent:-1000em}a::after{content:'';display:block;width:12px;height:12px;background:red}</style>"
+                          "<a id=a>some label words</a>");
+    float dot = -1;
+    for (const auto& op : r.page.ops)
+        if (op.kind == PaintKind::Rect && op.color.r == 255 && op.color.g == 0) dot = op.w;
+    EXPECT_FLOAT_EQ(dot, 12);
+}
+
 TEST(Paint, BackgroundsBordersLinksAndCanvas) {
     const auto r = layout("<style>body{background:#00f}</style><div style='background:red;height:5px'></div><p><a href=/x>go</a></p>");
     EXPECT_EQ(r.page.canvas, (Color{0, 0, 255, 255}));
