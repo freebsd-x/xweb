@@ -295,6 +295,23 @@ std::string markerText(ListStyle style, int number) {
     return {};
 }
 
+// A counter's value as counter() writes it in a list-style-type: like a marker, without its dot.
+std::string counterText(const std::string& style, int n) {
+    if (style == "none") return {};
+    if (style == "decimal-leading-zero") return (n < 0 ? "-" : "") + std::string(std::abs(n) < 10 ? "0" : "") + std::to_string(std::abs(n));
+    ListStyle ls = ListStyle::Decimal;
+    if (style == "disc") ls = ListStyle::Disc;
+    else if (style == "circle") ls = ListStyle::Circle;
+    else if (style == "square") ls = ListStyle::Square;
+    else if (style == "lower-alpha" || style == "lower-latin") ls = ListStyle::LowerAlpha;
+    else if (style == "upper-alpha" || style == "upper-latin") ls = ListStyle::UpperAlpha;
+    else if (style == "lower-roman") ls = ListStyle::LowerRoman;
+    else if (style == "upper-roman") ls = ListStyle::UpperRoman;
+    std::string out = markerText(ls, n);
+    if (!out.empty() && out.back() == '.') out.pop_back();
+    return out;
+}
+
 class Layouter {
 public:
     Layouter(const StyledDocument& styles, TextMeasurer& text, ImageSizes* images, float vw, float vh, const FormState* forms,
@@ -503,7 +520,71 @@ private:
         }
     }
 
+    // CSS counters, as boxes are made in document order: each name's instances, innermost
+    // last; and the names pushed, so an element's children's go when it's done (their scope
+    // is them, their later siblings and what's in those).
+    // (A reset over a counter already counting nests one in it for the element and what's in
+    // it only, as Chrome has it; one that starts a counter reaches the later siblings too:
+    // `h1 { counter-reset: h2 }` with h2s beside it.)
+    struct CounterScope {
+        std::string name;
+        const Node* owner = nullptr;
+        bool nested = false;
+    };
+    std::unordered_map<std::string, std::vector<int>> counters_;
+    std::vector<CounterScope> counter_scopes_;
+    void applyCounters(const ComputedStyle& s, const Node* owner = nullptr) {
+        if (s.counter_reset)
+            for (const auto& [name, value] : *s.counter_reset) {
+                auto& stack = counters_[name];
+                counter_scopes_.push_back({name, owner, !stack.empty()});
+                stack.push_back(value);
+            }
+        const auto instance = [&](const std::string& name) -> int& {
+            auto& stack = counters_[name];
+            if (stack.empty()) {
+                stack.push_back(0);
+                counter_scopes_.push_back({name, owner, false});
+            }
+            return stack.back();
+        };
+        if (s.counter_set)
+            for (const auto& [name, value] : *s.counter_set) instance(name) = value;
+        if (s.counter_increment)
+            for (const auto& [name, value] : *s.counter_increment) instance(name) += value;
+    }
+    void endCounterScopes(size_t mark, const Node* owner = nullptr) {
+        // Those its children made; then its own nested ones.
+        while (counter_scopes_.size() > mark || (owner && !counter_scopes_.empty() && counter_scopes_.back().owner == owner && counter_scopes_.back().nested)) {
+            auto it = counters_.find(counter_scopes_.back().name);
+            if (it != counters_.end() && !it->second.empty()) it->second.pop_back();
+            counter_scopes_.pop_back();
+        }
+    }
+    std::string contentText(const ComputedStyle& style) {
+        std::string out;
+        for (const ContentPart& part : *style.content_parts) {
+            if (part.kind == ContentPart::Text) {
+                out += part.text;
+                continue;
+            }
+            const auto it = counters_.find(part.name);
+            const std::vector<int> none{0};
+            const std::vector<int>& stack = it != counters_.end() && !it->second.empty() ? it->second : none;
+            if (part.kind == ContentPart::Counter) {
+                out += counterText(part.style, stack.back());
+            } else {
+                for (size_t i = 0; i < stack.size(); ++i) {
+                    if (i) out += part.text;
+                    out += counterText(part.style, stack[i]);
+                }
+            }
+        }
+        return out;
+    }
+
     std::unique_ptr<Box> pseudoBox(const ComputedStyle& style) {
+        if (style.counter_reset || style.counter_set || style.counter_increment) applyCounters(style);
         auto box = std::make_unique<Box>();
         box->style = &style;
         box->kind = kindFor(style.display);
@@ -521,11 +602,12 @@ private:
             pic->synthetic = true;
             box->kids.push_back(std::move(pic));
         }
-        if (!style.content.empty()) {
+        std::string text = style.content_parts ? contentText(style) : style.content;
+        if (!text.empty()) {
             auto t = std::make_unique<Box>();
             t->kind = BoxKind::Text;
             t->style = &style;
-            t->text = style.content;
+            t->text = std::move(text);
             box->kids.push_back(std::move(t));
         }
         finishBox(*box);
@@ -534,6 +616,7 @@ private:
 
     // An element's content as boxes in `box`, which is its own unless it has none.
     void addChildren(const Node* el, const ComputedStyle& style, Box& box, int depth, int& counter) {
+        const size_t counter_mark = counter_scopes_.size();
         // A disclosure marker sits inside, on the line, as text would, before ::before.
         if (style.display == Display::ListItem && isDisclosure(style.list_style)) {
             auto t = std::make_unique<Box>();
@@ -565,6 +648,7 @@ private:
                 const ComputedStyle* cs = styles_.styleOf(c);
                 if (!cs) continue;
                 if (cs->display == Display::Contents && !isReplaced(c) && !c->isHtml("br") && !c->isHtml("input")) {
+                    applyCounters(*cs, c);
                     if (depth < kMaxBoxDepth) addChildren(c, *cs, box, depth + 1, counter);
                     continue;
                 }
@@ -585,12 +669,14 @@ private:
             }
         }
         if (const ComputedStyle* after = styles_.afterOf(el)) box.kids.push_back(pseudoBox(*after));
+        endCounterScopes(counter_mark, el);
     }
 
     std::unique_ptr<Box> build(const Node* el, const ComputedStyle& style, int depth) {
         if (style.display == Display::None || style.display == Display::TableColumn || depth > kMaxBoxDepth) return nullptr;
         // Contents that reaches here is on something that has to have a box, and there it's nothing.
         if (style.display == Display::Contents && (isReplaced(el) || el->isHtml("br") || el->isHtml("input"))) return nullptr;
+        if (style.counter_reset || style.counter_set || style.counter_increment) applyCounters(style, el);
         auto box = std::make_unique<Box>();
         box->node = el;
         box->style = &style;
@@ -5494,7 +5580,8 @@ void Layouter::startKeeping(const Node* root_el) {
 }
 
 std::unique_ptr<Box> Layouter::kept(const Node* el, const ComputedStyle& parent) {
-    if (!state_) return nullptr;
+    // (Counters are counted as the boxes are made: a box kept would skip its own.)
+    if (!state_ || styles_.usesCounters()) return nullptr;
     LayoutState::Impl& st = *state_->impl;
     const auto it = st.boxes.find(el);
     if (it != st.boxes.end() && *it->second && (*it->second)->print == printFor(el, parent)) {

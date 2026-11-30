@@ -2419,6 +2419,7 @@ public:
         out_.backdrop_ = previous.backdrop_;
         out_.keys_ = previous.keys_;
         out_.has_prints_ = previous.has_prints_;
+        out_.uses_counters_ = previous.uses_counters_;
         out_.containers_ = previous.containers_;
     }
     // Whether that can be told of this one.
@@ -4172,8 +4173,12 @@ private:
         const std::string kw = keyword(v);
         s.content.clear();
         s.content_image.clear();
+        s.content_parts = nullptr;
         s.has_content = kw != "none" && kw != "normal" && !v.empty();
         if (!s.has_content) return;
+        std::vector<ContentPart> parts;
+        size_t parts_text_at = 0;
+        bool counters = false;
         for (size_t i = 0; i < v.size(); ++i) {
             const Token& t = v[i];
             // content: "\200b" / " (external)": what follows the slash is alternative
@@ -4191,12 +4196,61 @@ private:
                 if (k == "open-quote") s.content += "\xE2\x80\x9C";
                 else if (k == "close-quote") s.content += "\xE2\x80\x9D";
             } else if (t.type == TokenType::Function) {
-                if (t.text == "attr" && i + 1 < v.size() && current_element_) {
+                const std::string fn = lower(t.text);
+                if (fn == "attr" && i + 1 < v.size() && current_element_) {
                     if (const std::string* value = current_element_->attr(lower(v[i + 1].text))) s.content += *value;
+                } else if (fn == "counter" || fn == "counters") {
+                    // counter(name[, style]), counters(name, "between"[, style])
+                    ContentPart part;
+                    part.kind = fn == "counter" ? ContentPart::Counter : ContentPart::Counters;
+                    part.style = "decimal";
+                    int arg = 0;
+                    for (size_t k = i + 1; k < v.size() && v[k].type != TokenType::RightParen; ++k) {
+                        if (v[k].type == TokenType::Comma) { ++arg; continue; }
+                        if (v[k].type == TokenType::Whitespace) continue;
+                        if (arg == 0 && v[k].type == TokenType::Ident) part.name = v[k].text;
+                        else if (part.kind == ContentPart::Counters && arg == 1 && v[k].type == TokenType::String) part.text = v[k].text;
+                        else if (v[k].type == TokenType::Ident) part.style = lower(v[k].text);
+                    }
+                    if (!part.name.empty()) {
+                        if (s.content.size() > parts_text_at) parts.push_back({ContentPart::Text, s.content.substr(parts_text_at), {}, {}});
+                        parts_text_at = s.content.size();
+                        parts.push_back(std::move(part));
+                        counters = true;
+                    }
                 }
                 while (i < v.size() && v[i].type != TokenType::RightParen) ++i;
             }
         }
+        if (counters) {
+            // The text after the last counter, and the parts kept; the plain content is then
+            // only what comes before (worked out again in order by layout).
+            if (s.content.size() > parts_text_at) parts.push_back({ContentPart::Text, s.content.substr(parts_text_at), {}, {}});
+            s.content_parts = std::make_shared<const std::vector<ContentPart>>(std::move(parts));
+            out_.uses_counters_ = true;
+        }
+    }
+
+    // counter-reset, counter-set, counter-increment: names, each with a number (or the default).
+    void setCounters(ComputedStyle& s, const std::string& p, const Tokens& v) {
+        const int fallback = p == "counter-increment" ? 1 : 0;
+        auto list = std::make_shared<CounterList>();
+        for (size_t i = 0; i < v.size(); ++i) {
+            if (v[i].type != TokenType::Ident) continue;
+            const std::string name = v[i].text;
+            if (lower(name) == "none" || lower(name) == "inherit" || lower(name) == "initial") continue;
+            int value = fallback;
+            size_t k = i + 1;
+            while (k < v.size() && v[k].type == TokenType::Whitespace) ++k;
+            if (k < v.size() && v[k].type == TokenType::Number) {
+                value = static_cast<int>(v[k].number);
+                i = k;
+            }
+            list->emplace_back(name, value);
+        }
+        auto& slot = p == "counter-reset" ? s.counter_reset : p == "counter-set" ? s.counter_set : s.counter_increment;
+        slot = list->empty() ? nullptr : std::shared_ptr<const CounterList>(std::move(list));
+        if (slot) out_.uses_counters_ = true;
     }
 
     static bool copyInherited(ComputedStyle& to, const ComputedStyle& from, const std::string& p) {
@@ -4782,6 +4836,7 @@ private:
             return;
         }
         if (p == "content") { setContent(s, v); return; }
+        if (p == "counter-reset" || p == "counter-set" || p == "counter-increment") { setCounters(s, p, v); return; }
         if (p == "mask" || p == "-webkit-mask" || p.starts_with("mask-") || p.starts_with("-webkit-mask-")) {
             const std::string longhand = p == "mask" || p == "-webkit-mask" ? std::string{} : p.substr(p.find("mask-") + 5);
             if (longhand == "composite") {

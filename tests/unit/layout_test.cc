@@ -174,6 +174,18 @@ TEST(Replaced, Images) {
     EXPECT_EQ(images, 3);
 }
 
+TEST(Lists, CssCounters) {
+    // inven.co.kr's ranking badges: counter-reset, counter-increment and counter() in
+    // ::before; nested counters() with their scopes; other styles.
+    const auto r = layout("<style>ol{list-style:none;counter-reset:n}li{counter-increment:n}li::before{content:counter(n) \"-\"}"
+                          ".t{counter-reset:s}.t p::before{counter-increment:s;content:counters(s,\".\",lower-roman)}"
+                          ".t .t{counter-reset:s 4}</style>"
+                          "<ol><li>a<li>b</ol><div class=t><p>x</p><div class=t><p>y</p></div><p>z</p></div>");
+    const auto t = r.texts();
+    const std::vector<std::string> expected{"1-", "a", "2-", "b", "i", "x", "i.v", "y", "ii", "z"};
+    EXPECT_EQ(t, expected);
+}
+
 TEST(Lists, Markers) {
     const auto r = layout("<ul><li>a<li>b</ul><ol start=4><li>c<li value=9>d<li>e</ol><ol style=list-style-type:upper-roman><li>f</ol><ul style=list-style:none><li>g</ul>");
     const auto t = r.texts();

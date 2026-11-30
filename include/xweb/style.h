@@ -223,6 +223,15 @@ struct TransformFn {
 };
 void evaluateTransform(const std::vector<TransformFn>& list, Length shift[2], float linear[4]);
 
+// A piece of `content` that counters make: text, counter(name, style), counters(name, text, style).
+struct ContentPart {
+    enum Kind : uint8_t { Text, Counter, Counters } kind = Text;
+    std::string text;    // Text: itself; Counters: what goes between
+    std::string name;    // the counter
+    std::string style;   // its list-style-type (decimal unless said)
+};
+using CounterList = std::vector<std::pair<std::string, int>>;
+
 struct ComputedStyle {
     Display display = Display::Inline;
     Position position = Position::Static;
@@ -378,6 +387,9 @@ struct ComputedStyle {
     FlexAlign justify_items = FlexAlign::Auto, justify_self = FlexAlign::Auto;
     // ::before and ::after
     bool has_content = false;
+    // content with counter() or counters() in it: worked out where it's laid out, in order.
+    std::shared_ptr<const std::vector<ContentPart>> content_parts;
+    std::shared_ptr<const CounterList> counter_reset, counter_set, counter_increment;
     std::string content;
     std::string content_image;   // content: url(...): the image a ::before or ::after shows
     bool underline = false, line_through = false;   // includes those of ancestors
@@ -439,6 +451,7 @@ public:
     [[nodiscard]] const ComputedStyle* placeholderOf(const Node* element) const;
     // A modal <dialog>'s ::backdrop.
     [[nodiscard]] const ComputedStyle* backdropOf(const Node* element) const;
+    [[nodiscard]] bool usesCounters() const { return uses_counters_; }
     // The elements that have (or may take up) something moving, and their styles as the
     // cascade has them; and an Animator's values laid over those.
     struct Moving {
@@ -505,6 +518,7 @@ private:
     const void* index_id_ = nullptr;
     std::shared_ptr<const void> index_kept_;
     bool reusable_ = false;
+    bool uses_counters_ = false;   // a counter-reset, -set, -increment or counter() somewhere
     std::vector<WebFontFace> font_faces_;
     friend class StyleResolver;
 };
