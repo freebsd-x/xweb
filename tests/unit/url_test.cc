@@ -79,3 +79,12 @@ TEST(Url, SameSiteForCookies) {
     EXPECT_EQ(registrableDomain("bbc.co.uk"), "bbc.co.uk");
     EXPECT_EQ(registrableDomain("localhost"), "localhost");
 }
+
+TEST(Url, PercentEncodesWhatCantBeSent) {
+    // wired.com's fonts: "/.design/fonts/WIRED Display/x.woff2" is fetched as WIRED%20Display.
+    EXPECT_EQ(resolveUrl("https://a.test/p/", "/f/WIRED Display/x.woff2"), "https://a.test/f/WIRED%20Display/x.woff2");
+    EXPECT_EQ(resolveUrl("https://a.test/", "q?x=a b&y=\"c\"#frag ment"), "https://a.test/q?x=a%20b&y=%22c%22#frag%20ment");
+    EXPECT_EQ(resolveUrl("https://a.test/", "/\xEA\xB0\x80"), "https://a.test/%EA%B0%80");   // UTF-8 bytes
+    EXPECT_EQ(resolveUrl("https://a.test/", "/already%20done"), "https://a.test/already%20done");
+    EXPECT_EQ(parseUrl("data:text/plain,a b").toString(), "data:text/plain,a b");   // not a web scheme's
+}

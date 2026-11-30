@@ -109,6 +109,40 @@ Url parseUrl(std::string_view text) {
         rest = end == std::string_view::npos ? std::string_view{} : rest.substr(end);
     }
     u.path = std::string(rest);
+    // What a URL can't hold as it is goes percent-encoded, as browsers write it (WHATWG URL's
+    // encode sets): wired.com's fonts are at "/.design/fonts/WIRED Display/...", and a raw
+    // space in a request line fetched nothing. Only for the web's own schemes.
+    const bool web = u.scheme.empty() || u.scheme == "http" || u.scheme == "https" || u.scheme == "ws" || u.scheme == "wss" || u.scheme == "file";
+    if (web) {
+        const auto encode = [](std::string& part, bool query, bool fragment) {
+            bool needs = false;
+            for (const char ch : part) {
+                const auto c = static_cast<unsigned char>(ch);
+                if (c <= 0x20 || c >= 0x7F || c == '"' || c == '<' || c == '>' || c == '`' || (!query && !fragment && (c == '{' || c == '}')) ||
+                    (query && c == '\'')) { needs = true; break; }
+            }
+            if (!needs) return;
+            static const char* hex = "0123456789ABCDEF";
+            std::string out;
+            out.reserve(part.size() + 16);
+            for (const char ch : part) {
+                const auto c = static_cast<unsigned char>(ch);
+                const bool esc = c <= 0x20 || c >= 0x7F || c == '"' || c == '<' || c == '>' || c == '`' ||
+                                 (!query && !fragment && (c == '{' || c == '}')) || (query && c == '\'');
+                if (esc) {
+                    out += '%';
+                    out += hex[c >> 4];
+                    out += hex[c & 15];
+                } else {
+                    out += ch;
+                }
+            }
+            part = std::move(out);
+        };
+        encode(u.path, false, false);
+        if (u.has_query) encode(u.query, true, false);
+        if (u.has_fragment) encode(u.fragment, false, true);
+    }
     return u;
 }
 
