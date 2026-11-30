@@ -2163,6 +2163,13 @@ const char* const kScriptPrelude = R"JS(
       const dst = start < end ? (t >= start && t < end) : (t >= start || t < end);   // southern summers span the new year
       return { offset: std + (dst ? 60 : 0), dst, std };
     };
+    const localZoneName = () => {
+      const named = typeof global.__xwebLocalZone === 'string' ? global.__xwebLocalZone : '';
+      // Only a name that says the same as the dates do (a zone the table knows, at today's offset).
+      const z = named && zoneInfo(named, Date.now());
+      if (z && z.offset === -new Date().getTimezoneOffset()) return named;
+      return new Date().getTimezoneOffset() === 0 ? 'UTC' : (named || 'UTC');
+    };
     const zoneName = (info) => {
       if (!info) return null;
       if (usNames[info.std] && info.std !== undefined) return usNames[info.std][info.dst ? 1 : 0];
@@ -2283,7 +2290,9 @@ const char* const kScriptPrelude = R"JS(
       }
       format(date) { return this.formatToParts(date).map(p => p.value).join(''); }
       formatRange(a, b) { return this.format(a) + ' – ' + this.format(b); }
-      resolvedOptions() { return { locale: this._ko ? this._locale : locale, calendar: 'gregory', numberingSystem: 'latn', timeZone: this._o.timeZone || (this._utc ? 'UTC' : 'UTC'), ...this._o }; }
+      // (With none asked for, the machine's own zone, as dates are shown in: a page converting
+      // with what this says showed Seoul's 1:31 AM as the day before.)
+      resolvedOptions() { return { locale: this._ko ? this._locale : locale, calendar: 'gregory', numberingSystem: 'latn', timeZone: this._o.timeZone || (this._utc ? 'UTC' : localZoneName()), ...this._o }; }
       static supportedLocalesOf(l) { return [].concat(l || []).length ? [locale] : []; }
     }
     class RelativeTimeFormat {

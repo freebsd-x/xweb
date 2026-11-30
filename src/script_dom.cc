@@ -699,6 +699,8 @@ void PageScript::Impl::installDom() {
             {u"media", {"HTMLLinkElement", "HTMLStyleElement", "HTMLSourceElement", "HTMLMetaElement"}},
             {u"content", {"HTMLMetaElement"}},   // LinkedIn reads meta[name=...].content
             {u"httpEquiv", {"HTMLMetaElement"}},
+            {u"dateTime", {"HTMLTimeElement", "HTMLModElement"}},   // arstechnica.com's times: new Date(el.dateTime)
+            {u"cite", {"HTMLQuoteElement", "HTMLModElement"}},
             {u"noModule", {"HTMLScriptElement"}},
             {u"download", {"HTMLAnchorElement", "HTMLAreaElement"}},
             {u"ping", {"HTMLAnchorElement", "HTMLAreaElement"}},

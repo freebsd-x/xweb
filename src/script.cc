@@ -2,6 +2,8 @@
 // Element, events and their dispatch, timers and animation frames, as the DOM and HTML
 // standards describe them, the parts pages use most first.
 
+#include <unistd.h>
+#include <cstdio>
 #include "xweb/picture.h"
 #include "xweb/script.h"
 #include "xweb/xml_parser.h"
@@ -11,6 +13,32 @@
 #include <set>
 
 namespace fbx::xweb {
+
+namespace {
+// The machine's time zone by name (Intl's default), read before any sandbox: TZ, else
+// FreeBSD's /var/db/zoneinfo, else where /etc/localtime points.
+const std::string g_local_zone = [] {
+    std::string name;
+    if (const char* tz = std::getenv("TZ"); tz && *tz) name = tz[0] == ':' ? tz + 1 : tz;
+    if (name.empty())
+        if (FILE* f = std::fopen("/var/db/zoneinfo", "r")) {
+            char buf[128] = {};
+            if (std::fgets(buf, sizeof buf, f)) name = buf;
+            std::fclose(f);
+        }
+    if (name.empty()) {
+        char buf[256] = {};
+        const ssize_t n = ::readlink("/etc/localtime", buf, sizeof buf - 1);
+        if (n > 0) {
+            const std::string link(buf, static_cast<size_t>(n));
+            if (const size_t at = link.find("zoneinfo/"); at != std::string::npos) name = link.substr(at + 9);
+        }
+    }
+    while (!name.empty() && (name.back() == '\n' || name.back() == '\r' || name.back() == ' ')) name.pop_back();
+    if (name.size() > 64 || name.find_first_of("\"\\<>") != std::string::npos) name.clear();
+    return name;
+}();
+}  // namespace
 
 extern const char* const kScriptPrelude;   // script_prelude.cc
 
@@ -453,7 +481,7 @@ void PageScript::Impl::installElement() {
              {u"autocomplete", "autocomplete"}, {u"pattern", "pattern"}, {u"wrap", "wrap"}, {u"headers", "headers"}, {u"scope", "scope"},
              {u"abbr", "abbr"}, {u"accessKey", "accesskey"}, {u"enterKeyHint", "enterkeyhint"}, {u"inputMode", "inputmode"},
              {u"referrerPolicy", "referrerpolicy"}, {u"decoding", "decoding"}, {u"loading", "loading"}, {u"fetchPriority", "fetchpriority"},
-             {u"nonce", "nonce"}, {u"content", "content"}, {u"httpEquiv", "http-equiv"}}) {
+             {u"nonce", "nonce"}, {u"content", "content"}, {u"httpEquiv", "http-equiv"}, {u"dateTime", "datetime"}, {u"cite", "cite"}}) {
         const std::string a = attr_name;
         accessor(p, prop, [self, a](Runtime&, const Value& t, Args) { return str(self->attr(self->thisElement(t), a.c_str())); },
                  [self, a](Runtime& rt, const Value& t, Args v) {
@@ -1573,6 +1601,7 @@ void PageScript::Impl::installWindow() {
         method(computed_proto, u"getPropertyPriority", 1, [](Runtime&, const Value&, Args) { return str(""); });
         // Kept alive by the global, out of sight.
         rt.put(g, u"__xwebComputedStyle", Value::object(computed_proto), js::kConfigurable);
+        if (!g_local_zone.empty()) rt.put(g, u"__xwebLocalZone", str(g_local_zone), js::kConfigurable);
     }
     method(g, u"getComputedStyle", 1, [self, computed_proto](Runtime& rt, const Value&, Args a) {
         Node* n = self->node(arg(a, 0));

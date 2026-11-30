@@ -483,6 +483,19 @@ TEST(Script, SocketsFailAndFileApisExist) {
         EXPECT_NE(p.console.find(want), std::string::npos) << want << "\n" << p.console;
 }
 
+TEST(Script, TimeElementAndLocalZone) {
+    // arstechnica.com: new Date(timeEl.dateTime); Intl's default zone is the machine's, not UTC.
+    Page p(R"(<body><time id=t datetime="2026-11-30T11:31:39-05:00">x</time><script>
+        const t = document.getElementById('t');
+        console.log('time', t.dateTime, new Date(t.dateTime).getTime() === Date.UTC(2026, 10, 30, 16, 31, 39), t instanceof HTMLTimeElement);
+        t.dateTime = '2020-01-01';
+        const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+        console.log('zone', t.getAttribute('datetime'), typeof zone === 'string' && zone.length > 0, new Date().getTimezoneOffset() !== 0 || zone === 'UTC');
+        </script>)");
+    for (const char* want : {"log:time 2026-11-30T11:31:39-05:00 true true\n", "log:zone 2020-01-01 true true\n"})
+        EXPECT_NE(p.console.find(want), std::string::npos) << want << "\n" << p.console;
+}
+
 TEST(Script, CryptoAndIntl) {
     Page p(R"(<body><script>
         const a = crypto.getRandomValues(new Uint8Array(32));
