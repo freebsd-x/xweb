@@ -463,6 +463,16 @@ private:
         s.line_height_factor = parent.line_height_factor;
         s.text_align = parent.text_align;
         s.text_indent = parent.text_indent;   // (inherited: kbs.co.kr's text-indent: -1000em labels beside their dots)
+        // (The rest of what's inherited that lines are made with, or hit-testing asks.)
+        s.text_align_logical = parent.text_align_logical;
+        s.rtl = parent.rtl;
+        s.block_align = parent.block_align;
+        s.parent_block_align = parent.block_align;
+        s.balance = parent.balance;
+        s.word_break = parent.word_break;
+        s.letter_spacing = parent.letter_spacing;
+        s.font_keyword = parent.font_keyword;
+        s.pointer_events_none = parent.pointer_events_none;
         s.text_transform = parent.text_transform;
         s.white_space = parent.white_space;
         s.list_style = parent.list_style;
