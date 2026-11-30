@@ -4326,6 +4326,20 @@ private:
         if (p.starts_with("grid-row") || p.starts_with("grid-column")) return;
         if (p == "justify-items") { to.justify_items = from.justify_items; return; }
         if (p == "justify-self") { to.justify_self = from.justify_self; return; }
+        // Flexbox's, under initial, inherit and unset (nationalgeographic.com's `order: unset`
+        // at wide widths put its stories list back first; kept at 2, it went to the right).
+        if (p == "order") { to.order = from.order; return; }
+        if (p == "flex-grow" || p == "flex") to.flex_grow = from.flex_grow;
+        if (p == "flex-shrink" || p == "flex") to.flex_shrink = from.flex_shrink;
+        if (p == "flex-basis" || p == "flex") to.flex_basis = from.flex_basis;
+        if (p == "flex" || p == "flex-grow" || p == "flex-shrink" || p == "flex-basis") return;
+        if (p == "flex-direction" || p == "flex-flow") { to.flex_column = from.flex_column; to.flex_reverse = from.flex_reverse; }
+        if (p == "flex-wrap" || p == "flex-flow") to.flex_wrap = from.flex_wrap;
+        if (p == "flex-direction" || p == "flex-wrap" || p == "flex-flow") return;
+        if (p == "justify-content") { to.justify_content = from.justify_content; return; }
+        if (p == "align-items") { to.align_items = from.align_items; return; }
+        if (p == "align-self") { to.align_self = from.align_self; return; }
+        if (p == "align-content") { to.align_content = from.align_content; return; }
         // gap: inherit (WordPress's navigation lists take their nav's: techcrunch.com's menu)
         if (p == "gap" || p == "grid-gap" || p == "row-gap" || p == "grid-row-gap") to.row_gap = p == "column-gap" ? to.row_gap : from.row_gap;
         if (p == "gap" || p == "grid-gap" || p == "column-gap" || p == "grid-column-gap") to.column_gap = from.column_gap;

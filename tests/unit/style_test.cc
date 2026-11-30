@@ -83,6 +83,18 @@ TEST(Cascade, LogicalBorderAxes) {
     EXPECT_FLOAT_EQ(s.of("b").border_width[1], 0);
 }
 
+TEST(Cascade, FlexPropertiesUnsetAndInherit) {
+    // nationalgeographic.com: order: 2, then order: unset at wide widths, is 0 again.
+    const auto s = style("<style>#a{order:2;flex-grow:3;align-self:center}#a{order:unset;flex-grow:initial}"
+                         "#p{justify-content:center;flex-direction:column}#c{justify-content:inherit;flex-direction:inherit}</style>"
+                         "<div id=a></div><div id=p><div id=c></div></div>");
+    EXPECT_EQ(s.of("a").order, 0);
+    EXPECT_FLOAT_EQ(s.of("a").flex_grow, 0);
+    EXPECT_EQ(s.of("a").align_self, FlexAlign::Center);
+    EXPECT_EQ(s.of("c").justify_content, FlexAlign::Center);
+    EXPECT_TRUE(s.of("c").flex_column);
+}
+
 TEST(Cascade, ImportantInlineAndHints) {
     const auto s = style("<style>#a{color:red!important} #b{color:red} #c{background-color:red}</style>"
                          "<div id=a style='color:blue'></div><div id=b style='color:blue'></div>"
