@@ -4603,13 +4603,22 @@ private:
             // Scrolled so the caret shows.
             const float caret_x = text_.width(shown.substr(0, caret), font);
             const float scroll = focused ? std::max(0.0f, caret_x - b.width + 1) : 0;
+            // text-align: what fits, centred or to the right (inven.co.kr's search box).
+            const std::string* ph = n->attr("placeholder");
+            const bool placeholder = shown.empty() && ph && !ph->empty();
+            const float shown_w = text_.width(placeholder ? *ph : shown, font);
+            float align = 0;
+            if (shown_w < b.width) {
+                if (s.text_align == TextAlign::Center) align = (b.width - shown_w) / 2;
+                else if (s.text_align == TextAlign::Right) align = b.width - shown_w;
+            }
             clipped([&] {
                 if (shown.empty()) {
-                    if (const std::string* ph = n->attr("placeholder"); ph && !ph->empty()) text(cx, ty, *ph, placeholderColor(n));
+                    if (placeholder) text(cx + align, ty, *ph, placeholderColor(n));
                 } else {
-                    text(cx - scroll, ty, shown, s.color);
+                    text(cx + align - scroll, ty, shown, s.color);
                 }
-                if (focused) addRect(cx + caret_x - scroll, ty, 1, line_h, faded(s.color, opacity));
+                if (focused) addRect(cx + (shown.empty() ? (s.text_align == TextAlign::Center ? b.width / 2 : s.text_align == TextAlign::Right ? b.width - 1 : 0) : align + caret_x) - scroll, ty, 1, line_h, faded(s.color, opacity));
             });
             return;
         }

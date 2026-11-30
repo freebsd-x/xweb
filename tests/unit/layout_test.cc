@@ -300,6 +300,18 @@ TEST(Inline, RightToLeftStartsAtTheRight) {
     EXPECT_FLOAT_EQ(r.box("d").x, 0);
 }
 
+TEST(Forms, InputTextAlign) {
+    // inven.co.kr's search box: text-align: center puts the placeholder in the middle.
+    const auto r = layout("<input style='width:200px;padding:0;border:0;text-align:center' placeholder=ab>"
+                          "<input style='width:200px;padding:0;border:0;text-align:right;display:block' value=ab>");
+    std::vector<const PaintOp*> texts;
+    for (const auto& op : r.page.ops)
+        if (op.kind == PaintKind::Text) texts.push_back(&op);
+    ASSERT_EQ(texts.size(), 2u);
+    EXPECT_NEAR(texts[0]->x + texts[0]->w / 2, 100, 0.5);
+    EXPECT_NEAR(texts[1]->x + texts[1]->w, 200, 0.5);
+}
+
 TEST(Paint, BackgroundsBordersLinksAndCanvas) {
     const auto r = layout("<style>body{background:#00f}</style><div style='background:red;height:5px'></div><p><a href=/x>go</a></p>");
     EXPECT_EQ(r.page.canvas, (Color{0, 0, 255, 255}));
