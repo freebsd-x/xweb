@@ -1709,6 +1709,139 @@ const char* const kScriptPrelude = R"JS(
     Object.defineProperty(global, 'Notification', { value: Notification, writable: true, configurable: true });
   }
 
+  // WebSocket and EventSource: there, but their connections fail (no sockets for pages yet),
+  // as a browser's do when the server can't be reached: an error, then the close. Without
+  // them at all aljazeera.com's GraphQL client threw at startup and the page stayed "Loading".
+  if (typeof global.WebSocket !== 'function' && typeof EventTarget === 'function') {
+    class CloseEvent extends Event {
+      constructor(type, init = {}) {
+        super(type, init);
+        Object.defineProperties(this, { code: { value: init.code || 0 }, reason: { value: String(init.reason || '') }, wasClean: { value: !!init.wasClean } });
+      }
+    }
+    class WebSocket extends EventTarget {
+      constructor(url, protocols) {
+        super();
+        let u;
+        try { u = new URL(String(url), document.baseURI); } catch (e) { throw new DOMException('The URL is invalid.', 'SyntaxError'); }
+        if (u.protocol === 'http:') u.protocol = 'ws:';
+        else if (u.protocol === 'https:') u.protocol = 'wss:';
+        if (u.protocol !== 'ws:' && u.protocol !== 'wss:' || u.hash) throw new DOMException('The URL\'s scheme must be ws or wss.', 'SyntaxError');
+        Object.defineProperties(this, { url: { value: u.href }, protocol: { value: '' }, extensions: { value: '' } });
+        this._state = 0;
+        this.binaryType = 'blob';
+        this.onopen = this.onmessage = this.onerror = this.onclose = null;
+        setTimeout(() => {
+          if (this._state === 3) return;
+          this._state = 3;
+          this.dispatchEvent(new Event('error'));
+          this.dispatchEvent(new CloseEvent('close', { code: 1006, reason: '', wasClean: false }));
+        }, 0);
+      }
+      get readyState() { return this._state; }
+      get bufferedAmount() { return 0; }
+      send() { if (this._state === 0) throw new DOMException('Still in CONNECTING state.', 'InvalidStateError'); }
+      close(code, reason) {
+        if (this._state >= 2) return;
+        this._state = 3;
+        setTimeout(() => this.dispatchEvent(new CloseEvent('close', { code: 1006, reason: '', wasClean: false })), 0);
+      }
+    }
+    for (const [k, v] of [['CONNECTING', 0], ['OPEN', 1], ['CLOSING', 2], ['CLOSED', 3]]) {
+      Object.defineProperty(WebSocket, k, { value: v });
+      Object.defineProperty(WebSocket.prototype, k, { value: v });
+    }
+    class EventSource extends EventTarget {
+      constructor(url, init = {}) {
+        super();
+        Object.defineProperties(this, { url: { value: new URL(String(url), document.baseURI).href }, withCredentials: { value: !!init.withCredentials } });
+        this._state = 0;
+        this.onopen = this.onmessage = this.onerror = null;
+        setTimeout(() => { if (this._state !== 2) { this._state = 2; this.dispatchEvent(new Event('error')); } }, 0);
+      }
+      get readyState() { return this._state; }
+      close() { this._state = 2; }
+    }
+    for (const [k, v] of [['CONNECTING', 0], ['OPEN', 1], ['CLOSED', 2]]) {
+      Object.defineProperty(EventSource, k, { value: v });
+      Object.defineProperty(EventSource.prototype, k, { value: v });
+    }
+    for (const [name, value] of [['WebSocket', WebSocket], ['EventSource', EventSource], ['CloseEvent', CloseEvent]])
+      if (typeof global[name] !== 'function') Object.defineProperty(global, name, { value, writable: true, configurable: true });
+  }
+
+  // FileList, FileReader, DataTransfer: what file handling asks of its environment (no
+  // file chooser yet, so a list is empty), checked for by name: aljazeera.com's app
+  // stopped at `instanceof FileList`.
+  if (typeof global.FileList !== 'function' && typeof EventTarget === 'function') {
+    class FileList {
+      constructor(files = []) { this._files = Array.from(files); this._files.forEach((f, i) => { this[i] = f; }); }
+      get length() { return this._files.length; }
+      item(i) { return this._files[i] || null; }
+      [Symbol.iterator]() { return this._files[Symbol.iterator](); }
+    }
+    class FileReader extends EventTarget {
+      constructor() { super(); this.readyState = 0; this.result = null; this.error = null; this.onloadstart = this.onprogress = this.onload = this.onloadend = this.onerror = this.onabort = null; }
+      _read(blob, how) {
+        if (this.readyState === 1) throw new DOMException('The object is already busy reading Blobs.', 'InvalidStateError');
+        this.readyState = 1;
+        this.result = null;
+        const run = this._run = {};
+        setTimeout(() => { if (this._run === run) this.dispatchEvent(new Event('loadstart')); }, 0);
+        Promise.resolve(how === 'text' ? blob.text() : blob.arrayBuffer()).then(v => {
+          if (this._run !== run) return;
+          if (how === 'url') {
+            let bin = '';
+            const a = new Uint8Array(v);
+            for (let i = 0; i < a.length; i++) bin += String.fromCharCode(a[i]);
+            v = 'data:' + (blob.type || 'application/octet-stream') + ';base64,' + btoa(bin);
+          } else if (how === 'binary') {
+            let bin = '';
+            const a = new Uint8Array(v);
+            for (let i = 0; i < a.length; i++) bin += String.fromCharCode(a[i]);
+            v = bin;
+          }
+          this.readyState = 2;
+          this.result = v;
+          this.dispatchEvent(new Event('load'));
+          this.dispatchEvent(new Event('loadend'));
+        }, e => {
+          if (this._run !== run) return;
+          this.readyState = 2;
+          this.error = e;
+          this.dispatchEvent(new Event('error'));
+          this.dispatchEvent(new Event('loadend'));
+        });
+      }
+      readAsText(blob) { this._read(blob, 'text'); }
+      readAsArrayBuffer(blob) { this._read(blob, 'buffer'); }
+      readAsDataURL(blob) { this._read(blob, 'url'); }
+      readAsBinaryString(blob) { this._read(blob, 'binary'); }
+      abort() {
+        if (this.readyState !== 1) return;
+        this._run = null;
+        this.readyState = 2;
+        this.result = null;
+        this.dispatchEvent(new Event('abort'));
+        this.dispatchEvent(new Event('loadend'));
+      }
+    }
+    for (const [k, v] of [['EMPTY', 0], ['LOADING', 1], ['DONE', 2]]) {
+      Object.defineProperty(FileReader, k, { value: v });
+      Object.defineProperty(FileReader.prototype, k, { value: v });
+    }
+    class DataTransfer {
+      constructor() { this._data = new Map(); this.dropEffect = 'none'; this.effectAllowed = 'all'; this.files = new FileList(); this.items = []; }
+      get types() { return Array.from(this._data.keys()); }
+      setData(type, value) { this._data.set(String(type).toLowerCase(), String(value)); }
+      getData(type) { return this._data.get(String(type).toLowerCase()) || ''; }
+      clearData(type) { if (type === undefined) this._data.clear(); else this._data.delete(String(type).toLowerCase()); }
+      setDragImage() {}
+    }
+    for (const [name, value] of [['FileList', FileList], ['FileReader', FileReader], ['DataTransfer', DataTransfer]])
+      if (typeof global[name] !== 'function') Object.defineProperty(global, name, { value, writable: true, configurable: true });
+  }
+
   // Attr nodes by name, as old jQuery reads attributes (melon.com: getAttributeNode).
   if (typeof Element === 'function' && !Element.prototype.getAttributeNode) {
     const attrNode = (el, name) => {

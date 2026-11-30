@@ -462,6 +462,27 @@ TEST(Script, ModalDialogs) {
         EXPECT_NE(p.console.find(want), std::string::npos) << want << "\n" << p.console;
 }
 
+TEST(Script, SocketsFailAndFileApisExist) {
+    // aljazeera.com: a GraphQL client that needs a WebSocket, then `instanceof FileList`.
+    Page p(R"(<body><script>
+        const ws = new WebSocket('wss://example.test/live'), log = [];
+        ws.onerror = () => log.push('error');
+        ws.addEventListener('close', e => { log.push('close ' + e.code + ' ' + e.wasClean); console.log('ws', log.join(','), ws.readyState === WebSocket.CLOSED); });
+        let threw = false;
+        try { new WebSocket('ftp://x/'); } catch (e) { threw = e.name; }
+        console.log('bad scheme', threw, ws.readyState, ws.url);
+        console.log('files', typeof FileList, new DataTransfer().files instanceof FileList, new DataTransfer().files.length);
+        const r = new FileReader();
+        r.onload = () => console.log('read', r.result, r.readyState);
+        r.readAsText(new Blob(['hi there']));
+        </script>)");
+    p.script->tick();
+    for (int i = 0; i < 4; ++i) p.script->tick();
+    for (const char* want : {"log:bad scheme SyntaxError 0 wss://example.test/live\n", "log:files function true 0\n", "log:read hi there 2\n",
+                             "log:ws error,close 1006 false true\n"})
+        EXPECT_NE(p.console.find(want), std::string::npos) << want << "\n" << p.console;
+}
+
 TEST(Script, CryptoAndIntl) {
     Page p(R"(<body><script>
         const a = crypto.getRandomValues(new Uint8Array(32));
