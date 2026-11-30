@@ -324,6 +324,18 @@ TEST(Floats, AutoWidthFormattingContextNarrowsBesideFloat) {
     EXPECT_GE(r.box("d").y, r.box("f").y + 10);
 }
 
+TEST(Flex, ReverseMarginsAndAspectRatioItems) {
+    // theverge.com's cards: row-reverse, a thumbnail with margin-left: 16px, a height and
+    // aspect-ratio: 1 and nothing in it but an absolutely positioned picture.
+    const auto r = layout("<div style='display:flex;flex-direction:row-reverse;width:300px'>"
+                          "<div id=t style='height:50px;aspect-ratio:1;margin-left:16px;position:relative'><i style='position:absolute;inset:0'></i></div>"
+                          "<div id=x>" + std::string(200, 'x') + " " + std::string(200, 'y') + "</div></div>"
+                          "<div style='display:flex;flex-direction:row-reverse;width:300px'><div id=m style='width:20px;height:5px;margin-right:10px'></div></div>");
+    EXPECT_FLOAT_EQ(r.box("t").w, 50);
+    EXPECT_FLOAT_EQ(r.box("t").x, 250);   // flush right, its margin on the left
+    EXPECT_FLOAT_EQ(r.box("m").x, 270);   // its margin-right between it and the right edge
+}
+
 TEST(Paint, BackgroundsBordersLinksAndCanvas) {
     const auto r = layout("<style>body{background:#00f}</style><div style='background:red;height:5px'></div><p><a href=/x>go</a></p>");
     EXPECT_EQ(r.page.canvas, (Color{0, 0, 255, 255}));

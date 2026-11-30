@@ -2119,6 +2119,13 @@ private:
         layoutContents(k, height, Flow{});
     }
 
+    // aspect-ratio: an auto width from a fixed height (content box), in the box box-sizing names.
+    std::optional<float> ratioWidth(const Box& b) const {
+        const ComputedStyle& s = *b.style;
+        if (s.aspect_ratio <= 0 || b.kind == BoxKind::Replaced || !s.width.is_auto || s.height.is_auto || s.height.hasPercent()) return std::nullopt;
+        if (s.border_box) return std::max(0.0f, s.height.px * s.aspect_ratio - b.frameWidth());
+        return std::max(0.0f, s.height.px * s.aspect_ratio);
+    }
     // aspect-ratio: an auto height from the width, in the box box-sizing names. (Not a
     // picture's: one with a size of its own keeps it under `auto <ratio>`.)
     std::optional<float> ratioHeight(const Box& b) const {
@@ -2173,6 +2180,10 @@ private:
                 it.base = ks.flex_basis.resolve(base_for_percent) - box_extra;
             } else if (!main_size.is_auto && (!main_size.hasPercent() || main_avail)) {
                 it.base = main_size.resolve(base_for_percent) - box_extra;
+            } else if (row && ratioWidth(k)) {
+                // aspect-ratio and a definite height: the width it makes (theverge.com's
+                // thumbnails, whose only content is an absolutely positioned picture).
+                it.base = *ratioWidth(k);
             } else if (row) {
                 it.base = preferredWidth(k);
             } else {
@@ -2187,6 +2198,7 @@ private:
                 it.min_main = std::max(0.0f, min_size.resolve(base_for_percent) - box_extra);
             } else if (row && !ks.overflow_clip) {
                 it.min_main = minContentWidth(k);
+                if (const auto w = ratioWidth(k)) it.min_main = std::max(it.min_main, *w);   // (its content size suggestion, through the ratio)
                 // No more than the size it gives itself, a percentage too when there's a
                 // width for it (velog's width:100% wrapper round a grid of % columns).
                 if (!main_size.is_auto && (!main_size.hasPercent() || main_avail))
@@ -2425,10 +2437,14 @@ private:
                 } else if (align == FlexAlign::Center) {
                     cross_at += cross_free / 2;
                 }
-                float lead = row ? k.margin[Left] : k.margin[Top];
-                float trail = row ? k.margin[Right] : k.margin[Bottom];
-                if ((row ? ks.margin[Left].is_auto : ks.margin[Top].is_auto)) lead += per_auto;
-                if ((row ? ks.margin[Right].is_auto : ks.margin[Bottom].is_auto)) trail += per_auto;
+                // Main-start's margin first: in a reversed flow that's the right (or bottom) one
+                // (theverge.com's thumbnails had their margin-left on the far side).
+                const int start_side = row ? (s.flex_reverse ? Right : Left) : (s.flex_reverse ? Bottom : Top);
+                const int end_side = row ? (s.flex_reverse ? Left : Right) : (s.flex_reverse ? Top : Bottom);
+                float lead = k.margin[start_side];
+                float trail = k.margin[end_side];
+                if (ks.margin[start_side].is_auto) lead += per_auto;
+                if (ks.margin[end_side].is_auto) trail += per_auto;
                 const float main_outer = it->main + (row ? k.frameWidth() : k.frameHeight());
                 float main_at = pos + lead;
                 if (s.flex_reverse) main_at = room - main_at - main_outer;
