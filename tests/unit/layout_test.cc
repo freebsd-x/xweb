@@ -312,6 +312,18 @@ TEST(Forms, InputTextAlign) {
     EXPECT_NEAR(texts[1]->x + texts[1]->w, 200, 0.5);
 }
 
+TEST(Floats, AutoWidthFormattingContextNarrowsBesideFloat) {
+    // coolenjoy.net: a one-line title (nowrap, overflow hidden) in a flex box beside a right
+    // float stays beside it, narrowed, as in Chrome; a float as wide as the line pushes it down.
+    const auto r = layout("<div style='width:300px'><div style='float:right;width:50px;height:10px'></div>"
+                          "<div id=f style='overflow:hidden;white-space:nowrap'>" + std::string(80, 'x') + "</div></div>"
+                          "<div style='width:300px'><div style='float:left;width:300px;height:10px'></div>"
+                          "<div id=d style='overflow:hidden'>y</div></div>");
+    EXPECT_FLOAT_EQ(r.box("f").y, 0);
+    EXPECT_FLOAT_EQ(r.box("f").w, 250);
+    EXPECT_GE(r.box("d").y, r.box("f").y + 10);
+}
+
 TEST(Paint, BackgroundsBordersLinksAndCanvas) {
     const auto r = layout("<style>body{background:#00f}</style><div style='background:red;height:5px'></div><p><a href=/x>go</a></p>");
     EXPECT_EQ(r.page.canvas, (Color{0, 0, 255, 255}));

@@ -1143,8 +1143,12 @@ private:
                     resolveSpacing(k, b.width);   // (its padding counts)
                     const float frame = k.frameWidth() + std::max(0.0f, k.style->margin[Left].resolve(b.width)) +
                                         std::max(0.0f, k.style->margin[Right].resolve(b.width));
+                    // With an auto width it narrows to what's beside them, its content clipped or
+                    // overflowing as Chrome has it (coolenjoy.net's one-line notice titles beside
+                    // their dates), so long as there's room at all.
+                    const float min_w = k.style->min_width.is_auto ? 0.0f : k.style->min_width.resolve(b.width);
                     const float needs = !widthIsAuto(*k.style, b.width) ? k.style->width.resolve(b.width) + (k.style->border_box ? 0 : frame)
-                                                                       : minContentWidth(k) + frame;
+                                                                       : std::max(1.0f, frame + min_w);
                     // (A first child's margins still to collapse with ours: the floats are
                     // placed with them already.)
                     float at = (first && top_open) ? collapse(through_top, own_margin(k)) : est;
