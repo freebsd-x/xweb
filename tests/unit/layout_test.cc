@@ -336,6 +336,15 @@ TEST(Flex, ReverseMarginsAndAspectRatioItems) {
     EXPECT_FLOAT_EQ(r.box("m").x, 270);   // its margin-right between it and the right edge
 }
 
+TEST(Inline, NoBreakBeforeEllipsisOrClosingPunctuation) {
+    // joongang.co.kr: Korean breaks between syllables, but never before "…" or "。" nor after "「".
+    for (const char* text : {"\xEA\xB0\x80\xEB\x82\x98\xE2\x80\xA6", "\xEA\xB0\x80\xEB\x82\x98\xE3\x80\x82", "\xE3\x80\x8C\xEA\xB0\x80\xEB\x82\x98"}) {
+        const auto r = layout(std::string("<div style='width:1px'>") + text + "</div>");
+        const auto t = r.texts();
+        ASSERT_EQ(t.size(), 2u) << text;   // two pieces, the punctuation kept with its neighbour
+    }
+}
+
 TEST(Paint, BackgroundsBordersLinksAndCanvas) {
     const auto r = layout("<style>body{background:#00f}</style><div style='background:red;height:5px'></div><p><a href=/x>go</a></p>");
     EXPECT_EQ(r.page.canvas, (Color{0, 0, 255, 255}));

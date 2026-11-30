@@ -3797,23 +3797,48 @@ private:
             // whole: donga.com's menu wrapped a syllable or two a line); break-all, between
             // any two.
             const auto wb = it.style->word_break;
+            // Between two characters a break is allowed when either is CJK (or the first a
+            // hyphen); never before closing punctuation or what's inseparable ("…": joongang.co.kr's
+            // "효과도…물음표" went "효과도" / "…물음표"), nor after opening punctuation (UAX #14).
+            const auto noBreakBefore = [](uint32_t c) {
+                switch (c) {
+                    case 0x2024: case 0x2025: case 0x2026: case 0xFE19:                       // IN
+                    case ',': case '.': case ':': case ';': case '!': case '?': case ')': case ']': case '}':
+                    case 0x3001: case 0x3002: case 0xFF0C: case 0xFF0E: case 0xFF1A: case 0xFF1B: case 0xFF01: case 0xFF1F:
+                    case 0x300D: case 0x300F: case 0x3009: case 0x300B: case 0x3011: case 0xFF09: case 0xFF3D: case 0xFF5D:
+                    case 0x2019: case 0x201D: case 0x00BB: case 0x30FC: case 0x3005: case 0x309D: case 0x309E: case 0x30FD: case 0x30FE:
+                    case 0x00B7: case 0x30FB: case 0xFF65: case '%': case 0xFF05:
+                        return true;
+                    default: return false;
+                }
+            };
+            const auto noBreakAfter = [](uint32_t c) {
+                switch (c) {
+                    case '(': case '[': case '{': case 0x300C: case 0x300E: case 0x3008: case 0x300A: case 0x3010:
+                    case 0xFF08: case 0xFF3B: case 0xFF5B: case 0x2018: case 0x201C: case 0x00AB:
+                        return true;
+                    default: return false;
+                }
+            };
+            const auto cjkChar = [&](uint32_t c) {
+                return wb == ComputedStyle::WordBreak::BreakAll || (wb != ComputedStyle::WordBreak::KeepAll && breaksAroundCodePoint(c));
+            };
+            if (word.empty()) return;
             size_t start = 0;
-            for (size_t i = 0; i < word.size();) {
-                size_t len = 1;
-                const uint32_t cp = decodeAt(word, i, len);
-                const bool cjk = wb == ComputedStyle::WordBreak::BreakAll || (wb != ComputedStyle::WordBreak::KeepAll && breaksAroundCodePoint(cp));
-                const bool hyphen = cp == '-' && i > start && i + 1 < word.size();
-                if (cjk && i > start) {
+            size_t i = 0, len = 1;
+            uint32_t prev = decodeAt(word, 0, len);
+            i = len;
+            while (i < word.size()) {
+                size_t next_len = 1;
+                const uint32_t cp = decodeAt(word, i, next_len);
+                const bool hyphen = prev == '-' && i - 1 > start;
+                if ((cjkChar(prev) || cjkChar(cp) || hyphen) && !noBreakBefore(cp) && !noBreakAfter(prev)) {
                     addWord(word.substr(start, i - start), it);
                     flushRun();
                     start = i;
                 }
-                i += len;
-                if (cjk || hyphen) {
-                    addWord(word.substr(start, i - start), it);
-                    flushRun();
-                    start = i;
-                }
+                prev = cp;
+                i += next_len;
             }
             if (start < word.size()) addWord(word.substr(start), it);
         }
