@@ -1656,3 +1656,34 @@ TEST(Script, StyleValuesReadBackSerialized) {
         </script>)");
     EXPECT_EQ(p.console, "log:0.55|1px|top: 1px; opacity: 0.55;\nlog:translate(-0.5px, 0.25em) scale(1.5)|\"a .5b\"\n");
 }
+
+// scrollWidth/Height reach as far as what's inside does, not past a descendant that clips
+// its own (lotteon.com shows its menu's "more" button when the links overflow it).
+TEST(Script, ScrollSizeReachesDescendants) {
+    auto doc = parseHtml(R"(<body><div id=m data-r="100,0,200,50"><ul data-r="100,0,200,50"><li data-r="100,0,150,50"></li><li data-r="260,0,120,50"></li></ul>
+        <div id=c data-r="100,0,50,50" data-clip=1><p data-r="100,0,900,90"></p></div></div>
+        <script>console.log(document.getElementById('m').scrollWidth + ' ' + document.getElementById('m').scrollHeight + ' ' +
+                            document.getElementById('c').scrollWidth + ' ' + document.getElementById('m').clientWidth)</script>)");
+    std::string console;
+    PageScript::Host host;
+    host.url = "https://example.org/";
+    host.base = host.url;
+    host.console = [&console](std::string_view, const std::string& text) { console += text + "\n"; };
+    host.rect = [](const Node* n) -> std::optional<ElementRect> {
+        const std::string* r = n->attr("data-r");
+        if (!r) return std::nullopt;
+        ElementRect e;
+        std::sscanf(r->c_str(), "%f,%f,%f,%f", &e.x, &e.y, &e.w, &e.h);
+        return e;
+    };
+    host.computed_style = [](const Node* n) {
+        auto m = std::make_shared<std::unordered_map<std::string, std::string>>();
+        (*m)["overflow"] = n->attr("data-clip") ? "hidden" : "visible";
+        return std::shared_ptr<const std::unordered_map<std::string, std::string>>(m);
+    };
+    PageScript script(*doc, host);
+    script.run([](const std::string&) { return std::nullopt; });
+    // m: its list's second link ends at 380 (280 from its left); not the clipped p's 900.
+    // c: its own content, the p, 900 wide.
+    EXPECT_EQ(console, "280 50 900 200\n");
+}

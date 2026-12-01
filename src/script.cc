@@ -748,8 +748,40 @@ void PageScript::Impl::installElement() {
     accessor(p, u"clientHeight", [self, rectOf, isRoot](Runtime&, const Value& t, Args) {
         return Value::number(isRoot(t) ? self->host.viewport_h : std::round(rectOf(t).h));
     });
-    accessor(p, u"scrollWidth", [rectOf](Runtime&, const Value& t, Args) { return Value::number(std::round(rectOf(t).w)); });
-    accessor(p, u"scrollHeight", [rectOf](Runtime&, const Value& t, Args) { return Value::number(std::round(rectOf(t).h)); });
+    // Its box, or as far as what's in it reaches past that: its descendants' boxes, but not
+    // past one that clips its own (lotteon.com's menu: one line of links, nowrap, longer than
+    // its box; the page shows its "more" button when scrollWidth says so).
+    const auto scrollSize = [self, rectOf](const Value& t) {
+        const ElementRect r = rectOf(t);
+        float right = r.x + r.w, bottom = r.y + r.h;
+        const Node* el = self->thisElement(t);
+        // The page's own: its boxes already reach as far as the page does (and scripts ask
+        // for document.body.scrollHeight as it scrolls).
+        if (!el || !self->host.rect || !el->parent || el->parent->type == NodeType::Document || el == self->doc.body())
+            return std::pair<float, float>{r.w, r.h};
+        const auto clips = [self](const Node* n) {
+            if (!self->host.computed_style) return false;
+            const auto style = self->host.computed_style(n);
+            if (!style) return false;
+            for (const char* name : {"overflow-x", "overflow-y", "overflow"})
+                if (const auto it = style->find(name); it != style->end() && it->second != "visible") return true;
+            return false;
+        };
+        std::vector<const Node*> todo(el->children.rbegin(), el->children.rend());
+        for (int seen = 0; !todo.empty() && seen < 2000; ++seen) {
+            const Node* n = todo.back();
+            todo.pop_back();
+            if (!n->isElement()) continue;
+            const auto box = self->host.rect(n);
+            if (!box || (box->w <= 0 && box->h <= 0)) continue;   // not shown
+            right = std::max(right, box->x + box->w);
+            bottom = std::max(bottom, box->y + box->h);
+            if (!n->children.empty() && !clips(n)) todo.insert(todo.end(), n->children.rbegin(), n->children.rend());
+        }
+        return std::pair<float, float>{right - r.x, bottom - r.y};
+    };
+    accessor(p, u"scrollWidth", [scrollSize](Runtime&, const Value& t, Args) { return Value::number(std::round(scrollSize(t).first)); });
+    accessor(p, u"scrollHeight", [scrollSize](Runtime&, const Value& t, Args) { return Value::number(std::round(scrollSize(t).second)); });
     accessor(p, u"scrollTop", [](Runtime&, const Value&, Args) { return Value::number(0); }, [](Runtime&, const Value&, Args) { return Value::undefined(); });
     accessor(p, u"scrollLeft", [](Runtime&, const Value&, Args) { return Value::number(0); }, [](Runtime&, const Value&, Args) { return Value::undefined(); });
     method(p, u"scrollIntoView", 0, [self, rectOf](Runtime&, const Value& t, Args) {
