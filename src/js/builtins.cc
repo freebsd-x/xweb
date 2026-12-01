@@ -2226,7 +2226,51 @@ void Runtime::installBuiltins() {
         const JSString s_ref = thisString(rt, t); const std::u16string& s = *s_ref; const std::u16string o = *rt.toString(arg(a, 0));
         return Value::number(s < o ? -1 : s > o ? 1 : 0);
     });
-    method(string_prototype, u"normalize", 0, [thisString](Runtime& rt, const Value& t, Args) { return Value::string(thisString(rt, t)); });
+    // The four forms, for Hangul by its algorithm (Unicode 3.12): a syllable decomposed
+    // into its jamo, and jamo composed back. Other text is left as it is (no tables yet).
+    // daangn.com's search took its jamo ranges from [..."\uAC01\uD7A3".normalize("NFD")],
+    // and the module stopped on the missing ones.
+    method(string_prototype, u"normalize", 0, [thisString](Runtime& rt, const Value& t, Args a) {
+        const JSString s_ref = thisString(rt, t);
+        const std::u16string form = arg(a, 0).isUndefined() ? u"NFC" : *rt.toString(arg(a, 0));
+        if (form != u"NFC" && form != u"NFD" && form != u"NFKC" && form != u"NFKD")
+            rt.throwError("RangeError", "the normalization form must be NFC, NFD, NFKC or NFKD");
+        const std::u16string& s = *s_ref;
+        constexpr char16_t kS = 0xAC00, kL = 0x1100, kV = 0x1161, kT = 0x11A7;
+        constexpr int kLCount = 19, kVCount = 21, kTCount = 28, kNCount = kVCount * kTCount, kSCount = kLCount * kNCount;
+        const bool has_hangul = std::any_of(s.begin(), s.end(), [](char16_t c) { return (c >= 0x1100 && c <= 0x11FF) || (c >= kS && c < kS + kSCount); });
+        if (!has_hangul) return Value::string(s_ref);
+        std::u16string d;
+        d.reserve(s.size() * 3);
+        for (const char16_t c : s) {
+            if (c >= kS && c < kS + kSCount) {
+                const int i = c - kS;
+                d += static_cast<char16_t>(kL + i / kNCount);
+                d += static_cast<char16_t>(kV + (i % kNCount) / kTCount);
+                if (i % kTCount) d += static_cast<char16_t>(kT + i % kTCount);
+            } else {
+                d += c;
+            }
+        }
+        if (form == u"NFD" || form == u"NFKD") return Value::string(std::move(d));
+        std::u16string out;
+        out.reserve(d.size());
+        for (const char16_t c : d) {
+            if (!out.empty()) {
+                const char16_t last = out.back();
+                if (last >= kL && last < kL + kLCount && c >= kV && c < kV + kVCount) {
+                    out.back() = static_cast<char16_t>(kS + ((last - kL) * kVCount + (c - kV)) * kTCount);
+                    continue;
+                }
+                if (last >= kS && last < kS + kSCount && (last - kS) % kTCount == 0 && c > kT && c < kT + kTCount) {
+                    out.back() = static_cast<char16_t>(last + (c - kT));
+                    continue;
+                }
+            }
+            out += c;
+        }
+        return Value::string(std::move(out));
+    });
     put(string_prototype, PropertyKey(sym_iterator), Value::object(newFunction(u"[Symbol.iterator]", 0, [thisString](Runtime& rt, const Value& t, Args) {
         Object* it = rt.allocate<Object>(rt.array_iterator_prototype, ObjectClass::Iterator);
         it->primitive = Value::string(thisString(rt, t));

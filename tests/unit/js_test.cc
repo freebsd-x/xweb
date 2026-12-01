@@ -915,3 +915,14 @@ TEST(Js, DefinePropertiesTakesSymbols) {
     ASSERT_TRUE(r.ok) << r.error;
     EXPECT_EQ(utf8(*rt.toString(r.value)), "2a7b0");
 }
+
+// Hangul by its algorithm: a syllable into its jamo and back (daangn.com took its jamo
+// ranges from "각힣".normalize("NFD"), and its module stopped on the missing ones).
+TEST(Js, NormalizeHangul) {
+    Runtime rt;
+    auto r = rt.evaluate("[...'\\uAC01\\uD7A3'.normalize('NFD')].map(c => c.charCodeAt(0).toString(16)).join() + '|' +"
+                         "('\\u1100\\u1161\\u11A8x'.normalize() === '\\uAC01x') + '|' + '\\uAC00'.normalize('NFKD').length + '|' +"
+                         "(() => { try { 'a'.normalize('nfc'); return 'no'; } catch (e) { return e.name; } })()", "t");
+    ASSERT_TRUE(r.ok) << r.error;
+    EXPECT_EQ(utf8(*rt.toString(r.value)), "1100,1161,11a8,1112,1175,11c2|true|2|RangeError");
+}

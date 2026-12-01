@@ -1422,11 +1422,23 @@ void PageScript::Impl::installWindow() {
     rt.put(proto_document, u"location", Value::object(loc));
 
     // history: the address changes without loading (single-page sites); back is a no-op.
+    // Its state (slots[0]) is a copy of what was pushed, as browsers keep it: a page that
+    // replaceState({key}) and reads history.state.key back (daangn.com's scroll restorer
+    // threw, and its page's times never came).
     Object* history = rt.newObject();
-    const auto push = [self](bool add) {
-        return [self, add](Runtime& rt, const Value&, Args a) {
+    history->slots = {Value::null()};
+    const auto push = [self, history](bool add) {
+        return [self, add, history](Runtime& rt, const Value&, Args a) {
+            Value state = arg(a, 0);
+            if (!state.isNullish()) {
+                const Value clone = rt.get(Value::object(rt.global()), u"structuredClone");
+                if (rt.isCallable(clone)) state = rt.call(clone, Value::undefined(), std::span<const Value>(&state, 1));
+            } else {
+                state = Value::null();
+            }
             if (!arg(a, 2).isNullish()) self->host.url = resolveUrl(self->host.url, js::utf8(rt.toStringValue(arg(a, 2))));
             if (add) ++self->history_length;
+            history->slots[0] = state;
             return Value::undefined();
         };
     };
@@ -1436,7 +1448,7 @@ void PageScript::Impl::installWindow() {
     method(history, u"forward", 0, [](Runtime&, const Value&, Args) { return Value::undefined(); });
     method(history, u"go", 0, [](Runtime&, const Value&, Args) { return Value::undefined(); });
     accessor(history, u"length", [self](Runtime&, const Value&, Args) { return Value::number(static_cast<double>(self->history_length)); });
-    rt.put(history, u"state", Value::null());
+    accessor(history, u"state", [history](Runtime&, const Value&, Args) { return history->slots.empty() ? Value::null() : history->slots[0]; });
     rt.put(g, u"history", Value::object(history));
 
     // navigator
