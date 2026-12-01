@@ -1594,3 +1594,65 @@ TEST(Script, NamesComingLaterAreFound) {
         </script>)");
     EXPECT_EQ(p.console, "log:undefined null\nlog:object object\nlog:undefined\nlog:object B\nlog:object\nlog:undefined object\nlog:undefined\nlog:object object\n");
 }
+
+// An image's load event comes once for its source, not again each time that picture comes
+// back (another new Image() of it, answered from the cache): an onload that made another
+// of the same picture ran twice as often each time round (jtbc.co.kr's page stalled).
+TEST(Script, ImageLoadFiresOncePerSource) {
+    auto doc = parseHtml(R"(<body><img id=a src="r.png"><script>
+        var A = 0, B = 0, C = 0;
+        document.getElementById('a').onload = () => A++;
+        const again = () => {
+          const i = new Image();
+          i.onload = () => { B++; const j = new Image(); j.onload = () => C++; j.src = 'r.png'; };
+          i.src = 'r.png';
+        };
+        setTimeout(again, 1);
+        setTimeout(again, 3);
+        setTimeout(() => console.log('counts ' + A + ',' + B + ',' + C), 6);
+        setTimeout(() => { document.getElementById('a').src = 'g.png'; }, 8);
+        setTimeout(() => console.log('after ' + A), 12);
+        </script>)");
+    std::vector<std::string> asked;
+    std::string console;
+    PageScript::Host host;
+    host.url = "https://example.org/dir/page.html";
+    host.base = host.url;
+    host.load_image = [&asked](const std::string& url) { asked.push_back(url); };
+    host.console = [&console](std::string_view, const std::string& text) { console += text + "\n"; };
+    PageScript script(*doc, host);
+    script.run([](const std::string&) { return std::nullopt; });
+    // Whatever was asked for comes (from the cache), as often as it's asked; the page's own
+    // <img> too, and its picture once more as for another of it.
+    script.imageLoaded("https://example.org/dir/r.png", true);
+    for (int i = 0; i < 400 && script.busy(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        script.tick();
+        for (int round = 0; round < 20 && !asked.empty(); ++round) {
+            std::vector<std::string> now;
+            now.swap(asked);
+            for (const std::string& url : now) {
+                script.imageLoaded(url, true);
+                script.imageLoaded(url, true);
+            }
+        }
+    }
+    EXPECT_NE(console.find("counts 1,2,2\n"), std::string::npos) << console;
+    // A new source is a new load.
+    EXPECT_NE(console.find("after 2\n"), std::string::npos) << console;
+}
+
+// A style's values read back as browsers serialize them: numbers with their leading zero
+// (TweenMax tells a browser without opacity by style.opacity not being "0.55" after
+// cssText "opacity:.55", and took the old-IE filter path: jtbc.co.kr's page threw).
+TEST(Script, StyleValuesReadBackSerialized) {
+    Page p(R"(<body><a id=a>x</a><script>
+        const s = document.getElementById('a').style;
+        s.cssText = 'top:1px;opacity:.55;';
+        console.log(s.opacity + '|' + s.top + '|' + s.cssText);
+        s.transform = 'translate(-.5px, .25em) scale(1.5)';
+        s.fontFamily = '"a .5b"';
+        console.log(s.transform + '|' + s.fontFamily);
+        </script>)");
+    EXPECT_EQ(p.console, "log:0.55|1px|top: 1px; opacity: 0.55;\nlog:translate(-0.5px, 0.25em) scale(1.5)|\"a .5b\"\n");
+}

@@ -12,6 +12,7 @@
 #include <deque>
 #include <cstdio>
 #include <cstdlib>
+#include <cctype>
 #include <cmath>
 #include <map>
 #include <unordered_map>
@@ -127,6 +128,33 @@ inline std::vector<std::pair<std::string, std::string>> parseStyle(const std::st
         cur += c;
     }
     flush();
+    return out;
+}
+
+// A declared value as a style object gives it back: numbers with their leading zero
+// (".55" is "0.55", as browsers serialize it; TweenMax tells a browser without opacity
+// by style.opacity not reading back as "0.55", and took the old-IE filter path).
+inline std::string cssValueText(const std::string& v) {
+    if (v.find('.') == std::string::npos || v.find("url(") != std::string::npos) return v;   // (a URL's dots are its own)
+    std::string out;
+    out.reserve(v.size() + 4);
+    char quote = 0;
+    for (size_t i = 0; i < v.size(); ++i) {
+        const char c = v[i];
+        if (quote) {
+            if (c == quote) quote = 0;
+        } else if (c == '"' || c == '\'') {
+            quote = c;
+        } else if (c == '.' && i + 1 < v.size() && v[i + 1] >= '0' && v[i + 1] <= '9') {
+            const char before = i ? v[i - 1] : ' ';
+            const char before2 = i > 1 ? v[i - 2] : ' ';
+            const auto word = [](char ch) { return std::isalnum(static_cast<unsigned char>(ch)) || ch == '_' || ch == '.' || ch == '#' || ch == '\\'; };
+            // Not within a word or a number; a sign before it is the number's.
+            const bool sign = before == '-' || before == '+';
+            if (!word(before) && !(sign && word(before2))) out += '0';
+        }
+        out += c;
+    }
     return out;
 }
 
@@ -1006,7 +1034,12 @@ struct PageScript::Impl {
         mutable uint64_t shown_version = 0;
     };
     std::unordered_map<const Node*, std::unique_ptr<CanvasSurface>> canvases;
-    std::vector<Node*> script_images;   // <img>s a script gave a src, in the page or not
+    std::vector<Node*> script_images;   // <img>s a script gave a src, waiting for their load event
+    // The source each <img> has had its load or error event for: each gets one per source,
+    // not one more every time that picture comes again (another new Image() of it, from
+    // the cache). One whose onload made another of the same picture had its handlers run
+    // twice as often each time round: jtbc.co.kr's page went 16 s between frames.
+    std::unordered_map<const Node*, std::string> image_fired;
     std::unordered_map<std::string, Node*> ids_found;   // getElementById's answers, and what it found none of
     std::unordered_set<std::string> ids_absent;
     // Every id and name there's been on an element (once asked, kept up as they come in):

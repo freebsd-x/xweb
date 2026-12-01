@@ -903,7 +903,7 @@ void PageScript::Impl::installElement() {
     };
     const auto getProp = [self, styleNode](const Value& t, const std::string& name) {
         for (const auto& [n, v] : parseStyle(self->attr(styleNode(t), "style")))
-            if (n == name) return v;
+            if (n == name) return cssValueText(v);
         return std::string{};
     };
     const auto setProp = [self, styleNode](const Value& t, const std::string& name, const std::string& value) {
@@ -946,7 +946,12 @@ void PageScript::Impl::installElement() {
         setProp(t, name, "");
         return str(old);
     });
-    accessor(st, u"cssText", [self, styleNode](Runtime&, const Value& t, Args) { return str(self->attr(styleNode(t), "style")); },
+    accessor(st, u"cssText", [self, styleNode](Runtime&, const Value& t, Args) {
+                 // As browsers give it: each declaration once, "name: value;".
+                 auto decls = parseStyle(self->attr(styleNode(t), "style"));
+                 for (auto& d : decls) d.second = cssValueText(d.second);
+                 return str(serializeStyle(decls));
+             },
              [self, styleNode](Runtime& rt, const Value& t, Args a) {
                  self->setAttr(styleNode(t), "style", js::utf8(rt.toStringValue(arg(a, 0))));
                  return Value::undefined();
@@ -2065,6 +2070,16 @@ void PageScript::imageLoaded(const std::string& url, bool ok) {
     for (Node* n : s.script_images)
         if (std::find(imgs.begin(), imgs.end(), n) == imgs.end())
             if (const auto src = imageSourceOf(n, {s.host.viewport_w, s.host.viewport_h}); src && resolveUrl(s.host.base, *src) == url) imgs.push_back(n);
+    // Each once for this source; a script's own ones are then done with (until it sets another).
+    std::erase_if(imgs, [&](Node* n) {
+        auto [it, fresh] = s.image_fired.try_emplace(n, url);
+        if (fresh || it->second != url) {
+            it->second = url;
+            return false;
+        }
+        return true;
+    });
+    std::erase_if(s.script_images, [&](Node* n) { return std::find(imgs.begin(), imgs.end(), n) != imgs.end(); });
     for (Node* n : imgs) s.fire(n, ok ? u"load" : u"error", false, false);
     s.drainMicrotasks();
 }

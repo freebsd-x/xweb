@@ -283,6 +283,7 @@ void PageScript::Impl::afterAttr(Node* n, const std::string& name, const std::st
     if (name == "name" && n->isHtml("slot")) noteSlots(const_cast<Node*>(n->containingShadowRoot()));
     // An image a script points somewhere loads whether or not it's in the page (new
     // Image() for a canvas, preloading): its load event comes when it has.
+    if ((name == "src" || name == "srcset") && n->isHtml("img")) image_fired.erase(n);   // its next source has its own event
     if ((name == "src" || name == "srcset") && n->isHtml("img") && host.load_image)
         if (const std::optional<std::string> src = imageSourceOf(n, {host.viewport_w, host.viewport_h})) {
             if (std::find(script_images.begin(), script_images.end(), n) == script_images.end() && script_images.size() < 10000)
