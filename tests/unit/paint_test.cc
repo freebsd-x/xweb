@@ -707,3 +707,21 @@ TEST(Style, BackgroundPositionCenterThenEdgeOffset) {
     EXPECT_FALSE(c && c->background_layers && !c->background_layers->positions.empty() &&
                  c->background_layers->positions[0].first.px != 0);   // center takes no offset: invalid, so unset
 }
+
+// "border-color: inherit" is the parent's colour alone, not its whole border (lotteon.com's
+// search box: a width and a style, then the colour inherited, and no outline at all).
+TEST(Style, BorderPartInheritsAlone) {
+    const auto doc = parseHtml("<div style='color:red;border:3px dashed blue'><p id=a style='border-style:solid;border-width:2px;border-color:inherit'></p>"
+                               "<p id=b style='border:1px solid green;border-top-width:inherit'></p></div>");
+    const StyledDocument styles(*doc, {800, 600});
+    const ComputedStyle* a = styleById(*doc, styles, "a");
+    ASSERT_TRUE(a);
+    EXPECT_EQ(a->border_style[Left], BorderStyle::Solid);
+    EXPECT_FLOAT_EQ(a->border_width[Left], 2);
+    EXPECT_EQ(a->border_color[Left], (Color{0, 0, 255, 255}));
+    const ComputedStyle* b = styleById(*doc, styles, "b");
+    ASSERT_TRUE(b);
+    EXPECT_FLOAT_EQ(b->border_width[Top], 3);
+    EXPECT_FLOAT_EQ(b->border_width[Bottom], 1);
+    EXPECT_EQ(b->border_style[Top], BorderStyle::Solid);
+}

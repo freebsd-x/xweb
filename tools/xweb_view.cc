@@ -88,17 +88,33 @@ struct NetGate {
     std::mutex mutex;
     std::condition_variable changed;
     int images = 0, fonts = 0;
+    int shown_waiting = 0;   // pictures on the screen waiting their turn: they go first
     static NetGate& get() {
         static NetGate gate;
         return gate;
     }
-    // A picture's turn (false: the page went first, so nothing more is wanted).
-    template <typename Live> bool enterImage(Live live) {
+    // A picture's turn (false: the page went first, so nothing more is wanted). `shown`:
+    // whether it's on the screen now (asked again while it waits: the page moves).
+    template <typename Live, typename Shown> bool enterImage(Live live, Shown shown) {
         std::unique_lock<std::mutex> lock(mutex);
-        while (images >= (fonts > 0 ? kImagesInFlightWithFonts : kImagesInFlight)) {
-            if (!live()) return false;
+        bool counted = false;
+        const auto uncount = [&] {
+            if (counted) --shown_waiting;
+            counted = false;
+        };
+        while (true) {
+            const bool mine = shown();
+            if (mine && !counted) { ++shown_waiting; counted = true; }
+            if (!mine) uncount();
+            const bool room = images < (fonts > 0 ? kImagesInFlightWithFonts : kImagesInFlight);
+            if (room && (mine || shown_waiting == 0)) break;
+            if (!live()) {
+                uncount();
+                return false;
+            }
             changed.wait_for(lock, std::chrono::milliseconds(100));
         }
+        uncount();
         ++images;
         return true;
     }
@@ -320,6 +336,14 @@ struct Page {
     std::map<std::string, std::string> sheets;   // by absolute URL
     std::map<std::string, std::shared_ptr<LoadedImage>> images;   // by absolute URL, UI thread only
     std::set<std::string> requested;   // images asked for, loaded or not; UI thread only
+    // Images shown where the page is now, by the last layout: fetched before the rest
+    // (hanatour.com's first picture waited 7 s behind 80 the page had further down).
+    std::mutex shown_mutex;
+    std::unordered_set<std::string> shown_images;
+    [[nodiscard]] bool shown(const std::string& url) {
+        std::lock_guard<std::mutex> lock(shown_mutex);
+        return shown_images.count(url) > 0;
+    }
     std::set<std::string> failed_images;   // asked for and not had; UI thread only
     uint64_t pixels = 0;
     bool fonts_known = false;   // its @font-face rules are in force, and what they need asked for
@@ -1786,9 +1810,9 @@ private:
             // (On the screen: the page's y plus where it is, scrolled.)
             const float at = getAbsoluteOffset().y_;
             const float top = viewportTop() - at, bottom = (win_h > 0 ? static_cast<float>(win_h) : 1000.0f) - at, right = laid_out_width_;
+            std::unordered_set<std::string> shown;
             for (size_t i = 0; i < layout_.images_wanted.size(); ++i) {
                 std::string url = web::resolveUrl(page.base, layout_.images_wanted[i]);
-                if (page_->requested.count(url)) continue;
                 float far = 1e9f;
                 if (i < layout_.images_wanted_at.size()) {
                     const auto [x, y] = layout_.images_wanted_at[i];
@@ -1796,7 +1820,13 @@ private:
                     const float dy = y < top - 400 ? top - 400 - y : y > bottom ? y - bottom : 0;
                     far = dx + dy;
                 }
+                if (far == 0 && shown.size() < 512) shown.insert(url);
+                if (page_->requested.count(url)) continue;
                 by_distance.emplace_back(far, std::move(url));
+            }
+            {
+                std::lock_guard<std::mutex> lock(page_->shown_mutex);
+                page_->shown_images.swap(shown);
             }
             std::stable_sort(by_distance.begin(), by_distance.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
         }
@@ -3453,14 +3483,22 @@ private:
                     {
                         std::lock_guard<std::mutex> lock(work->mutex);
                         if (work->queue.empty()) return;
-                        url = std::move(work->queue.front());
-                        work->queue.pop_front();
+                        // One on the screen first, if there's one waiting.
+                        auto it = work->queue.begin();
+                        {
+                            std::lock_guard<std::mutex> shown_lock(page->shown_mutex);
+                            if (!page->shown_images.empty())
+                                it = std::find_if(work->queue.begin(), work->queue.end(), [&](const std::string& u) { return page->shown_images.count(u) > 0; });
+                        }
+                        if (it == work->queue.end()) it = work->queue.begin();
+                        url = std::move(*it);
+                        work->queue.erase(it);
                     }
                     // XWEB_DEBUG_IMAGES=1: what each image came to, for finding why one's missing.
                     static const bool debug = std::getenv("XWEB_DEBUG_IMAGES") != nullptr;
                     if (debug) std::fprintf(stderr, "[image] fetching %s\n", url.c_str());
                     const auto asked = std::chrono::steady_clock::now();
-                    if (!NetGate::get().enterImage([&] { return generation_.load() == mine; })) return;
+                    if (!NetGate::get().enterImage([&] { return generation_.load() == mine; }, [&] { return page->shown(url); })) return;
                     const auto entered = std::chrono::steady_clock::now();
                     Resource got = load(url, web::sameSite(page->url, url), referrerFor(page->url, url));
                     NetGate::get().leaveImage();

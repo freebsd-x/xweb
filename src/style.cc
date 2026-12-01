@@ -4411,10 +4411,26 @@ private:
             for (int i = 0; i < 4; ++i)
                 for (int j = 0; j < 2; ++j) to.radius[i][j] = from.radius[i][j];
         }
-        else if (p.starts_with("border")) {
-            std::copy(std::begin(from.border_width), std::end(from.border_width), std::begin(to.border_width));
-            std::copy(std::begin(from.border_style), std::end(from.border_style), std::begin(to.border_style));
-            std::copy(std::begin(from.border_color), std::end(from.border_color), std::begin(to.border_color));
+        else if (p.starts_with("border") && p != "border-collapse" && p != "border-spacing" && !p.starts_with("border-image")) {
+            // Only the sides and the parts it names: "border-color: inherit" after a width
+            // and a style isn't the parent's whole border (lotteon.com's search box lost its
+            // outline to its parent's none).
+            std::string_view rest = std::string_view(p).substr(6);
+            int only = -1;
+            constexpr std::string_view kSides[4] = {"-top", "-right", "-bottom", "-left"};
+            for (int i = 0; i < 4; ++i)
+                if (rest.starts_with(kSides[i])) {
+                    only = i;
+                    rest.remove_prefix(kSides[i].size());
+                    break;
+                }
+            const bool width = rest.empty() || rest == "-width", style = rest.empty() || rest == "-style", color = rest.empty() || rest == "-color";
+            for (int i = 0; i < 4; ++i) {
+                if (only >= 0 && i != only) continue;
+                if (width) to.border_width[i] = from.border_width[i];
+                if (style) to.border_style[i] = from.border_style[i];
+                if (color) to.border_color[i] = from.border_color[i];
+            }
         }
         else if (p == "top") to.offset[Top] = from.offset[Top];
         else if (p == "right") to.offset[Right] = from.offset[Right];
@@ -4747,11 +4763,27 @@ private:
         if (p.starts_with("border") && !p.ends_with("radius") && p != "border-spacing" && p != "border-collapse" &&
             (kw == "inherit" || kw == "initial" || kw == "unset" || kw == "revert")) {
             const bool from_parent = kw == "inherit";
+            // Only the sides and the parts it names: "border-color: inherit" after a width and
+            // a style is the parent's colour, not its whole border (lotteon.com's search box
+            // lost its outline to its parent's none).
+            std::string_view rest = std::string_view(p).substr(6);
+            int only = -1;
+            constexpr std::string_view kSides[4] = {"-top", "-right", "-bottom", "-left"};
+            for (int i = 0; i < 4; ++i)
+                if (rest.starts_with(kSides[i])) {
+                    only = i;
+                    rest.remove_prefix(kSides[i].size());
+                    break;
+                }
+            const bool width = rest.empty() || rest == "-width", style = rest.empty() || rest == "-style", color = rest.empty() || rest == "-color";
             for (int side = 0; side < 4; ++side) {
-                s.border_width[side] = from_parent ? parent.border_width[side] : 3.0f;
-                s.border_color[side] = from_parent ? parent.border_color[side] : s.color;
-                border_none_[side] = from_parent ? parent.border_width[side] == 0 : true;
-                s.border_style[side] = from_parent ? parent.border_style[side] : BorderStyle::None;
+                if (only >= 0 && side != only) continue;
+                if (width) s.border_width[side] = from_parent ? parent.border_width[side] : 3.0f;
+                if (color) s.border_color[side] = from_parent ? parent.border_color[side] : s.color;
+                if (style) {
+                    border_none_[side] = from_parent ? parent.border_width[side] == 0 : true;
+                    s.border_style[side] = from_parent ? parent.border_style[side] : BorderStyle::None;
+                }
             }
             return;
         }
