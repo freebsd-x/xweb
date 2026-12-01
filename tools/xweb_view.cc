@@ -1362,7 +1362,9 @@ public:
                 out["transform"] = "none";
             } else {
                 const web::ElementBox* b = boxOf(n);
-                const float bw = b ? b->w : 0, bh = b ? b->h : 0;
+                // (Of the box as drawn: one with a transform of its own is off by it, as its
+            // offsetWidth is here.)
+            const float bw = b ? b->w : 0, bh = b ? b->h : 0;
                 const float tx = s->transform_shift[0].resolve(bw), ty = s->transform_shift[1].resolve(bh);
                 const auto num = [](float v) {
                     char t[32];
@@ -1394,6 +1396,11 @@ public:
             out[kSide[i]] = len(s->offset[i]);
         }
         if (want("box-sizing")) out["box-sizing"] = s->border_box ? "border-box" : "content-box";
+        if (want("object-fit")) {
+            static const char* kFit[] = {"fill", "contain", "cover", "none", "scale-down"};
+            out["object-fit"] = kFit[static_cast<size_t>(s->object_fit)];
+        }
+        if (want("object-position")) out["object-position"] = len(s->object_x) + " " + len(s->object_y);
         if (want("float")) out["float"] = s->float_side == web::Float::Left ? "left" : s->float_side == web::Float::Right ? "right" : "none";
         if (want("overflow")) out["overflow"] = s->overflow_clip ? "hidden" : "visible";
         if (want("line-height")) out["line-height"] = s->line_height > 0 ? px(s->line_height) : std::string("normal");
@@ -1435,6 +1442,12 @@ public:
         if (want("flex-grow")) out["flex-grow"] = num(s->flex_grow);
         if (want("flex-shrink")) out["flex-shrink"] = num(s->flex_shrink);
         if (want("flex-basis")) out["flex-basis"] = len(s->flex_basis);
+        // In px, as browsers give it: its percentages are of the border box.
+        if (want("transform-origin")) {
+            const web::ElementBox* b = boxOf(n);
+            const float bw = b ? b->w : 0, bh = b ? b->h : 0;
+            out["transform-origin"] = px(s->transform_origin[0].resolve(bw)) + " " + px(s->transform_origin[1].resolve(bh));
+        }
         if (const web::ElementBox* b = want("width") || want("height") ? boxOf(n) : nullptr) {
             // The used size: its content box, unless it sizes its border box.
             float w = b->w, h = b->h;
