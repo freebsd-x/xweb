@@ -4088,6 +4088,9 @@ int webViewMain(int argc, char** argv) {
         return false;
     });
 
+    // A page's pictures, scripts and requests go and come apart from its window's traffic,
+    // not waiting on the UI thread while its scripts run.
+    fbx::xkit::useFetchChannel();
     const int status = XApplication::Run(root, "/tmp/freebsdx.sock", false, false, [start, address_field = address](XBusClient& xbus) {
         g_xbus = &xbus;
         // The field takes the rest of the row, which only now has a known width.
