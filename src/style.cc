@@ -1387,6 +1387,7 @@ bool positionFrom(const Tokens& v, const LengthContext& c, Length& x, Length& y)
     }
     // Three or four: keywords, each maybe with an offset from that edge.
     bool have_x = false, have_y = false;
+    int centers = 0;   // placed once the others have taken their axes ("center right 10px")
     Length rx = pct(50), ry = pct(50);
     for (size_t n = 0; n < items.size(); ++n) {
         if (!items[n].is_kw) return false;
@@ -1400,10 +1401,14 @@ bool positionFrom(const Tokens& v, const LengthContext& c, Length& x, Length& y)
             if (p == 100) { l.px -= off.px; l.percent -= off.percent; }
             else { l.px += off.px; l.percent += off.percent; }
         }
-        if (axis == -1) axis = have_x ? 1 : 0;
+        if (axis == -1) {
+            ++centers;
+            continue;
+        }
         if (axis == 0) { if (have_x) return false; have_x = true; rx = l; }
         else { if (have_y) return false; have_y = true; ry = l; }
     }
+    if (centers > (have_x ? 0 : 1) + (have_y ? 0 : 1)) return false;
     x = rx;
     y = ry;
     return true;

@@ -1320,3 +1320,24 @@ TEST(Keep, RandomChangesLayOutAsAfresh) {
     EXPECT_GT(skipped, 1000u);
     (void)made;
 }
+
+// A gradient border: one colour clipped to the padding box over a gradient to the border box.
+// The fill is that box with its corners rounded inside the border (aladin.co.kr's search box
+// was a square inside its round gradient).
+TEST(Paint, SolidGradientClippedInsideIsRoundedInside) {
+    const auto r = layout("<div style='width:200px;height:50px;border-radius:25px;border:1px solid transparent;box-sizing:border-box;"
+                          "background-image:linear-gradient(#fff,#fff),linear-gradient(to right,#f00,#00f);"
+                          "background-origin:border-box;background-clip:padding-box,border-box'></div>");
+    const PaintOp* fill = nullptr;
+    const PaintOp* grad = nullptr;
+    for (const auto& op : r.page.ops) {
+        if (op.kind == PaintKind::Rect && op.color.r == 255 && op.color.g == 255 && op.color.b == 255 && op.w > 100) fill = &op;
+        if (op.kind == PaintKind::Gradient) grad = &op;
+    }
+    ASSERT_NE(fill, nullptr);
+    ASSERT_NE(grad, nullptr);
+    EXPECT_FLOAT_EQ(fill->w, 198);
+    EXPECT_FLOAT_EQ(fill->h, 48);
+    EXPECT_FLOAT_EQ(fill->radius, 24);
+    EXPECT_FLOAT_EQ(grad->radius, 25);
+}

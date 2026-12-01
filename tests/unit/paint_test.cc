@@ -684,3 +684,26 @@ TEST(Raster, FiltersChangeColoursAndBlurSpreads) {
     EXPECT_LT(blurred.rgba[4 * 4], 255);                         // the red spread out...
     EXPECT_GT(blurred.rgba[3 * 4], 0);                           // ...to its neighbours
 }
+
+// Three values with center first: center takes the axis the other keyword leaves
+// (aladin.co.kr's "center right 10px" arrows lost their whole background).
+TEST(Style, BackgroundPositionCenterThenEdgeOffset) {
+    const auto doc = parseHtml("<style>#a{background:url(a.svg) no-repeat center right 10px / 6px auto}"
+                               "#b{background-position:bottom 5px center}#c{background-position:center center 5px}</style>"
+                               "<div id=a></div><div id=b></div><div id=c></div>");
+    const StyledDocument styles(*doc, {800, 600});
+    const ComputedStyle* a = styleById(*doc, styles, "a");
+    ASSERT_TRUE(a && a->background_layers);
+    EXPECT_EQ(a->background_layers->images[0].url, "a.svg");
+    EXPECT_FLOAT_EQ(a->background_layers->positions[0].first.percent, 100);
+    EXPECT_FLOAT_EQ(a->background_layers->positions[0].first.px, -10);
+    EXPECT_FLOAT_EQ(a->background_layers->positions[0].second.percent, 50);
+    const ComputedStyle* b = styleById(*doc, styles, "b");
+    ASSERT_TRUE(b && b->background_layers);
+    EXPECT_FLOAT_EQ(b->background_layers->positions[0].first.percent, 50);
+    EXPECT_FLOAT_EQ(b->background_layers->positions[0].second.percent, 100);
+    EXPECT_FLOAT_EQ(b->background_layers->positions[0].second.px, -5);
+    const ComputedStyle* c = styleById(*doc, styles, "c");
+    EXPECT_FALSE(c && c->background_layers && !c->background_layers->positions.empty() &&
+                 c->background_layers->positions[0].first.px != 0);   // center takes no offset: invalid, so unset
+}

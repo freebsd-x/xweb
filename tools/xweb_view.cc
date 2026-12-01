@@ -3459,9 +3459,17 @@ private:
                     // XWEB_DEBUG_IMAGES=1: what each image came to, for finding why one's missing.
                     static const bool debug = std::getenv("XWEB_DEBUG_IMAGES") != nullptr;
                     if (debug) std::fprintf(stderr, "[image] fetching %s\n", url.c_str());
+                    const auto asked = std::chrono::steady_clock::now();
                     if (!NetGate::get().enterImage([&] { return generation_.load() == mine; })) return;
+                    const auto entered = std::chrono::steady_clock::now();
                     Resource got = load(url, web::sameSite(page->url, url), referrerFor(page->url, url));
                     NetGate::get().leaveImage();
+                    if (debug) {
+                        using ms = std::chrono::milliseconds;
+                        std::fprintf(stderr, "[image] %s: waited %lld ms for its turn, fetched in %lld ms\n", url.c_str(),
+                                     static_cast<long long>(std::chrono::duration_cast<ms>(entered - asked).count()),
+                                     static_cast<long long>(std::chrono::duration_cast<ms>(std::chrono::steady_clock::now() - entered).count()));
+                    }
                     // Said to the page's scripts, as an "error" at its <img>s.
                     const auto failed = [this, page, url, mine] {
                         XApplication::post([this, page, url, mine] {

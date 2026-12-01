@@ -4062,6 +4062,15 @@ private:
         return c;
     }
 
+    // Every stop the same colour: the gradient is that colour wherever it's drawn.
+    static bool solidGradient(const Gradient& g) {
+        if (g.stops.empty()) return false;
+        const Color c = g.stops.front().color;
+        return std::all_of(g.stops.begin(), g.stops.end(), [&](const GradientStop& st) {
+            return st.color.r == c.r && st.color.g == c.g && st.color.b == c.b && st.color.a == c.a;
+        });
+    }
+
     void addRect(float x, float y, float w, float h, Color c, float radius = 0) {
         if (w <= 0 || h <= 0 || !c.visible()) return;
         PaintOp op;
@@ -4183,7 +4192,29 @@ private:
                     op.y = ty;
                     op.w = tw;
                     op.h = th;
-                    if (image.gradient) {
+                    if (image.gradient && solidGradient(*image.gradient) && tx <= clip.x && ty <= clip.y && tx + tw >= clip.x + clip.w &&
+                        ty + th >= clip.y + clip.h && !use_canvas) {
+                        // One colour over all it's clipped to — the inner fill of a gradient
+                        // border (linear-gradient(#fff, #fff) to the padding box over a gradient
+                        // to the border box): that box, its corners rounded inside the border's
+                        // (the clip is a rectangle; aladin.co.kr's round search box was square).
+                        op.kind = PaintKind::Rect;
+                        op.x = clip.x;
+                        op.y = clip.y;
+                        op.w = clip.w;
+                        op.h = clip.h;
+                        op.color = faded(image.gradient->stops.front().color, opacity);
+                        const ComputedStyle& bs = *b.style;
+                        float radii[4][2];
+                        for (int c = 0; c < 4; ++c) {
+                            radii[c][0] = std::max(0.0f, bs.radius[c][0].resolve(w));
+                            radii[c][1] = std::max(0.0f, bs.radius[c][1].resolve(h));
+                        }
+                        fitRadii(radii, w, h);
+                        const bool uniform = std::all_of(std::begin(radii), std::end(radii), [&](const float* r) { return r[0] == radii[0][0] && r[1] == radii[0][1]; });
+                        const float inset = std::max(clip.x - x, clip.y - y);
+                        if (uniform && radii[0][0] == radii[0][1] && radii[0][0] - inset > 0) op.radius = radii[0][0] - inset;
+                    } else if (image.gradient) {
                         op.kind = PaintKind::Gradient;
                         op.gradient = image.gradient;
                         // Filling a box with rounded corners, all alike: drawn rounded (the
