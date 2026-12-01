@@ -1026,7 +1026,7 @@ public:
             if (op.kind == web::PaintKind::TransformBegin) {
                 // Drawn as one image, where it can be: else as if untransformed.
                 const size_t end = transformEnd(i);
-                if (drawTransformed(dl, i, end, at)) i = end;
+                if (drawTransformed(dl, i, end, at, !clips.empty() && clips.back().radius > 0 ? &clips.back() : nullptr)) i = end;
                 continue;
             }
             const float y = op.y + at.y_;
@@ -2546,7 +2546,9 @@ private:
     }
 
     // Draws the group from `begin` to `end`; false if it's left to be drawn untransformed.
-    bool drawTransformed(fbx::xrender::DisplayList& dl, size_t begin, size_t end, Offset at) {
+    // `round`: the clip it's in, if that has rounded corners (the engine's clips are
+    // rectangles): a group that covers it is drawn cut to it, its corners rounded.
+    bool drawTransformed(fbx::xrender::DisplayList& dl, size_t begin, size_t end, Offset at, const web::PaintOp* round = nullptr) {
         bool text = false, plain = true, unshaped = false;
         float l = INFINITY, t = INFINITY, r = -INFINITY, b = -INFINITY;
         eachTransformed(begin, end, [&](const web::PaintOp& op, const web::Matrix& m) {
@@ -2572,8 +2574,19 @@ private:
             eachTransformed(begin, end, [&](const web::PaintOp&, const web::Matrix&) { any = true; });
             if (any) return true;
         }
+        // Covering a rounded clip (toss.im's hero video, scaled down into its round-cornered
+        // box): drawn as one picture of the clip's area, its corners rounded like the box's.
+        constexpr float kSlack = 0.5f;
+        const bool rounded = round && !text && l <= round->x + kSlack && t <= round->y + kSlack && r >= round->x + round->w - kSlack &&
+                             b >= round->y + round->h - kSlack && round->w > 0 && round->h > 0;
+        if (rounded) {
+            l = round->x;
+            t = round->y;
+            r = round->x + round->w;
+            b = round->y + round->h;
+        }
         if (text && (plain || unshaped)) return false;
-        if (!text && drawScaled(dl, begin, end, at)) return true;
+        if (!text && !rounded && drawScaled(dl, begin, end, at)) return true;
         if (!(r > l && b > t) || !std::isfinite(l) || !std::isfinite(t) || !std::isfinite(r) || !std::isfinite(b)) return true;
         if (text) {
             // Only what can be seen, in steps of 512 px: sharp text of a whole page turned
@@ -2596,9 +2609,17 @@ private:
         // Keyed by what the group holds, not by the layout it came in: a page that lays
         // itself out again and again (a ticker, a carousel) used to have every group drawn
         // anew on the CPU for each layout, which was most of what the browser spent.
-        const std::string key = "t:" + groupKey(begin, end) + ":" + keyNum(l) + "," + keyNum(t) + ":" + keyNum(pw) + "x" + keyNum(ph);
+        const float rx = rounded ? round->radius : 0, ry = rounded ? (round->radius_y > 0 ? round->radius_y : round->radius) : 0;
+        const std::string key = "t:" + groupKey(begin, end) + ":" + keyNum(l) + "," + keyNum(t) + ":" + keyNum(pw) + "x" + keyNum(ph) +
+                                (rounded ? ":r" + keyNum(rx) + "," + keyNum(ry) : std::string());
         const web::Matrix to_canvas = web::Matrix::scaling(static_cast<float>(pw) / (r - l), static_cast<float>(ph) / (b - t)).after(web::Matrix::translate(-l, -t));
-        const CachedRaster* drawn = cached(key, [&, pw = pw, ph = ph] { return renderGroup(begin, end, to_canvas, pw, ph, at, false, dl); });
+        const float shown_w = r - l, shown_h = b - t;
+        const CachedRaster* drawn = cached(key, [&, pw = pw, ph = ph] {
+            web::Raster out = renderGroup(begin, end, to_canvas, pw, ph, at, false, dl);
+            if (rx > 0 && out.width > 0 && out.height > 0)
+                web::roundCorners(out, rx * static_cast<float>(out.width) / shown_w, ry * static_cast<float>(out.height) / shown_h);
+            return out;
+        });
         if (drawn) drawRaster(dl, *drawn, l + at.x_, t + at.y_, r - l, b - t);
         return true;
     }
