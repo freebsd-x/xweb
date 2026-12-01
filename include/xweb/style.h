@@ -235,6 +235,10 @@ using CounterList = std::vector<std::pair<std::string, int>>;
 struct ComputedStyle {
     Display display = Display::Inline;
     Position position = Position::Static;
+    // position: sticky, taken as relative that doesn't move: it holds what's positioned in
+    // it (toss.im's headline, absolute at the bottom of a sticky full-screen box, was 7000 px
+    // down the page), but it doesn't stick as it scrolls yet.
+    bool sticky = false;
     bool hidden = false;   // visibility: hidden
     bool border_box = false;
     float opacity = 1;

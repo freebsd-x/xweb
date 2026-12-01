@@ -4366,7 +4366,7 @@ private:
         else if (p == "vertical-align") to.vertical_align = from.vertical_align;
         else if (p == "float") to.float_side = from.float_side;
         else if (p == "clear") to.clear = from.clear;
-        else if (p == "position") to.position = from.position;
+        else if (p == "position") { to.position = from.position; to.sticky = from.sticky; }
         else if (p == "container-type") to.container_type = from.container_type;
         else if (p == "container-name") to.container_names = from.container_names;
         else if (p == "container") to.container_type = from.container_type, to.container_names = from.container_names;
@@ -5113,10 +5113,12 @@ private:
             return;
         }
         if (p == "position") {
-            if (kw == "static" || kw == "sticky") s.position = Position::Static;
-            else if (kw == "relative") s.position = Position::Relative;
+            if (kw == "static") s.position = Position::Static;
+            else if (kw == "relative" || kw == "sticky") s.position = Position::Relative;
             else if (kw == "absolute") s.position = Position::Absolute;
             else if (kw == "fixed") s.position = Position::Fixed;
+            else return;
+            s.sticky = kw == "sticky";
             return;
         }
         if (p == "top") { oneLength(s.offset[Top], true); return; }

@@ -1316,7 +1316,7 @@ public:
         if (want("visibility")) out["visibility"] = s->hidden ? "hidden" : "visible";
         if (want("pointer-events")) out["pointer-events"] = s->pointer_events_none ? "none" : "auto";
         static const char* kPosition[] = {"static", "relative", "absolute", "fixed"};
-        if (want("position")) out["position"] = kPosition[static_cast<size_t>(s->position)];
+        if (want("position")) out["position"] = s->sticky ? "sticky" : kPosition[static_cast<size_t>(s->position)];
         const auto rgb = [](web::Color c) {
             if (c.a == 255) return "rgb(" + std::to_string(c.r) + ", " + std::to_string(c.g) + ", " + std::to_string(c.b) + ")";
             char a[16];

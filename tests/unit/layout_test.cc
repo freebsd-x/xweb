@@ -1341,3 +1341,12 @@ TEST(Paint, SolidGradientClippedInsideIsRoundedInside) {
     EXPECT_FLOAT_EQ(fill->radius, 24);
     EXPECT_FLOAT_EQ(grad->radius, 25);
 }
+
+// position: sticky holds what's positioned in it, and (not sticking yet) stays where it is
+// (toss.im's headline, absolute at the bottom of a sticky full-screen box, was 7000 px down).
+TEST(Positioned, StickyHoldsAbsoluteAndStaysPut) {
+    const auto r = layout("<div style='position:relative;height:1000px'><div style='height:30px'></div>"
+                          "<div id=s style='position:sticky;top:50px;height:200px'><div id=a style='position:absolute;bottom:0;height:20px;width:10px'></div></div></div>");
+    EXPECT_FLOAT_EQ(r.box("s").y, 30);         // not moved down by its top
+    EXPECT_FLOAT_EQ(r.box("a").y, 30 + 180);   // at the sticky box's bottom, not the outer box's
+}

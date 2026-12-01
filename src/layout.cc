@@ -4859,7 +4859,7 @@ private:
         Point p;
         for (; d; d = d->deco_parent) {
             const ComputedStyle& s = *d->style;
-            if (s.position != Position::Relative || d->style == except) continue;
+            if (s.position != Position::Relative || s.sticky || d->style == except) continue;
             if (!s.offset[Left].is_auto) p.x += s.offset[Left].resolve(cb.w);
             else if (!s.offset[Right].is_auto) p.x -= s.offset[Right].resolve(cb.w);
             if (!s.offset[Top].is_auto) p.y += s.offset[Top].resolve(cb.h);
@@ -5249,7 +5249,7 @@ private:
     void paint(const Box& b, float parent_x, float parent_y, const Rect& cb, float opacity, float parent_w = -1) {
         const ComputedStyle& s = *b.style;
         float x = parent_x + b.x, y = parent_y + b.y;
-        if (s.position == Position::Relative) {
+        if (s.position == Position::Relative && !s.sticky) {
             const float across = parent_w >= 0 ? parent_w : cb.w;
             if (!s.offset[Left].is_auto) x += s.offset[Left].resolve(across);
             else if (!s.offset[Right].is_auto) x -= s.offset[Right].resolve(across);
