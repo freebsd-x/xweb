@@ -5172,30 +5172,21 @@ private:
             return;
         }
         if (p == "transform-origin") {
-            // One or two of: a length, a percentage, or a keyword.
-            Length o[2] = {Length::percentage(50), Length::percentage(50)};
-            int axis = 0;
-            for (size_t start : valueStarts(v)) {
-                if (axis > 1) break;
-                const Token& t = v[start];
-                if (t.type == TokenType::Ident) {
-                    const std::string k = lower(t.text);
-                    if (k == "left") o[0] = Length::percentage(0);
-                    else if (k == "right") o[0] = Length::percentage(100);
-                    else if (k == "top") o[1] = Length::percentage(0);
-                    else if (k == "bottom") o[1] = Length::percentage(100);
-                    else if (k != "center") return;
-                    if (k == "top" || k == "bottom") axis = 2;
-                    else ++axis;
-                    continue;
-                }
-                size_t k = start;
-                Length l;
-                if (!lengthAt(v, k, c, l, false)) return;
-                o[axis++] = l;
+            // A position's one or two values, keywords in either order ("top left": toss.com's
+            // hero scaled about its middle and sat 300 px over), then maybe a z length (unused).
+            const std::vector<size_t> starts = valueStarts(v);
+            if (starts.empty() || starts.size() > 3) return;
+            Tokens xy(v.begin() + static_cast<std::ptrdiff_t>(starts[0]),
+                      starts.size() > 2 ? v.begin() + static_cast<std::ptrdiff_t>(starts[2]) : v.end());
+            if (starts.size() == 3) {
+                size_t k = starts[2];
+                Length z;
+                if (!lengthAt(v, k, c, z, false)) return;
             }
-            s.transform_origin[0] = o[0];
-            s.transform_origin[1] = o[1];
+            Length x, y;
+            if (!positionFrom(xy, c, x, y)) return;
+            s.transform_origin[0] = x;
+            s.transform_origin[1] = y;
             return;
         }
         if (p == "translate") {

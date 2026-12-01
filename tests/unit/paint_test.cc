@@ -725,3 +725,24 @@ TEST(Style, BorderPartInheritsAlone) {
     EXPECT_FLOAT_EQ(b->border_width[Bottom], 1);
     EXPECT_EQ(b->border_style[Top], BorderStyle::Solid);
 }
+
+// transform-origin's keywords in either order, and a z length after them (toss.im's hero,
+// "top left", was scaled about its middle and sat 300 px to the right).
+TEST(Style, TransformOriginKeywordsEitherOrder) {
+    const auto doc = parseHtml("<div id=a style='transform-origin:top left'></div><div id=b style='transform-origin:right bottom 4px'></div>"
+                               "<div id=c style='transform-origin:top'></div><div id=d style='transform-origin:10px'></div>");
+    const StyledDocument styles(*doc, {800, 600});
+    const ComputedStyle* a = styleById(*doc, styles, "a");
+    const ComputedStyle* b = styleById(*doc, styles, "b");
+    const ComputedStyle* c = styleById(*doc, styles, "c");
+    const ComputedStyle* d = styleById(*doc, styles, "d");
+    ASSERT_TRUE(a && b && c && d);
+    EXPECT_FLOAT_EQ(a->transform_origin[0].percent, 0);
+    EXPECT_FLOAT_EQ(a->transform_origin[1].percent, 0);
+    EXPECT_FLOAT_EQ(b->transform_origin[0].percent, 100);
+    EXPECT_FLOAT_EQ(b->transform_origin[1].percent, 100);
+    EXPECT_FLOAT_EQ(c->transform_origin[0].percent, 50);
+    EXPECT_FLOAT_EQ(c->transform_origin[1].percent, 0);
+    EXPECT_FLOAT_EQ(d->transform_origin[0].px, 10);
+    EXPECT_FLOAT_EQ(d->transform_origin[1].percent, 50);
+}
