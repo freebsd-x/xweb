@@ -1253,6 +1253,10 @@ private:
         b.height = clampCoord(h);
         // What's in a button taller than it is in the middle (youtube.com's search icon).
         if (b.node && b.node->isHtml("button") && h > content_h) lower(b, (h - content_h) / 2);
+        // align-content on a block: its content in the middle or at the end of it (kt.com's
+        // banner buttons' labels sat at their tops).
+        else if (h > content_h && (s.align_content == FlexAlign::Center || s.align_content == FlexAlign::End))
+            lower(b, s.align_content == FlexAlign::Center ? (h - content_h) / 2 : h - content_h);
         b.margin_top_outer = mt;
         b.margin_bottom_outer = mb;
     }

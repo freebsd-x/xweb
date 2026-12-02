@@ -1389,3 +1389,12 @@ TEST(Flex, PercentageGap) {
     EXPECT_FLOAT_EQ(r.box("b").x, 200);
     EXPECT_FLOAT_EQ(r.box("c").x, 150);
 }
+
+// align-content on a block: its content in the middle of its height (kt.com's banner buttons'
+// labels sat at their tops).
+TEST(Block, AlignContentCenters) {
+    const auto r = layout("<div id=a style='height:100px;align-content:center'><div id=k style='height:20px'></div></div>"
+                          "<div style='height:100px;align-content:end'><div id=e style='height:20px'></div></div>");
+    EXPECT_FLOAT_EQ(r.box("k").y, 40);
+    EXPECT_FLOAT_EQ(r.box("e").y, 100 + 80);
+}
