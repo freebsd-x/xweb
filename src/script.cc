@@ -1572,18 +1572,20 @@ void PageScript::Impl::installWindow() {
 
     // navigator
     Object* nav = rt.newObject();
-    rt.put(nav, u"userAgent", str("Mozilla/5.0 (X11; FreeBSD amd64) AppleWebKit/537.36 (KHTML, like Gecko) xweb/1.0"), js::kEnumerable);
-    rt.put(nav, u"appName", str("Netscape"), js::kEnumerable);
-    rt.put(nav, u"appVersion", str("5.0 (X11)"), js::kEnumerable);
-    rt.put(nav, u"platform", str("FreeBSD amd64"), js::kEnumerable);
-    rt.put(nav, u"vendor", str(""), js::kEnumerable);
-    rt.put(nav, u"language", str("en-US"), js::kEnumerable);
-    rt.put(nav, u"languages", Value::object(rt.newArray({str("en-US"), str("en")})), js::kEnumerable);
-    rt.put(nav, u"onLine", Value::boolean(true), js::kEnumerable);
-    rt.put(nav, u"cookieEnabled", Value::boolean(false), js::kEnumerable);
-    rt.put(nav, u"hardwareConcurrency", Value::number(4), js::kEnumerable);
-    rt.put(nav, u"maxTouchPoints", Value::number(0), js::kEnumerable);
-    rt.put(nav, u"webdriver", Value::boolean(false), js::kEnumerable);
+    // Configurable, as their accessors are a browser's: a page may define its own over them
+    // (tving.com's app redefines onLine, and stopped where it couldn't).
+    rt.put(nav, u"userAgent", str("Mozilla/5.0 (X11; FreeBSD amd64) AppleWebKit/537.36 (KHTML, like Gecko) xweb/1.0"), js::kEnumerable | js::kConfigurable);
+    rt.put(nav, u"appName", str("Netscape"), js::kEnumerable | js::kConfigurable);
+    rt.put(nav, u"appVersion", str("5.0 (X11)"), js::kEnumerable | js::kConfigurable);
+    rt.put(nav, u"platform", str("FreeBSD amd64"), js::kEnumerable | js::kConfigurable);
+    rt.put(nav, u"vendor", str(""), js::kEnumerable | js::kConfigurable);
+    rt.put(nav, u"language", str("en-US"), js::kEnumerable | js::kConfigurable);
+    rt.put(nav, u"languages", Value::object(rt.newArray({str("en-US"), str("en")})), js::kEnumerable | js::kConfigurable);
+    rt.put(nav, u"onLine", Value::boolean(true), js::kEnumerable | js::kConfigurable);
+    rt.put(nav, u"cookieEnabled", Value::boolean(true), js::kEnumerable | js::kConfigurable);
+    rt.put(nav, u"hardwareConcurrency", Value::number(4), js::kEnumerable | js::kConfigurable);
+    rt.put(nav, u"maxTouchPoints", Value::number(0), js::kEnumerable | js::kConfigurable);
+    rt.put(nav, u"webdriver", Value::boolean(false), js::kEnumerable | js::kConfigurable);
     rt.put(g, u"navigator", Value::object(nav));
 
     // Timers.

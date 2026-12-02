@@ -1771,3 +1771,15 @@ TEST(Script, DocumentCookieKeepsWhatScriptsSet) {
         </script>)");
     EXPECT_EQ(p.console, "log:a=1; b=2\nlog:[]\n");
 }
+
+// What tving.com's Next.js app needed before it would render: Intl's supportedLocalesOf on
+// each of its constructors, navigator's properties redefinable, and all of console.
+TEST(Script, IntlNavigatorConsoleBits) {
+    Page p(R"(<body><script>
+        const l = Intl.PluralRules.supportedLocalesOf(['en', 'ko']).length + ',' + Intl.ListFormat.supportedLocalesOf('en').length;
+        Object.defineProperty(navigator, 'onLine', { get() { return false; }, configurable: true });
+        console.clear(); console.group('g'); console.groupEnd(); console.table([1]); console.assert(true);
+        console.log(l + '|' + navigator.onLine + '|' + navigator.cookieEnabled + '|' + typeof console.timeEnd);
+        </script>)");
+    EXPECT_NE(p.console.find("log:2,1|false|true|function"), std::string::npos) << p.console;
+}

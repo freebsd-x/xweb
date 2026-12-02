@@ -874,6 +874,22 @@ const char* const kScriptPrelude = R"JS(
   }
   // Its entries are ResizeObserverEntry objects (a page checks `instanceof` or that the
   // class is there: nexon.com's banner script stopped on ResizeObserverEntry undefined).
+  // The rest of console, quietly (tving.com's app cleared the console first, and stopped
+  // there: console.clear wasn't a function).
+  {
+    const c = global.console, counts = new Map(), timers = new Map();
+    const add = (name, fn) => { if (typeof c[name] !== 'function') Object.defineProperty(c, name, { value: fn, writable: true, configurable: true, enumerable: true }); };
+    for (const name of ['clear', 'group', 'groupCollapsed', 'groupEnd', 'profile', 'profileEnd', 'timeStamp', 'context']) add(name, function () {});
+    add('table', function (...a) { c.log(...a); });
+    add('dir', function (...a) { c.log(...a); });
+    add('dirxml', function (...a) { c.log(...a); });
+    add('assert', function (cond, ...a) { if (!cond) c.error('Assertion failed:', ...a); });
+    add('count', function (label = 'default') { const n = (counts.get(label) || 0) + 1; counts.set(label, n); c.log(label + ': ' + n); });
+    add('countReset', function (label = 'default') { counts.delete(label); });
+    add('time', function (label = 'default') { timers.set(label, performance.now()); });
+    add('timeLog', function (label = 'default', ...a) { if (timers.has(label)) c.log(label + ': ' + (performance.now() - timers.get(label)) + ' ms', ...a); });
+    add('timeEnd', function (label = 'default') { if (timers.has(label)) { c.log(label + ': ' + (performance.now() - timers.get(label)) + ' ms'); timers.delete(label); } });
+  }
   const resizeKey = {};
   class ResizeObserverSize {
     constructor(key, inlineSize, blockSize) { if (key !== resizeKey) throw new TypeError('Illegal constructor'); this.inlineSize = inlineSize; this.blockSize = blockSize; }
@@ -2468,6 +2484,11 @@ const char* const kScriptPrelude = R"JS(
                           Collator: callable(Collator), Segmenter, DisplayNames, Locale,
       getCanonicalLocales: l => [].concat(l || []).map(String), supportedValuesOf: () => [] });
     Object.defineProperty(Intl, Symbol.toStringTag, { value: 'Intl', configurable: true });
+    // Each takes whatever locale it's asked for (tving.com's Next.js app asked
+    // PluralRules.supportedLocalesOf, which wasn't there, and stopped).
+    for (const name of ['NumberFormat', 'DateTimeFormat', 'RelativeTimeFormat', 'PluralRules', 'ListFormat', 'Collator', 'Segmenter', 'DisplayNames'])
+      if (Intl[name]) Object.defineProperty(Intl[name], 'supportedLocalesOf', {
+        value: function supportedLocalesOf(l) { return [].concat(l === undefined ? [] : l).map(String); }, writable: true, configurable: true });
     // The library's locale-sensitive methods, through the same formats.
     Number.prototype.toLocaleString = function (l, o) { return new NumberFormat(l, o).format(this.valueOf()); };
     // Options that name no fields (a timeZone only, hour12...) get the method's defaults.
