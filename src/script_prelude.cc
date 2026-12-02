@@ -872,6 +872,20 @@ const char* const kScriptPrelude = R"JS(
     disconnect() { this._targets.clear(); this._state.clear(); this._fresh.clear(); liveObservers.delete(this); }
     takeRecords() { return []; }
   }
+  // Its entries are ResizeObserverEntry objects (a page checks `instanceof` or that the
+  // class is there: nexon.com's banner script stopped on ResizeObserverEntry undefined).
+  const resizeKey = {};
+  class ResizeObserverSize {
+    constructor(key, inlineSize, blockSize) { if (key !== resizeKey) throw new TypeError('Illegal constructor'); this.inlineSize = inlineSize; this.blockSize = blockSize; }
+  }
+  class ResizeObserverEntry {
+    constructor(key, target, rect) {
+      if (key !== resizeKey) throw new TypeError('Illegal constructor');
+      const size = Object.freeze([new ResizeObserverSize(resizeKey, rect.width, rect.height)]);
+      this.target = target; this.contentRect = rect;
+      this.borderBoxSize = size; this.contentBoxSize = size; this.devicePixelContentBoxSize = size;
+    }
+  }
   class ResizeObserver {
     constructor(callback) {
       if (typeof callback !== 'function') throw new TypeError('ResizeObserver needs a callback');
@@ -886,11 +900,7 @@ const char* const kScriptPrelude = R"JS(
     _flush() {
       const els = this._queued.filter(e => this._targets.has(e)); this._queued = [];
       if (!els.length) return;
-      const entries = els.map(target => {
-        const r = entryRect(target);
-        const size = [{ inlineSize: r.width, blockSize: r.height }];
-        return { target, contentRect: r, borderBoxSize: size, contentBoxSize: size, devicePixelContentBoxSize: size };
-      });
+      const entries = els.map(target => new ResizeObserverEntry(resizeKey, target, entryRect(target)));
       this._cb(entries, this);
     }
     unobserve(el) { this._targets.delete(el); }
@@ -3531,7 +3541,8 @@ const char* const kScriptPrelude = R"JS(
                                ['Response', Response], ['fetch', fetch], ['XMLHttpRequest', XMLHttpRequest],
                                ['structuredClone', structuredClone], ['requestIdleCallback', requestIdleCallback],
                                ['cancelIdleCallback', cancelIdleCallback], ['IntersectionObserver', IntersectionObserver],
-                               ['ResizeObserver', ResizeObserver], ['DOMException', DOMException],
+                               ['ResizeObserver', ResizeObserver], ['ResizeObserverEntry', ResizeObserverEntry],
+                               ['ResizeObserverSize', ResizeObserverSize], ['DOMException', DOMException],
                                ['PerformanceObserver', PerformanceObserver], ['Intl', Intl]])
     Object.defineProperty(global, name, { value, writable: true, configurable: true, enumerable: false });
   for (const [name, value] of [['URL', URL], ['URLSearchParams', URLSearchParams], ['AbortController', AbortController],

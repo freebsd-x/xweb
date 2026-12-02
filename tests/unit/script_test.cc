@@ -1701,3 +1701,39 @@ TEST(Script, CssRulesHaveSelectorTextAndType) {
         </script>)");
     EXPECT_EQ(p.console, "log:[stylesheet-group=\"0\"]|1|4|undefined\n");
 }
+
+// A script with a src that a page's script writes while the page is still being read runs
+// before the page's next script, as a parser waits for it (nexon.com's ngb_head.js wrote
+// <script src=ngb_headstart.js>, which defines what its next scripts use).
+TEST(Script, WrittenScriptRunsBeforeTheNext) {
+    auto doc = parseHtml(R"(<body><script>document.write('<script src="defs.js"><\/script><script>console.log("inline " + typeof Defs)<\/script>');</script>
+        <script>console.log('next ' + typeof Defs)</script>)");
+    std::string console;
+    PageScript::Host host;
+    host.url = "https://example.org/";
+    host.base = host.url;
+    host.console = [&console](std::string_view, const std::string& text) { console += text + "\n"; };
+    host.fetch_script = [](const std::string& url, const std::string&, bool, std::function<void(std::optional<std::string>)> done) {
+        done(url == "https://example.org/defs.js" ? std::optional<std::string>("window.Defs = {};") : std::nullopt);
+    };
+    PageScript script(*doc, host);
+    script.run([](const std::string&) { return std::nullopt; });
+    EXPECT_EQ(console, "inline object\nnext object\n");
+}
+
+TEST(Script, ResizeObserverEntryIsAClass) {
+    Page p(R"(<body><script>console.log(typeof ResizeObserverEntry + ' ' + typeof ResizeObserverSize)</script>)");
+    EXPECT_EQ(p.console, "log:function function\n");
+}
+
+// A style property by its CSS name too, as style["background-image"] (Swiper's lazy loader,
+// through Dom7, set its slides' pictures so: nexon.com's banner stayed its placeholder).
+TEST(Script, StylePropertiesByCssName) {
+    Page p(R"(<body><div id=a></div><script>
+        const s = document.getElementById('a').style;
+        s['background-image'] = 'url("x.png")';
+        s['margin-top'] = '5px';
+        console.log(s.backgroundImage + '|' + s['margin-top'] + '|' + document.getElementById('a').getAttribute('style'));
+        </script>)");
+    EXPECT_EQ(p.console, "log:url(\"x.png\")|5px|background-image: url(\"x.png\"); margin-top: 5px;\n");
+}

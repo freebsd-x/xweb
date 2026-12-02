@@ -304,9 +304,27 @@ struct PageScript::Impl {
 
     // document.write's HTML into the page: after `script` (if it's still there), else at the
     // end of the body.
+    // While the page's scripts run in order (parsing): scripts one of them wrote run next,
+    // before the page's own that follow it, and the ones with a src are waited for, as
+    // browsers' parsers wait (nexon.com's ngb_head.js wrote <script src=ngb_headstart.js>,
+    // which defines what its next scripts use).
+    bool parsing = false;
+    bool writing = false;
+    std::vector<Node*> written_scripts;
+    std::unordered_set<const Node*> written_while_parsing;   // the ones waited for (the page's own were fetched ahead)
+    std::map<std::string, std::optional<std::string>> waited;   // by URL: a written script's text, or nullopt if it failed
+    std::string waiting_for;
+    double waiting_since = 0;
+
     void insertWritten(const std::string& html, Node* script) {
         Node* target = script && script->parent ? script->parent : doc.body();
         if (!target || html.empty()) return;
+        struct Writing {
+            bool& on;
+            bool was;
+            ~Writing() { on = was; }
+        } writing_now{writing, writing};
+        writing = parsing;
         auto frag = parseFragment(html, target->name);
         if (const Node* holder = frag->documentElement()) {
             Node* after = nullptr;
@@ -322,7 +340,14 @@ struct PageScript::Impl {
         if (write_buffer.empty()) return;
         std::string html;
         html.swap(write_buffer);   // (scripts in it may write more, after them)
+        written_scripts.clear();
         insertWritten(html, script);
+        // Next, in their order.
+        for (auto it = written_scripts.rbegin(); it != written_scripts.rend(); ++it) {
+            to_run.push_front(*it);
+            if (written_while_parsing.size() < 1000) written_while_parsing.insert(*it);
+        }
+        written_scripts.clear();
     }
     std::deque<Node*> to_run;   // the page's scripts still to run, in order
     size_t history_length = 1;
@@ -848,6 +873,13 @@ struct PageScript::Impl {
         ran.push_back(s);
         if (const std::string* src = s->attr("src")) {
             const std::string url = resolveUrl(host.base, *src);
+            if (const auto w = waited.find(url); w != waited.end()) {
+                std::optional<std::string> body = std::move(w->second);
+                waited.erase(w);
+                if (body) runScriptCode(s, std::move(*body), url);
+                else fire(s, u"error", false, false);
+                return;
+            }
             std::optional<std::string> got = source ? source(url) : std::nullopt;
             if (got) {
                 runScriptCode(s, std::move(*got), url);
@@ -932,7 +964,11 @@ struct PageScript::Impl {
         while (!todo.empty()) {
             Node* n = todo.back();
             todo.pop_back();
-            if (n->isHtml("script")) found.push_back(n);
+            if (n->isHtml("script")) {
+                // (Written while parsing: queued to run next, not now; see insertWritten.)
+                if (writing && !n->attr("async") && !n->attr("defer") && !isModule(n) && written_scripts.size() < 1000) written_scripts.push_back(n);
+                else found.push_back(n);
+            }
             else if (n->isHtml("link")) linkInserted(n);
             todo.insert(todo.end(), n->children.rbegin(), n->children.rend());
         }

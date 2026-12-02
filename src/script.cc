@@ -953,14 +953,18 @@ void PageScript::Impl::installElement() {
     };
     for (const char* prop : kStyleProperties) {
         const std::string css = cssName(prop);
-        accessor(st, js::utf16(prop).c_str(), [getProp, css](Runtime&, const Value& t, Args) { return str(getProp(t, css)); },
-                 [setProp, css](Runtime& rt, const Value& t, Args a) {
-                     const Value v = arg(a, 0);
-                     std::string text = v.isNullish() ? "" : js::utf8(rt.toStringValue(v));
-                     // A bare number for a length: browsers ignore it; so do we, except 0.
-                     setProp(t, css, text);
-                     return Value::undefined();
-                 });
+        const auto get = [getProp, css](Runtime&, const Value& t, Args) { return str(getProp(t, css)); };
+        const auto set = [setProp, css](Runtime& rt, const Value& t, Args a) {
+            const Value v = arg(a, 0);
+            std::string text = v.isNullish() ? "" : js::utf8(rt.toStringValue(v));
+            // A bare number for a length: browsers ignore it; so do we, except 0.
+            setProp(t, css, text);
+            return Value::undefined();
+        };
+        accessor(st, js::utf16(prop).c_str(), get, set);
+        // And by its CSS name, as style["background-image"] (Swiper's lazy loader set its
+        // slides' pictures so: nexon.com's banner stayed its dark placeholder colour).
+        if (css != prop) accessor(st, js::utf16(css).c_str(), get, set);
     }
     const auto propName = [](std::string name) { return name.starts_with("--") ? name : lower(name); };
     method(st, u"getPropertyValue", 1, [getProp, propName](Runtime& rt, const Value& t, Args a) { return str(getProp(t, propName(js::utf8(rt.toStringValue(arg(a, 0)))))); });
@@ -1971,12 +1975,40 @@ void PageScript::begin(const std::function<std::optional<std::string>(const std:
 bool PageScript::runSome(double ms) {
     Impl& s = *impl_;
     const double start = s.now();
+    s.parsing = true;
     while (!s.to_run.empty()) {
         Node* n = s.to_run.front();
+        // One with a src that wasn't fetched ahead (one a script wrote): waited for, as a
+        // parser waits, before what follows it runs (for 10 s at most).
+        if (const std::string* src = n->attr("src"); src && s.host.fetch_script && s.written_while_parsing.count(n) && Impl::runnable(n) && !Impl::deferred(n) &&
+                                                       std::find(s.ran.begin(), s.ran.end(), n) == s.ran.end()) {
+            const std::string url = resolveUrl(s.host.base, *src);
+            const bool have = s.waited.count(url) || (s.source && s.source(url));
+            if (!have) {
+                if (s.waiting_for != url) {
+                    s.waiting_for = url;
+                    s.waiting_since = s.now();
+                    const std::string* cs = n->attr("charset");
+                    std::weak_ptr<bool> alive = s.alive;
+                    Impl* self = &s;
+                    s.host.fetch_script(url, cs ? *cs : std::string{}, false, [self, alive, url](std::optional<std::string> body) {
+                        if (alive.expired()) return;
+                        self->waited[url] = std::move(body);
+                        if (self->waiting_for == url) self->waiting_for.clear();
+                        self->dirty = true;
+                    });
+                    return false;
+                }
+                if (s.now() - s.waiting_since < 10000) return false;
+                s.waiting_for.clear();
+                s.waited[url] = std::nullopt;   // (gave up: as if it failed)
+            }
+        }
         s.to_run.pop_front();
         s.runScript(n);
         if (s.now() - start >= ms) return false;
     }
+    s.parsing = false;
     s.ready_state = "interactive";
     s.fire(s.doc.root(), u"readystatechange", false, false);
     s.fire(s.doc.root(), u"DOMContentLoaded", true, false);
