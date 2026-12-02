@@ -1398,3 +1398,13 @@ TEST(Block, AlignContentCenters) {
     EXPECT_FLOAT_EQ(r.box("k").y, 40);
     EXPECT_FLOAT_EQ(r.box("e").y, 100 + 80);
 }
+
+// An absolutely positioned picture's percentage min- and max-heights are of its containing
+// block too, and the picture takes them (gsshop.com's banners: height 0, min-height 100% of a
+// box whose height is its padding-top, were 0 tall).
+TEST(Positioned, AbsolutePictureMinHeightPercent) {
+    const auto r = layout("<div style='width:300px'><figure style='display:block;position:relative;margin:0;padding-top:100%'>"
+                          "<img id=i width=10 height=10 style='position:absolute;top:0;left:0;width:0;height:0;min-width:100%;min-height:100%;max-height:100%'></figure></div>");
+    EXPECT_FLOAT_EQ(r.box("i").w, 300);
+    EXPECT_FLOAT_EQ(r.box("i").h, 300);
+}

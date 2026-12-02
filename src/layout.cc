@@ -1356,6 +1356,11 @@ private:
         } else if (!replaced && s.height.is_auto) {
             own = ratioHeight(k);
         }
+        // Its percentage min- and max-heights are of the containing block's height too
+        // (gsshop.com's banners: height 0, min-height 100% of a box whose height is its
+        // padding, and they were 0 tall).
+        k.percent_min_h = s.min_height.hasPercent() && (cb_height || s.position == Position::Fixed) ? s.min_height.resolve(base_h) : 0;
+        k.percent_max_h = s.max_height.hasPercent() && (cb_height || s.position == Position::Fixed) ? s.max_height.resolve(base_h) : -1;
         k.laid_out_for = {base, cb_height.value_or(-1)};
         layoutContents(k, own, Flow{});
         // Auto margins between both offsets take what the box leaves (10.3.7, 10.6.4):
@@ -1394,7 +1399,8 @@ private:
         const ComputedStyle& s = *k.style;
         if (s.position != Position::Absolute) return;
         const bool both_v = !s.offset[Top].is_auto && !s.offset[Bottom].is_auto;
-        const bool by_height = s.height.hasPercent() || (both_v && (s.height.is_auto || s.margin[Top].is_auto || s.margin[Bottom].is_auto));
+        const bool by_height = s.height.hasPercent() || s.min_height.hasPercent() || s.max_height.hasPercent() ||
+                               (both_v && (s.height.is_auto || s.margin[Top].is_auto || s.margin[Bottom].is_auto));
         const bool by_width = s.width.hasPercent() || (!s.offset[Left].is_auto && !s.offset[Right].is_auto) ||
                               s.offset[Left].hasPercent() || s.margin[Left].hasPercent() || s.padding[Left].hasPercent();
         const bool width_changed = std::abs(k.laid_out_for.first - cb.w) > 0.01f;
@@ -3574,6 +3580,16 @@ private:
             // A positioned one's height came from its own containing block (a picture
             // height:100% in a padding-top ratio box: velog's thumbnails): the picture's too.
             if (b.outOfFlow() && b.own_height >= 0 && !b.style->height.is_auto) r.height = b.own_height;
+            // And its min- and max-heights, as the wrapper's own height takes them (gsshop.com's
+            // banners: height 0, min-height 100%: the box was the picture's size, the picture 0).
+            if (b.outOfFlow()) {
+                const ComputedStyle& bs = *b.style;
+                const float extra = bs.border_box ? b.frameHeight() : 0;
+                if (!bs.max_height.is_auto && !bs.max_height.hasPercent()) r.height = std::min(r.height, std::max(0.0f, bs.max_height.px - extra));
+                else if (b.percent_max_h >= 0) r.height = std::min(r.height, std::max(0.0f, b.percent_max_h - extra));
+                if (!bs.min_height.hasPercent()) r.height = std::max(r.height, std::max(0.0f, bs.min_height.px - extra));
+                else r.height = std::max(r.height, std::max(0.0f, b.percent_min_h - extra));
+            }
             r.x = r.y = 0;
             for (int i = 0; i < 4; ++i) r.margin[i] = r.padding[i] = r.border[i] = 0;
             Box::Fragment f;
