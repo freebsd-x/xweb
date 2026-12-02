@@ -4373,6 +4373,7 @@ private:
         else if (p == "float") to.float_side = from.float_side;
         else if (p == "clear") to.clear = from.clear;
         else if (p == "position") { to.position = from.position; to.sticky = from.sticky; }
+        else if (p == "overflow" || p == "overflow-x" || p == "overflow-y") to.overflow_clip = from.overflow_clip;
         else if (p == "container-type") to.container_type = from.container_type;
         else if (p == "container-name") to.container_names = from.container_names;
         else if (p == "container") to.container_type = from.container_type, to.container_names = from.container_names;
@@ -4832,10 +4833,19 @@ private:
             return;
         }
         if (p == "overflow" || p == "overflow-x" || p == "overflow-y") {
+            // initial, unset and revert are its initial value, visible (megabox.co.kr's popup,
+            // overflow: unset over an earlier hidden, cut its close button in four).
+            if (kw == "inherit") {
+                s.overflow_clip = parent.overflow_clip;
+                return;
+            }
             const auto starts = valueStarts(v);
             bool clip = false;
             for (size_t start : starts)
-                if (v[start].type == TokenType::Ident && lower(v[start].text) != "visible") clip = true;
+                if (v[start].type == TokenType::Ident) {
+                    const std::string k = lower(v[start].text);
+                    if (k != "visible" && k != "initial" && k != "unset" && k != "revert" && k != "revert-layer") clip = true;
+                }
             if (p == "overflow" || clip) s.overflow_clip = clip;
             return;
         }

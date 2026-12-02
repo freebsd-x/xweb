@@ -757,3 +757,17 @@ TEST(Style, SvgSizeAttributeTakesVar) {
     EXPECT_FLOAT_EQ(a->width.px, 24);
     EXPECT_FLOAT_EQ(a->height.px, 24);
 }
+
+// overflow's initial, unset and revert are its initial value, visible (megabox.co.kr's popup,
+// overflow: unset over an earlier hidden, cut its close button in four).
+TEST(Style, OverflowResetKeywords) {
+    const auto doc = parseHtml("<style>.a{overflow:hidden}.a.u{overflow:unset}.a.i{overflow:initial}.a.r{overflow:revert}</style>"
+                               "<div id=u class='a u'></div><div id=i class='a i'></div><div id=r class='a r'></div><div id=h class=a></div>");
+    const StyledDocument styles(*doc, {800, 600});
+    for (const char* id : {"u", "i", "r"}) {
+        const ComputedStyle* s = styleById(*doc, styles, id);
+        ASSERT_TRUE(s);
+        EXPECT_FALSE(s->overflow_clip) << id;
+    }
+    EXPECT_TRUE(styleById(*doc, styles, "h")->overflow_clip);
+}
