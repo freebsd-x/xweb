@@ -210,6 +210,8 @@ struct PageScript::Impl {
 
     void hostRoots(std::vector<Value>& roots) {
         for (auto& [n, w] : wrappers) roots.push_back(Value::object(w));
+        for (auto& [n, w] : style_wrappers) roots.push_back(Value::object(w));
+        for (auto& [n, w] : classlist_wrappers) roots.push_back(Value::object(w));
         domRoots(roots);
         for (const Value& t : tasks) roots.push_back(t);
         for (const Timer& t : timers) {
@@ -230,6 +232,11 @@ struct PageScript::Impl {
     Host host;
     std::chrono::steady_clock::time_point start;
     std::unordered_map<const Node*, Object*> wrappers;
+    // An element's style and classList: the same object each time it's asked for, as in a
+    // browser (el.style === el.style). A framework that keeps one in its reactive state and
+    // got a new one each time saw a change each time, and rendered for ever (lguplus.com).
+    std::unordered_map<const Node*, Object*> style_wrappers, classlist_wrappers;
+    std::unordered_map<const Node*, size_t> classlist_shown;   // how many tokens its object has as indices
     Object* proto_target = nullptr;
     Object* proto_node = nullptr;
     Object* proto_element = nullptr;

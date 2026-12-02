@@ -1783,3 +1783,16 @@ TEST(Script, IntlNavigatorConsoleBits) {
         </script>)");
     EXPECT_NE(p.console.find("log:2,1|false|true|function"), std::string::npos) << p.console;
 }
+
+// An element's style and classList are the same object each time (el.style === el.style):
+// a framework that kept one in its reactive state saw a change on each new one and rendered
+// for ever (lguplus.com). classList's indices still follow the class attribute.
+TEST(Script, StyleAndClassListAreTheSameObject) {
+    Page p(R"(<body><div id=a class="x y"></div><script>
+        const a = document.getElementById('a');
+        const c = a.classList;
+        a.className = 'z';
+        console.log((a.style === a.style) + ',' + (c === a.classList) + ',' + a.classList[0] + ',' + a.classList[1] + ',' + a.classList.length);
+        </script>)");
+    EXPECT_EQ(p.console, "log:true,true,z,undefined,1\n");
+}

@@ -890,26 +890,38 @@ void PageScript::Impl::installElement() {
     });
     // style and classList: objects that read and write the element's attributes.
     accessor(p, u"style", [self](Runtime& rt, const Value& t, Args) {
+        Node* el = self->thisElement(t);
+        if (const auto it = self->style_wrappers.find(el); it != self->style_wrappers.end()) return Value::object(it->second);
         Object* s = rt.allocate<Object>(self->proto_style);
-        s->host = self->thisElement(t);
+        s->host = el;
         s->host_kind = kStyleWrapper;
+        if (self->style_wrappers.size() < 200000) self->style_wrappers[el] = s;
         return Value::object(s);
     }, [self](Runtime& rt, const Value& t, Args a) {
         self->setAttr(self->thisElement(t), "style", js::utf8(rt.toStringValue(arg(a, 0))));
         return Value::undefined();
     });
     accessor(p, u"classList", [self](Runtime& rt, const Value& t, Args) {
-        Object* c = rt.allocate<Object>(self->proto_classlist);
         Node* el = self->thisElement(t);
-        c->host = el;
-        c->host_kind = kClassListWrapper;
-        // Its tokens by index, as they are now (it's made afresh each time it's asked for).
+        Object* c = nullptr;
+        if (const auto it = self->classlist_wrappers.find(el); it != self->classlist_wrappers.end()) {
+            c = it->second;
+        } else {
+            c = rt.allocate<Object>(self->proto_classlist);
+            c->host = el;
+            c->host_kind = kClassListWrapper;
+            if (self->classlist_wrappers.size() < 200000) self->classlist_wrappers[el] = c;
+        }
+        // Its tokens by index, as they are now (put again each time it's asked for).
         std::istringstream words(self->attr(el, "class"));
         std::string word;
         std::vector<std::string> seen;
         while (words >> word && seen.size() < 10000)
             if (std::find(seen.begin(), seen.end(), word) == seen.end()) seen.push_back(word);
-        for (size_t i = 0; i < seen.size(); ++i) rt.put(c, PropertyKey(js::utf16(std::to_string(i))), str(seen[i]), js::kEnumerable);
+        size_t& shown = self->classlist_shown[el];
+        for (size_t i = seen.size(); i < shown; ++i) rt.deleteProperty(c, PropertyKey(js::utf16(std::to_string(i))));
+        for (size_t i = 0; i < seen.size(); ++i) rt.put(c, PropertyKey(js::utf16(std::to_string(i))), str(seen[i]), js::kEnumerable | js::kConfigurable);
+        shown = seen.size();
         return Value::object(c);
     });
     accessor(p, u"isContentEditable", [](Runtime&, const Value&, Args) { return Value::boolean(false); });
