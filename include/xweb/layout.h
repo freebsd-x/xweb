@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+
 // Boxes: block and inline layout (CSS 2.1 chapters 9-10) over a styled document,
 // with no idea how anything gets drawn. It asks TextMeasurer about text and emits
 // paint operations.
@@ -59,7 +61,33 @@ enum class PaintKind {
     // What's painted until the matching TransformEnd goes through `transform` (page
     // coordinates to page coordinates): rotated, scaled or skewed.
     TransformBegin, TransformEnd,
+    // What's painted until the matching PinEnd moves with the page's scrolling by its pin
+    // (`pin`: an index into PageLayout::pins): a fixed box's stays on the screen, a sticky
+    // one's sticks while its parent allows.
+    PinBegin, PinEnd,
 };
+
+// A fixed or sticky box, as the page scrolls: how far down it's moved when the page is
+// scrolled to `scroll` (see pinShift).
+struct Pin {
+    bool fixed = false;
+    float inset = 0;       // sticky: its top's distance from the top of the screen, stuck
+    float y = 0;           // sticky: its top where it is when not stuck
+    float max_shift = 0;   // sticky: as far as it may go (its parent's bottom)
+    int parent = -1;       // the pin it's in, if any
+};
+
+// Each pin's shift at a scroll position (pins come after the ones they're in).
+inline std::vector<float> pinShifts(const std::vector<Pin>& pins, float scroll) {
+    std::vector<float> out(pins.size(), 0);
+    for (size_t i = 0; i < pins.size(); ++i) {
+        const Pin& p = pins[i];
+        const float base = p.parent >= 0 && static_cast<size_t>(p.parent) < i ? out[static_cast<size_t>(p.parent)] : 0;
+        if (p.fixed) out[i] = scroll;
+        else out[i] = base + std::clamp(scroll + p.inset - (p.y + base), 0.0f, std::max(0.0f, p.max_shift));
+    }
+    return out;
+}
 
 // An Image op's source when it's a <canvas> (op.node): its pixels are the page script's.
 inline constexpr const char* kCanvasSource = "xweb:canvas";
@@ -83,17 +111,20 @@ struct PaintOp {
     std::shared_ptr<const BoxPaint> box;
     Matrix transform;      // TransformBegin
     float opacity = 1;     // Svg, Box: all of it. (An Image's is its colour's alpha, but a tint's.)
+    int pin = -1;          // PinBegin: which
 };
 
 struct LinkArea {
     float x = 0, y = 0, w = 0, h = 0;
     std::string href;
+    int pin = -1;   // the fixed or sticky box it moves with, if any
 };
 
 // An element's border box on the page.
 struct ElementBox {
     const Node* node = nullptr;
     float x = 0, y = 0, w = 0, h = 0;
+    int pin = -1;   // the fixed or sticky box it moves with, if any (PageLayout::pins)
 };
 
 struct PageLayout {
@@ -102,6 +133,7 @@ struct PageLayout {
     std::vector<PaintOp> ops;
     std::vector<LinkArea> links;
     std::vector<ElementBox> boxes;
+    std::vector<Pin> pins;
     std::string title;
     std::vector<std::string> images_wanted;   // CSS images it would have drawn, not loaded yet
     // Where each of those is drawn (its top left, transforms and all): what's shown is asked for first.

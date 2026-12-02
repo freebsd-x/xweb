@@ -4916,10 +4916,11 @@ private:
             const Point moved = decoShift(f.deco, cb, lifted_style);
             if (opacity <= 0 && !f.atomic && !f.link) continue;
             if (lifted_atomic(f)) {
-                if (f.link) out_->links.push_back({cx + f.atomic->x, cy + f.atomic->y, f.atomic->outerWidth(), f.atomic->outerHeight(), *f.link});
+                if (f.link) out_->links.push_back({cx + f.atomic->x, cy + f.atomic->y, f.atomic->outerWidth(), f.atomic->outerHeight(), *f.link, currentPin()});
                 Positioned later{f.atomic, cx, cy, cb, opacity, order_++, clip_stack_, ctx_ops_, ctx_boxes_};
                 later.in_flow = true;
                 later.parent_w = b.width;
+                later.parent_bottom = cy + b.height;
                 positioned_.push_back(std::move(later));
                 continue;
             }
@@ -4938,7 +4939,7 @@ private:
                     recordRect(b.node, ax - b.padding[Left] - b.border[Left], ay - b.padding[Top] - b.border[Top],
                                f.atomic->outerWidth() + b.frameWidth(), f.atomic->outerHeight() + b.frameHeight());
                 }
-                if (f.link) out_->links.push_back({ax, ay, f.atomic->outerWidth(), f.atomic->outerHeight(), *f.link});
+                if (f.link) out_->links.push_back({ax, ay, f.atomic->outerWidth(), f.atomic->outerHeight(), *f.link, currentPin()});
                 if (f.atomic->kind == BoxKind::Replaced) {
                     // (Its own, unless it's the picture in a block of its own, which has it.)
                     paintReplaced(*f.atomic, ax, ay, f.atomic->node != b.node ? opacity * f.atomic->style->opacity : opacity);
@@ -4950,7 +4951,7 @@ private:
             }
             const ComputedStyle& s = *f.style;
             const float fy = cy + moved.y + f.box_top;
-            if (f.link) out_->links.push_back({fx, fy, f.w, f.box_h, *f.link});
+            if (f.link) out_->links.push_back({fx, fy, f.w, f.box_h, *f.link, currentPin()});
             if (s.hidden) continue;
             if (f.background.visible()) addRect(fx, fy, f.w, f.box_h, faded(f.background, opacity));
             if (!f.text.empty()) addText(fx, fy, f.text, s, opacity);
@@ -4971,6 +4972,26 @@ private:
         y += s.transform_shift[1].resolve(h) + s.translate_shift[1].resolve(h);
     }
 
+    // A fixed or sticky box's paint, from here to endPin: moved as the page scrolls.
+    std::vector<int> pin_stack_;
+    [[nodiscard]] int currentPin() const { return pin_stack_.empty() ? -1 : pin_stack_.back(); }
+    void beginPin(Pin pin) {
+        pin.parent = pin_stack_.empty() ? -1 : pin_stack_.back();
+        const int index = static_cast<int>(out_->pins.size());
+        out_->pins.push_back(pin);
+        PaintOp op;
+        op.kind = PaintKind::PinBegin;
+        op.pin = index;
+        out_->ops.push_back(std::move(op));
+        pin_stack_.push_back(index);
+    }
+    void endPin() {
+        if (!pin_stack_.empty()) pin_stack_.pop_back();
+        PaintOp op;
+        op.kind = PaintKind::PinEnd;
+        out_->ops.push_back(std::move(op));
+    }
+
     void record(const Box& b, float x, float y) {
         if (b.node && b.node->isElement() && !b.synthetic) recordRect(b.node, x, y, b.outerWidth(), b.outerHeight());
     }
@@ -4978,7 +4999,7 @@ private:
     // As getBoundingClientRect has it: through the transforms it's inside, the box around that.
     void recordRect(const Node* node, float x, float y, float w, float h) {
         if (transforms_.empty()) {
-            out_->boxes.push_back({node, x, y, w, h});
+            out_->boxes.push_back({node, x, y, w, h, pin_stack_.empty() ? -1 : pin_stack_.back()});
             return;
         }
         const Matrix& m = transforms_.back();
@@ -4990,7 +5011,7 @@ private:
             r = std::max(r, q.x);
             bt = std::max(bt, q.y);
         }
-        out_->boxes.push_back({node, l, t, r - l, bt - t});
+        out_->boxes.push_back({node, l, t, r - l, bt - t, pin_stack_.empty() ? -1 : pin_stack_.back()});
     }
 
     void paintMarker(const Box& b, float cx, float cy, float opacity) {
@@ -5063,7 +5084,7 @@ private:
         max_bottom_ = std::max(max_bottom_, y + b.outerHeight());
         // A link that's a box: all of it can be clicked.
         if (b.node && b.node->isHtml("a"))
-            if (const std::string* href = b.node->attr("href")) out_->links.push_back({x, y, b.outerWidth(), b.outerHeight(), *href});
+            if (const std::string* href = b.node->attr("href")) out_->links.push_back({x, y, b.outerWidth(), b.outerHeight(), *href, currentPin()});
         const float cx = x + b.border[Left] + b.padding[Left];
         const float cy = y + b.border[Top] + b.padding[Top];
         // Positioned descendants measure from this box's padding box, if it's positioned.
@@ -5156,6 +5177,7 @@ private:
                 Positioned later{&k, cx, cy, cb, opacity, order_++, clip_stack_, ctx_ops_, ctx_boxes_};
                 later.in_flow = true;
                 later.parent_w = b.width;
+                later.parent_bottom = cy + b.height;
                 positioned_.push_back(std::move(later));
                 continue;
             }
@@ -5401,6 +5423,15 @@ private:
                     clip_stack_ = p.clips;
                     const size_t saved_depth = cb_clip_depth_;
                     cb_clip_depth_ = clip_stack_.size();
+                    // Sticky, at the top (not inside a transform, which it'd stick to instead).
+                    const bool pinned = s.sticky && !below && !s.offset[Top].is_auto && transforms_.empty();
+                    if (pinned) {
+                        Pin pin;
+                        pin.inset = s.offset[Top].resolve(vh_);
+                        pin.y = p.static_y + k.y;
+                        pin.max_shift = p.parent_bottom - (pin.y + k.outerHeight() + k.margin[Bottom]);
+                        beginPin(pin);
+                    }
                     paint(k, p.static_x, p.static_y, p.cb, p.opacity, p.parent_w);
                     ended();
                     // Its floats, whose context has been painted already: now, over it.
@@ -5410,6 +5441,7 @@ private:
                         for (const PendingFloat& f : batch) paint(*f.box, f.cx, f.cy, f.cb, f.opacity);
                     }
                     flushOwn();
+                    if (pinned) endPin();
                     clip_stack_ = saved;
                     cb_clip_depth_ = saved_depth;
                     closeClips(p.clips, opened);
@@ -5442,12 +5474,20 @@ private:
                 clip_stack_ = p.clips;
                 const size_t saved_depth = cb_clip_depth_;
                 cb_clip_depth_ = clip_stack_.size();
+                // Fixed: where it is on the screen however the page is scrolled.
+                const bool pinned = s.position == Position::Fixed && !below && transforms_.empty();
+                if (pinned) {
+                    Pin pin;
+                    pin.fixed = true;
+                    beginPin(pin);
+                }
                 const bool transformed = beginTransform(k, x, y);
                 record(k, x, y);
                 paintContents(k, x, y, cb, p.opacity);
                 if (transformed) endTransform();
                 ended();
                 flushOwn();
+                if (pinned) endPin();
                 clip_stack_ = saved;
                 cb_clip_depth_ = saved_depth;
                 closeClips(p.clips, opened);
@@ -5511,6 +5551,7 @@ private:
         // positioned: painted as in flow from (static_x, static_y), its parent's content box.
         bool in_flow = false;
         float parent_w = -1;   // (in flow: the width its relative offsets' percentages are of)
+        float parent_bottom = 0;   // (in flow: its parent's content box's bottom, as far as a sticky box sticks)
     };
     // A negative z-index box's paint, to go in under its stacking context's content.
     struct BelowContent {

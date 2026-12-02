@@ -1350,3 +1350,33 @@ TEST(Positioned, StickyHoldsAbsoluteAndStaysPut) {
     EXPECT_FLOAT_EQ(r.box("s").y, 30);         // not moved down by its top
     EXPECT_FLOAT_EQ(r.box("a").y, 30 + 180);   // at the sticky box's bottom, not the outer box's
 }
+
+// Fixed and sticky boxes are pinned: their paint (and boxes) move as the page scrolls, a
+// fixed one by all of it, a sticky one from when it reaches its inset till its parent ends.
+TEST(Positioned, FixedAndStickyArePinned) {
+    const auto r = layout("<div id=f style='position:fixed;top:0;height:50px;width:100px'></div><div style='height:300px'></div>"
+                          "<section style='height:1200px'><div id=s style='position:sticky;top:60px;height:40px'></div></section>");
+    ASSERT_EQ(r.page.pins.size(), 2u);
+    const auto pinOf = [&](const char* id) {
+        for (const ElementBox& b : r.page.boxes)
+            if (const std::string* v = b.node->attr("id"); v && *v == id) return b.pin;
+        return -2;
+    };
+    const int f = pinOf("f"), st = pinOf("s");
+    ASSERT_GE(f, 0);
+    ASSERT_GE(st, 0);
+    EXPECT_TRUE(r.page.pins[static_cast<size_t>(f)].fixed);
+    EXPECT_FALSE(r.page.pins[static_cast<size_t>(st)].fixed);
+    const auto at = [&](float scroll) { return pinShifts(r.page.pins, scroll); };
+    EXPECT_FLOAT_EQ(at(600)[static_cast<size_t>(f)], 600);
+    EXPECT_FLOAT_EQ(at(0)[static_cast<size_t>(st)], 0);                  // not reached yet
+    EXPECT_FLOAT_EQ(at(600)[static_cast<size_t>(st)], 600 + 60 - 300);   // stuck 60 px down
+    EXPECT_FLOAT_EQ(at(5000)[static_cast<size_t>(st)], 1200 - 40);       // no further than its section
+    int begins = 0, ends = 0;
+    for (const PaintOp& op : r.page.ops) {
+        begins += op.kind == PaintKind::PinBegin;
+        ends += op.kind == PaintKind::PinEnd;
+    }
+    EXPECT_EQ(begins, 2);
+    EXPECT_EQ(ends, 2);
+}

@@ -993,28 +993,44 @@ public:
         // and its parents leave, and a pop goes back to the one before. The bottom of the
         // stack is the scroll view's own area, so a pop never uncovers the toolbar.
         std::vector<web::PaintOp> clips;
+        const Offset view_at = at;   // (`at` moves with a fixed or sticky box; the screen doesn't)
         const auto applyClip = [&] {
-            float l = -at.x_, t = -at.y_, r = l + size_.width_, b = t + kMaxWindowHeight;
+            float l = -view_at.x_, t = -view_at.y_, r = l + size_.width_, b = t + kMaxWindowHeight;
             for (const auto& c : clips) {
                 l = std::max(l, c.x);
                 t = std::max(t, c.y);
                 r = std::min(r, c.x + c.w);
                 b = std::min(b, c.y + c.h);
             }
-            float top = t + at.y_;
+            float top = t + view_at.y_;
             const float view_top = viewportTop();
             float height = b - t;
             if (top < view_top) {
                 height -= view_top - top;
                 top = view_top;
             }
-            fbx::shared::ScissorData sd{l + at.x_, top, std::max(0.0f, r - l), std::max(0.0f, height)};
+            fbx::shared::ScissorData sd{l + view_at.x_, top, std::max(0.0f, r - l), std::max(0.0f, height)};
             dl.addCommand(fbx::shared::CommandType::SetScissor, {reinterpret_cast<const uint8_t*>(&sd), sizeof(sd)});
         };
+        // Fixed and sticky boxes: moved down by as much as the page is scrolled (or less).
+        const std::vector<float> pin_shift = web::pinShifts(layout_.pins, viewportTop() - at.y_);
+        pin_shift_ = pin_shift;   // (for what's clicked and asked about, till the next paint)
+        std::vector<float> pinned;   // the shifts of the pins we're in, innermost last
+        const Offset page_at = view_at;
         for (size_t i = 0; i < layout_.ops.size(); ++i) {
             const web::PaintOp& op = layout_.ops[i];
+            if (op.kind == web::PaintKind::PinBegin || op.kind == web::PaintKind::PinEnd) {
+                if (op.kind == web::PaintKind::PinBegin)
+                    pinned.push_back(op.pin >= 0 && static_cast<size_t>(op.pin) < pin_shift.size() ? pin_shift[static_cast<size_t>(op.pin)] : 0);
+                else if (!pinned.empty())
+                    pinned.pop_back();
+                at = page_at;
+                if (!pinned.empty()) at.y_ += pinned.back();
+                continue;
+            }
             if (op.kind == web::PaintKind::ClipBegin) {
                 clips.push_back(op);
+                clips.back().y += at.y_ - page_at.y_;   // (moved with the pin it's in)
                 applyClip();
                 continue;
             }
@@ -1041,6 +1057,7 @@ public:
                 default: break;
             }
         }
+        at = page_at;
         if (!clips.empty()) {
             clips.clear();
             applyClip();
@@ -1056,7 +1073,8 @@ public:
     // The control at a point: one that's there, or what a label there labels.
     [[nodiscard]] const web::Node* controlAt(float page_x, float page_y) const {
         for (auto it = layout_.boxes.rbegin(); it != layout_.boxes.rend(); ++it) {
-            if (page_x < it->x || page_x >= it->x + it->w || page_y < it->y || page_y >= it->y + it->h) continue;
+            const float y = it->y + pinShift(it->pin);
+            if (page_x < it->x || page_x >= it->x + it->w || page_y < y || page_y >= y + it->h) continue;
             for (const web::Node* n = it->node; n; n = n->parent) {
                 const web::ControlKind k = web::controlKind(n);
                 if (k != web::ControlKind::None && k != web::ControlKind::Hidden) return web::isDisabled(n) ? nullptr : n;
@@ -1078,7 +1096,7 @@ public:
         // visibility: hidden over the whole page, took every click).
         const web::StyledDocument* styles = restyled_ ? restyled_.get() : styles_.get();
         for (auto it = layout_.boxes.rbegin(); it != layout_.boxes.rend(); ++it)
-            if (page_x >= it->x && page_x < it->x + it->w && page_y >= it->y && page_y < it->y + it->h) {
+            if (page_x >= it->x && page_x < it->x + it->w && page_y >= it->y + pinShift(it->pin) && page_y < it->y + pinShift(it->pin) + it->h) {
                 if (styles)
                     if (const web::ComputedStyle* s = styles->styleOf(it->node); s && (s->hidden || s->pointer_events_none)) continue;
                 hit = it->node;
@@ -1464,6 +1482,12 @@ public:
         return out;
     }
 
+    // How far a fixed or sticky box's things are moved down, as the page was last drawn.
+    std::vector<float> pin_shift_;
+    [[nodiscard]] float pinShift(int pin) const {
+        return pin >= 0 && static_cast<size_t>(pin) < pin_shift_.size() ? pin_shift_[static_cast<size_t>(pin)] : 0;
+    }
+
     [[nodiscard]] const web::ElementBox* boxOf(const web::Node* n) const {
         for (const web::ElementBox& b : layout_.boxes)
             if (b.node == n) return &b;
@@ -1523,7 +1547,7 @@ public:
     [[nodiscard]] const std::string* linkAt(float page_x, float page_y) const {
         // Later areas are on top.
         for (auto it = layout_.links.rbegin(); it != layout_.links.rend(); ++it)
-            if (page_x >= it->x && page_x < it->x + it->w && page_y >= it->y && page_y < it->y + it->h) return &it->href;
+            if (page_x >= it->x && page_x < it->x + it->w && page_y >= it->y + pinShift(it->pin) && page_y < it->y + pinShift(it->pin) + it->h) return &it->href;
         return nullptr;
     }
 
@@ -2703,6 +2727,8 @@ private:
             clip.h = op.h;
             out.push_back(clip);
             for (web::PaintOp& k : inner.ops) {
+                // (A frame doesn't scroll here: what's fixed in it stays where it was laid out.)
+                if (k.kind == web::PaintKind::PinBegin || k.kind == web::PaintKind::PinEnd) continue;
                 k.x += dx;
                 k.y += dy;
                 if (k.kind == web::PaintKind::TransformBegin)
@@ -3262,7 +3288,7 @@ private:
             const bool changed = raw->script && raw->script->takeDirty();
             if (changed) node_->invalidate(true);
             if (changed || node_->layoutStale() || node_->stale()) node_->refreshForScript();
-            if (const web::ElementBox* b = node_->boxOf(n)) return web::ElementRect{b->x, b->y, b->w, b->h};
+            if (const web::ElementBox* b = node_->boxOf(n)) return web::ElementRect{b->x, b->y + node_->pinShift(b->pin), b->w, b->h};
             return std::nullopt;
         };
         host.computed_style = [this, raw = page.get()](const web::Node* n) {
