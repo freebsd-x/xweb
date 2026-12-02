@@ -1380,3 +1380,12 @@ TEST(Positioned, FixedAndStickyArePinned) {
     EXPECT_EQ(begins, 2);
     EXPECT_EQ(ends, 2);
 }
+
+// A gap's percentage is of the container (hyundai.com's header, gap: 0 12.8%, had its menu
+// against its logo).
+TEST(Flex, PercentageGap) {
+    const auto r = layout("<div style='display:flex;width:1000px;gap:0 10%'><div id=a style='width:100px;height:20px'></div><div id=b style='width:100px;height:20px'></div></div>"
+                          "<div style='display:grid;width:1000px;grid-template-columns:100px 100px;column-gap:5%'><div style='height:5px'></div><div id=c style='height:5px'></div></div>");
+    EXPECT_FLOAT_EQ(r.box("b").x, 200);
+    EXPECT_FLOAT_EQ(r.box("c").x, 150);
+}

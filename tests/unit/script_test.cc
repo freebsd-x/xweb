@@ -1737,3 +1737,20 @@ TEST(Script, StylePropertiesByCssName) {
         </script>)");
     EXPECT_EQ(p.console, "log:url(\"x.png\")|5px|background-image: url(\"x.png\"); margin-top: 5px;\n");
 }
+
+// What a script writes while the page is read is in the page as soon as it's whole, as a
+// parser takes it in: kt.com's header wrote its menu's HTML and then filled it in.
+TEST(Script, WrittenMarkupIsThereAtOnce) {
+    Page p(R"(<body><div id=box><script>
+        document.write('<ul id=menu><li>a</li></ul>');
+        console.log('menu ' + !!document.getElementById('menu'));
+        document.write('<p id=split');
+        console.log('split early ' + !!document.getElementById('split'));
+        document.write('>x</p><b id=after>y</b>');
+        console.log('split ' + !!document.getElementById('split'));
+        </script></div><script>
+        const ids = [...document.getElementById('box').children].map(e => e.id || e.tagName).join(',');
+        console.log(ids);
+        </script>)");
+    EXPECT_EQ(p.console, "log:menu true\nlog:split early false\nlog:split true\nlog:SCRIPT,menu,split,after\n");
+}

@@ -4352,8 +4352,8 @@ private:
         if (p == "align-self") { to.align_self = from.align_self; return; }
         if (p == "align-content") { to.align_content = from.align_content; return; }
         // gap: inherit (WordPress's navigation lists take their nav's: techcrunch.com's menu)
-        if (p == "gap" || p == "grid-gap" || p == "row-gap" || p == "grid-row-gap") to.row_gap = p == "column-gap" ? to.row_gap : from.row_gap;
-        if (p == "gap" || p == "grid-gap" || p == "column-gap" || p == "grid-column-gap") to.column_gap = from.column_gap;
+        if (p == "gap" || p == "grid-gap" || p == "row-gap" || p == "grid-row-gap") { to.row_gap = from.row_gap; to.row_gap_pct = from.row_gap_pct; }
+        if (p == "gap" || p == "grid-gap" || p == "column-gap" || p == "grid-column-gap") { to.column_gap = from.column_gap; to.column_gap_pct = from.column_gap_pct; }
         if (p == "gap" || p == "grid-gap" || p == "row-gap" || p == "column-gap" || p == "grid-row-gap" || p == "grid-column-gap") return;
         if (copyInherited(to, from, p)) return;
         const auto sides = [&](auto& dst, const auto& src, std::string_view base) {
@@ -5098,8 +5098,17 @@ private:
             skipWs(v, k);
             second = first;
             if (k < v.size()) (void)lengthAt(v, k, c, second, false);
-            if (p != "column-gap") s.row_gap = std::max(0.0f, first.px);
-            if (p != "row-gap") s.column_gap = std::max(0.0f, p == "column-gap" ? first.px : second.px);
+            // A percentage is of the container (hyundai.com's header: gap 0 12.8%, its menu
+            // against its logo).
+            if (p != "column-gap") {
+                s.row_gap = std::max(0.0f, first.px);
+                s.row_gap_pct = std::max(0.0f, first.percent);
+            }
+            if (p != "row-gap") {
+                const Length& col = p == "column-gap" ? first : second;
+                s.column_gap = std::max(0.0f, col.px);
+                s.column_gap_pct = std::max(0.0f, col.percent);
+            }
             return;
         }
         if (p == "container-type" || p == "container-name" || p == "container") {

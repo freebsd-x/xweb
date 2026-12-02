@@ -2171,8 +2171,10 @@ private:
     void layoutFlex(Box& c, std::optional<float> own_height) {
         const ComputedStyle& s = *c.style;
         const bool row = !s.flex_column;
-        const float gap_main = row ? s.column_gap : s.row_gap;
-        const float gap_cross = row ? s.row_gap : s.column_gap;
+        const float column_gap = s.column_gap + s.column_gap_pct * c.width / 100.0f;
+        const float row_gap = s.row_gap + (own_height ? s.row_gap_pct * *own_height / 100.0f : 0.0f);
+        const float gap_main = row ? column_gap : row_gap;
+        const float gap_cross = row ? row_gap : column_gap;
         const std::optional<float> main_avail = row ? std::optional<float>(c.width) : own_height;
         const std::optional<float> cross_avail = row ? own_height : std::optional<float>(c.width);
 
@@ -2787,8 +2789,10 @@ private:
     GridPlan gridPlan(Box& c, std::optional<float> width, std::optional<float> height) {
         const ComputedStyle& s = *c.style;
         const GridAreas* areas = s.grid_areas.get();
-        const GridAxis cols = expandAxis(s.grid_columns.get(), s.grid_auto_columns.get(), width, s.column_gap, areas ? areas->columns : 0);
-        const GridAxis rows = expandAxis(s.grid_rows.get(), s.grid_auto_rows.get(), height, s.row_gap, areas ? areas->rows : 0);
+        const float column_gap = s.column_gap + (width ? s.column_gap_pct * *width / 100.0f : 0.0f);
+        const float row_gap = s.row_gap + (height ? s.row_gap_pct * *height / 100.0f : 0.0f);
+        const GridAxis cols = expandAxis(s.grid_columns.get(), s.grid_auto_columns.get(), width, column_gap, areas ? areas->columns : 0);
+        const GridAxis rows = expandAxis(s.grid_rows.get(), s.grid_auto_rows.get(), height, row_gap, areas ? areas->rows : 0);
 
         GridPlan plan;
         for (auto& kp : c.kids) {
@@ -3169,6 +3173,9 @@ private:
     }
 
     void layoutGrid(Box& c, std::optional<float> own_height) {
+        // Its gaps, a percentage of its own width (and height, if it has one) on top.
+        const float column_gap = c.style->column_gap + c.style->column_gap_pct * c.width / 100.0f;
+        const float row_gap = c.style->row_gap + (own_height ? c.style->row_gap_pct * *own_height / 100.0f : 0.0f);
         const ComputedStyle& s = *c.style;
         for (auto& kp : c.kids) {
             if (!kp->outOfFlow()) continue;
@@ -3184,7 +3191,7 @@ private:
         const FlexAlign align_content = s.align_content;
 
         // Columns come first, as a row's height depends on how wide things in it are.
-        sizeTracks(plan.cols, c.width, s.column_gap, TrackRoom::Definite, columnContributions(plan),
+        sizeTracks(plan.cols, c.width, column_gap, TrackRoom::Definite, columnContributions(plan),
                    justify_content == FlexAlign::Auto || justify_content == FlexAlign::Stretch);
 
         std::vector<TrackContribution> row_asks;
@@ -3192,7 +3199,7 @@ private:
         for (GridPlacedItem& it : plan.items) {
             Box& k = *it.box;
             const ComputedStyle& ks = *k.style;
-            const float area_w = areaSize(plan.cols, s.column_gap, it.col0, it.col1);
+            const float area_w = areaSize(plan.cols, column_gap, it.col0, it.col1);
             resolveSpacing(k, area_w);
             const FlexAlign justify = ks.justify_self == FlexAlign::Auto ? s.justify_items : ks.justify_self;
             const float w = gridItemWidth(k, area_w, justify);
@@ -3210,8 +3217,8 @@ private:
 
         const bool stretch_rows = align_content == FlexAlign::Auto || align_content == FlexAlign::Stretch;
         const std::vector<SizedTrack> rows_before = plan.rows;
-        sizeTracks(plan.rows, own_height, s.row_gap, own_height ? TrackRoom::Definite : TrackRoom::MaxContent, row_asks, stretch_rows);
-        const auto rows_total = [&] { return areaSize(plan.rows, s.row_gap, 0, static_cast<int>(plan.rows.size())); };
+        sizeTracks(plan.rows, own_height, row_gap, own_height ? TrackRoom::Definite : TrackRoom::MaxContent, row_asks, stretch_rows);
+        const auto rows_total = [&] { return areaSize(plan.rows, row_gap, 0, static_cast<int>(plan.rows.size())); };
         const float box_extra = s.border_box ? c.frameHeight() : 0;
         const float min_h = s.min_height.hasPercent() ? 0 : std::max(0.0f, s.min_height.px - box_extra);
         const float max_h = s.max_height.is_auto || s.max_height.hasPercent() ? kNoLimit : std::max(0.0f, s.max_height.px - box_extra);
@@ -3223,18 +3230,18 @@ private:
             else if (natural > max_h) rows_room = max_h;
             if (rows_room) {
                 plan.rows = rows_before;
-                sizeTracks(plan.rows, rows_room, s.row_gap, TrackRoom::Definite, row_asks, stretch_rows);
+                sizeTracks(plan.rows, rows_room, row_gap, TrackRoom::Definite, row_asks, stretch_rows);
             }
         }
 
-        alignTracks(plan.cols, s.column_gap, c.width, justify_content);
-        alignTracks(plan.rows, s.row_gap, rows_room, align_content);
+        alignTracks(plan.cols, column_gap, c.width, justify_content);
+        alignTracks(plan.rows, row_gap, rows_room, align_content);
 
         for (GridPlacedItem& it : plan.items) {
             Box& k = *it.box;
             const ComputedStyle& ks = *k.style;
-            const float area_w = areaSize(plan.cols, s.column_gap, it.col0, it.col1);
-            const float area_h = areaSize(plan.rows, s.row_gap, it.row0, it.row1);
+            const float area_w = areaSize(plan.cols, column_gap, it.col0, it.col1);
+            const float area_h = areaSize(plan.rows, row_gap, it.row0, it.row1);
             const float area_x = plan.cols[static_cast<size_t>(it.col0)].offset;
             const float area_y = plan.rows[static_cast<size_t>(it.row0)].offset;
             const FlexAlign justify = ks.justify_self == FlexAlign::Auto ? s.justify_items : ks.justify_self;

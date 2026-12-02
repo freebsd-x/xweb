@@ -382,6 +382,7 @@ struct ComputedStyle {
     Length flex_basis = Length::autoLength();
     int order = 0;
     float row_gap = 0, column_gap = 0;
+    float row_gap_pct = 0, column_gap_pct = 0;   // percentages of the container's content box (on top)
     // Grid
     std::shared_ptr<const GridTrackList> grid_columns, grid_rows;
     std::shared_ptr<const std::vector<GridTrack>> grid_auto_columns, grid_auto_rows;

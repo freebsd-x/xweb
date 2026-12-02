@@ -329,19 +329,92 @@ struct PageScript::Impl {
         if (const Node* holder = frag->documentElement()) {
             Node* after = nullptr;
             if (script && script->parent == target) {
-                auto it = std::find(target->children.begin(), target->children.end(), script);
-                after = (it + 1) == target->children.end() ? nullptr : *(it + 1);
+                // After what this script wrote already (each piece in order), else after it.
+                const Node* from = write_tail_for == script && write_tail && write_tail->parent == target ? write_tail : script;
+                auto it = std::find(target->children.begin(), target->children.end(), from);
+                after = it == target->children.end() || (it + 1) == target->children.end() ? nullptr : *(it + 1);
             }
-            for (const Node* c : holder->children) insert(target, clone(c, true), after);
+            for (const Node* c : holder->children) {
+                Node* made = clone(c, true);
+                insert(target, made, after);
+                if (script) {
+                    write_tail = made;
+                    write_tail_for = script;
+                }
+            }
         }
     }
+    Node* write_tail = nullptr;       // the last thing write_tail_for wrote, which its next writing follows
+    const Node* write_tail_for = nullptr;
+
+    // Whether what's been written so far is whole: no tag cut off, nothing opened that isn't
+    // closed (a script's text and comments aside). Then it can go in now, as a parser takes
+    // it in as it's written: a script that writes its menu and then looks for it in the page
+    // finds it (kt.com's header writes its HTML, then fills it in; it stayed empty).
+    static bool writtenWhole(const std::string& h) {
+        static const std::unordered_set<std::string> kVoid = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link",
+                                                               "meta", "param", "source", "track", "wbr", "!doctype"};
+        int depth = 0;
+        size_t i = 0;
+        while (i < h.size()) {
+            if (h[i] != '<') { ++i; continue; }
+            if (h.compare(i, 4, "<!--") == 0) {
+                const size_t end = h.find("-->", i + 4);
+                if (end == std::string::npos) return false;
+                i = end + 3;
+                continue;
+            }
+            // The tag, to its '>' (quotes may hold one).
+            size_t j = i + 1;
+            char quote = 0;
+            while (j < h.size() && (quote || h[j] != '>')) {
+                if (quote) { if (h[j] == quote) quote = 0; }
+                else if (h[j] == '"' || h[j] == '\'') quote = h[j];
+                ++j;
+            }
+            if (j >= h.size()) return false;
+            const bool closing = i + 1 < h.size() && h[i + 1] == '/';
+            size_t n = i + (closing ? 2 : 1);
+            std::string name;
+            while (n < j && (std::isalnum(static_cast<unsigned char>(h[n])) || h[n] == '-' || h[n] == '!')) name += static_cast<char>(std::tolower(static_cast<unsigned char>(h[n++])));
+            const bool self_closing = h[j - 1] == '/';
+            i = j + 1;
+            if (name.empty() || kVoid.count(name)) continue;
+            if (closing) {
+                --depth;
+                continue;
+            }
+            if (self_closing) continue;
+            if (name == "script" || name == "style" || name == "textarea" || name == "title") {
+                // Its text, to its end tag.
+                size_t end = i;
+                while (true) {
+                    end = h.find("</", end);
+                    if (end == std::string::npos) return false;
+                    std::string t;
+                    for (size_t k = end + 2; k < h.size() && k < end + 2 + name.size(); ++k) t += static_cast<char>(std::tolower(static_cast<unsigned char>(h[k])));
+                    if (t == name) break;
+                    end += 2;
+                }
+                const size_t close = h.find('>', end);
+                if (close == std::string::npos) return false;
+                i = close + 1;
+                continue;
+            }
+            ++depth;
+        }
+        return depth <= 0;
+    }
     // The running script is done: what it wrote goes in now, all at once.
-    void flushWrites(Node* script) {
-        if (write_buffer.empty()) return;
-        std::string html;
-        html.swap(write_buffer);   // (scripts in it may write more, after them)
-        written_scripts.clear();
-        insertWritten(html, script);
+    // `done`: the script has ended (else it's writing as it goes, and its scripts wait for its end).
+    void flushWrites(Node* script, bool done = true) {
+        if (!write_buffer.empty()) {
+            std::string html;
+            html.swap(write_buffer);   // (scripts in it may write more, after them)
+            insertWritten(html, script);
+        }
+        if (!done) return;
+        if (write_tail_for == script) write_tail = nullptr, write_tail_for = nullptr;
         // Next, in their order.
         for (auto it = written_scripts.rbegin(); it != written_scripts.rend(); ++it) {
             to_run.push_front(*it);

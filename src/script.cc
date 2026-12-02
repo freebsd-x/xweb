@@ -1358,6 +1358,8 @@ void PageScript::Impl::installDocument() {
             if (self->current_script) {
                 if (self->write_buffer.size() + html.size() > (16u << 20)) return Value::undefined();
                 self->write_buffer += html;
+                // While the page is read: in now, if it's whole.
+                if (self->parsing && Impl::writtenWhole(self->write_buffer)) self->flushWrites(self->current_script, false);
                 return Value::undefined();
             }
             self->insertWritten(html, nullptr);
