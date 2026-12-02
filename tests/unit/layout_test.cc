@@ -1422,3 +1422,19 @@ TEST(Paint, UnpositionedStackingContextPaintsWithThePositioned) {
         if (op.kind == PaintKind::Rect) order.push_back(op.color.r == 255 ? 0 : op.color.b == 255 ? 1 : 2);
     EXPECT_EQ(order, (std::vector<int>{0, 1, 2}));
 }
+
+// A positioned box that's scaled paints its positioned descendants inside its scale, in tree
+// order with what else is inside it: a picture absolutely positioned in it goes under later
+// text moved over it (gsshop.com's banners, in scaled z-index:1 slides).
+TEST(Paint, ScaledPositionedPaintsItsPositionedInsideItsTransform) {
+    const auto r = layout("<style>body{margin:0}</style><div style='position:relative;z-index:1;width:100px;transform:scale(0.5)'>"
+                          "<div style='position:relative;height:50px'><div style='position:absolute;inset:0;background:red'></div></div>"
+                          "<div style='height:50px;background:blue;transform:translateY(-50px)'></div></div>");
+    std::vector<std::string> seq;
+    for (const PaintOp& op : r.page.ops) {
+        if (op.kind == PaintKind::TransformBegin) seq.push_back("begin");
+        else if (op.kind == PaintKind::TransformEnd) seq.push_back("end");
+        else if (op.kind == PaintKind::Rect) seq.push_back(op.color.r == 255 ? "red" : "blue");
+    }
+    EXPECT_EQ(seq, (std::vector<std::string>{"begin", "red", "blue", "end"}));
+}

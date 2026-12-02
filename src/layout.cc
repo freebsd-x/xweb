@@ -5004,6 +5004,10 @@ private:
 
     // A fixed or sticky box's paint, from here to endPin: moved as the page scrolls.
     std::vector<int> pin_stack_;
+    // How many transforms deep the stacking context is that paints what's deferred now (its
+    // positioned descendants, at its end): a box may be deferred to it only from that depth,
+    // or it'd be painted outside a rotation or scale it's inside.
+    size_t positioned_owner_depth_ = 0;
     [[nodiscard]] int currentPin() const { return pin_stack_.empty() ? -1 : pin_stack_.back(); }
     void beginPin(Pin pin) {
         pin.parent = pin_stack_.empty() ? -1 : pin_stack_.back();
@@ -5167,9 +5171,16 @@ private:
         // positioned descendants inside it all the same, at its end: they didn't, and went in
         // at the page's level (11st.co.kr's banner pictures, relative with z-index -1 in a
         // moved carousel list, under the white of the page's sections).
-        const bool owns_positioned = stacking && &b != root_ && s.position == Position::Static;
+        // (So does a positioned one that's rotated or scaled, inside its transform: they went
+        // after it, outside the transform, unscaled, and couldn't take their turn with what's
+        // inside it: gsshop.com's banner text, in a scaled z-index:1 slide, under its picture.)
+        const bool owns_positioned = stacking && &b != root_ &&
+                                     (s.position == Position::Static || (s.linearlyTransformed() && s.position != Position::Fixed));
         std::vector<Positioned> outer_positioned;
         if (owns_positioned) outer_positioned.swap(positioned_);
+        // Where what's deferred here gets painted: at this box's end, inside its transform.
+        const size_t outer_owner_depth = positioned_owner_depth_;
+        if (owns_positioned) positioned_owner_depth_ = transforms_.size();
         // Floats paint above their context's in-flow blocks: later siblings' backgrounds
         // must not cover them. So they wait for the context's end.
         const bool context_root = establishesBfc(b);
@@ -5209,7 +5220,7 @@ private:
                  (k.style->position == Position::Static &&
                   (k.style->makes_stacking_context || k.style->linearlyTransformed() || k.style->opacity < 1 ||
                    k.style->translate_shift[0].px != 0 || k.style->translate_shift[0].percent != 0 || k.style->translate_shift[1].px != 0 || k.style->translate_shift[1].percent != 0))) &&
-                transforms_.empty()) {
+                transforms_.size() == positioned_owner_depth_) {
                 Positioned later{&k, cx, cy, cb, opacity, order_++, clip_stack_, ctx_ops_, ctx_boxes_};
                 later.in_flow = true;
                 later.parent_w = b.width;
@@ -5238,6 +5249,7 @@ private:
         if (owns_positioned) {
             flushPositioned();
             positioned_.swap(outer_positioned);
+            positioned_owner_depth_ = outer_owner_depth;
         }
         if (stacking) {
             ended_ctx_ops_ = ctx_ops_;
