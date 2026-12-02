@@ -1408,3 +1408,17 @@ TEST(Positioned, AbsolutePictureMinHeightPercent) {
     EXPECT_FLOAT_EQ(r.box("i").w, 300);
     EXPECT_FLOAT_EQ(r.box("i").h, 300);
 }
+
+// A box that's a stacking context without being positioned (a transform, opacity) paints
+// with the positioned ones, in tree order: over an earlier positioned sibling's content
+// (gsshop.com's banner text, moved over its picture by translate3d(-100%)).
+TEST(Paint, UnpositionedStackingContextPaintsWithThePositioned) {
+    const auto r = layout("<style>body{margin:0}</style><div style='position:relative;width:50px;height:50px'>"
+                          "<div style='position:absolute;top:0;left:0;width:50px;height:50px;background:red'></div></div>"
+                          "<div style='width:50px;height:50px;background:blue;transform:translateY(-50px)'></div>"
+                          "<div style='width:50px;height:50px;background:lime;opacity:0.5'></div>");
+    std::vector<int> order;   // 0 red, 1 blue, 2 lime
+    for (const PaintOp& op : r.page.ops)
+        if (op.kind == PaintKind::Rect) order.push_back(op.color.r == 255 ? 0 : op.color.b == 255 ? 1 : 2);
+    EXPECT_EQ(order, (std::vector<int>{0, 1, 2}));
+}

@@ -5202,7 +5202,13 @@ private:
             // And with z-index auto too: a positioned box paints after its context's flow, in
             // tree order, all of it (news.naver.com's relative header half, its logo in it,
             // went under an earlier absolute ::before that paints the header's colour).
-            if ((k.style->position == Position::Relative || (k.flex_item && k.style->position == Position::Static && k.style->z_index != 0)) &&
+            // And a stacking context of its own that isn't positioned (a transform, opacity):
+            // it paints as positioned with z-index 0 does, in tree order (gsshop.com's banner
+            // text, moved over its picture by translate3d(-100%), went under the picture).
+            if ((k.style->position == Position::Relative || (k.flex_item && k.style->position == Position::Static && k.style->z_index != 0) ||
+                 (k.style->position == Position::Static &&
+                  (k.style->makes_stacking_context || k.style->linearlyTransformed() || k.style->opacity < 1 ||
+                   k.style->translate_shift[0].px != 0 || k.style->translate_shift[0].percent != 0 || k.style->translate_shift[1].px != 0 || k.style->translate_shift[1].percent != 0))) &&
                 transforms_.empty()) {
                 Positioned later{&k, cx, cy, cb, opacity, order_++, clip_stack_, ctx_ops_, ctx_boxes_};
                 later.in_flow = true;
