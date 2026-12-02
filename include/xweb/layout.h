@@ -141,6 +141,7 @@ struct PageLayout {
     struct LazyImage {
         std::string src;
         float y = 0, h = 0;
+        float x = 0, w = 0;   // (where across: whether it's on the screen, not just near it)
     };
     std::vector<LazyImage> lazy_images;       // <img loading=lazy>s not loaded yet: wanted when they come near
 };

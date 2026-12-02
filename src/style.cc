@@ -3402,6 +3402,12 @@ private:
             if (el->name == "svg") {
                 for (const char* name : {"width", "height"}) {
                     const std::string* v = el->attr(name);
+                    // A custom property's value, as browsers take it (ohou.se's search icon,
+                    // width="var(--ds-searchField-icon-size)", was 300 px across).
+                    if (v && v->starts_with("var(") && v->size() <= 200 && v->find_first_of(";{}") == std::string::npos) {
+                        css_text += std::string(name) + ":" + *v + ";";
+                        continue;
+                    }
                     if (!v || v->empty() || v->size() > 32) continue;
                     char* end = nullptr;
                     const double n = std::strtod(v->c_str(), &end);

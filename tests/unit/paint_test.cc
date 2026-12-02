@@ -746,3 +746,14 @@ TEST(Style, TransformOriginKeywordsEitherOrder) {
     EXPECT_FLOAT_EQ(d->transform_origin[0].px, 10);
     EXPECT_FLOAT_EQ(d->transform_origin[1].percent, 50);
 }
+
+// An <svg>'s width and height attributes take a custom property, as browsers do (ohou.se's
+// search icon, width="var(--ds-searchField-icon-size)", was drawn 300 px across).
+TEST(Style, SvgSizeAttributeTakesVar) {
+    const auto doc = parseHtml("<div style='--sz:24px'><svg id=a width='var(--sz)' height='var(--sz)' viewBox='0 0 10 10'></svg></div>");
+    const StyledDocument styles(*doc, {800, 600});
+    const ComputedStyle* a = styleById(*doc, styles, "a");
+    ASSERT_TRUE(a);
+    EXPECT_FLOAT_EQ(a->width.px, 24);
+    EXPECT_FLOAT_EQ(a->height.px, 24);
+}

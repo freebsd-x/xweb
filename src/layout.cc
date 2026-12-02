@@ -4540,7 +4540,7 @@ private:
             // picture until its load event (musinsa.com's banners) would wait forever.
             if (b.node->isHtml("img") && images_ && loadsLazily(b.node)) {
                 if (const std::optional<std::string> src = imageSourceOf(b.node, {vw_, vh_}); src && !src->empty() && !images_->imageSize(*src) && out_->lazy_images.size() < 10000)
-                    out_->lazy_images.push_back({*src, y, b.height});
+                    out_->lazy_images.push_back({*src, y, b.height, x, b.width});
             } else if (b.node->isHtml("img") && images_)
                 if (const std::optional<std::string> src = imageSourceOf(b.node, {vw_, vh_}); src && !src->empty() && !images_->imageSize(*src))
                     wantImage(*src, x, y);
@@ -4612,7 +4612,10 @@ private:
                 return;
             }
             if (src && images_ && is_img && loadsLazily(n)) {
-                if (out_->lazy_images.size() < 10000) out_->lazy_images.push_back({*src, transforms_.empty() ? cy : transforms_.back().apply({cx, cy}).y, b.height});
+                if (out_->lazy_images.size() < 10000) {
+                    const Point at = transforms_.empty() ? Point{cx, cy} : transforms_.back().apply({cx, cy});
+                    out_->lazy_images.push_back({*src, at.y, b.height, at.x, b.width});
+                }
                 if (!b.alt.empty() && !images_->imageLoading(*src)) addText(cx, cy, b.alt, s, opacity);
                 return;
             }

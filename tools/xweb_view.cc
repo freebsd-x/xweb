@@ -970,13 +970,23 @@ public:
         XApplication::windowSize(win_w, win_h);
         const float bottom = win_h > 0 ? static_cast<float>(win_h) : 1200;
         std::vector<std::string> wanted;
+        std::vector<std::string> shown;
+        const float top = viewportTop();
         std::erase_if(layout_.lazy_images, [&](const web::PageLayout::LazyImage& i) {
             const float y = i.y + at.y_;
             if (y + i.h < -kNear || y > bottom + kNear) return false;
             std::string url = web::resolveUrl(page_->base, i.src);
+            // On the screen now, not just near: before the rest (yanolja.com's carousel, a
+            // dozen lazy slides in a row, showed the one in view last).
+            if (y + std::max(1.0f, i.h) > top && y < bottom && i.x + std::max(1.0f, i.w) > 0 && i.x < laid_out_width_) shown.push_back(url);
             if (!page_->requested.count(url)) wanted.push_back(std::move(url));
             return true;
         });
+        if (!shown.empty()) {
+            std::lock_guard<std::mutex> lock(page_->shown_mutex);
+            for (std::string& url : shown)
+                if (page_->shown_images.size() < 1024) page_->shown_images.insert(std::move(url));
+        }
         if (!wanted.empty()) on_images_(page_, std::move(wanted));
     }
 
