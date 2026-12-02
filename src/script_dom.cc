@@ -1169,6 +1169,20 @@ void PageScript::Impl::installDom() {
             if (text.empty() || rules.size() >= 100000) return;
             Object* r = rt.newObject();
             rt.put(r, u"cssText", Value::string(std::u16string(text)), js::kEnumerable);
+            // What kind it is, and a style rule's selector (react-native-web reads its own
+            // empty "[stylesheet-group=...]{}" rules' selectorText back: zigbang.com's app
+            // stopped on undefined.split).
+            int type = 1;
+            if (text.front() == u'@') {
+                const std::u16string_view at = text.substr(1, text.find_first_of(u" \t\n{(;") - 1);
+                type = at == u"media" ? 4 : at == u"font-face" ? 5 : at == u"keyframes" || at == u"-webkit-keyframes" ? 7 : at == u"import" ? 3 :
+                       at == u"supports" ? 12 : at == u"namespace" ? 10 : at == u"page" ? 6 : 0;
+            } else if (const size_t brace = text.find(u'{'); brace != std::u16string_view::npos) {
+                std::u16string_view sel = text.substr(0, brace);
+                while (!sel.empty() && (sel.back() == u' ' || sel.back() == u'\n' || sel.back() == u'\t' || sel.back() == u'\r')) sel.remove_suffix(1);
+                rt.put(r, u"selectorText", Value::string(std::u16string(sel)), js::kEnumerable);
+            }
+            rt.put(r, u"type", Value::number(type), js::kEnumerable);
             rules.push_back(Value::object(r));
         };
         // A sheet's text, rule by rule: split where a top-level block or statement ends

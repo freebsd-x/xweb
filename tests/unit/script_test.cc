@@ -1687,3 +1687,17 @@ TEST(Script, ScrollSizeReachesDescendants) {
     // c: its own content, the p, 900 wide.
     EXPECT_EQ(console, "280 50 900 200\n");
 }
+
+// A sheet's rules say what they are, and a style rule its selector: react-native-web reads
+// back its own empty "[stylesheet-group=...]{}" rules (zigbang.com's app stopped on
+// undefined.split, and showed nothing it made).
+TEST(Script, CssRulesHaveSelectorTextAndType) {
+    Page p(R"(<head><style id=s>.x { color: red }</style></head><body><script>
+        const sh = document.getElementById('s').sheet;
+        sh.insertRule('[stylesheet-group="0"]{}', 0);
+        sh.insertRule('@media (min-width: 1px) { .b { color: red } }', 1);
+        const r = sh.cssRules;
+        console.log(r[0].selectorText + '|' + r[0].type + '|' + r[1].type + '|' + r[1].selectorText);
+        </script>)");
+    EXPECT_EQ(p.console, "log:[stylesheet-group=\"0\"]|1|4|undefined\n");
+}
