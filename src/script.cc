@@ -1315,7 +1315,88 @@ void PageScript::Impl::installDocument() {
         const Url u = parseUrl(self->host.url);
         return str(u.authority.substr(0, u.authority.find(':')));
     });
-    accessor(p, u"cookie", [](Runtime&, const Value&, Args) { return str(""); }, [](Runtime&, const Value&, Args) { return Value::undefined(); });
+    // document.cookie: the cookies the page's scripts set, for its origin and path.
+    const auto cookieOrigin = [self] {
+        const Url u = parseUrl(self->host.url);
+        return u.scheme + "://" + u.authority;
+    };
+    const auto cookiePath = [self] {
+        const Url u = parseUrl(self->host.url);
+        return u.path.empty() ? std::string("/") : u.path;
+    };
+    const auto nowMs = [] {
+        return std::chrono::duration<double, std::milli>(std::chrono::system_clock::now().time_since_epoch()).count();
+    };
+    accessor(p, u"cookie", [cookieOrigin, cookiePath, nowMs](Runtime&, const Value&, Args) {
+        auto& jar = Impl::cookieJar()[cookieOrigin()];
+        const double now = nowMs();
+        std::erase_if(jar, [now](const Impl::PageCookie& c) { return c.expires >= 0 && c.expires <= now; });
+        const std::string path = cookiePath();
+        std::vector<const Impl::PageCookie*> shown;
+        for (const auto& c : jar) {
+            const bool under = path.starts_with(c.path) && (c.path.size() == path.size() || c.path.ends_with('/') || path[c.path.size()] == '/');
+            if (under) shown.push_back(&c);
+        }
+        std::stable_sort(shown.begin(), shown.end(), [](const auto* a, const auto* b) { return a->path.size() > b->path.size(); });
+        std::string out;
+        for (const auto* c : shown) {
+            if (!out.empty()) out += "; ";
+            out += c->name.empty() ? c->value : c->name + "=" + c->value;
+        }
+        return str(out);
+    }, [self, cookieOrigin, cookiePath, nowMs](Runtime& rt, const Value&, Args a) {
+        const std::string text = js::utf8(rt.toStringValue(arg(a, 0)));
+        if (text.size() > 4096) return Value::undefined();
+        const auto trim = [](std::string v) {
+            const size_t b = v.find_first_not_of(" \t"), e = v.find_last_not_of(" \t");
+            return b == std::string::npos ? std::string{} : v.substr(b, e - b + 1);
+        };
+        std::vector<std::string> parts;
+        size_t at = 0;
+        while (at <= text.size()) {
+            const size_t semi = text.find(';', at);
+            parts.push_back(trim(text.substr(at, semi == std::string::npos ? std::string::npos : semi - at)));
+            if (semi == std::string::npos) break;
+            at = semi + 1;
+        }
+        if (parts.empty()) return Value::undefined();
+        Impl::PageCookie c;
+        const size_t eq = parts[0].find('=');
+        c.name = trim(eq == std::string::npos ? std::string{} : parts[0].substr(0, eq));
+        c.value = trim(eq == std::string::npos ? parts[0] : parts[0].substr(eq + 1));
+        // Its directory by default, as browsers have it.
+        std::string def = cookiePath();
+        def = def.substr(0, std::max<size_t>(1, def.rfind('/')));
+        c.path = def.empty() ? "/" : def;
+        const std::string host = parseUrl(self->host.url).authority;
+        for (size_t i = 1; i < parts.size(); ++i) {
+            const size_t e2 = parts[i].find('=');
+            const std::string k = lower(trim(parts[i].substr(0, e2)));
+            const std::string v = e2 == std::string::npos ? std::string{} : trim(parts[i].substr(e2 + 1));
+            if (k == "path" && v.starts_with("/")) c.path = v;
+            else if (k == "max-age") {
+                char* end = nullptr;
+                const double secs = std::strtod(v.c_str(), &end);
+                if (end != v.c_str()) c.expires = secs <= 0 ? 0 : nowMs() + secs * 1000;
+            } else if (k == "expires" && c.expires < 0) {
+                const Value parse = rt.get(rt.get(Value::object(rt.global()), u"Date"), u"parse");
+                const Value arg_v = str(v);
+                const Value when = rt.call(parse, Value::undefined(), std::span<const Value>(&arg_v, 1));
+                if (when.isNumber() && std::isfinite(when.asNumber())) c.expires = std::max(0.0, when.asNumber());
+            } else if (k == "domain") {
+                // Only this site's: a host that ends with it (another site's is refused).
+                std::string d = lower(v);
+                if (d.starts_with('.')) d.erase(0, 1);
+                const std::string h = lower(host.substr(0, host.find(':')));
+                if (!(h == d || (h.size() > d.size() && h.ends_with("." + d)))) return Value::undefined();
+            }
+        }
+        auto& jar = Impl::cookieJar()[cookieOrigin()];
+        std::erase_if(jar, [&](const Impl::PageCookie& o) { return o.name == c.name && o.path == c.path; });
+        const bool gone = c.expires == 0 || (c.expires > 0 && c.expires <= nowMs());
+        if (!gone && jar.size() < 300) jar.push_back(std::move(c));
+        return Value::undefined();
+    });
     accessor(p, u"characterSet", [](Runtime&, const Value&, Args) { return str("UTF-8"); });
     accessor(p, u"charset", [](Runtime&, const Value&, Args) { return str("UTF-8"); });
     accessor(p, u"compatMode", [self](Runtime&, const Value&, Args) { return str(self->doc.quirks ? "BackCompat" : "CSS1Compat"); });

@@ -1754,3 +1754,20 @@ TEST(Script, WrittenMarkupIsThereAtOnce) {
         </script>)");
     EXPECT_EQ(p.console, "log:menu true\nlog:split early false\nlog:split true\nlog:SCRIPT,menu,split,after\n");
 }
+
+// document.cookie keeps what scripts set, for the page's origin and path: a page that
+// reads back the cookie it set (wavve.com, checking cookies work) found nothing and
+// reloaded itself for ever.
+TEST(Script, DocumentCookieKeepsWhatScriptsSet) {
+    Page p(R"(<body><script>
+        document.cookie = 'a=1; path=/';
+        document.cookie = 'b=2; max-age=3600; path=/';
+        document.cookie = 'c=3; path=/other';
+        document.cookie = 'd=4; domain=elsewhere.com; path=/';
+        console.log(document.cookie);
+        document.cookie = 'a=; max-age=0; path=/';
+        document.cookie = 'b=5; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/';
+        console.log('[' + document.cookie + ']');
+        </script>)");
+    EXPECT_EQ(p.console, "log:a=1; b=2\nlog:[]\n");
+}

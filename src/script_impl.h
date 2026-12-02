@@ -447,6 +447,18 @@ struct PageScript::Impl {
     int next_timer = 1;
     size_t live_after_gc = 0;
 
+    // document.cookie's: by origin, for this run (what scripts set; the server's own cookies
+    // are the network's, which a page can't read here). A page that reads back the cookie it
+    // set and finds nothing may think cookies are off (wavve.com reloaded itself for ever).
+    struct PageCookie {
+        std::string name, value, path;
+        double expires = -1;   // ms since the epoch; -1: for the session
+    };
+    static std::map<std::string, std::vector<PageCookie>>& cookieJar() {
+        static std::map<std::string, std::vector<PageCookie>> jar;
+        return jar;
+    }
+
     static std::map<std::string, std::map<std::u16string, std::u16string>>& storage() {
         static std::map<std::string, std::map<std::u16string, std::u16string>> s;   // by origin, for this run
         return s;
