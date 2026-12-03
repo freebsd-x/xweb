@@ -1461,3 +1461,17 @@ TEST(Forms, InputTakesLineHeight) {
     const auto r = layout("<input id=a style='line-height:47px;font-size:18px;border:0;padding:0;display:block'>");
     EXPECT_FLOAT_EQ(r.box("a").h, 47);
 }
+
+// vertical-align inside a raised inline goes from where that inline is: shifts add up, and
+// text-bottom is the inline's own text bottom (weather.go.kr's ℃ and thermometer).
+TEST(Inline, VerticalAlignInsideARaisedInline) {
+    const auto r = layout("<div style='font-size:40px;line-height:60px'>x<span style='font-size:20px;vertical-align:super'>"
+                          "<b id=a style='display:inline-block;width:5px;height:5px'></b>"
+                          "<b id=b style='display:inline-block;width:5px;height:5px;vertical-align:super'></b>"
+                          "<b id=c style='display:inline-block;width:5px;height:26px;vertical-align:text-bottom'></b></span>"
+                          "<b id=d style='display:inline-block;width:5px;height:5px'></b></div>");
+    const float raised = r.box("d").y - r.box("a").y;
+    EXPECT_GT(raised, 5);                                  // the span's own super
+    EXPECT_GT(r.box("a").y - r.box("b").y, 5);             // and a super inside it, on top of that
+    EXPECT_LT(r.box("c").y + r.box("c").h, r.box("d").y + 5 + 2);   // its bottom at the span's text bottom, raised
+}

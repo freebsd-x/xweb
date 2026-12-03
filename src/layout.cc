@@ -3733,13 +3733,15 @@ private:
 
         // From the top of its margin box down to the baseline it sits on: that of its
         // last line, or with none, its bottom margin edge.
-        float atomicBaseline(const Box& a) const {
+        float atomicBaseline(const Box& a, const ComputedStyle* parent = nullptr) const {
+            const ComputedStyle& ps = parent ? *parent : *b_.style;
             const float total = a.outerHeight() + a.margin[Top] + a.margin[Bottom];
             if (a.style->vertical_align == VerticalAlign::Middle)
-                return total / 2 + b_.style->font_size * 0.25f;
-            // Its bottom (top) edge where the parent's text bottom (top) is.
-            if (a.style->vertical_align == VerticalAlign::TextBottom) return total - l_.text_.descent(fontOf(*b_.style));
-            if (a.style->vertical_align == VerticalAlign::TextTop) return l_.text_.ascent(fontOf(*b_.style));
+                return total / 2 + ps.font_size * 0.25f;
+            // Its bottom (top) edge where the parent's text bottom (top) is: the inline it's in,
+            // not the block (weather.go.kr's thermometer, in a 20px span, went by 60px text).
+            if (a.style->vertical_align == VerticalAlign::TextBottom) return total - l_.text_.descent(fontOf(ps));
+            if (a.style->vertical_align == VerticalAlign::TextTop) return l_.text_.ascent(fontOf(ps));
             if (a.kind == BoxKind::Replaced && a.last_baseline >= 0)
                 return a.margin[Top] + a.border[Top] + a.padding[Top] + a.last_baseline;
             if (a.kind != BoxKind::InlineBlock || a.style->overflow_clip) return total;
@@ -3995,6 +3997,22 @@ private:
                 }
                 return 0.0f;
             };
+            // How far the inlines it's in are raised or lowered, all of them: a superscript in
+            // a superscript goes up from the raised one (weather.go.kr's ℃ in its temperature).
+            const auto parentsShift = [&](const Box::Fragment& f) {
+                float total = 0;
+                for (const Box* d = f.deco; d && d->style; d = d->deco_parent) total += textShift(*d->style);
+                return total;
+            };
+            const auto textShiftOf = [&](const Box::Fragment& f) {
+                return f.deco ? parentsShift(f) : textShift(*f.style);
+            };
+            const auto parentStyle = [](const Box::Fragment& f) -> const ComputedStyle* { return f.deco ? f.deco->style : nullptr; };
+            // An atomic's: its parents', and its own super or sub (middle is in its baseline).
+            const auto atomicShift = [&](const Box::Fragment& f) {
+                const VerticalAlign va = f.atomic->style->vertical_align;
+                return parentsShift(f) + (va == VerticalAlign::Super || va == VerticalAlign::Sub ? textShift(*f.atomic->style) : 0.0f);
+            };
 
             // vertical-align: top and bottom boxes sit at the line's edges: they don't take
             // part in the baseline, and only make the line taller if it's shorter than them.
@@ -4006,15 +4024,16 @@ private:
                 if (f.atomic) {
                     if (edgeAligned(*f.atomic)) continue;
                     const float total = totalOf(*f.atomic);
-                    const float to_baseline = atomicBaseline(*f.atomic);
-                    above = std::max(above, to_baseline);
-                    below = std::max(below, total - to_baseline);
+                    const float to_baseline = atomicBaseline(*f.atomic, parentStyle(f));
+                    const float pshift = atomicShift(f);
+                    above = std::max(above, to_baseline - pshift);
+                    below = std::max(below, total - to_baseline + pshift);
                     continue;
                 }
                 const FontSpec font = fontOf(*f.style);
                 const float a = l_.text_.ascent(font), d = l_.text_.descent(font);
                 const float half = (l_.lineHeightOf(*f.style) - (a + d)) / 2;
-                const float shift = textShift(*f.style);
+                const float shift = textShiftOf(f);
                 above = std::max(above, a + half - shift);
                 below = std::max(below, d + half + shift);
             }
@@ -4059,12 +4078,12 @@ private:
                     a->x = f.x + a->margin[Left];
                     if (a->style->vertical_align == VerticalAlign::Top) a->y = y_ + a->margin[Top];
                     else if (a->style->vertical_align == VerticalAlign::Bottom) a->y = y_ + above + below - totalOf(*a) + a->margin[Top];
-                    else a->y = baseline - atomicBaseline(*a) + a->margin[Top];
+                    else a->y = baseline + atomicShift(f) - atomicBaseline(*a, parentStyle(f)) + a->margin[Top];
                     f.y = a->y;
                     f.h = a->outerHeight();
                 } else {
                     const FontSpec font = fontOf(*f.style);
-                    f.box_top = baseline - l_.text_.ascent(font) + textShift(*f.style);
+                    f.box_top = baseline - l_.text_.ascent(font) + textShiftOf(f);
                     f.box_h = l_.text_.ascent(font) + l_.text_.descent(font);
                     f.y = f.box_top;
                     f.h = f.box_h;
