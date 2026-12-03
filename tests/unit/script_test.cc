@@ -1796,3 +1796,27 @@ TEST(Script, StyleAndClassListAreTheSameObject) {
         </script>)");
     EXPECT_EQ(p.console, "log:true,true,z,undefined,1\n");
 }
+
+// An element's attributes are a NamedNodeMap of Attrs, as DOMPurify checks (airbnb.co.kr's
+// sanitizer threw on every element without the interface).
+TEST(Script, AttributesAreANamedNodeMapOfAttrs) {
+    Page p(R"(<body><div id=d title=t></div><script>
+        const m = document.getElementById('d').attributes;
+        console.log(m instanceof NamedNodeMap, m[0] instanceof Attr, m.length, m.getNamedItem('title').value, m.item(1).name,
+                    m.item(5), typeof NamedNodeMap.prototype.getNamedItem);
+        </script>)");
+    EXPECT_EQ(p.console, "log:true true 2 t title null function\n") << p.console;
+}
+
+// Logical properties through element.style land in its style attribute (React writes
+// style.insetInlineStart: airbnb.co.kr's tab icons kept their 0 and sat on their labels).
+TEST(Script, StyleTakesLogicalProperties) {
+    Page p(R"(<body><div id=d></div><script>
+        const d = document.getElementById('d');
+        d.style.insetInlineStart = '-50%';
+        d.style.marginBlockEnd = '4px';
+        d.style.webkitLineClamp = '2';
+        console.log(d.getAttribute('style'), d.style.insetInlineStart, d.style['inset-inline-start']);
+        </script>)");
+    EXPECT_EQ(p.console, "log:inset-inline-start: -50%; margin-block-end: 4px; -webkit-line-clamp: 2; -50% -50%\n") << p.console;
+}

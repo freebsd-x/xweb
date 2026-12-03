@@ -591,7 +591,7 @@ void PageScript::Impl::installElement() {
         Node* el = self->thisElement(t);
         std::vector<Value> out;
         for (const auto& at : el->attrs) {
-            Object* o = rt.newObject();
+            Object* o = self->proto_attr ? rt.newObject(self->proto_attr) : rt.newObject();
             rt.put(o, u"name", str(at.name), js::kEnumerable);
             rt.put(o, u"localName", str(at.name), js::kEnumerable);
             rt.put(o, u"nodeName", str(at.name), js::kEnumerable);
@@ -608,14 +608,7 @@ void PageScript::Impl::installElement() {
             const std::u16string name = js::utf16(el->attrs[i].name);
             if (!map->own(PropertyKey(name))) rt.put(map, name, out[i], js::kConfigurable);
         }
-        rt.method(map, u"getNamedItem", 1, [](Runtime& r, const Value& m, Args a) {
-            const Value v = r.get(m, PropertyKey(*r.toString(arg(a, 0))));
-            return v.isObject() ? v : Value::null();
-        });
-        rt.method(map, u"item", 1, [](Runtime& r, const Value& m, Args a) {
-            const Value v = r.get(m, PropertyKey(Runtime::numberToString(r.toIntegerOrInfinity(arg(a, 0)))));
-            return v.isObject() ? v : Value::null();
-        });
+        if (self->proto_attrmap) map->prototype = self->proto_attrmap;   // item() and getNamedItem() there
         return Value::object(map);
     });
     accessor(p, u"dataset", [self](Runtime& rt, const Value& t, Args) {
@@ -1949,6 +1942,18 @@ void PageScript::Impl::installWindow() {
         }
         return by_name;
     });
+    proto_attrmap = rt.newObject(rt.array_prototype);
+    method(proto_attrmap, u"getNamedItem", 1, [](Runtime& r, const Value& m, Args a) {
+        const Value v = r.get(m, PropertyKey(*r.toString(arg(a, 0))));
+        return v.isObject() ? v : Value::null();
+    });
+    method(proto_attrmap, u"item", 1, [](Runtime& r, const Value& m, Args a) {
+        const Value v = r.get(m, PropertyKey(Runtime::numberToString(r.toIntegerOrInfinity(arg(a, 0)))));
+        return v.isObject() ? v : Value::null();
+    });
+    proto_attr = rt.newObject();
+    iface(u"NamedNodeMap", proto_attrmap);
+    iface(u"Attr", proto_attr);
     iface(u"NodeList", proto_nodelist);
     iface(u"HTMLCollection", proto_nodelist);
     iface(u"Node", proto_node);

@@ -194,7 +194,32 @@ inline const char* kStyleProperties[] = {
     "gridTemplateRows", "gridColumn", "gridRow", "gridArea", "transform", "transition", "animation", "cursor",
     "pointerEvents", "userSelect", "content", "listStyle", "listStyleType", "outline", "letterSpacing", "wordBreak",
     "textOverflow", "textIndent", "fill", "stroke", "filter", "inset", "aspectRatio", "objectFit", "tableLayout",
-    "borderCollapse", "borderSpacing", "mask", "maskImage", "webkitMaskImage", "clipPath", "willChange"};
+    "borderCollapse", "borderSpacing", "mask", "maskImage", "webkitMaskImage", "clipPath", "willChange",
+    // Logical ones (React writes style.insetInlineStart: airbnb.co.kr's tab icons, centred by
+    // inset-inline-start: -50%, kept 0 and sat on their labels), and the rest pages script.
+    "insetInline", "insetBlock", "insetInlineStart", "insetInlineEnd", "insetBlockStart", "insetBlockEnd",
+    "marginInline", "marginBlock", "marginInlineStart", "marginInlineEnd", "marginBlockStart", "marginBlockEnd",
+    "paddingInline", "paddingBlock", "paddingInlineStart", "paddingInlineEnd", "paddingBlockStart", "paddingBlockEnd",
+    "inlineSize", "blockSize", "minInlineSize", "minBlockSize", "maxInlineSize", "maxBlockSize",
+    "borderInline", "borderBlock", "borderInlineStart", "borderInlineEnd", "borderBlockStart", "borderBlockEnd",
+    "borderTopWidth", "borderRightWidth", "borderBottomWidth", "borderLeftWidth",
+    "borderTopStyle", "borderRightStyle", "borderBottomStyle", "borderLeftStyle",
+    "outlineColor", "outlineStyle", "outlineWidth", "outlineOffset", "textDecorationLine", "textDecorationColor",
+    "textDecorationStyle", "textDecorationThickness", "textUnderlineOffset", "textShadow", "fontVariant", "fontStretch",
+    "fontFeatureSettings", "fontVariationSettings", "wordSpacing", "wordWrap", "hyphens", "tabSize", "direction",
+    "writingMode", "textAlignLast", "textWrap", "backgroundClip", "backgroundOrigin", "backgroundAttachment",
+    "backgroundPositionX", "backgroundPositionY", "backgroundBlendMode", "borderImage", "backdropFilter",
+    "webkitBackdropFilter", "mixBlendMode", "isolation", "contain", "containerType", "containerName", "contentVisibility",
+    "columnCount", "columns", "columnWidth", "columnRule", "justifyItems", "justifySelf", "placeItems", "placeContent",
+    "placeSelf", "gridAutoColumns", "gridAutoRows", "gridTemplate", "webkitLineClamp", "webkitBoxOrient", "lineClamp",
+    "perspective", "perspectiveOrigin", "backfaceVisibility", "transformStyle", "animationDelay",
+    "animationIterationCount", "animationDirection", "animationFillMode", "animationPlayState", "animationTimingFunction",
+    "webkitTextFillColor", "webkitTextStroke", "caretColor", "accentColor", "colorScheme", "appearance",
+    "webkitAppearance", "maskSize", "maskPosition", "maskRepeat", "webkitMaskSize", "webkitMaskPosition",
+    "webkitMaskRepeat", "listStylePosition", "listStyleImage", "counterReset", "counterIncrement", "quotes",
+    "overscrollBehavior", "overscrollBehaviorX", "overscrollBehaviorY", "scrollBehavior", "scrollSnapType",
+    "scrollSnapAlign", "scrollMargin", "scrollPadding", "touchAction", "resize", "zoom", "clip", "objectViewBox",
+    "imageRendering", "fontKerning", "textRendering", "webkitFontSmoothing", "unicodeBidi", "whiteSpaceCollapse"};
 
 }  // namespace script_detail
 using namespace script_detail;
@@ -221,7 +246,7 @@ struct PageScript::Impl {
         for (auto& [id, fn] : frames) roots.push_back(fn);
         for (auto& [id, fn] : running_frames) roots.push_back(fn);
         for (Object* p : pending_fetches) roots.push_back(Value::object(p));
-        for (Object* p : {proto_target, proto_node, proto_element, proto_document, proto_nodelist, proto_text, proto_event, proto_style, proto_classlist,
+        for (Object* p : {proto_target, proto_node, proto_element, proto_document, proto_nodelist, proto_text, proto_event, proto_style, proto_classlist, proto_attrmap, proto_attr,
                           proto_html_element, proto_svg_element, proto_unknown, proto_fragment, proto_shadow_root})
             if (p) roots.push_back(Value::object(p));
         for (auto& [name, p] : interface_protos) roots.push_back(Value::object(p));
@@ -246,6 +271,11 @@ struct PageScript::Impl {
     Object* proto_event = nullptr;
     Object* proto_style = nullptr;
     Object* proto_classlist = nullptr;
+    // NamedNodeMap.prototype (an element's attributes: an array below, item() and
+    // getNamedItem() on it) and Attr.prototype (what's in one). DOMPurify checks
+    // el.attributes instanceof NamedNodeMap, and threw without one (airbnb.co.kr).
+    Object* proto_attrmap = nullptr;
+    Object* proto_attr = nullptr;
     js::Symbol* listeners = nullptr;   // where a target keeps its listeners
     js::Symbol* stop_flag = nullptr;
     js::Symbol* stop_now_flag = nullptr;
