@@ -1165,7 +1165,14 @@ void PageScript::Impl::installDom() {
     accessor(sheet_proto, u"cssRules", [self, owner](Runtime& rt, const Value& t, Args) {
         std::vector<Value> rules;
         const auto add = [&](std::u16string_view text) {
-            while (!text.empty() && (text.front() == u' ' || text.front() == u'\n' || text.front() == u'\t' || text.front() == u'\r')) text.remove_prefix(1);
+            // (Past the comments before it too: they aren't the rule's, and its cssText and
+            // selectorText had them: weather.go.kr's "/* 말풍선 본체 */ .sfc-main>div".)
+            for (;;) {
+                while (!text.empty() && (text.front() == u' ' || text.front() == u'\n' || text.front() == u'\t' || text.front() == u'\r')) text.remove_prefix(1);
+                if (text.size() < 2 || text[0] != u'/' || text[1] != u'*') break;
+                const size_t end = text.find(u"*/", 2);
+                text.remove_prefix(end == std::u16string_view::npos ? text.size() : end + 2);
+            }
             if (text.empty() || rules.size() >= 100000) return;
             Object* r = rt.newObject();
             rt.put(r, u"cssText", Value::string(std::u16string(text)), js::kEnumerable);
@@ -1178,9 +1185,43 @@ void PageScript::Impl::installDom() {
                 type = at == u"media" ? 4 : at == u"font-face" ? 5 : at == u"keyframes" || at == u"-webkit-keyframes" ? 7 : at == u"import" ? 3 :
                        at == u"supports" ? 12 : at == u"namespace" ? 10 : at == u"page" ? 6 : 0;
             } else if (const size_t brace = text.find(u'{'); brace != std::u16string_view::npos) {
-                std::u16string_view sel = text.substr(0, brace);
-                while (!sel.empty() && (sel.back() == u' ' || sel.back() == u'\n' || sel.back() == u'\t' || sel.back() == u'\r')) sel.remove_suffix(1);
-                rt.put(r, u"selectorText", Value::string(std::u16string(sel)), js::kEnumerable);
+                // As a browser gives it back: no comments, each run of spaces one, ", " between
+                // selectors (strings left as they are).
+                const std::u16string_view raw = text.substr(0, brace);
+                std::u16string sel;
+                char16_t quote = 0;
+                bool space = false;
+                for (size_t i = 0; i < raw.size(); ++i) {
+                    const char16_t c = raw[i];
+                    if (quote) {
+                        sel += c;
+                        if (c == u'\\' && i + 1 < raw.size()) sel += raw[++i];
+                        else if (c == quote) quote = 0;
+                        continue;
+                    }
+                    if (c == u'/' && i + 1 < raw.size() && raw[i + 1] == u'*') {
+                        const size_t end = raw.find(u"*/", i + 2);
+                        i = end == std::u16string_view::npos ? raw.size() : end + 1;
+                        space = true;
+                        continue;
+                    }
+                    if (c == u' ' || c == u'\n' || c == u'\t' || c == u'\r' || c == u'\f') {
+                        space = true;
+                        continue;
+                    }
+                    if (c == u',') {
+                        while (!sel.empty() && sel.back() == u' ') sel.pop_back();
+                        sel += u", ";
+                        space = false;
+                        continue;
+                    }
+                    if (space && !sel.empty() && sel.back() != u' ') sel += u' ';
+                    space = false;
+                    if (c == u'"' || c == u'\'') quote = c;
+                    sel += c;
+                }
+                while (!sel.empty() && sel.back() == u' ') sel.pop_back();
+                rt.put(r, u"selectorText", Value::string(std::move(sel)), js::kEnumerable);
             }
             rt.put(r, u"type", Value::number(type), js::kEnumerable);
             rules.push_back(Value::object(r));

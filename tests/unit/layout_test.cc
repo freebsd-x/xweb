@@ -1454,3 +1454,10 @@ TEST(Flex, PictureKeepsItsWidthWithNoRoom) {
     EXPECT_FLOAT_EQ(r.box("j").w, 24);   // overflowing its 0-wide row, as in a browser
     EXPECT_FLOAT_EQ(r.box("z").w, 0);
 }
+
+// A text field takes the page's line-height, as Chrome's does (weather.go.kr's search
+// field, line-height 47px, was a line of its font tall).
+TEST(Forms, InputTakesLineHeight) {
+    const auto r = layout("<input id=a style='line-height:47px;font-size:18px;border:0;padding:0;display:block'>");
+    EXPECT_FLOAT_EQ(r.box("a").h, 47);
+}

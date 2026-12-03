@@ -1856,3 +1856,20 @@ TEST(Script, LongSlicesBehaveAsCopies) {
         </script>)");
     EXPECT_EQ(p.console, "log:390 k 108 295 p x 380 u 320 y 391 j! 390 400 qrs true true 297 10 P\n") << p.console;
 }
+
+// A rule's selectorText and cssText have no comments before them, and the selector comes
+// back as a browser gives it (weather.go.kr's rules began with their comments).
+TEST(Script, SelectorTextWithoutComments) {
+    Page p(R"(<head><style>
+        /* header
+           comment */
+        /* 말풍선 */
+        .x .a,
+        .y  /* mid */ .a { color: red }
+        a[title="a,  b"] { color: blue }
+        </style></head><body><script>
+        const r = document.styleSheets[0].cssRules;
+        console.log('[' + r[0].selectorText + '] [' + r[1].selectorText + '] ' + r[0].cssText.startsWith('.x'));
+        </script>)");
+    EXPECT_EQ(p.console, "log:[.x .a, .y .a] [a[title=\"a,  b\"]] true\n") << p.console;
+}
