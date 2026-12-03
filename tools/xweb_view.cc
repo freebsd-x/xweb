@@ -1381,6 +1381,49 @@ public:
                 }
             out["background-image"] = v.empty() ? "none" : v;
         }
+        // And the rest of each layer, as browsers give them (they were their initial values
+        // whatever the page said: weather.go.kr's icons read back as repeat at 0% 0%).
+        {
+            const web::BackgroundLayers none_layers;
+            const web::BackgroundLayers& L = s->background_layers ? *s->background_layers : none_layers;
+            const size_t n = std::max<size_t>(1, L.images.size());
+            const auto each = [&](auto one) {
+                std::string v;
+                for (size_t k = 0; k < n; ++k) v += (k ? ", " : "") + one(k);
+                return v;
+            };
+            const auto pct = [&](const web::Length& l) {
+                if (l.hasPercent() && l.px == 0) {
+                    char b[32];
+                    std::snprintf(b, sizeof b, "%g%%", l.percent);
+                    return std::string(b);
+                }
+                return px(l.px);
+            };
+            static const char* kBox[] = {"border-box", "padding-box", "content-box"};
+            if (want("background-size"))
+                out["background-size"] = each([&](size_t k) {
+                    const web::BackgroundSize& z = L.sizes[k % L.sizes.size()];
+                    if (z.kind == web::BackgroundSize::Kind::Cover) return std::string("cover");
+                    if (z.kind == web::BackgroundSize::Kind::Contain) return std::string("contain");
+                    const std::string w = z.width.is_auto ? "auto" : pct(z.width);
+                    return z.height.is_auto ? w : w + " " + pct(z.height);
+                });
+            if (want("background-position"))
+                out["background-position"] = each([&](size_t k) {
+                    const auto& at = L.positions[k % L.positions.size()];
+                    return pct(at.first) + " " + pct(at.second);
+                });
+            if (want("background-repeat"))
+                out["background-repeat"] = each([&](size_t k) {
+                    const auto [x, y] = L.repeats[k % L.repeats.size()];
+                    return std::string(x && y ? "repeat" : x ? "repeat-x" : y ? "repeat-y" : "no-repeat");
+                });
+            if (want("background-origin"))
+                out["background-origin"] = each([&](size_t k) { return std::string(kBox[static_cast<size_t>(L.origins[k % L.origins.size()])]); });
+            if (want("background-clip"))
+                out["background-clip"] = each([&](size_t k) { return std::string(kBox[static_cast<size_t>(L.clips[k % L.clips.size()])]); });
+        }
         if (want("opacity")) out["opacity"] = std::to_string(s->opacity).substr(0, 4);
         if (want("z-index")) out["z-index"] = s->z_set ? std::to_string(s->z_index) : std::string("auto");
         // As browsers give it: none, or the matrix it comes to (carousels read their track's
