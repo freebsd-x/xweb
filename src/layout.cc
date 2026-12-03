@@ -1494,7 +1494,14 @@ private:
         switch (b.style->width_keyword) {
             case ComputedStyle::WidthKeyword::MaxContent: return preferredWidth(b);
             case ComputedStyle::WidthKeyword::MinContent: return minContentWidth(b);
-            default: return std::min(preferredWidth(b), room);
+            default: {
+                // min(max(min-content, room), max-content): with less room than it would like,
+                // no narrower than its narrowest (weather.go.kr's map markers, absolutely
+                // positioned in a box of no width, were 0 wide round their icon and text).
+                const float preferred = preferredWidth(b);
+                if (preferred <= room) return preferred;
+                return std::min(preferred, std::max(room, minContentWidth(b)));
+            }
         }
     }
 
@@ -1524,6 +1531,21 @@ private:
         b.laid_width = b.measured_width = -1;
         // A size container's is as if there were nothing in it.
         if (b.node && b.kind == BoxKind::Block && b.style && b.style->container_type) return 0;
+        // A picture's is its own size (the width it gives itself, else its natural one; a
+        // percentage of no room is none): laid out as an empty inline, it was 0, and a flex
+        // item's automatic minimum with it (weather.go.kr's map markers, an <img> of
+        // width 24px in a flex span with no room, were 0 wide and showed no icon).
+        // (So is the block round one: measured at no width, it made the picture fill that.)
+        if (b.kind == BoxKind::Replaced && b.node && b.style) {
+            layoutReplaced(b, max_content ? kUnbounded : 0.0f);
+            return std::max(0.0f, b.width);
+        }
+        if (b.replaced_outer && b.kids.size() == 1 && b.kids[0]->kind == BoxKind::Replaced && b.kids[0]->node == b.node && b.style) {
+            Box& r = *b.kids[0];
+            r.cb_height_hint = b.cb_height_hint;   // (a percentage height's width, through its ratio)
+            layoutReplaced(r, max_content ? kUnbounded : 0.0f);
+            return std::max(0.0f, r.width);
+        }
         if (b.isTable()) {
             const TableGrid grid = tableGrid(b);
             std::vector<float> mins, maxes;

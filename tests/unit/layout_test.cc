@@ -1438,3 +1438,19 @@ TEST(Paint, ScaledPositionedPaintsItsPositionedInsideItsTransform) {
     }
     EXPECT_EQ(seq, (std::vector<std::string>{"begin", "red", "blue", "end"}));
 }
+
+// A picture with a width of its own doesn't shrink below it as a flex item, nor does an
+// absolutely positioned box with no room go narrower than its content's narrowest
+// (weather.go.kr's map markers: an icon of width 24px in a flex span, in an absolute box in
+// one of no width, were 0 wide).
+TEST(Flex, PictureKeepsItsWidthWithNoRoom) {
+    const auto r = layout("<div style='position:relative;width:300px;height:60px'><div style='position:absolute'>"
+                          "<div id=d style='position:absolute;display:flex;flex-direction:column'><span id=s style='display:flex'>"
+                          "<img id=i width=64 height=64 style='display:inline-block;width:24px;max-width:none'></span></div></div></div>"
+                          "<div style='width:0'><span id=z style='display:flex'><img id=j width=64 height=64 style='width:24px'></span></div>");
+    EXPECT_FLOAT_EQ(r.box("i").w, 24);
+    EXPECT_FLOAT_EQ(r.box("s").w, 24);
+    EXPECT_FLOAT_EQ(r.box("d").w, 24);
+    EXPECT_FLOAT_EQ(r.box("j").w, 24);   // overflowing its 0-wide row, as in a browser
+    EXPECT_FLOAT_EQ(r.box("z").w, 0);
+}
