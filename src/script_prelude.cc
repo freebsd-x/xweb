@@ -2612,9 +2612,18 @@ const char* const kScriptPrelude = R"JS(
     collapse(toStart) { if (toStart) this.setEnd(this.startContainer, this.startOffset); else this.setStart(this.endContainer, this.endOffset); }
     cloneRange() { const r = new Range(); r.setStart(this.startContainer, this.startOffset); r.setEnd(this.endContainer, this.endOffset); return r; }
     createContextualFragment(html) {
+      // Parsed in the start's element, in its namespace (SVG inside an <svg>).
+      const n = this.startContainer;
+      const ctx = n && n.nodeType === 1 ? n : n && n.parentNode && n.parentNode.nodeType === 1 ? n.parentNode : null;
+      const f = document.createDocumentFragment();
+      if (ctx && ctx.namespaceURI && ctx.namespaceURI !== 'http://www.w3.org/1999/xhtml') {
+        const e = document.createElementNS(ctx.namespaceURI, ctx.localName);
+        e.innerHTML = String(html);
+        while (e.firstChild) f.appendChild(e.firstChild);
+        return f;
+      }
       const t = document.createElement('template');
       t.innerHTML = String(html);
-      const f = document.createDocumentFragment();
       while (t.content.firstChild) f.appendChild(t.content.firstChild);
       return f;
     }

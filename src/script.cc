@@ -632,7 +632,9 @@ void PageScript::Impl::installElement() {
     method(p, u"insertAdjacentHTML", 2, [self](Runtime& rt, const Value& t, Args a) {
         Node* n = self->thisElement(t);
         const std::string where = lower(js::utf8(rt.toStringValue(arg(a, 0))));
-        auto frag = parseFragment(js::utf8(rt.toStringValue(arg(a, 1))), "div");
+        // In the context of what it goes into: the element, or its parent beside it.
+        const Node* context = where == "beforebegin" || where == "afterend" ? n->parent : n;
+        auto frag = Impl::parseFragmentIn(js::utf8(rt.toStringValue(arg(a, 1))), context);
         std::vector<Node*> made;
         if (const Node* holder = frag->documentElement())
             for (const Node* c : holder->children) made.push_back(self->clone(c, true));

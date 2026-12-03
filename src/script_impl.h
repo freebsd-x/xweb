@@ -219,7 +219,12 @@ inline const char* kStyleProperties[] = {
     "webkitMaskRepeat", "listStylePosition", "listStyleImage", "counterReset", "counterIncrement", "quotes",
     "overscrollBehavior", "overscrollBehaviorX", "overscrollBehaviorY", "scrollBehavior", "scrollSnapType",
     "scrollSnapAlign", "scrollMargin", "scrollPadding", "touchAction", "resize", "zoom", "clip", "objectViewBox",
-    "imageRendering", "fontKerning", "textRendering", "webkitFontSmoothing", "unicodeBidi", "whiteSpaceCollapse"};
+    "imageRendering", "fontKerning", "textRendering", "webkitFontSmoothing", "unicodeBidi", "whiteSpaceCollapse",
+    // SVG's (React writes style.strokeWidth: airbnb.co.kr's carousel arrows were hairlines).
+    "strokeWidth", "strokeLinecap", "strokeLinejoin", "strokeDasharray", "strokeDashoffset", "strokeOpacity",
+    "strokeMiterlimit", "fillOpacity", "fillRule", "clipRule", "stopColor", "stopOpacity", "vectorEffect",
+    "paintOrder", "shapeRendering", "textAnchor", "dominantBaseline", "markerStart", "markerMid", "markerEnd",
+    "floodColor", "floodOpacity", "lightingColor", "colorInterpolationFilters", "r", "rx", "ry", "cx", "cy", "x", "y", "d"};
 
 }  // namespace script_detail
 using namespace script_detail;
@@ -362,7 +367,7 @@ struct PageScript::Impl {
             ~Writing() { on = was; }
         } writing_now{writing, writing};
         writing = parsing;
-        auto frag = parseFragment(html, target->name);
+        auto frag = parseFragmentIn(html, target);
         if (const Node* holder = frag->documentElement()) {
             Node* after = nullptr;
             if (script && script->parent == target) {
@@ -732,8 +737,15 @@ struct PageScript::Impl {
         if (inDocument(n)) dirty.set = true;   // (what changed, insert and detach have said)
     }
 
+    // Markup parsed as if inside `context` (in its namespace: an <svg>'s innerHTML makes SVG
+    // elements; it made HTML ones, which drew nothing: airbnb.co.kr's icon buttons).
+    static std::unique_ptr<Document> parseFragmentIn(const std::string& html, const Node* context) {
+        if (!context || !context->isElement() || context->name.empty()) return parseFragment(html, "div");
+        return parseFragment(html, context->name, context->ns);
+    }
+
     void setInnerHtml(Node* n, const std::string& html) {
-        auto frag = parseFragment(html, n->ns == Namespace::Html && !n->name.empty() ? n->name : "div");
+        auto frag = parseFragmentIn(html, n);
         Node* target = n->template_content ? n->template_content : n;
         while (!target->children.empty()) detach(target->children.back());
         if (const Node* holder = frag->documentElement())

@@ -1816,7 +1816,27 @@ TEST(Script, StyleTakesLogicalProperties) {
         d.style.insetInlineStart = '-50%';
         d.style.marginBlockEnd = '4px';
         d.style.webkitLineClamp = '2';
+        d.style.strokeWidth = '3';
         console.log(d.getAttribute('style'), d.style.insetInlineStart, d.style['inset-inline-start']);
         </script>)");
-    EXPECT_EQ(p.console, "log:inset-inline-start: -50%; margin-block-end: 4px; -webkit-line-clamp: 2; -50% -50%\n") << p.console;
+    EXPECT_EQ(p.console, "log:inset-inline-start: -50%; margin-block-end: 4px; -webkit-line-clamp: 2; stroke-width: 3; -50% -50%\n") << p.console;
+}
+
+// Markup set into an SVG element is parsed in its namespace (airbnb.co.kr's icons, set
+// through innerHTML, were HTML elements and drew nothing).
+TEST(Script, SvgInnerHtmlMakesSvgElements) {
+    Page p(R"(<body><svg id=s></svg><script>
+        const s = document.getElementById('s');
+        s.innerHTML = '<g fill="none"><path d="M2 16h28"></path></g>';
+        s.insertAdjacentHTML('beforeend', '<circle r="3"></circle>');
+        const r = document.createRange();
+        r.selectNodeContents(s);
+        const f = r.createContextualFragment('<rect/>');
+        const d = document.createElement('div');
+        d.innerHTML = '<p>x</p>';
+        console.log(s.querySelector('path').namespaceURI, s.querySelector('circle').namespaceURI, f.firstChild.namespaceURI,
+                    d.firstChild.namespaceURI, s.firstChild.tagName);
+        </script>)");
+    EXPECT_EQ(p.console, "log:http://www.w3.org/2000/svg http://www.w3.org/2000/svg http://www.w3.org/2000/svg "
+                         "http://www.w3.org/1999/xhtml g\n") << p.console;
 }
