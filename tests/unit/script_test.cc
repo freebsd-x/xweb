@@ -1840,3 +1840,19 @@ TEST(Script, SvgInnerHtmlMakesSvgElements) {
     EXPECT_EQ(p.console, "log:http://www.w3.org/2000/svg http://www.w3.org/2000/svg http://www.w3.org/2000/svg "
                          "http://www.w3.org/1999/xhtml g\n") << p.console;
 }
+
+// Long slices share their string's characters; everything reads them as if copied.
+TEST(Script, LongSlicesBehaveAsCopies) {
+    Page p(R"(<body><script>
+        let base = '';
+        for (let i = 0; i < 400; ++i) base += String.fromCharCode(97 + i % 26);
+        const a = base.slice(10), b = a.slice(5, 300), c = base.substring(400, 20), d = base.substr(-350, 320);
+        let e = a.slice(0);
+        e += '!';
+        const m = /^q(r+)?s/.exec(b.slice(1));
+        console.log(a.length, a[0], a.charCodeAt(1), b.length, b[0], b.slice(-1), c.length, c[0], d.length, d[0],
+                    e.length, e.slice(-2), a.length, base.length, m && m[0], b === base.slice(15, 310), b + '' === b,
+                    JSON.stringify(b).length, b.indexOf('z'), b.toUpperCase()[0]);
+        </script>)");
+    EXPECT_EQ(p.console, "log:390 k 108 295 p x 380 u 320 y 391 j! 390 400 qrs true true 297 10 P\n") << p.console;
+}

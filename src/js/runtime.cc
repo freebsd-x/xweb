@@ -567,7 +567,7 @@ namespace {
 bool stringIndex(const Value& prim, const PropertyKey& key, Value& out) {
     if (key.isSymbol() || !prim.isString()) return false;
     const int64_t i = arrayIndex(key.name);
-    const auto& s = prim.asString();
+    const std::u16string_view s = prim.stringView();   // (a slice stays one)
     if (i >= 0 && static_cast<size_t>(i) < s.size()) {
         out = Value::string(std::u16string(1, s[static_cast<size_t>(i)]));
         return true;

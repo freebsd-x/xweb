@@ -102,8 +102,9 @@ Object* allocRegExp(Runtime& rt, Object* proto) {
 Value builtinExec(Runtime& rt, Object* r, const JSString& str) {
     const std::shared_ptr<const regex::Program> program = r->regexp;   // held: a callback can't free it mid-match
     const regex::Flags& f = regex::flagsOf(*program);
-    const std::u16string& s = *str;
     double last = toLength(rt, rt.get(Value::object(r), u"lastIndex"));
+    // A slice matched where it is, not copied (after lastIndex: its valueOf could flatten it).
+    const std::u16string_view s = str.view();
     const bool keeps = f.global || f.sticky;
     if (!keeps) last = 0;
     std::vector<int> caps;
@@ -117,7 +118,7 @@ Value builtinExec(Runtime& rt, Object* r, const JSString& str) {
     items.reserve(groups + 1);
     for (size_t g = 0; g <= groups; ++g) {
         const int a = caps[2 * g], b = caps[2 * g + 1];
-        items.push_back(a < 0 || b < 0 ? Value::undefined() : Value::string(s.substr(static_cast<size_t>(a), static_cast<size_t>(b - a))));
+        items.push_back(a < 0 || b < 0 ? Value::undefined() : Value::string(std::u16string(s.substr(static_cast<size_t>(a), static_cast<size_t>(b - a)))));
     }
     const auto& names = regex::groupNames(*program);
     Value groups_value = Value::undefined();
@@ -148,9 +149,15 @@ Value builtinExec(Runtime& rt, Object* r, const JSString& str) {
         indices->define(u"groups", {index_groups, nullptr, nullptr, kDefaultFlags});
         a->define(u"indices", {Value::object(indices), nullptr, nullptr, kDefaultFlags});
     }
-    rt.regexp_last_input = s;
+    rt.regexp_last_input = str;
     rt.regexp_last_caps = std::move(caps);
     return Value::object(a);
+}
+
+// What the last match was against (RegExp.input and the rest), "" before any.
+const std::u16string& lastInput(Runtime& rt) {
+    static const std::u16string none;
+    return rt.regexp_last_input ? *rt.regexp_last_input : none;
 }
 
 // RegExpExec: the object's own exec if it has one, else the built-in.
@@ -311,12 +318,12 @@ void Runtime::installRegExp() {
     const auto lastCapture = [](Runtime& rt, size_t g) -> Value {
         const auto& c = rt.regexp_last_caps;
         if (2 * g + 1 >= c.size() || c[2 * g] < 0) return Value::string(u"");
-        return Value::string(rt.regexp_last_input.substr(static_cast<size_t>(c[2 * g]), static_cast<size_t>(c[2 * g + 1] - c[2 * g])));
+        return Value::string(lastInput(rt).substr(static_cast<size_t>(c[2 * g]), static_cast<size_t>(c[2 * g + 1] - c[2 * g])));
     };
     for (size_t g = 1; g <= 9; ++g)
         getter(ctor, std::u16string(u"$") + static_cast<char16_t>(u'0' + g), [g, lastCapture](Runtime& rt, const Value&, Args) { return lastCapture(rt, g); });
     for (const char16_t* name : {u"input", u"$_"})
-        getter(ctor, name, [](Runtime& rt, const Value&, Args) { return Value::string(rt.regexp_last_input); });
+        getter(ctor, name, [](Runtime& rt, const Value&, Args) { return Value::string(lastInput(rt)); });
     for (const char16_t* name : {u"lastMatch", u"$&"})
         getter(ctor, name, [lastCapture](Runtime& rt, const Value&, Args) { return lastCapture(rt, 0); });
     for (const char16_t* name : {u"lastParen", u"$+"})
@@ -327,12 +334,12 @@ void Runtime::installRegExp() {
     for (const char16_t* name : {u"leftContext", u"$`"})
         getter(ctor, name, [](Runtime& rt, const Value&, Args) {
             const auto& c = rt.regexp_last_caps;
-            return Value::string(c.empty() ? u"" : rt.regexp_last_input.substr(0, static_cast<size_t>(c[0])));
+            return Value::string(c.empty() ? u"" : lastInput(rt).substr(0, static_cast<size_t>(c[0])));
         });
     for (const char16_t* name : {u"rightContext", u"$'"})
         getter(ctor, name, [](Runtime& rt, const Value&, Args) {
             const auto& c = rt.regexp_last_caps;
-            return Value::string(c.empty() ? u"" : rt.regexp_last_input.substr(static_cast<size_t>(c[1])));
+            return Value::string(c.empty() ? u"" : lastInput(rt).substr(static_cast<size_t>(c[1])));
         });
 
     // ── The prototype's accessors ──

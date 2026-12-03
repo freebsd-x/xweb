@@ -2030,13 +2030,15 @@ void Runtime::installBuiltins() {
     });
     put(string_prototype, u"valueOf", get(string_prototype, u"toString", Value::object(string_prototype)));
     method(string_prototype, u"charAt", 1, [thisString](Runtime& rt, const Value& t, Args a) {
-        const JSString s_ref = thisString(rt, t); const std::u16string& s = *s_ref;
-        const double i = rt.toIntegerOrInfinity(arg(a, 0));
+        const JSString s_ref = thisString(rt, t);
+        const double i = rt.toIntegerOrInfinity(arg(a, 0));   // (first: a valueOf could flatten it)
+        const std::u16string_view s = s_ref.view();
         return Value::string(i >= 0 && i < static_cast<double>(s.size()) ? std::u16string(1, s[static_cast<size_t>(i)]) : u"");
     });
     method(string_prototype, u"charCodeAt", 1, [thisString](Runtime& rt, const Value& t, Args a) {
-        const JSString s_ref = thisString(rt, t); const std::u16string& s = *s_ref;
-        const double i = rt.toIntegerOrInfinity(arg(a, 0));
+        const JSString s_ref = thisString(rt, t);
+        const double i = rt.toIntegerOrInfinity(arg(a, 0));   // (first: a valueOf could flatten it)
+        const std::u16string_view s = s_ref.view();
         return Value::number(i >= 0 && i < static_cast<double>(s.size()) ? s[static_cast<size_t>(i)] : std::nan(""));
     });
     method(string_prototype, u"codePointAt", 1, [thisString](Runtime& rt, const Value& t, Args a) {
@@ -2091,23 +2093,25 @@ void Runtime::installBuiltins() {
         return Value::boolean(needle.size() <= end && s.compare(end - needle.size(), needle.size(), needle) == 0);
     });
     method(string_prototype, u"slice", 2, [thisString](Runtime& rt, const Value& t, Args a) {
-        const JSString s_ref = thisString(rt, t); const std::u16string& s = *s_ref;
-        const uint64_t b = relative(rt, arg(a, 0), s.size(), 0), e = relative(rt, arg(a, 1), s.size(), s.size());
-        return Value::string(b < e ? s.substr(b, e - b) : u"");
+        const JSString s_ref = thisString(rt, t);
+        const size_t size = s_ref.length();
+        const uint64_t b = relative(rt, arg(a, 0), size, 0), e = relative(rt, arg(a, 1), size, size);
+        return Value::string(b < e ? JSString::slice(s_ref, b, e - b) : JSString::make());
     });
     method(string_prototype, u"substring", 2, [thisString](Runtime& rt, const Value& t, Args a) {
-        const JSString s_ref = thisString(rt, t); const std::u16string& s = *s_ref;
-        const double len = static_cast<double>(s.size());
+        const JSString s_ref = thisString(rt, t);
+        const double len = static_cast<double>(s_ref.length());
         double b = std::clamp(rt.toIntegerOrInfinity(arg(a, 0)), 0.0, len);
         double e = arg(a, 1).isUndefined() ? len : std::clamp(rt.toIntegerOrInfinity(arg(a, 1)), 0.0, len);
         if (b > e) std::swap(b, e);
-        return Value::string(s.substr(static_cast<size_t>(b), static_cast<size_t>(e - b)));
+        return Value::string(JSString::slice(s_ref, static_cast<size_t>(b), static_cast<size_t>(e - b)));
     });
     method(string_prototype, u"substr", 2, [thisString](Runtime& rt, const Value& t, Args a) {
-        const JSString s_ref = thisString(rt, t); const std::u16string& s = *s_ref;
-        const uint64_t b = relative(rt, arg(a, 0), s.size(), 0);
-        const double n = arg(a, 1).isUndefined() ? static_cast<double>(s.size()) : std::clamp(rt.toIntegerOrInfinity(arg(a, 1)), 0.0, static_cast<double>(s.size()));
-        return Value::string(s.substr(b, static_cast<size_t>(n)));
+        const JSString s_ref = thisString(rt, t);
+        const size_t size = s_ref.length();
+        const uint64_t b = relative(rt, arg(a, 0), size, 0);
+        const double n = arg(a, 1).isUndefined() ? static_cast<double>(size) : std::clamp(rt.toIntegerOrInfinity(arg(a, 1)), 0.0, static_cast<double>(size));
+        return Value::string(JSString::slice(s_ref, b, std::min(static_cast<size_t>(n), size - std::min<size_t>(b, size))));
     });
     method(string_prototype, u"toUpperCase", 0, [thisString](Runtime& rt, const Value& t, Args) { return Value::string(toCase(*thisString(rt, t), true)); });
     method(string_prototype, u"toLowerCase", 0, [thisString](Runtime& rt, const Value& t, Args) { return Value::string(toCase(*thisString(rt, t), false)); });

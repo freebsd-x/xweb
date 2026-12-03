@@ -54,9 +54,25 @@ public:
     static JSString make(std::u16string s) { JSString j; j.r_ = new Rep{1, std::move(s)}; return j; }
     static JSString make() { return make(std::u16string{}); }
 
-    [[nodiscard]] const std::u16string& operator*() const noexcept { return r_->s; }
-    [[nodiscard]] const std::u16string* operator->() const noexcept { return &r_->s; }
-    [[nodiscard]] const std::u16string* get() const noexcept { return r_ ? &r_->s : nullptr; }
+    // Part of another's characters, shared with it, not copied (t = t.slice(n), a tokenizer's
+    // every step, copied what was left of the text each time: korail.com's CSS, 1.7 s). Its
+    // own copy is made only when asked for as a std::u16string; view() and length() don't.
+    static JSString slice(const JSString& from, size_t start, size_t length) {
+        Rep* base = from.r_->base ? from.r_->base : from.r_;
+        const size_t at = (from.r_->base ? from.r_->off : 0) + start;
+        if (length < kSliceMin) return make(std::u16string(std::u16string_view(base->s).substr(at, length)));
+        JSString j;
+        j.r_ = new Rep{1, {}, base, static_cast<uint32_t>(at), static_cast<uint32_t>(length)};
+        ++base->refs;
+        return j;
+    }
+    static constexpr size_t kSliceMin = 256;   // shorter ones are copied: cheaper than keeping the whole alive
+
+    [[nodiscard]] const std::u16string& operator*() const noexcept { return r_->flat(); }
+    [[nodiscard]] const std::u16string* operator->() const noexcept { return &r_->flat(); }
+    [[nodiscard]] const std::u16string* get() const noexcept { return r_ ? &r_->flat() : nullptr; }
+    [[nodiscard]] std::u16string_view view() const noexcept { return r_ ? r_->view() : std::u16string_view(); }
+    [[nodiscard]] size_t length() const noexcept { return r_ ? r_->length() : 0; }
     explicit operator bool() const noexcept { return r_ != nullptr; }
     [[nodiscard]] long use_count() const noexcept { return r_ ? static_cast<long>(r_->refs) : 0; }
     bool operator==(const JSString& o) const noexcept { return r_ == o.r_; }
@@ -67,6 +83,28 @@ private:
     struct Rep {
         uint32_t refs;
         std::u16string s;
+        Rep* base = nullptr;   // a slice: these of base's (always a flat one), until flattened
+        uint32_t off = 0, len = 0;
+        Rep(uint32_t r, std::u16string str) noexcept : refs(r), s(std::move(str)) {}
+        Rep(uint32_t r, std::u16string str, Rep* b, uint32_t o, uint32_t l) noexcept : refs(r), s(std::move(str)), base(b), off(o), len(l) {}
+        Rep(const Rep&) = delete;
+        Rep& operator=(const Rep&) = delete;
+        ~Rep() { dropBase(); }
+        void dropBase() noexcept {
+            if (base && --base->refs == 0) delete base;
+            base = nullptr;
+        }
+        std::u16string& flat() noexcept {
+            if (base) [[unlikely]] {
+                s.assign(base->s, off, len);
+                dropBase();
+            }
+            return s;
+        }
+        [[nodiscard]] std::u16string_view view() const noexcept {
+            return base ? std::u16string_view(base->s).substr(off, len) : std::u16string_view(s);
+        }
+        [[nodiscard]] size_t length() const noexcept { return base ? len : s.size(); }
     };
     void release() noexcept {
         if (r_ && --r_->refs == 0) delete r_;
@@ -142,17 +180,20 @@ public:
     [[nodiscard]] bool isObject() const noexcept { return type_ == Type::Object; }
     [[nodiscard]] bool isEmpty() const noexcept { return type_ == Type::Empty; }
     [[nodiscard]] bool isBigInt() const noexcept { return type_ == Type::BigInt; }
-    [[nodiscard]] const std::u16string& bigintDigits() const noexcept { return s_->s; }
+    [[nodiscard]] const std::u16string& bigintDigits() const noexcept { return s_->flat(); }
 
     [[nodiscard]] bool asBoolean() const noexcept { return b_; }
     [[nodiscard]] double asNumber() const noexcept { return n_; }
-    [[nodiscard]] const std::u16string& asString() const noexcept { return s_->s; }
+    [[nodiscard]] const std::u16string& asString() const noexcept { return s_->flat(); }
+    // Without making a slice its own copy.
+    [[nodiscard]] std::u16string_view stringView() const noexcept { return s_->view(); }
+    [[nodiscard]] size_t stringLength() const noexcept { return s_->length(); }
     // The characters, shared (another holder of them, counted).
     [[nodiscard]] JSString stringRef() const noexcept { JSString j; j.r_ = s_; if (s_) ++s_->refs; return j; }
     // Whether these are its characters' only holder (they may be changed in place).
     [[nodiscard]] bool stringUnshared() const noexcept { return s_ && s_->refs == 1; }
     [[nodiscard]] bool sameString(const Value& o) const noexcept { return s_ == o.s_; }
-    [[nodiscard]] std::u16string& mutableString() noexcept { return s_->s; }
+    [[nodiscard]] std::u16string& mutableString() noexcept { return s_->flat(); }
     [[nodiscard]] Object* asObject() const noexcept { return o_; }
     [[nodiscard]] Symbol* asSymbol() const noexcept { return sym_; }
 
@@ -850,7 +891,7 @@ public:
     Object* construct_target = nullptr;   // while a built-in constructor runs under new
     Object* array_values_ = nullptr;      // Array.prototype.values, for the fast path
     // The last successful match, for the legacy RegExp.$1 and friends.
-    std::u16string regexp_last_input;
+    JSString regexp_last_input;   // shared, not copied: a match against a long string was O(its length)
     std::vector<int> regexp_last_caps;
     // Compiled patterns by flags and source: a loop's literal compiles once.
     std::unordered_map<std::u16string, std::shared_ptr<const regex::Program>> regexp_cache;
