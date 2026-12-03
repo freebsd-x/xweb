@@ -1475,3 +1475,13 @@ TEST(Inline, VerticalAlignInsideARaisedInline) {
     EXPECT_GT(r.box("a").y - r.box("b").y, 5);             // and a super inside it, on top of that
     EXPECT_LT(r.box("c").y + r.box("c").h, r.box("d").y + 5 + 2);   // its bottom at the span's text bottom, raised
 }
+
+// A picture of a percentage height in a flex box with a height of its own is measured as
+// wide as that height makes it (lottecinema.co.kr's age badges, an <svg> of height 100% in
+// a 14px icon, made their absolutely positioned row the poster's whole width).
+TEST(Flex, PercentHeightPictureMeasuredByItsBoxHeight) {
+    const auto r = layout("<div style='position:relative;width:160px;height:100px'><div id=l style='position:absolute;left:8px;display:inline-flex'>"
+                          "<i id=i style='display:inline-flex;height:14px'><svg viewBox='0 0 126 126' style='width:auto;height:100%'></svg></i></div></div>");
+    EXPECT_FLOAT_EQ(r.box("i").w, 14);
+    EXPECT_FLOAT_EQ(r.box("l").w, 14);
+}

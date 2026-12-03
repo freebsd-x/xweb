@@ -1580,6 +1580,18 @@ private:
             const bool summed = row && (max_content || !b.style->flex_wrap);
             float total = 0;
             int items = 0;
+            // A height of its own is what its items' percentage heights are of, already as
+            // they're measured: a picture of height 100% is as wide as that makes it (lottecinema
+            // .co.kr's age badges, an <svg> of height 100% in a 14px icon, measured 300 wide).
+            const ComputedStyle& bs = *b.style;
+            if (!bs.height.is_auto && !bs.height.hasPercent()) {
+                const float h = std::max(0.0f, bs.border_box ? bs.height.px - b.frameHeight() : bs.height.px);
+                for (auto& k : b.kids)
+                    if (k->cb_height_hint < 0 && (k->kind == BoxKind::Replaced || k->replaced_outer) && k->style && k->style->height.hasPercent()) {
+                        k->cb_height_hint = h;
+                        k->pref_width = k->min_content = -1;
+                    }
+            }
             for (auto& k : b.kids) {
                 if (k->outOfFlow()) continue;
                 const float w = outerIntrinsic(*k, max_content);
