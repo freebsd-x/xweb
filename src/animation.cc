@@ -462,8 +462,14 @@ bool Animator::advance(const Key& key, Entry& e, double seconds) {
         return was != nullptr;
     }
     const ComputedStyle& seen = was ? *was : *e.base;
-    const bool changed = !was || movingDiff(seen, s) != 0;
-    if (changed) e.shown = std::make_shared<const ComputedStyle>(std::move(s));
+    // (Or its own style changed under it, in what doesn't move: an ended animation held by
+    // fill-mode forwards kept laying the style it began with over it, display: none and
+    // all, after the page showed it: daum.net's trend ticker stayed empty.)
+    const bool changed = !was || e.shown_from != e.base.get() || movingDiff(seen, s) != 0;
+    if (changed) {
+        e.shown = std::make_shared<const ComputedStyle>(std::move(s));
+        e.shown_from = e.base.get();
+    }
     return changed;
 }
 

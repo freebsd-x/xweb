@@ -1577,3 +1577,29 @@ TEST(CustomProperties, AsText) {
     EXPECT_EQ(customPropertyText(s, "--l"), "");   // (of itself)
     EXPECT_EQ(customPropertyText(s, "--none"), "");
 }
+
+// An ended animation held by fill-mode forwards lays only what it moves over the element:
+// its own style's other changes show (daum.net's trend ticker items, shown with
+// display: block after their rolling animation ended, stayed display: none).
+TEST(Motion, HeldAnimationLetsTheRestOfTheStyleChange) {
+    auto doc = parseHtml(R"(<!doctype html><style>
+        li { animation: up .5s forwards } @keyframes up { from { opacity: 0 } to { opacity: 1 } }</style>
+        <ol><li id=a style="display: none">a</li><li id=b>b</li></ol>)");
+    Animator an;
+    std::unique_ptr<StyledDocument> styles;
+    const auto restyle = [&](double t) {
+        auto next = std::make_unique<StyledDocument>(*doc, css::MediaContext{800, 600}, StyledDocument::SheetLoader{}, StyledDocument::ChMeasure{}, nullptr, styles.get());
+        an.styled(*next, styles.get(), t);
+        an.tick(*next, t);
+        styles = std::move(next);
+    };
+    const auto of = [&](const char* id) { return styles->styleOf(elementById(*doc, id)); };
+    restyle(0);
+    restyle(2);   // ended, held
+    EXPECT_FLOAT_EQ(of("b")->opacity, 1);
+    setAttribute(elementById(*doc, "a"), "style", "display: block");
+    setAttribute(elementById(*doc, "b"), "style", "display: none");
+    restyle(3);
+    EXPECT_EQ(of("a")->display, Display::Block);
+    EXPECT_EQ(of("b")->display, Display::None);
+}

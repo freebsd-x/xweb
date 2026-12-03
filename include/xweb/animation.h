@@ -117,6 +117,7 @@ private:
         std::vector<Transition> transitions;
         std::vector<Playing> playing;
         std::shared_ptr<const ComputedStyle> shown;  // what's laid over; null: nothing is
+        const ComputedStyle* shown_from = nullptr;   // the base it was made from
     };
     void inheritDown(StyledDocument& doc, const Node* from, const ComputedStyle& base, const ComputedStyle& shown) const;
     bool advance(const Key& key, Entry& e, double seconds);
