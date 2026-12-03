@@ -77,7 +77,7 @@ input[type=radio] { margin: 3px 3px 0 5px; }
 input[type=submit], input[type=reset], input[type=button] { padding: 1px 6px; border: 2px outset gray; background-color: #efefef; color: black; box-sizing: border-box; text-align: center; }
 button { border: 2px outset gray; padding: 1px 6px; background-color: #efefef; color: black; box-sizing: border-box; text-align: center; }
 fieldset { margin-left: 2px; margin-right: 2px; padding: 0.35em 0.75em 0.625em; border: 2px groove gray; }
-input[type=hidden] { display: none; }
+input[type=hidden i] { display: none !important; }
 )css";
 
 // A page with no doctype: what old pages were written against.

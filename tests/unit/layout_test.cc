@@ -1485,3 +1485,10 @@ TEST(Flex, PercentHeightPictureMeasuredByItsBoxHeight) {
     EXPECT_FLOAT_EQ(r.box("i").w, 14);
     EXPECT_FLOAT_EQ(r.box("l").w, 14);
 }
+
+// A hidden input stays hidden whatever the page says, as Chrome's UA sheet makes it
+// (korea.kr's header, display: inline-block on its inputs, showed a column of them).
+TEST(Forms, HiddenInputStaysHidden) {
+    const auto r = layout("<style>input{display:inline-block;width:200px}</style><div id=d><input type=hidden value=ALL><input type=HIDDEN value=Y></div>");
+    EXPECT_FLOAT_EQ(r.box("d").h, 0);
+}
