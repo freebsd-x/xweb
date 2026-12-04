@@ -100,6 +100,8 @@ struct Rule {
         std::vector<Token> condition;   // as a @media query, the container being the viewport
     };
     std::vector<Container> containers;
+    // The @layer it's in: 1 + its index in the sheet's layer_names; 0: in none.
+    uint16_t layer = 0;
 };
 
 struct FontFaceRule {
@@ -132,6 +134,9 @@ struct Stylesheet {
     std::vector<FontFaceRule> font_faces;
     std::vector<std::string> imports;   // @import URLs, in order
     std::vector<std::vector<Token>> import_media;   // each one's media query list (empty: always)
+    // Its cascade layers' full names ("a.b"; an anonymous one's starts with \x01), in the
+    // order they're first named (a block, or a statement `@layer a, b;`).
+    std::vector<std::string> layer_names;
 };
 
 [[nodiscard]] Stylesheet parseStylesheet(std::string_view css);

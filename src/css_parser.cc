@@ -854,6 +854,10 @@ private:
             return std::vector<Token>(tokens_.begin() + static_cast<std::ptrdiff_t>(prelude),
                                       tokens_.begin() + static_cast<std::ptrdiff_t>(e));
         };
+        if (name == "layer" && !has_block) {   // `@layer a, b;`: their order
+            for (const std::string& n : layerNames(preludeTokens(), out)) layerIndex(out, n);
+            return;
+        }
         if (name == "import" && !has_block) {
             // url, then perhaps layer(...), supports(...), then a media query list.
             const std::vector<Token> prelude = preludeTokens();
@@ -905,8 +909,12 @@ private:
         } else if (name == "supports") {
             if (supportsMatches(preludeTokens())) parseRange(begin, end, media, out, depth + 1);
         } else if (name == "layer") {
-            // Rules inside still apply, without the layer's order.
+            // Its rules, in it (the cascade puts what's in no layer over them).
+            const std::vector<std::string> names = layerNames(preludeTokens(), out);
+            const uint16_t before = layer_;
+            layer_ = layerIndex(out, names.empty() ? std::string("\x01") + std::to_string(++anonymous_layers_) : names.front());
             parseRange(begin, end, media, out, depth + 1);
+            layer_ = before;
         } else if (name == "container") {
             if (pushContainer(preludeTokens())) {
                 parseRange(begin, end, media, out, depth + 1);
@@ -985,6 +993,7 @@ private:
         if (!rule.declarations.empty()) {
             rule.media = media;
             rule.containers = containers_;
+            rule.layer = layer_;
             out.rules.push_back(std::move(rule));
         }
         nestedRules(sourceOf(begin, prelude_end), block, block_end, media, out, 1);
@@ -1078,7 +1087,13 @@ private:
                         nestedBlock(parent, inner, inner_end, media, out, depth + 1);
                         containers_.pop_back();
                     }
-                } else if (name == "layer" || name == "scope") {
+                } else if (name == "layer") {
+                    const std::vector<std::string> names = layerNames(condition, out);
+                    const uint16_t before = layer_;
+                    layer_ = layerIndex(out, names.empty() ? std::string("\x01") + std::to_string(++anonymous_layers_) : names.front());
+                    nestedBlock(parent, inner, inner_end, media, out, depth + 1);
+                    layer_ = before;
+                } else if (name == "scope") {
                     nestedBlock(parent, inner, inner_end, media, out, depth + 1);
                 }
                 continue;
@@ -1115,6 +1130,7 @@ private:
         if (!rule.declarations.empty()) {
             rule.media = media;
             rule.containers = containers_;
+            rule.layer = layer_;
             out.rules.push_back(std::move(rule));
         }
         nestedRules(selector, begin, end, media, out, depth);
@@ -1141,6 +1157,33 @@ private:
         return true;
     }
     std::vector<Rule::Container> containers_;
+    uint16_t layer_ = 0;   // the @layer rules are in now (see Rule::layer)
+    int anonymous_layers_ = 0;
+    // The names in an @layer prelude ("a.b, c"), each with the enclosing layer's before it.
+    std::vector<std::string> layerNames(const std::vector<Token>& prelude, const Stylesheet& sheet) const {
+        std::vector<std::string> out;
+        std::string cur;
+        for (const Token& t : prelude) {
+            if (t.type == TokenType::Ident) cur += t.text;
+            else if (t.type == TokenType::Delim && t.text == ".") cur += '.';
+            else if (t.type == TokenType::Comma) {
+                if (!cur.empty()) out.push_back(cur);
+                cur.clear();
+            }
+        }
+        if (!cur.empty()) out.push_back(cur);
+        if (layer_ && layer_ <= sheet.layer_names.size())
+            for (std::string& n : out) n = sheet.layer_names[layer_ - 1] + "." + n;
+        return out;
+    }
+    // A layer's place in the sheet's list (added if new): what Rule::layer holds.
+    uint16_t layerIndex(Stylesheet& out, const std::string& name) {
+        for (size_t i = 0; i < out.layer_names.size(); ++i)
+            if (out.layer_names[i] == name) return static_cast<uint16_t>(i + 1);
+        if (out.layer_names.size() >= 4000) return layer_;
+        out.layer_names.push_back(name);
+        return static_cast<uint16_t>(out.layer_names.size());
+    }
     const std::vector<Token>& tokens_;
     std::string_view source_;
 };

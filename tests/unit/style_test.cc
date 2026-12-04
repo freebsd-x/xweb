@@ -51,6 +51,18 @@ TEST(Cascade, SpecificityThenOrder) {
     EXPECT_EQ(s.of("e").color, kBlue);
 }
 
+// Cascade layers: what's in no layer beats any layer whatever its specificity, later
+// layers (in the order first named) beat earlier ones; !important the other way round.
+// hmall.com's reset in @layer base (html.x a{font-size:14px}) beat its own .tab rules.
+TEST(Cascade, Layers) {
+    const auto s = style("<style>@layer base, theme; @layer theme{#b{color:lime}} @layer base{html div#a{color:red} #b{color:red} #c{color:red!important}}"
+                         ".a{color:blue} .c{color:blue!important}</style>"
+                         "<div id=a class=a></div><div id=b></div><div id=c class=c></div>");
+    EXPECT_EQ(s.of("a").color, kBlue);    // unlayered over a layered one more specific
+    EXPECT_EQ(s.of("b").color, (Color{0, 255, 0, 255}));   // theme, named second, over base
+    EXPECT_EQ(s.of("c").color, kRed);     // a layer's !important over an unlayered one's
+}
+
 TEST(Cascade, ExpensiveSelectorFailsAlone) {
     // cnn.com: a :has() over a whole page's section ran out of matching steps, and every rule
     // after it went unmatched for that element (`*` with box-sizing: inherit among them).

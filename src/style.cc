@@ -2127,7 +2127,17 @@ struct IndexedSelector {
     size_t order;
     std::array<uint32_t, kMaxAncestorHashes> ancestors{};
     uint8_t ancestor_count = 0;
+    uint16_t layer = 0;   // its @layer's place in the document's layer order (0: none)
 };
+
+// A declaration's place in the cascade before its specificity: its layer's. What's in no
+// layer comes after every layer; reversed for !important (hmall.com's reset, in @layer
+// base with a long selector, beat the page's own unlayered rules).
+inline uint64_t layerKey(uint16_t layer, bool important, uint64_t specificity) {
+    constexpr uint64_t kNone = 4095;
+    const uint64_t rank = layer == 0 ? kNone : std::min<uint64_t>(layer, kNone - 1);
+    return ((important ? kNone - rank : rank) << 52) | (specificity & ((uint64_t{1} << 52) - 1));
+}
 
 // The hashes of what's in the compounds a selector's subject has to be inside of.
 void setAncestorHashes(IndexedSelector& entry) {
@@ -2735,6 +2745,12 @@ private:
         for (const css::KeyframesRule& k : sheet.keyframes)
             if (std::all_of(k.media.begin(), k.media.end(), [&](const Tokens& q) { return css::mediaMatches(q, out_.media_); })) keyframes_[k.name] = &k;
         const css::Stylesheet& kept = sheet;
+        // Its layers' places in the document's order (by when each is first named).
+        sheet_layer_ranks_.clear();
+        for (const std::string& name : sheet.layer_names) {
+            const auto [it, fresh] = layer_ranks_.try_emplace(name, static_cast<uint16_t>(std::min<size_t>(layer_ranks_.size() + 1, 4000)));
+            sheet_layer_ranks_.push_back(it->second);
+        }
         sheets_.push_back(std::move(parsed));
         for (const css::Rule& rule : kept.rules) {
             const bool applies = std::all_of(rule.media.begin(), rule.media.end(), [&](const Tokens& q) {
@@ -2800,6 +2816,7 @@ private:
             }
         }
         IndexedSelector entry{&sel, &rule, origin, ++order_};
+        if (rule.layer && rule.layer <= sheet_layer_ranks_.size()) entry.layer = sheet_layer_ranks_[rule.layer - 1];
         setAncestorHashes(entry);
         if (target_host_ && buckets == &target_->normal)
             for (const SimpleSelector& s : last.simple)
@@ -3380,7 +3397,7 @@ private:
             if (!hit) continue;
             if (!e.rule->containers.empty() && !containersMatch(el, *e.rule)) continue;
             for (const Declaration& d : e.rule->declarations)
-                out.push_back({&d, d.important, e.origin, e.selector->specificity.key(), e.order});
+                out.push_back({&d, d.important, e.origin, layerKey(e.layer, d.important, e.selector->specificity.key()), e.order});
         }
     }
 
@@ -6747,6 +6764,8 @@ private:
     StyledDocument& out_;
     const StyledDocument::SheetLoader& loader_;
     std::vector<std::shared_ptr<const css::Stylesheet>> sheets_;
+    std::unordered_map<std::string, uint16_t> layer_ranks_;   // each @layer's place, by its full name
+    std::vector<uint16_t> sheet_layer_ranks_;                  // the sheet being indexed's, by its own index
     bool recording_ = false, to_ua_ = false;
     int box_inherited_ = -1;   // whether one of those is one of kOwnBoxProperties' (-1: not known yet)
     std::unordered_map<const Node*, bool> has_arg_under_;
