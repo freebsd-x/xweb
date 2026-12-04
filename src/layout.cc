@@ -1839,7 +1839,11 @@ private:
             if (s.border_box) h -= b.frameHeight();
         }
         // Only pictures keep their shape: a text field made wider doesn't get taller.
-        const bool has_ratio = !(n->isHtml("input") || n->isHtml("textarea") || n->isHtml("select") || n->isHtml("progress") || n->isHtml("meter"));
+        // (An <iframe>, <embed> or <object> is 300 by 150 by default but has no shape of its
+        // own: given a width, it's still 150 tall. hankyung.com's 970px-wide ad frame came
+        // out 485 tall.)
+        const bool has_ratio = !(n->isHtml("input") || n->isHtml("textarea") || n->isHtml("select") || n->isHtml("progress") || n->isHtml("meter") ||
+                                 n->isHtml("iframe") || n->isHtml("embed") || n->isHtml("object"));
         float ratio = !has_ratio ? 0 : shape > 0 && !(n->attr("width") && n->attr("height")) ? shape
                                       : (natural_w > 0 && natural_h > 0) ? natural_w / natural_h : 0;
         // aspect-ratio: the page's shape instead (under `auto`, only for one with none of

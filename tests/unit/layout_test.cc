@@ -1508,3 +1508,10 @@ TEST(Text, BreaksAfterAnEllipsis) {
     EXPECT_FLOAT_EQ(r.box("a").h, 20);   // "ab…" / "cdefgh"
     EXPECT_FLOAT_EQ(r.box("b").h, 20);
 }
+
+// An iframe given only a width keeps its default 150px height (no 2:1 shape).
+TEST(Replaced, IframeHasNoAspectRatio) {
+    const auto r = layout("<iframe id=f style=\"width:970px;border:0\"></iframe>", 1000);
+    EXPECT_FLOAT_EQ(r.box("f").w, 970);
+    EXPECT_FLOAT_EQ(r.box("f").h, 150);
+}
