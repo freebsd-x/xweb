@@ -585,8 +585,9 @@ std::optional<web::PageScript::Host::CanvasText> canvasText(const std::string& t
     // (Korean text: the Korean font, Nanum; other CJK text the pan-CJK one.)
     FontFace* fallback = nullptr;
     const bool bold = weight >= FontWeight::SemiBold;
-    if (FontManager::hasHangul(text)) fallback = FontManager::getHangulFace(bold);
-    if (!fallback) fallback = FontManager::getCjkFace(bold);
+    const bool italic = style != FontStyle::Normal;
+    if (FontManager::hasHangul(text)) fallback = FontManager::getHangulFace(bold, italic);
+    if (!fallback) fallback = FontManager::getCjkFace(bold, italic);
     FontFace* symbols = FontManager::getLastResortFace();
     const uint32_t px = static_cast<uint32_t>(std::clamp(std::lround(size * scale), 1L, 1024L));
 
