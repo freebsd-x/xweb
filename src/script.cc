@@ -1725,6 +1725,7 @@ void PageScript::Impl::installWindow() {
         {"font-stretch", "100%"}, {"text-rendering", "auto"}, {"hyphens", "manual"}, {"tab-size", "8"},
         {"perspective", "none"}, {"backface-visibility", "visible"}, {"contain", "none"}, {"content-visibility", "visible"},
         {"inset", "auto"}, {"clear", "none"}, {"caret-color", "auto"}, {"accent-color", "auto"}, {"color-scheme", "normal"},
+        {"-webkit-line-clamp", "none"}, {"-webkit-box-orient", "horizontal"},
     };
     // What the host gives, in its names.
     static const char* const kHostNames[] = {

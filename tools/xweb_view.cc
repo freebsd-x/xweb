@@ -1514,7 +1514,11 @@ public:
         if (want("object-position")) out["object-position"] = len(s->object_x) + " " + len(s->object_y);
         if (want("float")) out["float"] = s->float_side == web::Float::Left ? "left" : s->float_side == web::Float::Right ? "right" : "none";
         if (want("overflow")) out["overflow"] = s->overflow_clip ? "hidden" : "visible";
-        if (want("line-height")) out["line-height"] = s->line_height > 0 ? px(s->line_height) : std::string("normal");
+        // (A number's line height is that many font sizes, in px.)
+        if (want("line-height"))
+            out["line-height"] = s->line_height_factor > 0 ? px(s->line_height_factor * s->font_size) : s->line_height > 0 ? px(s->line_height) : std::string("normal");
+        if (want("-webkit-line-clamp")) out["-webkit-line-clamp"] = s->line_clamp > 0 ? std::to_string(s->line_clamp) : std::string("none");
+        if (want("-webkit-box-orient")) out["-webkit-box-orient"] = s->box_orient_vertical ? "vertical" : "horizontal";
         if (want("min-width")) out["min-width"] = len(s->min_width);
         if (want("min-height")) out["min-height"] = len(s->min_height);
         if (want("max-width")) out["max-width"] = s->max_width.is_auto ? std::string("none") : len(s->max_width);

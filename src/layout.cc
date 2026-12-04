@@ -3518,14 +3518,16 @@ private:
         if (lines <= keep) return content_h;
         std::vector<Box::Fragment> out;
         // As tall as the lines kept: where the first one dropped would have started, less
-        // where the first one did (each the same way down its line).
-        float first_y = -1, dropped_y = -1;
+        // where the first one did (each the same way down its line). (A fragment's y may be
+        // above its line's top: a font taller than the line height, korea.kr's Noto Sans KR
+        // at line-height 1.4, whose lists weren't cut at all.)
+        std::optional<float> first_y, dropped_y;
         for (const Box::Fragment& f : b.fragments) {
-            if (f.line == 0 && first_y < 0) first_y = f.y;
-            if (f.line == keep && dropped_y < 0) dropped_y = f.y;
+            if (f.line == 0 && !first_y) first_y = f.y;
+            if (f.line == keep && !dropped_y) dropped_y = f.y;
             if (f.line < keep) out.push_back(f);
         }
-        const float bottom = first_y >= 0 && dropped_y >= 0 ? dropped_y - first_y : content_h;
+        const float bottom = first_y && dropped_y ? *dropped_y - *first_y : content_h;
         static const std::string kEllipsis = "\u2026";
         const float ellipsis_w = text_.width(kEllipsis, fontOf(s));
         const float avail = b.width - ellipsis_w;

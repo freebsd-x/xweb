@@ -1492,3 +1492,11 @@ TEST(Forms, HiddenInputStaysHidden) {
     const auto r = layout("<style>input{display:inline-block;width:200px}</style><div id=d><input type=hidden value=ALL><input type=HIDDEN value=Y></div>");
     EXPECT_FLOAT_EQ(r.box("d").h, 0);
 }
+
+// Lines cut by -webkit-line-clamp when the font is taller than the line (its text starts
+// above the line's top): korea.kr's Noto Sans KR at line-height 1.4 wasn't cut at all.
+TEST(Text, LineClampWithAFontTallerThanItsLines) {
+    const auto r = layout("<div id=c style=\"display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;"
+                          "font-size:20px;line-height:14px;width:40px\">aa bb cc dd ee</div>");
+    EXPECT_FLOAT_EQ(r.box("c").h, 28);
+}
