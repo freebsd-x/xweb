@@ -1505,6 +1505,11 @@ private:
 
     // How wide something sized by its content is, with this much room.
     float shrinkToFit(Box& b, float room) {
+        // aspect-ratio with a fixed height: its width from that, whatever is in it
+        // (news.naver.com's subscribe buttons, an empty inline-block ::before of height
+        // 22px and aspect-ratio 2.08, were 0 wide).
+        if (b.style->width_keyword == ComputedStyle::WidthKeyword::None)
+            if (const auto w = ratioWidth(b)) return *w;
         switch (b.style->width_keyword) {
             case ComputedStyle::WidthKeyword::MaxContent: return preferredWidth(b);
             case ComputedStyle::WidthKeyword::MinContent: return minContentWidth(b);
@@ -1545,6 +1550,8 @@ private:
         b.laid_width = b.measured_width = -1;
         // A size container's is as if there were nothing in it.
         if (b.node && b.kind == BoxKind::Block && b.style && b.style->container_type) return 0;
+        if (b.style && b.style->width_keyword == ComputedStyle::WidthKeyword::None)
+            if (const auto w = ratioWidth(b)) return *w;   // (aspect-ratio from a fixed height)
         // A picture's is its own size (the width it gives itself, else its natural one; a
         // percentage of no room is none): laid out as an empty inline, it was 0, and a flex
         // item's automatic minimum with it (weather.go.kr's map markers, an <img> of

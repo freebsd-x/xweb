@@ -1515,3 +1515,12 @@ TEST(Replaced, IframeHasNoAspectRatio) {
     EXPECT_FLOAT_EQ(r.box("f").w, 970);
     EXPECT_FLOAT_EQ(r.box("f").h, 150);
 }
+
+// An inline-block (or float) with aspect-ratio and a fixed height takes its width from
+// them, empty or not (news.naver.com's subscribe buttons' ::before was 0 wide).
+TEST(Block, AspectRatioWidthFromHeightWhenShrinkWrapped) {
+    const auto r = layout("<div><span id=a style=\"display:inline-block;aspect-ratio:2;height:20px\"></span></div>"
+                          "<div id=f style=\"float:left;aspect-ratio:3;height:10px\"></div>");
+    EXPECT_FLOAT_EQ(r.box("a").w, 40);
+    EXPECT_FLOAT_EQ(r.box("f").w, 30);
+}
