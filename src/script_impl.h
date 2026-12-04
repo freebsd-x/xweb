@@ -242,6 +242,8 @@ struct PageScript::Impl {
         for (auto& [n, w] : wrappers) roots.push_back(Value::object(w));
         for (auto& [n, w] : style_wrappers) roots.push_back(Value::object(w));
         for (auto& [n, w] : classlist_wrappers) roots.push_back(Value::object(w));
+        for (auto& [n, m] : attrmaps)
+            if (m.map) roots.push_back(Value::object(m.map));
         domRoots(roots);
         for (const Value& t : tasks) roots.push_back(t);
         for (const Timer& t : timers) {
@@ -266,7 +268,12 @@ struct PageScript::Impl {
     // browser (el.style === el.style). A framework that keeps one in its reactive state and
     // got a new one each time saw a change each time, and rendered for ever (lguplus.com).
     std::unordered_map<const Node*, Object*> style_wrappers, classlist_wrappers;
-    std::unordered_map<const Node*, size_t> classlist_shown;   // how many tokens its object has as indices
+    std::unordered_map<const Node*, size_t> classlist_shown;
+    struct AttrMap {
+        Object* map = nullptr;
+        std::vector<std::pair<std::string, Object*>> attrs;   // what it has now, by name
+    };
+    std::unordered_map<const Node*, AttrMap> attrmaps;   // el.attributes, the same each time   // how many tokens its object has as indices
     Object* proto_target = nullptr;
     Object* proto_node = nullptr;
     Object* proto_element = nullptr;
@@ -496,6 +503,8 @@ struct PageScript::Impl {
         std::string name, value, path;
         double expires = -1;   // ms since the epoch; -1: for the session
     };
+    std::optional<std::string> net_cookie;   // host.cookie's last answer, and when (now())
+    double net_cookie_at = 0;
     static std::map<std::string, std::vector<PageCookie>>& cookieJar() {
         static std::map<std::string, std::vector<PageCookie>> jar;
         return jar;

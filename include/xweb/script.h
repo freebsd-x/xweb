@@ -97,6 +97,10 @@ public:
             std::string error;          // when not ok: why
         };
         std::function<void(const Request&, std::function<void(Response)> done)> fetch;
+        // document.cookie through the browser's own cookies (the server's, and what scripts
+        // set, sent with requests): with `set` null, what a script at `url` may read; else
+        // sets one. Nothing: not available, and the page's scripts keep theirs to themselves.
+        std::function<std::optional<std::string>(const std::string& url, const std::string* set)> cookie;
     };
 
     PageScript(Document& doc, Host host);

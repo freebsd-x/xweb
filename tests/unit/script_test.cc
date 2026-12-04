@@ -1808,6 +1808,21 @@ TEST(Script, AttributesAreANamedNodeMapOfAttrs) {
     EXPECT_EQ(p.console, "log:true true 2 t title null function\n") << p.console;
 }
 
+// el.attributes is the same map each time, with the same Attr for an attribute, kept up
+// to date as attributes come and go.
+TEST(Script, AttributesAreTheSameMapEachTime) {
+    Page p(R"(<body><div id=d title=t lang=ko></div><script>
+        const d = document.getElementById('d');
+        const m = d.attributes, title = m.title;
+        d.setAttribute('title', 'u');
+        d.removeAttribute('id');
+        d.setAttribute('dir', 'rtl');
+        const m2 = d.attributes;
+        console.log(m === m2, m2.title === title, title.value, m2.length, m2[0].name, m2[2].name, m2.id, m2[3]);
+        </script>)");
+    EXPECT_EQ(p.console, "log:true true u 3 title dir undefined undefined\n") << p.console;
+}
+
 // Logical properties through element.style land in its style attribute (React writes
 // style.insetInlineStart: airbnb.co.kr's tab icons kept their 0 and sat on their labels).
 TEST(Script, StyleTakesLogicalProperties) {

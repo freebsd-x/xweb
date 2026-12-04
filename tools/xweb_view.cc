@@ -3464,6 +3464,10 @@ private:
                 });
             }).detach();
         };
+        // document.cookie: the browser's cookies for a page on the web (the compositor
+        // allows this process's site's only); a file's page keeps its own.
+        if (const web::Url u = web::parseUrl(page_url); u.scheme == "http" || u.scheme == "https")
+            host.cookie = [](const std::string& url, const std::string* set) { return fbx::xkit::documentCookie(url, set); };
         // fetch() and XMLHttpRequest. The broker can't show us a response's headers, so
         // there's no CORS check to make; instead: cookies only for the page's own origin,
         // and nothing on this machine or the local network for a page that isn't there.

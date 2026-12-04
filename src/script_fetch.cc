@@ -154,6 +154,7 @@ Value PageScript::Impl::browserFetch(Args a) {
     // Settle the page's promise from a response the page may have (or not).
     auto finish = [self, alive, promise, origin, same, opaque, with_credentials](Host::Response r) {
         if (alive.expired()) return;
+        self->net_cookie.reset();   // its Set-Cookie may have changed document.cookie
         auto& pend = self->pending_fetches;
         pend.erase(std::remove(pend.begin(), pend.end(), promise), pend.end());
         self->rt.setStepBudget(kTaskBudget);

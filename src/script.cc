@@ -587,29 +587,43 @@ void PageScript::Impl::installElement() {
         return Value::object(rt.newArray(std::move(out)));
     });
     accessor(p, u"attributes", [self](Runtime& rt, const Value& t, Args) {
-        // A NamedNodeMap's worth: Attr-like objects by index and by name.
+        // A NamedNodeMap: Attr objects by index and by name, the same map and the same Attr
+        // for an attribute each time (el.attributes === el.attributes), brought up to date.
         Node* el = self->thisElement(t);
-        std::vector<Value> out;
+        Impl::AttrMap& m = self->attrmaps[el];
+        if (!m.map) {
+            m.map = rt.newArray({});
+            if (self->proto_attrmap) m.map->prototype = self->proto_attrmap;   // item() and getNamedItem() there
+        }
+        for (const auto& [name, attr] : m.attrs)
+            if (name != "length") rt.deleteProperty(m.map, PropertyKey(js::utf16(name)));
+        std::vector<std::pair<std::string, Object*>> now;
         for (const auto& at : el->attrs) {
-            Object* o = self->proto_attr ? rt.newObject(self->proto_attr) : rt.newObject();
-            rt.put(o, u"name", str(at.name), js::kEnumerable);
-            rt.put(o, u"localName", str(at.name), js::kEnumerable);
-            rt.put(o, u"nodeName", str(at.name), js::kEnumerable);
+            Object* o = nullptr;
+            for (const auto& [name, attr] : m.attrs)
+                if (name == at.name) o = attr;
+            if (!o) {
+                o = self->proto_attr ? rt.newObject(self->proto_attr) : rt.newObject();
+                rt.put(o, u"name", str(at.name), js::kEnumerable);
+                rt.put(o, u"localName", str(at.name), js::kEnumerable);
+                rt.put(o, u"nodeName", str(at.name), js::kEnumerable);
+                rt.put(o, u"nodeType", Value::number(2), js::kEnumerable);
+                rt.put(o, u"specified", Value::boolean(true), js::kEnumerable);
+                rt.put(o, u"namespaceURI", Value::null(), js::kEnumerable);
+                rt.put(o, u"ownerElement", t, js::kEnumerable);
+            }
             rt.put(o, u"value", str(at.value), js::kEnumerable | js::kWritable);
             rt.put(o, u"nodeValue", str(at.value), js::kEnumerable);
-            rt.put(o, u"nodeType", Value::number(2), js::kEnumerable);
-            rt.put(o, u"specified", Value::boolean(true), js::kEnumerable);
-            rt.put(o, u"namespaceURI", Value::null(), js::kEnumerable);
-            rt.put(o, u"ownerElement", t, js::kEnumerable);
-            out.push_back(Value::object(o));
+            now.emplace_back(at.name, o);
         }
-        Object* map = rt.newArray(std::vector<Value>(out));
-        for (size_t i = 0; i < el->attrs.size(); ++i) {
-            const std::u16string name = js::utf16(el->attrs[i].name);
-            if (!map->own(PropertyKey(name))) rt.put(map, name, out[i], js::kConfigurable);
+        m.map->elements.clear();   // by index: the array's own elements
+        for (const auto& [name, attr] : now) m.map->elements.push_back(Value::object(attr));
+        for (const auto& [name, attr] : now) {
+            const std::u16string key = js::utf16(name);
+            if (!m.map->own(PropertyKey(key))) rt.put(m.map, key, Value::object(attr), js::kConfigurable);
         }
-        if (self->proto_attrmap) map->prototype = self->proto_attrmap;   // item() and getNamedItem() there
-        return Value::object(map);
+        m.attrs = std::move(now);
+        return Value::object(m.map);
     });
     accessor(p, u"dataset", [self](Runtime& rt, const Value& t, Args) {
         // A copy of the data-* attributes: reading works; writing goes nowhere yet.
@@ -1334,7 +1348,17 @@ void PageScript::Impl::installDocument() {
     const auto nowMs = [] {
         return std::chrono::duration<double, std::milli>(std::chrono::system_clock::now().time_since_epoch()).count();
     };
-    accessor(p, u"cookie", [cookieOrigin, cookiePath, nowMs](Runtime&, const Value&, Args) {
+    accessor(p, u"cookie", [self, cookieOrigin, cookiePath, nowMs](Runtime&, const Value&, Args) {
+        if (self->host.cookie) {
+            // The browser's, read again after a while, a set or a response (Set-Cookie):
+            // pages read it in loops.
+            const double now = self->now();
+            if (!self->net_cookie || now - self->net_cookie_at > 1000) {
+                self->net_cookie = self->host.cookie(self->host.url, nullptr);
+                self->net_cookie_at = now;
+            }
+            if (self->net_cookie) return str(*self->net_cookie);
+        }
         auto& jar = Impl::cookieJar()[cookieOrigin()];
         const double now = nowMs();
         std::erase_if(jar, [now](const Impl::PageCookie& c) { return c.expires >= 0 && c.expires <= now; });
@@ -1354,6 +1378,10 @@ void PageScript::Impl::installDocument() {
     }, [self, cookieOrigin, cookiePath, nowMs](Runtime& rt, const Value&, Args a) {
         const std::string text = js::utf8(rt.toStringValue(arg(a, 0)));
         if (text.size() > 4096) return Value::undefined();
+        if (self->host.cookie) {
+            self->net_cookie.reset();
+            if (self->host.cookie(self->host.url, &text)) return Value::undefined();
+        }
         const auto trim = [](std::string v) {
             const size_t b = v.find_first_not_of(" \t"), e = v.find_last_not_of(" \t");
             return b == std::string::npos ? std::string{} : v.substr(b, e - b + 1);
