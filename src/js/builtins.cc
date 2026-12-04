@@ -326,6 +326,17 @@ std::vector<PropertyKey> ownKeysOf(Runtime& rt, Object* o) {
 
 std::vector<PropertyKey> enumerableOwnKeys(Runtime& rt, Object* o) {
     std::vector<PropertyKey> out;
+    // A plain object's at once, in order, when none could be an index (they'd come first).
+    if ((o->cls == ObjectClass::Ordinary || o->cls == ObjectClass::Function || o->cls == ObjectClass::Error) && o->elements.empty() && !o->ownLater()) {
+        bool ok = true;
+        o->forEachOwn([&](const PropertyKey& k, const Property& p) {
+            if (!ok || k.isSymbol()) return;
+            if (k.name.size() && k.name[0] >= u'0' && k.name[0] <= u'9') ok = false;
+            else if (p.flags & kEnumerable) out.push_back(k);
+        });
+        if (ok) return out;
+        out.clear();
+    }
     for (const PropertyKey& k : ownKeysOf(rt, o)) {
         if (k.isSymbol()) continue;
         Property p;
@@ -1680,6 +1691,10 @@ void Runtime::installBuiltins() {
         if (e > b) checkNewArrayLength(rt, e - b);
         Object* species = arraySpeciesCreate(rt, o, e > b ? e - b : 0);
         std::vector<Value> out;
+        // A plain array's elements, no holes among them: copied as they are.
+        if (!species && o->cls == ObjectClass::Array && e <= o->elements.size() && b <= e &&
+            std::none_of(o->elements.begin() + static_cast<ptrdiff_t>(b), o->elements.begin() + static_cast<ptrdiff_t>(e), [](const Value& v) { return v.isEmpty(); }))
+            return Value::object(rt.newArray(std::vector<Value>(o->elements.begin() + static_cast<ptrdiff_t>(b), o->elements.begin() + static_cast<ptrdiff_t>(e))));
         for (uint64_t i = b; i < e; ++i) out.push_back(hasElement(rt, o, i) ? elementAt(rt, o, i) : Value::empty());
         if (species) return fillSpecies(rt, species, out, true);
         return Value::object(rt.newArray(std::move(out)));

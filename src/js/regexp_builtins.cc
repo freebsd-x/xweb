@@ -44,7 +44,21 @@ size_t advance(const std::u16string& s, size_t i, bool unicode) {
     return s[i] >= 0xD800 && s[i] <= 0xDBFF && s[i + 1] >= 0xDC00 && s[i + 1] <= 0xDFFF ? i + 2 : i + 1;
 }
 
-void setLastIndex(Runtime& rt, Object* r, double v) { rt.set(Value::object(r), u"lastIndex", Value::number(v), true); }
+// (Keys made once: one from a literal is a new string each time, and exec runs in loops.)
+const PropertyKey& kLastIndex() { static const PropertyKey k(u"lastIndex"); return k; }
+const PropertyKey& kExecKey() { static const PropertyKey k(u"exec"); return k; }
+const PropertyKey& kIndexKey() { static const PropertyKey k(u"index"); return k; }
+const PropertyKey& kInputKey() { static const PropertyKey k(u"input"); return k; }
+const PropertyKey& kGroupsKey() { static const PropertyKey k(u"groups"); return k; }
+
+void setLastIndex(Runtime& rt, Object* r, double v) {
+    // Its own writable data property, as a RegExp's is: set in place.
+    if (const Property* p = r->own(kLastIndex()); p && (p->flags & (kAccessor | kWritable)) == kWritable && r->cls == ObjectClass::RegExp) {
+        const_cast<Property*>(p)->value = Value::number(v);
+        return;
+    }
+    rt.set(Value::object(r), kLastIndex(), Value::number(v), true);
+}
 
 // The source as /…/ shows it: slashes and line breaks escaped, never empty.
 std::u16string escapeSource(const std::u16string& src) {
@@ -99,10 +113,11 @@ Object* allocRegExp(Runtime& rt, Object* proto) {
 }
 
 // RegExpBuiltinExec: one match from lastIndex (or the start), as the array exec gives.
-Value builtinExec(Runtime& rt, Object* r, const JSString& str) {
+Value builtinExec(Runtime& rt, Object* r, const JSString& str, bool match_only = false) {
     const std::shared_ptr<const regex::Program> program = r->regexp;   // held: a callback can't free it mid-match
     const regex::Flags& f = regex::flagsOf(*program);
-    double last = toLength(rt, rt.get(Value::object(r), u"lastIndex"));
+    const Property* own_last = r->own(kLastIndex());
+    double last = toLength(rt, own_last && !(own_last->flags & kAccessor) && own_last->value.isNumber() ? own_last->value : rt.get(Value::object(r), kLastIndex()));
     // A slice matched where it is, not copied (after lastIndex: its valueOf could flatten it).
     const std::u16string_view s = str.view();
     const bool keeps = f.global || f.sticky;
@@ -113,6 +128,11 @@ Value builtinExec(Runtime& rt, Object* r, const JSString& str) {
         return Value::null();
     }
     if (keeps) setLastIndex(rt, r, caps[1]);
+    if (match_only) {   // (test(): whether, and the statics; no array)
+        rt.regexp_last_input = str;
+        rt.regexp_last_caps = std::move(caps);
+        return Value::boolean(true);
+    }
     const size_t groups = regex::groupCount(*program);
     std::vector<Value> items;
     items.reserve(groups + 1);
@@ -129,9 +149,9 @@ Value builtinExec(Runtime& rt, Object* r, const JSString& str) {
         groups_value = Value::object(g);
     }
     Object* a = rt.newArray(std::move(items));
-    a->define(u"index", {Value::number(caps[0]), nullptr, nullptr, kDefaultFlags});
-    a->define(u"input", {Value::string(str), nullptr, nullptr, kDefaultFlags});
-    a->define(u"groups", {groups_value, nullptr, nullptr, kDefaultFlags});
+    a->define(kIndexKey(), {Value::number(caps[0]), nullptr, nullptr, kDefaultFlags});
+    a->define(kInputKey(), {Value::string(str), nullptr, nullptr, kDefaultFlags});
+    a->define(kGroupsKey(), {groups_value, nullptr, nullptr, kDefaultFlags});
     if (f.has_indices) {
         std::vector<Value> pairs;
         for (size_t g = 0; g <= groups; ++g) {
@@ -161,9 +181,9 @@ const std::u16string& lastInput(Runtime& rt) {
 }
 
 // RegExpExec: the object's own exec if it has one, else the built-in.
-Value regExpExec(Runtime& rt, Object* r, const JSString& s) {
-    const Value exec = rt.get(Value::object(r), u"exec");
-    if (exec.isObject() && exec.asObject() == rt.regexp_exec && asRegExp(Value::object(r))) return builtinExec(rt, r, s);
+Value regExpExec(Runtime& rt, Object* r, const JSString& s, bool match_only = false) {
+    const Value exec = rt.get(Value::object(r), kExecKey());
+    if (exec.isObject() && exec.asObject() == rt.regexp_exec && asRegExp(Value::object(r))) return builtinExec(rt, r, s, match_only);
     if (rt.isCallable(exec)) {
         const Value sv = Value::string(s);
         const Value result = rt.call(exec, Value::object(r), std::span<const Value>(&sv, 1));
@@ -380,7 +400,8 @@ void Runtime::installRegExp() {
     regexp_exec = get(regexp_prototype, u"exec", Value::object(regexp_prototype)).asObject();
     method(regexp_prototype, u"test", 1, [](Runtime& rt, const Value& t, Args a) {
         Object* r = thisObject(rt, t, "test");
-        return Value::boolean(!regExpExec(rt, r, rt.toString(arg(a, 0))).isNull());
+        const Value got = regExpExec(rt, r, rt.toString(arg(a, 0)), true);
+        return Value::boolean(got.isBoolean() ? got.asBoolean() : !got.isNull());
     });
     method(regexp_prototype, u"toString", 0, [](Runtime& rt, const Value& t, Args) {
         thisObject(rt, t, "toString");

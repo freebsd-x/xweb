@@ -3276,7 +3276,33 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                     case OpForInPrep: {
                         const Value subject = r[o[2]];
                         Object* it = rt_.allocate<Object>(nullptr, ObjectClass::Internal);
-                        if (!subject.isNullish()) {
+                        // The common case at once: plain objects all the way up, no index
+                        // keys (they come first, in order), nothing enumerable inherited (so
+                        // no name to see twice). GTM's for-in loops took 3 microseconds each.
+                        bool done = false;
+                        if (subject.isObject()) {
+                            Object* obj = subject.asObject();
+                            const auto plain = [](const Object* o) {
+                                return (o->cls == ObjectClass::Ordinary || o->cls == ObjectClass::Function || o->cls == ObjectClass::Error) && o->elements.empty() &&
+                                       !o->ownLater();
+                            };
+                            bool ok = true;
+                            for (const Object* cur = obj; cur && ok; cur = cur->prototype) ok = plain(cur);
+                            if (ok) {
+                                obj->forEachOwn([&](const PropertyKey& k, const Property& p) {
+                                    if (!ok || k.isSymbol()) return;
+                                    if (k.name.size() && k.name[0] >= u'0' && k.name[0] <= u'9') ok = false;   // (maybe an index)
+                                    else if (p.flags & kEnumerable) it->elements.push_back(Value::string(k.name.str()));
+                                });
+                                for (const Object* cur = obj->prototype; cur && ok; cur = cur->prototype)
+                                    cur->forEachOwn([&](const PropertyKey& k, const Property& p) {
+                                        if (ok && !k.isSymbol() && (p.flags & kEnumerable)) ok = false;
+                                    });
+                                if (ok) done = true;
+                                else it->elements.clear();
+                            }
+                        }
+                        if (!done && !subject.isNullish()) {
                             // Enumerable string keys, own then inherited, each name once.
                             Object* obj = rt_.toObject(subject);
                             std::unordered_set<std::u16string> seen;
