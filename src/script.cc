@@ -2320,6 +2320,18 @@ void PageScript::toggle(Node* details) {
     s.fire(details, u"toggle", false, false);
 }
 
+void PageScript::mediaEvent(Node* media, const std::string& type) {
+    Impl& s = *impl_;
+    if (!media) return;
+    const Value hook = s.rt.get(Value::object(s.rt.global()), u"__xwebMediaEvent");
+    if (!s.rt.isCallable(hook)) return;
+    s.task([&] {
+        const Value args[2] = {s.wrap(media), str(type)};
+        s.rt.call(hook, Value::undefined(), std::span<const Value>(args, 2));
+    });
+    s.drainMicrotasks();
+}
+
 void PageScript::scrolled() { impl_->fire(nullptr, u"scroll", false, false); }
 
 std::optional<double> PageScript::dueIn() const {

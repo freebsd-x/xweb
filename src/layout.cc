@@ -16,6 +16,20 @@
 
 namespace fbx::xweb {
 
+std::string videoSource(const Node* video) {
+    char key[48];
+    std::snprintf(key, sizeof key, "xweb:video:%llx", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(video)));
+    return key;
+}
+
+const Node* videoOfSource(std::string_view src) {
+    if (!src.starts_with("xweb:video:")) return nullptr;
+    const std::string hex(src.substr(11));
+    char* end = nullptr;
+    const unsigned long long p = std::strtoull(hex.c_str(), &end, 16);
+    return end && *end == '\0' && p ? reinterpret_cast<const Node*>(static_cast<uintptr_t>(p)) : nullptr;
+}
+
 namespace {
 
 constexpr float kUnbounded = 1e7f;     // "as wide as the content wants"
@@ -1720,12 +1734,15 @@ private:
                 }
             }
         } else if (n->isHtml("video")) {
-            // Before its frames, a video is the size of its poster.
-            if (const std::string* poster = n->attr("poster"); poster && !poster->empty() && images_)
-                if (const auto size = images_->imageSize(*poster)) {
+            // Its frames' size; before them, its poster's.
+            if (images_) {
+                std::optional<std::pair<float, float>> size = images_->imageSize(videoSource(n));
+                if (const std::string* poster = n->attr("poster"); !size && poster && !poster->empty()) size = images_->imageSize(*poster);
+                if (size) {
                     natural_w = size->first;
                     natural_h = size->second;
                 }
+            }
         } else if (n->ns == Namespace::Svg && n->name == "svg") {
             const auto size_attr = [n](const char* name) -> std::optional<float> {
                 const std::string* v = n->attr(name);
@@ -4663,8 +4680,10 @@ private:
         // A picture: an <img>'s source, or a <video>'s poster (all of a video we show).
         const bool is_img = n->isHtml("img");
         if (is_img || n->isHtml("video")) {
-            const std::optional<std::string> chosen = is_img ? imageSourceOf(n, {vw_, vh_}) : std::nullopt;
-            const std::string* src = is_img ? (chosen ? &*chosen : nullptr) : n->attr("poster");
+            std::optional<std::string> chosen = is_img ? imageSourceOf(n, {vw_, vh_}) : std::nullopt;
+            if (!is_img && images_)
+                if (std::string frame = videoSource(n); images_->imageSize(frame)) chosen = std::move(frame);   // its frame, once it has one
+            const std::string* src = chosen ? &*chosen : is_img ? nullptr : n->attr("poster");
             if (src && src->empty()) src = nullptr;
             if (src && images_ && (images_->imageSize(*src) || images_->imageRatio(*src))) {
                 PaintOp op;

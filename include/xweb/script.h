@@ -104,6 +104,17 @@ public:
         // set, sent with requests): with `set` null, what a script at `url` may read; else
         // sets one. Nothing: not available, and the page's scripts keep theirs to themselves.
         std::function<std::optional<std::string>(const std::string& url, const std::string* set)> cookie;
+        // <video> and <audio>: what a page's script asks of one ("play", "pause", "seek"
+        // to `value` seconds, "loop" and "rate" set to `value`, "load" again), and how it
+        // is. Without them, media can't play (play() is refused).
+        struct MediaState {
+            bool loaded = false;   // its first frame and duration are in
+            bool ended = false;
+            double duration = 0, time = 0;
+            uint32_t width = 0, height = 0;   // the video's own size
+        };
+        std::function<void(const Node* media, const std::string& op, double value)> media_control;
+        std::function<std::optional<MediaState>(const Node* media)> media_state;
     };
 
     PageScript(Document& doc, Host host);
@@ -137,6 +148,10 @@ public:
     void scrolled();
     // Opens or closes a <details>, as clicking its summary does, and says so with "toggle".
     void toggle(Node* details);
+    // What became of a <video> or <audio> (see Host::media_control): "loadedmetadata"
+    // (and the rest of its loading), "playing", "timeupdate", "ended", "error"; or
+    // "autoplay", when one with the attribute can start.
+    void mediaEvent(Node* media, const std::string& type);
     // An image has come (or failed): "load" (or "error") at each <img> showing it.
     void imageLoaded(const std::string& url, bool ok);
     // A stylesheet has come (or failed): "load" (or "error") at each <link> that names it,

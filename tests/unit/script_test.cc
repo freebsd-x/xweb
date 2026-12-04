@@ -22,6 +22,8 @@ struct Page {
     std::vector<const Node*> activated, submitted;
     std::vector<std::string> fetched;
     std::vector<std::function<void()>> pending;   // network answers, delivered by deliver()
+    std::map<const Node*, PageScript::Host::MediaState> media;   // a pretend player's, by element
+    std::string media_ops;
     void deliver() {
         while (!pending.empty()) {
             auto todo = std::move(pending);
@@ -92,6 +94,15 @@ struct Page {
             else if (r.url == "https://api.other.test/rw") answer(200, "text/plain", "put ok", {{"access-control-allow-origin", "https://example.org"}});
             else res.error = "unreachable";
             pending.push_back([done, res] { done(res); });
+        };
+        host.media_control = [this](const Node*, const std::string& op, double value) {
+            std::ostringstream v;
+            v << value;
+            media_ops += op + "(" + v.str() + ") ";
+        };
+        host.media_state = [this](const Node* n) -> std::optional<PageScript::Host::MediaState> {
+            const auto it = media.find(n);
+            return it == media.end() ? PageScript::Host::MediaState{} : it->second;
         };
         // A synchronous request: the same answers, at once.
         host.fetch_sync = [this, fetch = host.fetch](const PageScript::Host::Request& r) {
@@ -1815,6 +1826,34 @@ TEST(Script, AttributesAreANamedNodeMapOfAttrs) {
                     m.item(5), typeof NamedNodeMap.prototype.getNamedItem);
         </script>)");
     EXPECT_EQ(p.console, "log:true true 2 t title null function\n") << p.console;
+}
+
+// A <video> plays through the browser: play() asks it, and resolves once it says it's
+// playing; its state and events are what the browser says of it, in their order.
+TEST(Script, VideoPlaysThroughTheBrowser) {
+    Page p(R"(<body><video id=v src=a.mp4 loop></video><button id=b></button><script>
+        const v = document.getElementById('v'), log = [];
+        for (const t of ['play', 'playing', 'loadedmetadata', 'pause', 'ended', 'error'])
+            v.addEventListener(t, () => log.push(t));
+        console.log(v.paused, v.readyState, isNaN(v.duration), v.canPlayType('video/mp4'), v.canPlayType('application/vnd.apple.mpegurl') === '',
+                    v.canPlayType('video/mp4; codecs="avc1.42E01E"'), v.loop, v.currentSrc);
+        v.play().then(() => log.push('resolved'));
+        document.getElementById('b').onclick = () => {
+            console.log(log.join(), v.paused, v.readyState, v.duration, v.currentTime, v.videoWidth + 'x' + v.videoHeight);
+            v.pause();
+            v.currentTime = 4;
+        };
+        </script>)");
+    Node* v = p.byId("v");
+    p.script->tick();   // (loading takes a while: "play" is said by then)
+    p.media[v] = PageScript::Host::MediaState{true, false, 10, 2.5, 320, 180};
+    p.script->mediaEvent(v, "loadedmetadata");
+    p.script->mediaEvent(v, "playing");
+    for (int i = 0; i < 5; ++i) p.script->tick();
+    p.script->click(p.byId("b"), 1, 1);
+    EXPECT_EQ(p.console, "log:true 0 true maybe true probably true https://example.org/dir/a.mp4\n"
+                         "log:play,loadedmetadata,playing,resolved false 4 10 2.5 320x180\n") << p.console;
+    EXPECT_EQ(p.media_ops, "play(1) pause(0) seek(4) ");
 }
 
 // A synchronous XMLHttpRequest has its answer when send() returns (jQuery's async: false);

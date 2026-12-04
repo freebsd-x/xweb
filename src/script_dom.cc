@@ -753,22 +753,22 @@ void PageScript::Impl::installDom() {
                  return Value::undefined();
              });
     // Media, canvas and images: as far as a page needs them not to fail.
-    rt.put(media, u"paused", Value::boolean(true), js::kWritable | js::kConfigurable);
-    rt.put(media, u"muted", Value::boolean(false), js::kWritable | js::kConfigurable);
-    rt.put(media, u"volume", Value::number(1), js::kWritable | js::kConfigurable);
-    rt.put(media, u"currentTime", Value::number(0), js::kWritable | js::kConfigurable);
-    rt.put(media, u"duration", Value::number(NAN), js::kWritable | js::kConfigurable);
-    rt.put(media, u"readyState", Value::number(0), js::kWritable | js::kConfigurable);
-    method(media, u"play", 0, [](Runtime& rt, const Value&, Args) {
-        Object* e = rt.newError("Error", "media can't play here yet");
-        rt.put(e, u"name", str("NotSupportedError"), js::kWritable | js::kConfigurable);
-        Object* p = rt.newPromise();
-        rt.rejectPromise(p, Value::object(e));
-        return Value::object(p);
+    // (The rest of HTMLMediaElement is the prelude's, on these.)
+    // __xwebMedia(element, op, value): asks the browser; false if there's none to ask.
+    method(rt.global(), u"__xwebMedia", 3, [self](Runtime& rt, const Value&, Args a) {
+        if (!self->host.media_control || !arg(a, 0).isObject()) return Value::boolean(false);
+        const Node* n = self->thisElement(arg(a, 0));
+        self->host.media_control(n, js::utf8(rt.toStringValue(arg(a, 1))), rt.toNumber(arg(a, 2)));
+        return Value::boolean(true);
     });
-    method(media, u"pause", 0, [](Runtime&, const Value&, Args) { return Value::undefined(); });
-    method(media, u"load", 0, [](Runtime&, const Value&, Args) { return Value::undefined(); });
-    method(media, u"canPlayType", 1, [](Runtime&, const Value&, Args) { return str(""); });
+    // __xwebMediaState(element): [loaded, ended, duration, time, width, height], or null.
+    method(rt.global(), u"__xwebMediaState", 1, [self](Runtime& rt, const Value&, Args a) {
+        if (!self->host.media_state || !arg(a, 0).isObject()) return Value::null();
+        const auto st = self->host.media_state(self->thisElement(arg(a, 0)));
+        if (!st) return Value::null();
+        return Value::object(rt.newArray({Value::boolean(st->loaded), Value::boolean(st->ended), Value::number(st->duration), Value::number(st->time),
+                                          Value::number(st->width), Value::number(st->height)}));
+    });
     {
         Object* canvas = interface_protos["HTMLCanvasElement"];
         method(canvas, u"getContext", 1, [](Runtime&, const Value&, Args) { return Value::null(); });

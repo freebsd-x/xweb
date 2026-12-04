@@ -20,6 +20,7 @@
 #include <xkit/fetch.h>
 #include <xkit/media_file.h>
 #include <xkit/render_node.h>
+#include <xkit/video_decoder.h>
 #include <xkit/widget.h>
 #include <xkit/xbus_client.h>
 
@@ -30,6 +31,7 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <future>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -329,6 +331,37 @@ struct LoadedImage {
     std::shared_ptr<const web::SvgImage> svg;   // drawn at whatever size it's shown, instead
 };
 
+// A <video>'s playing: fetched whole, decoded off the UI thread, its frames shown as the
+// image web::videoSource(node) names. (No sound yet.)
+// A video's bytes as they're fetched, a part at a time: shared by the players of one
+// address on a page (posco.co.kr has three of the same 90 MB video), each part fetched once.
+struct VideoParts {
+    static constexpr int64_t kChunk = 2 << 20;
+    static constexpr size_t kKept = 12;
+    std::mutex mu;
+    int64_t total = 0;   // once the first answer says
+    std::map<int64_t, std::shared_future<std::shared_ptr<const std::string>>> have;
+    std::deque<int64_t> order;
+};
+
+// A video's decoder let go of off the UI thread: its thread may be waiting on the network,
+// and letting go waits for that.
+inline void retireVideo(std::shared_ptr<fbx::xkit::VideoDecoder> decoder) {
+    if (decoder) std::thread([d = std::move(decoder)]() mutable { d.reset(); }).detach();
+}
+
+struct VideoPlayer {
+    std::string url;
+    std::shared_ptr<fbx::xkit::VideoDecoder> decoder;   // once it's loaded
+    bool loading = false, failed = false;
+    bool want_play = false, loop = false;
+    double rate = 1, seek_to = -1;      // asked for before it loaded
+    uint64_t version = 0;               // the frame shown
+    double time_said = 0;               // when "timeupdate" was last said (seconds)
+    std::atomic<bool> frame_due{false}; // a frame's waiting for the UI thread
+    ~VideoPlayer() { retireVideo(std::move(decoder)); }
+};
+
 struct Page {
     std::unique_ptr<web::Document> doc;
     std::string url;       // where it really came from
@@ -345,6 +378,9 @@ struct Page {
         return shown_images.count(url) > 0;
     }
     std::set<std::string> failed_images;   // asked for and not had; UI thread only
+    std::map<const web::Node*, std::shared_ptr<VideoPlayer>> videos;   // UI thread only
+    std::map<std::string, std::weak_ptr<VideoParts>> video_parts;   // by address; UI thread only
+    std::function<void(const web::Node*)> video_laid_out;   // a <video> layout came to (UI thread)
     uint64_t pixels = 0;
     bool fonts_known = false;   // its @font-face rules are in force, and what they need asked for
     web::FormState forms;       // what its controls hold; UI thread only
@@ -750,6 +786,7 @@ public:
     }
 
     std::optional<std::pair<float, float>> imageSize(const std::string& src) override {
+        if (const web::Node* video = web::videoOfSource(src); video && page_ && page_->video_laid_out) page_->video_laid_out(video);
         const LoadedImage* image = find(src);
         if (!image) return std::nullopt;
         if (image->svg) {
@@ -779,7 +816,7 @@ public:
 
     const LoadedImage* find(const std::string& src) const {
         if (!page_) return nullptr;
-        const auto it = page_->images.find(resolved(src));
+        const auto it = page_->images.find(src.starts_with("xweb:video:") ? src : resolved(src));
         return it == page_->images.end() ? nullptr : it->second.get();
     }
 
@@ -963,6 +1000,8 @@ public:
     }
     [[nodiscard]] bool mayDraw() const { return drawIn() <= 0.5; }
     [[nodiscard]] bool changedSinceDrawn() const { return dirty_ || canvas_drawn_; }
+    // Something drawn has new pixels (a video's frame): drawn again, not laid out.
+    void repaint() { canvas_drawn_ = true; }
 
     void wantNearImages(Offset at) {
         if (layout_.lazy_images.empty() || !page_ || !on_images_) return;
@@ -2332,7 +2371,7 @@ private:
             // An SVG, or rounded corners, at the size shown; a mask at the image's own.
             const auto [pw, ph] = loaded->svg || op.radius > 0 || filtered ? rasterSize(op.w, op.h) : std::pair<uint32_t, uint32_t>{loaded->width, loaded->height};
             char ptr[32];
-            std::snprintf(ptr, sizeof ptr, "%p", static_cast<const void*>(loaded));
+            std::snprintf(ptr, sizeof ptr, "%p#%u", static_cast<const void*>(loaded), loaded->id);
             std::string filter_key;
             if (filtered)
                 for (const web::Filter& f : *op.filter) filter_key += ":f" + keyNum(static_cast<int>(f.kind)) + "=" + keyNum(f.amount);
@@ -3469,6 +3508,67 @@ private:
         // allows this process's site's only); a file's page keeps its own.
         if (const web::Url u = web::parseUrl(page_url); u.scheme == "http" || u.scheme == "https")
             host.cookie = [](const std::string& url, const std::string* set) { return fbx::xkit::documentCookie(url, set); };
+        // <video>: played here (see VideoPlayer). One with autoplay starts once laid out;
+        // the rest when a script plays them.
+        host.media_control = [this, weak](const web::Node* n, const std::string& op, double value) {
+            std::shared_ptr<Page> p = weak.lock();
+            if (!p || !n->isHtml("video")) return;
+            if (op == "load") {
+                p->videos.erase(n);
+                p->images.erase(web::videoSource(n));
+                node_->invalidate(true);
+                return;
+            }
+            std::shared_ptr<VideoPlayer>& v = p->videos[n];
+            if (!v) v = std::make_shared<VideoPlayer>();
+            if (op == "play") v->want_play = true, v->rate = value > 0 ? value : 1;
+            else if (op == "pause") v->want_play = false;
+            else if (op == "seek") v->seek_to = value;
+            else if (op == "rate") v->rate = value;
+            if (v->decoder) {
+                v->decoder->setRate(v->rate);
+                if (op == "seek") v->decoder->seek(value);
+                if (op == "play") v->decoder->play();   // (its "playing" is the page script's to say, as it's loaded)
+                if (op == "pause") v->decoder->pause();
+                return;
+            }
+            if (op == "play") loadVideo(p, n);
+        };
+        host.media_state = [weak](const web::Node* n) -> std::optional<web::PageScript::Host::MediaState> {
+            std::shared_ptr<Page> p = weak.lock();
+            if (!p) return std::nullopt;
+            web::PageScript::Host::MediaState st;
+            const auto it = p->videos.find(n);
+            if (it == p->videos.end() || !it->second->decoder) return st;
+            const auto& d = *it->second->decoder;
+            st.loaded = true;
+            st.ended = d.ended();
+            st.duration = d.duration();
+            st.time = d.position();
+            st.width = d.width();
+            st.height = d.height();
+            return st;
+        };
+        page->video_laid_out = [this, weak](const web::Node* n) {
+            std::shared_ptr<Page> p = weak.lock();
+            if (!p || !n->attr("autoplay") || p->videos.count(n)) return;
+            p->videos[n] = std::make_shared<VideoPlayer>();
+            XApplication::post([this, weak, n] {
+                if (std::shared_ptr<Page> q = weak.lock()) loadVideo(q, n);
+            });
+        };
+        // (The page was laid out before this: its autoplay videos already shown, now started.)
+        XApplication::post([this, weak] {
+            std::shared_ptr<Page> p = weak.lock();
+            if (!p || !p->doc || p.get() != node_->page()) return;
+            std::vector<const web::Node*> todo{p->doc->root()};
+            while (!todo.empty()) {
+                const web::Node* n = todo.back();
+                todo.pop_back();
+                if (n->isHtml("video") && n->attr("autoplay") && node_->boxOf(n) && p->video_laid_out) p->video_laid_out(n);
+                for (auto it = n->children.rbegin(); it != n->children.rend(); ++it) todo.push_back(*it);
+            }
+        });
         // fetch() and XMLHttpRequest. The broker can't show us a response's headers, so
         // there's no CORS check to make; instead: cookies only for the page's own origin,
         // and nothing on this machine or the local network for a page that isn't there.
@@ -3550,6 +3650,201 @@ private:
             return it->second;
         });
         if (page->script->takeDirty()) node_->invalidate(true);
+    }
+
+    // What a <video> plays: its src, or the first <source> of a kind we play.
+    static std::string videoUrl(const Page& page, const web::Node* n) {
+        const auto playable = [](const std::string* type) {
+            if (!type || type->empty()) return true;
+            const std::string t = lowerCase(*type);
+            return t.find("mpegurl") == std::string::npos && t.find("dash") == std::string::npos;
+        };
+        if (const std::string* src = n->attr("src"); src && !src->empty()) return web::resolveUrl(page.base, *src);
+        for (const web::Node* c : n->children)
+            if (c->isHtml("source"))
+                if (const std::string* src = c->attr("src"); src && !src->empty() && playable(c->attr("type"))) return web::resolveUrl(page.base, *src);
+        return {};
+    }
+
+    // Fetches and opens a video, off the UI thread; then shows its first frame and says so
+    // (and plays it, if that's been asked for, or it has autoplay).
+    void loadVideo(const std::shared_ptr<Page>& page, const web::Node* n) {
+        std::shared_ptr<VideoPlayer>& slot = page->videos[n];
+        if (!slot) slot = std::make_shared<VideoPlayer>();
+        std::shared_ptr<VideoPlayer> v = slot;
+        if (v->loading || v->decoder || v->failed) return;
+        v->url = videoUrl(*page, n);
+        v->loop = n->attr("loop") != nullptr;
+        std::weak_ptr<Page> weak = page;
+        const auto failed = [weak, n, v] {
+            v->failed = true;
+            if (auto p = weak.lock(); p && p->script) p->script->mediaEvent(const_cast<web::Node*>(n), "error");
+        };
+        const web::Url u = web::parseUrl(v->url);
+        if (v->url.empty() || (u.scheme != "http" && u.scheme != "https")) {
+            XApplication::post(failed);
+            return;
+        }
+        v->loading = true;
+        const bool same_site = web::sameSite(page->url, v->url);
+        std::shared_ptr<VideoParts> parts = page->video_parts[v->url].lock();
+        if (!parts) page->video_parts[v->url] = parts = std::make_shared<VideoParts>();
+        std::thread([this, weak, n, v, failed, same_site, parts, page_url = page->url] {
+            // A part at a time where the server allows (Range), as a browser streams one: a
+            // video may be larger than a page may fetch at once (posco.co.kr's: 90 MB).
+            constexpr int64_t kChunk = VideoParts::kChunk;
+            const std::string referrer = referrerFor(page_url, v->url);
+            const auto part = [url = v->url, same_site, referrer](int64_t from, int64_t to) {
+                std::vector<std::pair<std::string, std::string>> headers{{"Range", "bytes=" + std::to_string(from) + "-" + std::to_string(to)}};
+                if (!referrer.empty()) headers.emplace_back("Referer", referrer);
+                return scriptWebBlocking("GET", url, headers, {}, same_site);
+            };
+            auto decoder = std::make_shared<fbx::xkit::VideoDecoder>();
+            bool opened = false;
+            int64_t total = 0;
+            {
+                std::lock_guard<std::mutex> lock(parts->mu);
+                total = parts->total;
+            }
+            fbx::xkit::WebFetchResult got;
+            if (total == 0) {
+                got = part(0, kChunk - 1);
+                if (got.ok() && got.http_status == 206)
+                    for (const auto& [k, val] : got.headers)
+                        if (k == "content-range")
+                            if (const size_t slash = val.rfind('/'); slash != std::string::npos) total = std::strtoll(val.c_str() + slash + 1, nullptr, 10);
+                if (total > 0 && static_cast<int64_t>(got.body.size()) <= total) {
+                    std::promise<std::shared_ptr<const std::string>> first;
+                    first.set_value(std::make_shared<const std::string>(std::move(got.body)));
+                    std::lock_guard<std::mutex> lock(parts->mu);
+                    if (parts->total == 0) {
+                        parts->total = total;
+                        parts->have[0] = first.get_future().share();
+                        parts->order.push_back(0);
+                    }
+                } else {
+                    total = 0;
+                }
+            }
+            if (total > 0) {
+                // Each part fetched once, by whichever player wants it first; the others wait for it.
+                const auto read = [parts, part, total](int64_t offset, uint8_t* out, int64_t size) -> int64_t {
+                    if (offset >= total) return 0;
+                    const int64_t index = offset / kChunk;
+                    std::shared_future<std::shared_ptr<const std::string>> wait;
+                    std::optional<std::promise<std::shared_ptr<const std::string>>> mine;
+                    {
+                        std::lock_guard<std::mutex> lock(parts->mu);
+                        if (const auto it = parts->have.find(index); it != parts->have.end()) {
+                            wait = it->second;
+                        } else {
+                            mine.emplace();
+                            wait = mine->get_future().share();
+                            parts->have[index] = wait;
+                            parts->order.push_back(index);
+                            while (parts->order.size() > VideoParts::kKept) {
+                                parts->have.erase(parts->order.front());
+                                parts->order.pop_front();
+                            }
+                        }
+                    }
+                    if (mine) {
+                        std::shared_ptr<const std::string> chunk;
+                        auto r = part(index * kChunk, std::min(total, (index + 1) * kChunk) - 1);
+                        if (r.ok() && r.http_status == 206) chunk = std::make_shared<const std::string>(std::move(r.body));
+                        else if (r.ok() && r.http_status == 200 && static_cast<int64_t>(r.body.size()) > index * kChunk)   // the whole thing after all
+                            chunk = std::make_shared<const std::string>(r.body.substr(static_cast<size_t>(index * kChunk), static_cast<size_t>(kChunk)));
+                        if (!chunk) {   // not kept: asked for again next time
+                            std::lock_guard<std::mutex> lock(parts->mu);
+                            parts->have.erase(index);
+                        }
+                        mine->set_value(chunk);
+                    }
+                    const std::shared_ptr<const std::string> chunk = wait.get();
+                    if (!chunk) return -1;
+                    const int64_t at = offset - index * kChunk;
+                    if (at >= static_cast<int64_t>(chunk->size())) return -1;
+                    const int64_t n = std::min<int64_t>(size, static_cast<int64_t>(chunk->size()) - at);
+                    std::memcpy(out, chunk->data() + at, static_cast<size_t>(n));
+                    return n;
+                };
+                opened = decoder->open(read, total, web::parseUrl(v->url).path);
+            } else if (got.ok() && got.http_status < 400 && !got.body.empty()) {
+                // The whole of it came (no ranges here): from memory.
+                auto body = std::make_shared<const std::string>(std::move(got.body));
+                opened = decoder->open([body](int64_t offset, uint8_t* out, int64_t size) -> int64_t {
+                    if (offset >= static_cast<int64_t>(body->size())) return 0;
+                    const int64_t n = std::min<int64_t>(size, static_cast<int64_t>(body->size()) - offset);
+                    std::memcpy(out, body->data() + offset, static_cast<size_t>(n));
+                    return n;
+                }, static_cast<int64_t>(body->size()), web::parseUrl(v->url).path);
+                total = static_cast<int64_t>(body->size());
+            }
+            if (std::getenv("XWEB_DEBUG_IMAGES"))
+                std::fprintf(stderr, "[video] %s: %s (%lld bytes, %ux%u, %.1f s)\n", v->url.c_str(), opened ? "playing" : "FAILED", static_cast<long long>(total),
+                             decoder->width(), decoder->height(), decoder->duration());
+            if (!opened) {
+                XApplication::post([v, failed] { v->loading = false; failed(); });
+                return;
+            }
+            std::weak_ptr<VideoPlayer> wv = v;
+            decoder->on_frame = [this, weak, wv, n] {
+                auto vp = wv.lock();
+                if (!vp || vp->frame_due.exchange(true)) return;   // (one waiting is enough)
+                XApplication::post([this, weak, wv, n] { videoFrame(weak, wv, n); });
+            };
+            decoder->on_ended = [weak, n] {
+                XApplication::post([weak, n] {
+                    if (auto p = weak.lock(); p && p->script) p->script->mediaEvent(const_cast<web::Node*>(n), "ended");
+                });
+            };
+            XApplication::post([this, weak, v, n, decoder] {
+                std::shared_ptr<Page> p = weak.lock();
+                v->loading = false;
+                if (!p) return;
+                v->decoder = decoder;
+                decoder->setLoop(v->loop);
+                decoder->setRate(v->rate);
+                if (v->seek_to >= 0) decoder->seek(v->seek_to);
+                videoFrame(weak, v, n);   // its first frame, and its size: laid out again
+                node_->invalidate(true);
+                if (!p->script && n->attr("autoplay")) v->want_play = true;   // a page without scripts: autoplay is the browser's
+                const bool asked = v->want_play;   // play() before it loaded
+                if (asked) decoder->play();
+                if (p->script) {
+                    for (const char* e : {"durationchange", "loadedmetadata", "loadeddata", "canplay", "canplaythrough"})
+                        p->script->mediaEvent(const_cast<web::Node*>(n), e);
+                    if (asked) p->script->mediaEvent(const_cast<web::Node*>(n), "playing");
+                    else if (n->attr("autoplay")) p->script->mediaEvent(const_cast<web::Node*>(n), "autoplay");
+                }
+                if (p->script && p->script->takeDirty()) node_->invalidate(true);
+            });
+        }).detach();
+    }
+
+    // A new frame: shown as the video's picture, drawn again (not laid out); now and then
+    // "timeupdate".
+    void videoFrame(const std::weak_ptr<Page>& weak, const std::weak_ptr<VideoPlayer>& wv, const web::Node* n) {
+        std::shared_ptr<Page> p = weak.lock();
+        std::shared_ptr<VideoPlayer> v = wv.lock();
+        if (!p || !v || !v->decoder) return;
+        v->frame_due = false;
+        auto image = std::make_shared<LoadedImage>();
+        if (!v->decoder->frame(v->version, image->pixels)) return;
+        image->width = v->decoder->width();
+        image->height = v->decoder->height();
+        image->id = nextImageId();
+        p->images[web::videoSource(n)] = std::move(image);
+        if (p.get() == node_->page()) {
+            node_->repaint();
+            XApplication::post([] {});   // (the loop comes round to draw it)
+        }
+        const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (p->script && v->decoder->playing() && now - v->time_said >= 0.25) {
+            v->time_said = now;
+            p->script->mediaEvent(const_cast<web::Node*>(n), "timeupdate");
+            if (p->script->takeDirty()) node_->invalidate(true);
+        }
     }
 
     // A click's default action, for element.click() and the like: follow a link, tick a

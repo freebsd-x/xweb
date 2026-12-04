@@ -91,6 +91,11 @@ inline std::vector<float> pinShifts(const std::vector<Pin>& pins, float scroll) 
 
 // An Image op's source when it's a <canvas> (op.node): its pixels are the page script's.
 inline constexpr const char* kCanvasSource = "xweb:canvas";
+// A <video>'s current frame, as an image source of its own: its size and pixels are
+// whoever plays it's (an ImageSizes that knows it); before it has one, its poster's shown.
+std::string videoSource(const Node* video);
+// The <video> a videoSource names (nullptr if it's not one).
+const Node* videoOfSource(std::string_view src);
 // An Image op that is an <iframe>'s area: whoever draws the page puts the frame's own
 // page there (op.node is the iframe).
 inline constexpr const char* kFrameSource = "xweb:frame";
