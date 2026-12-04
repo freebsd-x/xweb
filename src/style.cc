@@ -1920,7 +1920,10 @@ std::shared_ptr<const css::Stylesheet> parsedSheet(std::string_view text, const 
 
 // ── @font-face ────────────────────────────────────────────────────────────────
 
-constexpr size_t kMaxFontFaces = 512;
+// (Fonts split by unicode-range come as hundreds of faces each: Pretendard's 9 weights of
+// 92 subsets, after Noto Serif KR's 7 of 120, on hani.co.kr. Faces are only descriptions;
+// a font is fetched when text needs one of its characters.)
+constexpr size_t kMaxFontFaces = 4096;
 
 std::vector<std::pair<uint32_t, uint32_t>> parseUnicodeRange(std::string_view in) {
     std::vector<std::pair<uint32_t, uint32_t>> out;

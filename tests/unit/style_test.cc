@@ -396,10 +396,13 @@ TEST(FontFace, ObeysMedia) {
     EXPECT_EQ(facesOf(css, 400).size(), 1u);
 }
 
+// Capped, but well past what fonts split by unicode-range need (hani.co.kr: Pretendard's
+// 828 faces after Noto Serif KR's 840).
 TEST(FontFace, ManyAreCapped) {
     std::string css;
-    for (int i = 0; i < 2000; ++i) css += "@font-face{font-family:a;src:url(a)}";
-    EXPECT_LE(facesOf(css).size(), 512u);
+    for (int i = 0; i < 6000; ++i) css += "@font-face{font-family:a;src:url(a)}";
+    EXPECT_LE(facesOf(css).size(), 4096u);
+    EXPECT_GE(facesOf(css).size(), 2000u);
 }
 
 TEST(Colors, CalcInTheChannels) {
