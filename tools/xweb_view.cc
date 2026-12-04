@@ -3472,7 +3472,9 @@ private:
         // fetch() and XMLHttpRequest. The broker can't show us a response's headers, so
         // there's no CORS check to make; instead: cookies only for the page's own origin,
         // and nothing on this machine or the local network for a page that isn't there.
-        host.fetch = [this, weak, page_url](const web::PageScript::Host::Request& req, std::function<void(web::PageScript::Host::Response)> done) {
+        // What a page's script may not reach: only http and https, and nothing on this machine
+        // or the local network for a page that isn't there.
+        const auto refusal = [page_url](const web::PageScript::Host::Request& req) {
             web::PageScript::Host::Response refused;
             const web::Url target = web::parseUrl(req.url);
             const web::Url origin = web::parseUrl(page_url);
@@ -3491,32 +3493,48 @@ private:
             } else if (!same_origin && local(target.authority) && !local(origin.authority)) {
                 refused.error = "a page on the web can't reach this machine or the local network";
             }
+            (void)same_origin;
+            return refused.error;
+        };
+        // The response as the page script has it.
+        const auto answer = [](const web::PageScript::Host::Request& req, fbx::xkit::WebFetchResult got) {
+            web::PageScript::Host::Response r;
+            r.ok = got.ok();
+            r.status = static_cast<int>(got.http_status);
+            r.url = got.final_url.empty() ? req.url : got.final_url;
+            r.content_type = lowerCase(got.content_type);
+            r.body = std::move(got.body);
+            r.headers = std::move(got.headers);
+            // XWEB_DEBUG_FETCH=1: what each page fetch came to.
+            if (std::getenv("XWEB_DEBUG_FETCH"))
+                std::fprintf(stderr, "[fetch] %s %s: %s status %d, %zu bytes%s%s\n", req.method.c_str(), req.url.c_str(), r.ok ? "ok" : "FAILED", r.status,
+                             r.body.size(), req.body.empty() ? "" : " | sent: ", req.body.substr(0, 4000).c_str());
+            if (!r.ok) r.error = got.status == fbx::shared::FetchStatus::Denied ? "this address isn't allowed"
+                                 : got.status == fbx::shared::FetchStatus::TooLarge ? "the response is too large"
+                                 : got.status == fbx::shared::FetchStatus::Unavailable ? "the connection service isn't running"
+                                 : "the site can't be reached";
+            return r;
+        };
+        host.fetch_sync = [refusal, answer](const web::PageScript::Host::Request& req) -> std::optional<web::PageScript::Host::Response> {
+            web::PageScript::Host::Response refused;
+            refused.error = refusal(req);
+            if (!refused.error.empty()) return refused;
+            // Waited for on this thread, as long as a page's request may take (a browser's too).
+            return answer(req, scriptWebBlocking(req.method, req.url, req.headers, req.body, req.cookies, std::chrono::seconds(30)));
+        };
+        host.fetch = [this, weak, refusal, answer](const web::PageScript::Host::Request& req, std::function<void(web::PageScript::Host::Response)> done) {
+            web::PageScript::Host::Response refused;
+            refused.error = refusal(req);
             if (!refused.error.empty()) {
                 XApplication::post([weak, done, refused] {
                     if (weak.lock()) done(refused);
                 });
                 return;
             }
-            (void)same_origin;
-            std::thread([this, weak, req, done = std::move(done)] {
+            std::thread([this, weak, req, answer, done = std::move(done)] {
                 // The fetch algorithm (script_fetch.cc) chose the headers and the cookies;
                 // this only carries the request, method, headers and all.
-                auto got = scriptWebBlocking(req.method, req.url, req.headers, req.body, req.cookies);
-                web::PageScript::Host::Response r;
-                r.ok = got.ok();
-                r.status = static_cast<int>(got.http_status);
-                r.url = got.final_url.empty() ? req.url : got.final_url;
-                r.content_type = lowerCase(got.content_type);
-                r.body = std::move(got.body);
-                r.headers = std::move(got.headers);
-                // XWEB_DEBUG_FETCH=1: what each page fetch came to.
-                if (std::getenv("XWEB_DEBUG_FETCH"))
-                    std::fprintf(stderr, "[fetch] %s %s: %s status %d, %zu bytes%s%s\n", req.method.c_str(), req.url.c_str(), r.ok ? "ok" : "FAILED", r.status,
-                                 r.body.size(), req.body.empty() ? "" : " | sent: ", req.body.substr(0, 4000).c_str());
-                if (!r.ok) r.error = got.status == fbx::shared::FetchStatus::Denied ? "this address isn't allowed"
-                                     : got.status == fbx::shared::FetchStatus::TooLarge ? "the response is too large"
-                                     : got.status == fbx::shared::FetchStatus::Unavailable ? "the connection service isn't running"
-                                     : "the site can't be reached";
+                web::PageScript::Host::Response r = answer(req, scriptWebBlocking(req.method, req.url, req.headers, req.body, req.cookies));
                 XApplication::post([this, weak, done, r = std::move(r)] {
                     std::shared_ptr<Page> p = weak.lock();
                     if (!p || !p->script) return;

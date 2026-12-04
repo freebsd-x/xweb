@@ -714,6 +714,7 @@ const char* const kScriptPrelude = R"JS(
     open(method, url, async = true) {
       this._method = String(method).toUpperCase(); this._url = new URL(String(url), document.baseURI).href;
       this._headers = new Headers(); this._aborted = false; this._response = null; this.status = 0;
+      this._sync = async === false;
       this._state(1);
     }
     setRequestHeader(k, v) { if (this.readyState !== 1) throw new Error('InvalidStateError'); this._headers.append(k, v); }
@@ -725,17 +726,28 @@ const char* const kScriptPrelude = R"JS(
       const [b, type] = extractBody(this._method === 'GET' || this._method === 'HEAD' ? null : body);
       this._fire('loadstart');
       if (type && !this._headers.has('content-type')) this._headers.set('content-type', type);
-      native(this._url, this._method, [...this._headers], b, 'cors', this.withCredentials ? 'include' : 'same-origin').then(([status, url, ctype, buf, headers]) => {
+      const done = ([status, url, ctype, buf, headers]) => {
         if (this._aborted) return;
         this.status = status; this.statusText = statusTexts[status] || ''; this.responseURL = url; this._type = ctype;
         this._responseHeaders = new Headers(headers);
         this._bytes = new Uint8Array(buf);
         this._state(2); this._state(3); this._state(4);
         this._fire('load'); this._fire('loadend');
-      }, () => {
+      };
+      const failed = () => {
         if (this._aborted) return;
         this._state(4); this._fire('error'); this._fire('loadend');
-      });
+      };
+      const credentials = this.withCredentials ? 'include' : 'same-origin';
+      if (this._sync) {
+        // Waited for, as old pages (jQuery's async: false) read the answer on the next line.
+        let parts;
+        try { parts = native(this._url, this._method, [...this._headers], b, 'cors', credentials, true); } catch (e) { failed(); throw domException('Failed to execute \'send\' on \'XMLHttpRequest\'', 'NetworkError'); }
+        if (!(parts instanceof Promise)) { done(parts); return; }
+        parts.then(done, failed);   // (no waiting here: sent the usual way)
+        return;
+      }
+      native(this._url, this._method, [...this._headers], b, 'cors', credentials).then(done, failed);
     }
     abort() { this._aborted = true; if (this.readyState > 0 && this.readyState < 4) { this._state(4); this._fire('abort'); this._fire('loadend'); } this.readyState = 0; }
     // Text in the charset the response (or overrideMimeType) names: Nate's EUC-KR keywords.

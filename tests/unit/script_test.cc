@@ -93,6 +93,15 @@ struct Page {
             else res.error = "unreachable";
             pending.push_back([done, res] { done(res); });
         };
+        // A synchronous request: the same answers, at once.
+        host.fetch_sync = [this, fetch = host.fetch](const PageScript::Host::Request& r) {
+            std::optional<PageScript::Host::Response> got;
+            fetch(r, [&got](PageScript::Host::Response res) { got = std::move(res); });
+            auto now = std::move(pending.back());
+            pending.pop_back();
+            now();
+            return got;
+        };
         // Scripts not fetched ahead, as a page's own fetch would bring them, a task later.
         host.fetch_script = [this](const std::string& url, const std::string&, bool, std::function<void(std::optional<std::string>)> done) {
             std::optional<std::string> body;
@@ -1806,6 +1815,25 @@ TEST(Script, AttributesAreANamedNodeMapOfAttrs) {
                     m.item(5), typeof NamedNodeMap.prototype.getNamedItem);
         </script>)");
     EXPECT_EQ(p.console, "log:true true 2 t title null function\n") << p.console;
+}
+
+// A synchronous XMLHttpRequest has its answer when send() returns (jQuery's async: false);
+// a cross-origin one the server doesn't allow throws NetworkError.
+TEST(Script, SynchronousXhrWaitsForItsAnswer) {
+    Page p(R"(<body><script>
+        const x = new XMLHttpRequest();
+        const seen = [];
+        x.onreadystatechange = () => seen.push(x.readyState);
+        x.open('GET', 'data.json', false);
+        x.send();
+        const y = new XMLHttpRequest();
+        y.open('GET', 'https://api.other.test/closed', false);
+        let thrown = 'none';
+        try { y.send(); } catch (e) { thrown = e.name; }
+        console.log(x.status, JSON.parse(x.responseText).name, seen.join(''), thrown, y.readyState);
+        </script>)");
+    EXPECT_EQ(p.console, "error:CORS: the server doesn't allow this page to read its response (no Access-Control-Allow-Origin) (https://api.other.test/closed)\n"
+                         "log:200 x 1234 NetworkError 4\n") << p.console;
 }
 
 // IntersectionObserverEntry's fields are its prototype's, as polyfills check before they

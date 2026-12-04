@@ -97,6 +97,9 @@ public:
             std::string error;          // when not ok: why
         };
         std::function<void(const Request&, std::function<void(Response)> done)> fetch;
+        // The same, waited for (a synchronous XMLHttpRequest: open(method, url, false)).
+        // Nothing: not here, and such a request is sent the usual way instead.
+        std::function<std::optional<Response>(const Request&)> fetch_sync;
         // document.cookie through the browser's own cookies (the server's, and what scripts
         // set, sent with requests): with `set` null, what a script at `url` may read; else
         // sets one. Nothing: not available, and the page's scripts keep theirs to themselves.

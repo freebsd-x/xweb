@@ -91,12 +91,14 @@ std::string corsCheck(const PageScript::Host::Response& r, const std::string& or
 
 }  // namespace
 
-// __xwebFetch(url, method, headers [[name, value]...], body, mode, credentials) → a promise
-// of [status, url, contentType, ArrayBuffer, [[name, value]...], type], rejected with a
-// TypeError when there's no response the page may have.
+// __xwebFetch(url, method, headers [[name, value]...], body, mode, credentials, sync) → a
+// promise of [status, url, contentType, ArrayBuffer, [[name, value]...], type], rejected
+// with a TypeError when there's no response the page may have. With `sync` (and a host that
+// can wait), the array itself once the response is in, or a TypeError thrown.
 Value PageScript::Impl::browserFetch(Args a) {
     Object* promise = rt.newPromise();
     const auto refuse = [&](const std::string& why) {
+        if (arg(a, 6).isBoolean() && arg(a, 6).asBoolean() && host.fetch_sync) rt.throwError("TypeError", "Failed to fetch: " + why);
         rt.rejectPromise(promise, Value::object(rt.newError("TypeError", "Failed to fetch: " + why)));
         return Value::object(promise);
     };
@@ -148,20 +150,14 @@ Value PageScript::Impl::browserFetch(Args a) {
                         std::all_of(page_headers.begin(), page_headers.end(), [](const auto& h) { return safelistedRequestHeader(h.first, h.second); });
     const bool with_credentials = credentials == "include";
 
-    pending_fetches.push_back(promise);
     std::weak_ptr<bool> alive = this->alive;
     Impl* self = this;
-    // Settle the page's promise from a response the page may have (or not).
-    auto finish = [self, alive, promise, origin, same, opaque, with_credentials](Host::Response r) {
-        if (alive.expired()) return;
-        self->net_cookie.reset();   // its Set-Cookie may have changed document.cookie
-        auto& pend = self->pending_fetches;
-        pend.erase(std::remove(pend.begin(), pend.end(), promise), pend.end());
-        self->rt.setStepBudget(kTaskBudget);
-        self->task([&] {
+    // What the page gets of a response: its parts, or (`why` said) nothing.
+    auto shape = [self, origin, same, opaque, with_credentials](Host::Response r, std::string& why) -> Value {
             Runtime& rt = self->rt;
-            const auto fail = [&](const std::string& why) {
-                rt.rejectPromise(promise, Value::object(rt.newError("TypeError", "Failed to fetch" + (why.empty() ? std::string() : ": " + why))));
+            const auto fail = [&](const std::string& w) {
+                why = w.empty() ? "failed" : w;
+                return Value::undefined();
             };
             if (!r.ok) return fail(r.error);
             // A same-origin request that ended up elsewhere is a cross-origin response.
@@ -175,8 +171,8 @@ Value PageScript::Impl::browserFetch(Args a) {
                 r.content_type.clear();
                 r.url.clear();
             } else if (cross) {
-                if (const std::string why = corsCheck(r, origin, with_credentials); !why.empty()) {
-                    self->report("CORS: " + why + " (" + r.url + ")");
+                if (const std::string no = corsCheck(r, origin, with_credentials); !no.empty()) {
+                    self->report("CORS: " + no + " (" + r.url + ")");
                     return fail("CORS");
                 }
                 const std::vector<std::string> exposed = tokens(headerValue(r.headers, "access-control-expose-headers"));
@@ -190,14 +186,54 @@ Value PageScript::Impl::browserFetch(Args a) {
             for (const auto& [k, v] : shown) header_values.push_back(Value::object(rt.newArray({str(k), str(v)})));
             Object* parts = rt.newArray({Value::number(r.status), str(r.url), str(r.content_type), Value::object(rt.newArrayBuffer(r.body)),
                                          Value::object(rt.newArray(std::move(header_values))), str(type)});
-            rt.resolvePromise(promise, Value::object(parts));
-        });
-        self->drainMicrotasks();
-        self->dirty.set = true;   // (what its handlers changed, they've said)
+            return Value::object(parts);
+    };
+    // A synchronous request: the response waited for here, then given back at once.
+    const bool sync = arg(a, 6).isBoolean() && arg(a, 6).asBoolean() && host.fetch_sync;
+    auto waited = std::make_shared<std::optional<Host::Response>>();
+    std::function<void(Host::Response)> finish;
+    if (sync) {
+        finish = [waited](Host::Response r) { *waited = std::move(r); };
+    } else {
+        pending_fetches.push_back(promise);
+        // Settle the page's promise from a response the page may have (or not).
+        finish = [self, alive, promise, shape](Host::Response r) {
+            if (alive.expired()) return;
+            self->net_cookie.reset();   // its Set-Cookie may have changed document.cookie
+            auto& pend = self->pending_fetches;
+            pend.erase(std::remove(pend.begin(), pend.end(), promise), pend.end());
+            self->rt.setStepBudget(kTaskBudget);
+            self->task([&] {
+                std::string why;
+                const Value parts = shape(std::move(r), why);
+                if (!why.empty()) self->rt.rejectPromise(promise, Value::object(self->rt.newError("TypeError", "Failed to fetch: " + why)));
+                else self->rt.resolvePromise(promise, parts);
+            });
+            self->drainMicrotasks();
+            self->dirty.set = true;   // (what its handlers changed, they've said)
+        };
+    }
+    const auto send = [self, sync](const Host::Request& rq, std::function<void(Host::Response)> done) {
+        if (!sync) return self->host.fetch(rq, std::move(done));
+        std::optional<Host::Response> r = self->host.fetch_sync(rq);
+        if (!r) {
+            r.emplace();
+            r->error = "the request couldn't be sent";
+        }
+        done(std::move(*r));
+    };
+    const auto answer = [&]() -> Value {
+        if (!sync) return Value::object(promise);
+        net_cookie.reset();
+        std::string why;
+        Value parts = waited->has_value() ? shape(std::move(**waited), why) : Value::undefined();
+        if (!waited->has_value()) why = "no response";
+        if (!why.empty()) rt.throwError("TypeError", "Failed to fetch: " + why);
+        return parts;
     };
     if (same || opaque || simple) {
-        host.fetch(*req, finish);
-        return Value::object(promise);
+        send(*req, finish);
+        return answer();
     }
     // A preflight first: may this page send this method and these headers?
     Host::Request pre;
@@ -215,7 +251,7 @@ Value PageScript::Impl::browserFetch(Args a) {
         for (const auto& n : asked) list += (list.empty() ? "" : ",") + n;
         pre.headers.emplace_back("Access-Control-Request-Headers", list);
     }
-    host.fetch(pre, [self, alive, req, finish, origin, with_credentials, asked](Host::Response r) {
+    send(pre, [self, alive, req, finish, send, origin, with_credentials, asked](Host::Response r) {
         if (alive.expired()) return;
         std::string why;
         if (!r.ok) why = r.error.empty() ? "the preflight request failed" : r.error;
@@ -241,9 +277,9 @@ Value PageScript::Impl::browserFetch(Args a) {
             finish(refused);
             return;
         }
-        self->host.fetch(*req, finish);
+        send(*req, finish);
     });
-    return Value::object(promise);
+    return answer();
 }
 
 }  // namespace fbx::xweb
