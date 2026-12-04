@@ -1808,6 +1808,24 @@ TEST(Script, AttributesAreANamedNodeMapOfAttrs) {
     EXPECT_EQ(p.console, "log:true true 2 t title null function\n") << p.console;
 }
 
+// IntersectionObserverEntry's fields are its prototype's, as polyfills check before they
+// put their own observer in ours's place (lguplus.com's froze the page for 20 s).
+TEST(Script, IntersectionObserverEntriesAreTheRealThing) {
+    Page p(R"(<body><div id=d style="height:10px"></div><script>
+        const io = new IntersectionObserver((es) => {
+            const e = es[0];
+            console.log('intersectionRatio' in IntersectionObserverEntry.prototype, e instanceof IntersectionObserverEntry, e.isIntersecting,
+                        e.intersectionRatio, e.target.id);
+        });
+        io.observe(document.getElementById('d'));
+        </script>)");
+    for (int i = 0; i < 40 && p.console.empty(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        p.script->tick();
+    }
+    EXPECT_EQ(p.console, "log:true true true 1 d\n") << p.console;
+}
+
 // el.attributes is the same map each time, with the same Attr for an attribute, kept up
 // to date as attributes come and go.
 TEST(Script, AttributesAreTheSameMapEachTime) {

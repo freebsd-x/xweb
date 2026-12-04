@@ -833,6 +833,9 @@ const char* const kScriptPrelude = R"JS(
   };
   global.addEventListener('scroll', checkObservers);
   global.addEventListener('resize', checkObservers);
+  const entryClass = () => global.IntersectionObserverEntry;   // (defined further on)
+  let ownEntry = null;
+  const observerEntry = (init) => new (ownEntry || (ownEntry = entryClass()))(init);
   class IntersectionObserver {
     constructor(callback, options = {}) {
       if (typeof callback !== 'function') throw new TypeError('IntersectionObserver needs a callback');
@@ -862,9 +865,9 @@ const char* const kScriptPrelude = R"JS(
         if (!fresh && this._state.get(target) === visible) continue;
         this._fresh.delete(target);
         this._state.set(target, visible);
-        entries.push({ target, isIntersecting: visible, intersectionRatio: visible ? 1 : 0, boundingClientRect: r,
+        entries.push(observerEntry({ target, isIntersecting: visible, intersectionRatio: visible ? 1 : 0, boundingClientRect: r,
                        intersectionRect: visible ? r : { x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 },
-                       rootBounds: { x: 0, y: 0, width: vw, height: vh, top: 0, left: 0, right: vw, bottom: vh }, time: performance.now() });
+                       rootBounds: { x: 0, y: 0, width: vw, height: vh, top: 0, left: 0, right: vw, bottom: vh }, time: performance.now() }));
       }
       if (entries.length) this._cb(entries, this);
     }
@@ -1717,9 +1720,23 @@ const char* const kScriptPrelude = R"JS(
   }
 
   // IntersectionObserverEntry (feature checks look for it: inflearn's quicklink).
+  // Its fields are the prototype's getters, as in a browser: polyfills check for
+  // 'intersectionRatio' in its prototype, and without it put their own observer in place
+  // of ours (lguplus.com's polled every element, and the page stood still for 20 s).
   if (typeof global.IntersectionObserverEntry !== 'function') {
     class IntersectionObserverEntry {
-      constructor(init = {}) { Object.assign(this, { time: 0, rootBounds: null, boundingClientRect: null, intersectionRect: null, isIntersecting: false, intersectionRatio: 0, target: null }, init); }
+      constructor(init = {}) {
+        Object.defineProperty(this, '_init', { value: Object.assign({ time: 0, rootBounds: null, boundingClientRect: null, intersectionRect: null,
+                                                                      isIntersecting: false, intersectionRatio: 0, target: null }, init) });
+      }
+      get time() { return this._init.time; }
+      get rootBounds() { return this._init.rootBounds; }
+      get boundingClientRect() { return this._init.boundingClientRect; }
+      get intersectionRect() { return this._init.intersectionRect; }
+      get isIntersecting() { return this._init.isIntersecting; }
+      get isVisible() { return false; }
+      get intersectionRatio() { return this._init.intersectionRatio; }
+      get target() { return this._init.target; }
     }
     Object.defineProperty(global, 'IntersectionObserverEntry', { value: IntersectionObserverEntry, writable: true, configurable: true });
   }
