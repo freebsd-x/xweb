@@ -78,6 +78,17 @@ std::string Url::toString() const {
     return out;
 }
 
+// A scheme's own port goes from its authority, as the URL standard writes it ("https://a.com:443/"
+// is "https://a.com/": a redirect to it showed so, and its origin wasn't the page's).
+static void dropDefaultPort(const std::string& scheme, std::string& authority) {
+    const size_t colon = authority.rfind(':');
+    if (colon == std::string::npos || authority.find(']', colon) != std::string::npos) return;
+    const std::string port = authority.substr(colon + 1);
+    if (!std::all_of(port.begin(), port.end(), [](char c) { return c >= '0' && c <= '9'; })) return;
+    const bool dflt = port.empty() || ((scheme == "http" || scheme == "ws") && port == "80") || ((scheme == "https" || scheme == "wss") && port == "443");
+    if (dflt) authority.resize(colon);
+}
+
 Url parseUrl(std::string_view text) {
     const std::string s = cleaned(text);
     std::string_view rest = s;
@@ -106,6 +117,7 @@ Url parseUrl(std::string_view text) {
         const size_t end = rest.find('/', 2);
         u.authority = lower(std::string(rest.substr(2, end == std::string_view::npos ? std::string_view::npos : end - 2)));
         u.has_authority = true;
+        if (!u.scheme.empty()) dropDefaultPort(u.scheme, u.authority);
         rest = end == std::string_view::npos ? std::string_view{} : rest.substr(end);
     }
     u.path = std::string(rest);
@@ -160,6 +172,7 @@ std::string resolveUrl(std::string_view base_text, std::string_view reference_te
     if (ref.has_authority) {
         out.authority = ref.authority;
         out.has_authority = true;
+        dropDefaultPort(out.scheme, out.authority);
         out.path = removeDotSegments(ref.path);
         out.query = ref.query;
         out.has_query = ref.has_query;

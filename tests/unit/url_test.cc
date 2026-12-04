@@ -88,3 +88,13 @@ TEST(Url, PercentEncodesWhatCantBeSent) {
     EXPECT_EQ(resolveUrl("https://a.test/", "/already%20done"), "https://a.test/already%20done");
     EXPECT_EQ(parseUrl("data:text/plain,a b").toString(), "data:text/plain,a b");   // not a web scheme's
 }
+
+// A scheme's default port isn't kept (nol.yanolja.com redirected to "https://…:443/").
+TEST(Url, DropsDefaultPorts) {
+    EXPECT_EQ(parseUrl("https://a.com:443/x").toString(), "https://a.com/x");
+    EXPECT_EQ(parseUrl("http://a.com:80/").toString(), "http://a.com/");
+    EXPECT_EQ(parseUrl("https://a.com:8443/").toString(), "https://a.com:8443/");
+    EXPECT_EQ(parseUrl("http://a.com:443/").toString(), "http://a.com:443/");
+    EXPECT_EQ(resolveUrl("https://b.com/p", "//a.com:443/q"), "https://a.com/q");
+    EXPECT_EQ(parseUrl("https://[::1]:443/").toString(), "https://[::1]/");
+}
