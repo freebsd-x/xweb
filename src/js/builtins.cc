@@ -2604,6 +2604,7 @@ void Runtime::installBuiltins() {
     installProxyAndReflect();
     installBigInt();
     installGenerators();
+    installWebAssembly();
     (void)rt;
 }
 

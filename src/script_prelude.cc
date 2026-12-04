@@ -2935,6 +2935,18 @@ const char* const kScriptPrelude = R"JS(
       },
     });
   }
+  // WebAssembly from a fetch: its bytes, then as from them.
+  if (typeof WebAssembly === 'object') {
+    const bytesOf = async (source) => {
+      const r = await source;
+      if (typeof Response === 'function' && !(r instanceof Response)) throw new TypeError('WebAssembly: not a Response');
+      if (!r.ok) throw new TypeError('WebAssembly: the response was ' + r.status);
+      return r.arrayBuffer();
+    };
+    WebAssembly.compileStreaming = async (source) => WebAssembly.compile(await bytesOf(source));
+    WebAssembly.instantiateStreaming = async (source, imports) => WebAssembly.instantiate(await bytesOf(source), imports);
+  }
+
   // <video> and <audio>: played by the browser (__xwebMedia), which says what became of
   // them (__xwebMediaEvent). Paused until play(), or autoplay; the events in their order.
   if (typeof HTMLMediaElement === 'function') {

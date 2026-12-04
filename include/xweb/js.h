@@ -514,6 +514,8 @@ public:
     // its kind, where it starts, and its length (elements, or bytes for a DataView), or
     // all the rest of a resizable buffer when it tracks it.
     std::shared_ptr<BufferData> buffer;
+    // A built-in's own C++ state, kept as long as the object is (a WebAssembly.Module's).
+    std::shared_ptr<void> native_state;
     size_t view_offset = 0;
     size_t view_length = 0;
     // A generator's or async function's suspended body.
@@ -911,6 +913,7 @@ private:
     void installProxyAndReflect();
     void installBigInt();
     void installGenerators();
+    void installWebAssembly();
     void markModules(std::vector<Cell*>& todo);
     std::deque<Job> jobs_;
     ModuleLoader module_loader_;
