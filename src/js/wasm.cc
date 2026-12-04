@@ -1,5 +1,6 @@
 #include "wasm.h"
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstring>
@@ -153,35 +154,10 @@ uint32_t readOp(Reader& r) {
     return b;
 }
 
-// The side table: where each block ends, and each if's else.
-void buildSideTable(const Module& m, Code& c) {
-    const size_t n = c.end - c.start;
-    c.ends.assign(n, 0);
-    c.elses.assign(n, 0);
-    Reader r(m.bytes, c.start, c.end);
-    std::vector<uint32_t> open;
-    for (;;) {
-        if (r.done()) Reader::fail("function body has no end");
-        const uint32_t at = static_cast<uint32_t>(r.at - c.start);
-        const uint32_t op = readOp(r);
-        skipImmediates(r, op);
-        if (op == 0x02 || op == 0x03 || op == 0x04) {
-            open.push_back(at);
-        } else if (op == 0x05) {
-            if (open.empty() || m.bytes[c.start + open.back()] != 0x04) Reader::fail("else without if");
-            c.elses[open.back()] = at;
-        } else if (op == 0x0b) {
-            if (open.empty()) {
-                if (!r.done()) Reader::fail("instructions after the function's end");
-                break;
-            }
-            c.ends[open.back()] = at;
-            open.pop_back();
-        }
-    }
-}
-
 }  // namespace
+
+struct CompiledFunction;
+std::shared_ptr<CompiledFunction> compileFunction(const Module& m, uint32_t index);
 
 std::shared_ptr<Module> compile(std::string bytes, std::string& error) {
     auto m = std::make_shared<Module>();
@@ -400,7 +376,8 @@ std::shared_ptr<Module> compile(std::string bytes, std::string& error) {
             if (!s.done()) Reader::fail("section size mismatch");
         }
         if (defined_types.size() != m->codes.size()) Reader::fail("function and code section have inconsistent lengths");
-        for (Code& c : m->codes) buildSideTable(*m, c);
+        m->compiled.reserve(m->codes.size());
+        for (size_t i = 0; i < m->codes.size(); ++i) m->compiled.push_back(compileFunction(*m, static_cast<uint32_t>(m->imported_funcs + i)));
         const auto check = [&](uint32_t idx, size_t count, const char* what) {
             if (idx >= count) Reader::fail(std::string("unknown ") + what);
         };
@@ -572,493 +549,682 @@ bool Instance::initialize(std::string& error) {
     return true;
 }
 
-std::vector<uint64_t> Instance::call(uint32_t func, const std::vector<uint64_t>& args) {
-    if (func < module->imported_funcs) {
-        if (func < linked_funcs.size() && linked_funcs[func].first) return linked_funcs[func].first->call(linked_funcs[func].second, args);
-        return host_funcs[func](args);
+// ── Compiled code ──
+// Each function is turned, on its first call, into fixed-size instructions: immediates
+// decoded, every branch's target and the stack height it leaves worked out (values are
+// untyped 64-bit slots in one stack, locals first). Run by a switch over them; the bytes
+// were read once instead of every time (decoding them each step ran 600 times slower
+// than native).
+
+namespace {
+
+enum InternalOp : uint16_t {
+    kFc = 0x100,          // + the 0xfc instruction's number
+    kJmp = 0x200,         // to a
+    kJmpIfZero,           // pop; to a if it's 0
+    kBr,                  // keep `keep` values, the stack to height b, to a (b's bit 32: to a loop)
+    kBrIf,                // pop; if not 0, as kBr
+    kBrTable,             // pop an index; then `a` kBr entries and a default
+    kReturn,              // the function's `keep` results to its frame's start
+};
+
+struct Insn {
+    uint16_t op = 0;
+    uint16_t keep = 0;
+    uint32_t a = 0;
+    uint64_t b = 0;
+};
+
+// How many values an instruction takes and leaves (those not worked out where they're made).
+std::pair<int, int> stackEffect(uint32_t op) {
+    if (op == 0x45 || op == 0x50) return {1, 1};
+    if (op >= 0x46 && op <= 0x66) return {2, 1};
+    if ((op >= 0x67 && op <= 0x69) || (op >= 0x79 && op <= 0x7b) || (op >= 0x8b && op <= 0x91) || (op >= 0x99 && op <= 0x9f) || (op >= 0xa7 && op <= 0xc4))
+        return {1, 1};
+    if ((op >= 0x6a && op <= 0x78) || (op >= 0x7c && op <= 0x8a) || (op >= 0x92 && op <= 0x98) || (op >= 0xa0 && op <= 0xa6)) return {2, 1};
+    if (op >= 0x28 && op <= 0x35) return {1, 1};
+    if (op >= 0x36 && op <= 0x3e) return {2, 0};
+    switch (op) {
+        case 0x3f: return {0, 1};
+        case 0x40: return {1, 1};
+        case 0x41: case 0x42: case 0x43: case 0x44: return {0, 1};
+        case 0x1a: return {1, 0};
+        case 0x1b: case 0x1c: return {3, 1};
+        case 0x20: return {0, 1};
+        case 0x21: return {1, 0};
+        case 0x22: return {1, 1};
+        case 0x23: return {0, 1};
+        case 0x24: return {1, 0};
+        case 0x25: return {1, 1};
+        case 0x26: return {2, 0};
+        case 0xd0: case 0xd2: return {0, 1};
+        case 0xd1: return {1, 1};
+        case 0x01: return {0, 0};
+        default: break;
     }
-    if (g_depth >= kMaxDepth) trap("call stack exhausted");
-    rt->step();
-    ++g_depth;
-    struct Down { ~Down() { --g_depth; } } down;
+    if (op >= 0xfc00 && op <= 0xfc07) return {1, 1};
+    switch (op - 0xfc00) {
+        case 8: case 10: case 11: case 12: case 14: case 17: return {3, 0};
+        case 9: case 13: return {0, 0};
+        case 15: return {2, 1};
+        case 16: return {0, 1};
+        default: break;
+    }
+    return {-1, -1};
+}
 
-    const Code& code = module->codes[func - module->imported_funcs];
-    const FuncType& type = module->types[code.type];
-    const std::string& mb = module->bytes;
-    const uint8_t* base = reinterpret_cast<const uint8_t*>(mb.data()) + code.start;
-    const uint32_t size = static_cast<uint32_t>(code.end - code.start);
+}  // namespace
 
-    std::vector<uint64_t> locals(type.params.size() + code.locals.size(), 0);
-    for (size_t i = 0; i < type.params.size() && i < args.size(); ++i) locals[i] = args[i];
-    std::vector<uint64_t> st;
-    st.reserve(64);
-    std::vector<Label> labels;
-    labels.reserve(16);
+struct CompiledFunction {
+    std::vector<Insn> code;
+    uint32_t locals = 0;      // params and declared locals
+    uint32_t max_height = 0;  // the most slots it uses, locals included
+};
 
-    Memory* mem = memories.empty() ? nullptr : memories[0].get();
-    uint32_t pc = 0;
+std::shared_ptr<CompiledFunction> compileFunction(const Module& m, uint32_t index) {
+    const Code& c = m.codes[index - m.imported_funcs];
+    const FuncType& type = m.types[c.type];
+    auto out = std::make_shared<CompiledFunction>();
+    out->locals = static_cast<uint32_t>(type.params.size() + c.locals.size());
+    std::vector<Insn>& code = out->code;
+    Reader r(m.bytes, c.start, c.end);
 
-    const auto byteAt = [&]() -> uint8_t {
-        if (pc >= size) trap("unexpected end");
-        return base[pc++];
+    struct Ctrl {
+        enum Kind { Func, Block, Loop, If } kind;
+        uint32_t height;       // below its parameters
+        uint32_t params, results;
+        uint32_t loop_pc = 0;
+        std::vector<uint32_t> fixups;   // branches to its end
+        int64_t else_fixup = -1;        // an if's jump past its then
+        bool unreachable = false;
     };
-    const auto uleb = [&]() -> uint32_t {
-        uint32_t r = 0;
-        int shift = 0;
-        uint8_t b;
-        do {
-            b = byteAt();
-            r |= static_cast<uint32_t>(b & 0x7f) << shift;
-            shift += 7;
-        } while (b & 0x80);
-        return r;
-    };
-    const auto sleb = [&](int bits) -> int64_t {
-        int64_t r = 0;
-        int shift = 0;
-        uint8_t b;
-        do {
-            b = byteAt();
-            r |= static_cast<int64_t>(b & 0x7f) << shift;
-            shift += 7;
-        } while (b & 0x80);
-        if (shift < 64 && (b & 0x40)) r |= -(static_cast<int64_t>(1) << shift);
-        (void)bits;
-        return r;
-    };
-    // A block type: how many values it takes, and gives.
+    std::vector<Ctrl> ctrl;
+    uint32_t h = out->locals;
+    ctrl.push_back(Ctrl{Ctrl::Func, h, 0, static_cast<uint32_t>(type.results.size())});
+    uint32_t dead_depth = 0;   // blocks opened inside unreachable code
+    const auto bump = [&] { out->max_height = std::max(out->max_height, h); };
+    bump();
     const auto blockType = [&](uint32_t& params, uint32_t& results) {
-        const uint8_t b = base[pc];
-        if (b == 0x40) { ++pc; params = 0; results = 0; return; }
-        if (b == I32 || b == I64 || b == F32 || b == F64 || b == FuncRef || b == ExternRef) { ++pc; params = 0; results = 1; return; }
-        const int64_t t = sleb(33);
-        if (t < 0 || static_cast<size_t>(t) >= module->types.size()) trap("unknown type");
-        params = static_cast<uint32_t>(module->types[static_cast<size_t>(t)].params.size());
-        results = static_cast<uint32_t>(module->types[static_cast<size_t>(t)].results.size());
+        const uint8_t b = r.p[r.at];
+        if (b == 0x40) { ++r.at; params = results = 0; return; }
+        if (b == I32 || b == I64 || b == F32 || b == F64 || b == FuncRef || b == ExternRef) { ++r.at; params = 0; results = 1; return; }
+        const int64_t t = r.sleb(33);
+        if (t < 0 || static_cast<size_t>(t) >= m.types.size()) Reader::fail("unknown type");
+        params = static_cast<uint32_t>(m.types[static_cast<size_t>(t)].params.size());
+        results = static_cast<uint32_t>(m.types[static_cast<size_t>(t)].results.size());
     };
-    const auto pop = [&]() -> uint64_t {
-        if (st.empty()) trap("value stack underflow");
-        const uint64_t v = st.back();
-        st.pop_back();
-        return v;
+    const auto need = [&](uint32_t n) {
+        if (h < ctrl.back().height + n) Reader::fail("type mismatch: not enough values on the stack");
     };
-    // (Loops are marked by a label whose cont is the loop's own body; see below.)
-    std::vector<bool> loop_label;
-    loop_label.reserve(16);
-    const auto doBranch = [&](uint32_t depth) -> bool {
-        if (depth >= labels.size()) return false;   // out of the function
-        const size_t idx = labels.size() - 1 - depth;
-        const Label l = labels[idx];
-        if (st.size() < static_cast<size_t>(l.height) + l.arity) trap("value stack underflow");
-        if (l.arity) std::move(st.end() - l.arity, st.end(), st.begin() + l.height);
-        st.resize(l.height + l.arity);
-        pc = l.cont;
-        const bool loop = loop_label[idx];
-        labels.resize(idx + (loop ? 1 : 0));
-        loop_label.resize(idx + (loop ? 1 : 0));
-        if (loop) rt->step();
-        return true;
+    // A branch to the label `depth` out.
+    const auto branch = [&](uint16_t op, uint32_t depth) {
+        if (depth >= ctrl.size()) Reader::fail("unknown label");
+        Ctrl& t = ctrl[ctrl.size() - 1 - depth];
+        Insn i;
+        i.op = op;
+        if (t.kind == Ctrl::Func) {   // a return
+            i.keep = static_cast<uint16_t>(t.results);
+            i.b = 0xffffffffu;   // (marks a return)
+            need(t.results);
+            code.push_back(i);
+            return;
+        }
+        const uint32_t arity = t.kind == Ctrl::Loop ? t.params : t.results;
+        need(arity);
+        i.keep = static_cast<uint16_t>(arity);
+        i.b = t.height | (t.kind == Ctrl::Loop ? (1ull << 32) : 0);
+        if (t.kind == Ctrl::Loop) i.a = t.loop_pc;
+        else t.fixups.push_back(static_cast<uint32_t>(code.size()));
+        code.push_back(i);
     };
-
-    const auto addr = [&](uint64_t width) -> uint8_t* {
-        const uint32_t align = uleb();
-        (void)align;
-        const uint64_t offset = uleb();
-        const uint64_t ea = static_cast<uint32_t>(pop()) + offset;
-        if (!mem) trap("unknown memory");
-        auto& bytes = mem->data->bytes;
-        if (ea + width > bytes.size()) trap("memory access out of bounds");
-        return bytes.data() + ea;
+    const auto deadAfter = [&] {
+        ctrl.back().unreachable = true;
+        h = ctrl.back().height;
     };
-    const auto storeAddr = [&](uint64_t width, uint64_t& value) -> uint8_t* {
-        const uint32_t align = uleb();
-        (void)align;
-        const uint64_t offset = uleb();
-        value = pop();
-        const uint64_t ea = static_cast<uint32_t>(pop()) + offset;
-        if (!mem) trap("unknown memory");
-        auto& bytes = mem->data->bytes;
-        if (ea + width > bytes.size()) trap("memory access out of bounds");
-        return bytes.data() + ea;
-    };
-    const auto callFunction = [&](uint32_t f) {
-        if (f >= module->func_types.size()) trap("unknown function");
-        const FuncType& t = typeOf(f);
-        if (st.size() < t.params.size()) trap("value stack underflow");
-        std::vector<uint64_t> a(st.end() - static_cast<ptrdiff_t>(t.params.size()), st.end());
-        st.resize(st.size() - t.params.size());
-        std::vector<uint64_t> r = call(f, a);
-        r.resize(t.results.size(), 0);
-        st.insert(st.end(), r.begin(), r.end());
-        mem = memories.empty() ? nullptr : memories[0].get();
-    };
-
-#define BIN_I32(expr) { const uint32_t b = static_cast<uint32_t>(pop()); const uint32_t a = static_cast<uint32_t>(pop()); st.push_back(u32bits(expr)); break; }
-#define BIN_I64(expr) { const uint64_t b = pop(); const uint64_t a = pop(); st.push_back(static_cast<uint64_t>(expr)); break; }
-#define CMP_I64(expr) { const uint64_t b = pop(); const uint64_t a = pop(); st.push_back((expr) ? 1 : 0); break; }
-#define BIN_F32(expr) { const float b = bitsTo<float>(pop()); const float a = bitsTo<float>(pop()); st.push_back(fbits(expr)); break; }
-#define BIN_F64(expr) { const double b = bitsTo<double>(pop()); const double a = bitsTo<double>(pop()); st.push_back(dbits(expr)); break; }
-#define CMP_F32(expr) { const float b = bitsTo<float>(pop()); const float a = bitsTo<float>(pop()); st.push_back((expr) ? 1 : 0); break; }
-#define CMP_F64(expr) { const double b = bitsTo<double>(pop()); const double a = bitsTo<double>(pop()); st.push_back((expr) ? 1 : 0); break; }
-#define UN_F32(expr) { const float a = bitsTo<float>(pop()); st.push_back(fbits(expr)); break; }
-#define UN_F64(expr) { const double a = bitsTo<double>(pop()); st.push_back(dbits(expr)); break; }
 
     for (;;) {
-        if (pc >= size) break;
-        const uint32_t at = pc;
-        uint32_t op = byteAt();
-        if (op == 0xfc) op = 0xfc00 + uleb();
+        if (r.done()) Reader::fail("function body has no end");
+        uint32_t op = readOp(r);
+        if (ctrl.back().unreachable) {
+            // Not run: only its structure matters.
+            if (op == 0x02 || op == 0x03 || op == 0x04) {
+                skipImmediates(r, op);
+                ++dead_depth;
+                continue;
+            }
+            if (dead_depth > 0) {
+                if (op == 0x0b) --dead_depth;
+                else skipImmediates(r, op);
+                continue;
+            }
+            if (op != 0x05 && op != 0x0b) {
+                skipImmediates(r, op);
+                continue;
+            }
+        }
         switch (op) {
-            case 0x00: trap("unreachable");
+            case 0x00: code.push_back(Insn{0x00}); deadAfter(); break;
             case 0x01: break;
             case 0x02: case 0x03: {
                 uint32_t params, results;
                 blockType(params, results);
-                const bool loop = op == 0x03;
-                if (st.size() < params) trap("value stack underflow");
-                labels.push_back(Label{loop ? at : code.ends[at] + 1, static_cast<uint32_t>(st.size() - params), loop ? params : results});
-                loop_label.push_back(loop);
-                if (loop) labels.back().cont = pc;   // a branch to a loop goes to its body's start
+                need(params);
+                ctrl.push_back(Ctrl{op == 0x03 ? Ctrl::Loop : Ctrl::Block, h - params, params, results, static_cast<uint32_t>(code.size())});
                 break;
             }
             case 0x04: {
                 uint32_t params, results;
                 blockType(params, results);
-                const uint32_t cond = static_cast<uint32_t>(pop());
-                if (st.size() < params) trap("value stack underflow");
-                const uint32_t end = code.ends[at], els = code.elses[at];
-                if (cond) {
-                    labels.push_back(Label{end + 1, static_cast<uint32_t>(st.size() - params), results});
-                    loop_label.push_back(false);
-                } else if (els) {
-                    pc = els + 1;
-                    labels.push_back(Label{end + 1, static_cast<uint32_t>(st.size() - params), results});
-                    loop_label.push_back(false);
-                } else {
-                    pc = end + 1;
+                need(1);
+                --h;
+                need(params);
+                Ctrl c{Ctrl::If, h - params, params, results};
+                c.else_fixup = static_cast<int64_t>(code.size());
+                code.push_back(Insn{kJmpIfZero});
+                ctrl.push_back(std::move(c));
+                break;
+            }
+            case 0x05: {
+                Ctrl& c = ctrl.back();
+                if (c.kind != Ctrl::If || c.else_fixup < 0) Reader::fail("else without if");
+                if (!c.unreachable && h != c.height + c.results) Reader::fail("type mismatch at else");
+                c.fixups.push_back(static_cast<uint32_t>(code.size()));
+                code.push_back(Insn{kJmp});
+                code[static_cast<size_t>(c.else_fixup)].a = static_cast<uint32_t>(code.size());
+                c.else_fixup = -2;   // (had its else)
+                c.unreachable = false;
+                h = c.height + c.params;
+                break;
+            }
+            case 0x0b: {
+                Ctrl c = std::move(ctrl.back());
+                if (!c.unreachable && h != c.height + c.results) Reader::fail("type mismatch at end");
+                if (c.kind == Ctrl::Func) {
+                    Insn i{kReturn};
+                    i.keep = static_cast<uint16_t>(c.results);
+                    code.push_back(i);
+                    if (!r.done()) Reader::fail("instructions after the function's end");
+                    for (const uint32_t f : c.fixups) code[f].a = static_cast<uint32_t>(code.size() - 1);
+                    return out;
                 }
+                ctrl.pop_back();
+                if (c.kind == Ctrl::If && c.else_fixup >= 0) {
+                    if (c.params != c.results) Reader::fail("type mismatch: if without else");
+                    code[static_cast<size_t>(c.else_fixup)].a = static_cast<uint32_t>(code.size());
+                }
+                for (const uint32_t f : c.fixups) code[f].a = static_cast<uint32_t>(code.size());
+                h = c.height + c.results;
+                bump();
                 break;
             }
-            case 0x05:   // the end of an if's then: past its end
-                if (!doBranch(0)) trap("else without if");
-                break;
-            case 0x0b:
-                if (labels.empty()) { pc = size; break; }   // the function's end
-                labels.pop_back();
-                loop_label.pop_back();
-                break;
-            case 0x0c:
-                if (!doBranch(uleb())) pc = size;
-                break;
-            case 0x0d: {
-                const uint32_t depth = uleb();
-                if (static_cast<uint32_t>(pop()) && !doBranch(depth)) pc = size;
-                break;
-            }
+            case 0x0c: branch(kBr, r.u32()); deadAfter(); break;
+            case 0x0d: need(1); --h; branch(kBrIf, r.u32()); break;
             case 0x0e: {
-                const uint32_t n = uleb();
-                const uint32_t i = static_cast<uint32_t>(st.empty() ? 0 : st.back());
-                pop();
-                uint32_t target = 0;
-                for (uint32_t k = 0; k <= n; ++k) {
-                    const uint32_t d = uleb();
-                    if (k == i || k == n) {
-                        target = d;
-                        if (k == i) break;
-                    }
-                }
-                if (!doBranch(target)) pc = size;
+                need(1);
+                --h;
+                const uint32_t n = r.u32();
+                if (n > 100000) Reader::fail("br_table too large");
+                Insn i{kBrTable};
+                i.a = n;
+                code.push_back(i);
+                for (uint32_t k = 0; k <= n; ++k) branch(kBr, r.u32());
+                deadAfter();
                 break;
             }
-            case 0x0f: pc = size; break;
-            case 0x10: callFunction(uleb()); break;
+            case 0x0f: branch(kBr, static_cast<uint32_t>(ctrl.size() - 1)); deadAfter(); break;
+            case 0x10: case 0x11: {
+                Insn i{static_cast<uint16_t>(op)};
+                const FuncType* t;
+                if (op == 0x10) {
+                    i.a = r.u32();
+                    if (i.a >= m.func_types.size()) Reader::fail("unknown function");
+                    t = &m.types[m.func_types[i.a]];
+                } else {
+                    i.a = r.u32();
+                    i.b = r.u32();
+                    if (i.a >= m.types.size()) Reader::fail("unknown type");
+                    if (i.b >= m.table_types.size()) Reader::fail("unknown table");
+                    t = &m.types[i.a];
+                    need(1);
+                    --h;
+                }
+                need(static_cast<uint32_t>(t->params.size()));
+                h -= static_cast<uint32_t>(t->params.size());
+                h += static_cast<uint32_t>(t->results.size());
+                bump();
+                code.push_back(i);
+                break;
+            }
+            default: {
+                const auto [pops, pushes] = stackEffect(op);
+                if (pops < 0) Reader::fail("unknown instruction");
+                Insn i{static_cast<uint16_t>(op >= 0xfc00 ? kFc + (op - 0xfc00) : op)};
+                switch (op) {
+                    case 0x1c: for (uint32_t n = r.u32(); n > 0; --n) r.valType(); i.op = 0x1b; break;
+                    case 0x20: case 0x21: case 0x22:
+                        i.a = r.u32();
+                        if (i.a >= out->locals) Reader::fail("unknown local");
+                        break;
+                    case 0x23: case 0x24:
+                        i.a = r.u32();
+                        if (i.a >= m.global_types.size()) Reader::fail("unknown global");
+                        if (op == 0x24 && !m.global_types[i.a].second) Reader::fail("global is immutable");
+                        break;
+                    case 0x25: case 0x26: case 0xd2: i.a = r.u32(); break;
+                    case 0xd0: r.byte(); break;
+                    case 0x41: i.b = static_cast<uint32_t>(r.sleb(32)); break;
+                    case 0x42: i.b = static_cast<uint64_t>(r.sleb(64)); break;
+                    case 0x43: if (r.at + 4 > r.end) Reader::fail("unexpected end"); std::memcpy(&i.b, r.p + r.at, 4); r.at += 4; break;
+                    case 0x44: if (r.at + 8 > r.end) Reader::fail("unexpected end"); std::memcpy(&i.b, r.p + r.at, 8); r.at += 8; break;
+                    case 0x3f: case 0x40: r.byte(); if (m.memories.size() + m.imported_memories == 0) Reader::fail("unknown memory"); break;
+                    default:
+                        if (op >= 0x28 && op <= 0x3e) {
+                            r.u32();
+                            i.b = r.u32();
+                            if (m.memories.size() + m.imported_memories == 0) Reader::fail("unknown memory");
+                        } else if (op >= 0xfc00) {
+                            switch (op - 0xfc00) {
+                                case 8: i.a = r.u32(); r.byte(); break;             // memory.init: segment
+                                case 9: case 13: i.a = r.u32(); break;              // data.drop, elem.drop
+                                case 10: r.byte(); r.byte(); break;                 // memory.copy
+                                case 11: r.byte(); break;                           // memory.fill
+                                case 12: case 14: i.a = r.u32(); i.b = r.u32(); break;   // table.init (segment, table), table.copy (to, from)
+                                case 15: case 16: case 17: i.a = r.u32(); break;    // table.grow, size, fill
+                                default: break;
+                            }
+                        }
+                }
+                need(static_cast<uint32_t>(pops));
+                h = h - static_cast<uint32_t>(pops) + static_cast<uint32_t>(pushes);
+                bump();
+                code.push_back(i);
+            }
+        }
+    }
+}
+
+namespace {
+
+thread_local std::vector<uint64_t> g_stack;
+thread_local size_t g_top = 0;   // the first slot not in use
+constexpr size_t kStackSlots = 1 << 20;
+
+}  // namespace
+
+std::vector<uint64_t> Instance::call(uint32_t func, const std::vector<uint64_t>& args) {
+    if (func < module->imported_funcs) {
+        if (func < linked_funcs.size() && linked_funcs[func].first) return linked_funcs[func].first->call(linked_funcs[func].second, args);
+        return host_funcs[func](args);
+    }
+    if (g_stack.size() < kStackSlots) g_stack.resize(kStackSlots);
+    const size_t base = g_top;
+    if (base + args.size() + 1 >= g_stack.size()) trap("call stack exhausted");
+    std::copy(args.begin(), args.end(), g_stack.begin() + static_cast<ptrdiff_t>(base));
+    struct Restore { size_t at; ~Restore() { g_top = at; } } restore{base};
+    run(func, base);
+    const size_t n = typeOf(func).results.size();
+    return std::vector<uint64_t>(g_stack.begin() + static_cast<ptrdiff_t>(base), g_stack.begin() + static_cast<ptrdiff_t>(base + n));
+}
+
+// Runs a function of this module whose arguments are at `fp` on the stack; leaves its
+// results there.
+void Instance::run(uint32_t func, size_t fp) {
+    if (g_depth >= kMaxDepth) trap("call stack exhausted");
+    rt->step();
+    ++g_depth;
+    struct Down { ~Down() { --g_depth; } } down;
+    const CompiledFunction& cf = *module->compiled[func - module->imported_funcs];
+    if (fp + cf.max_height + 8 >= g_stack.size()) trap("call stack exhausted");
+    const FuncType& type = typeOf(func);
+    uint64_t* const frame = g_stack.data() + fp;
+    std::fill(frame + type.params.size(), frame + cf.locals, 0);
+    uint64_t* sp = frame + cf.locals;
+    const Insn* const code = cf.code.data();
+    const Insn* ip = code;
+
+    Memory* mem = memories.empty() ? nullptr : memories[0].get();
+    uint8_t* mbase = mem ? mem->data->bytes.data() : nullptr;
+    uint64_t msize = mem ? mem->data->bytes.size() : 0;
+    const auto refreshMemory = [&] {
+        mbase = mem ? mem->data->bytes.data() : nullptr;
+        msize = mem ? mem->data->bytes.size() : 0;
+    };
+    const auto at = [&](uint64_t width, uint64_t offset, uint64_t base_addr) -> uint8_t* {
+        const uint64_t ea = static_cast<uint32_t>(base_addr) + offset;
+        if (ea + width > msize) trap("memory access out of bounds");
+        return mbase + ea;
+    };
+    // A call from here: its arguments are the top of the stack, its frame starts there.
+    const auto callFrom = [&](uint32_t f, const FuncType& t) {
+        uint64_t* args = sp - t.params.size();
+        const size_t callee_fp = static_cast<size_t>(args - g_stack.data());
+        if (f < module->imported_funcs) {
+            std::vector<uint64_t> a(args, sp);
+            g_top = static_cast<size_t>(sp - g_stack.data());
+            std::vector<uint64_t> res = call(f, a);
+            res.resize(t.results.size(), 0);
+            std::copy(res.begin(), res.end(), args);
+        } else {
+            g_top = callee_fp;
+            run(f, callee_fp);
+        }
+        sp = args + t.results.size();
+        refreshMemory();
+    };
+    const auto doBranch = [&](const Insn& i) {
+        if (i.b == 0xffffffffu) {   // a return
+            std::memmove(frame, sp - i.keep, i.keep * sizeof(uint64_t));
+            return false;
+        }
+        uint64_t* to = frame + static_cast<uint32_t>(i.b);
+        if (i.keep && to != sp - i.keep) std::memmove(to, sp - i.keep, i.keep * sizeof(uint64_t));
+        sp = to + i.keep;
+        ip = code + i.a;
+        if (i.b >> 32) rt->step();   // round a loop
+        return true;
+    };
+
+#define POP() (*--sp)
+#define TOP() (sp[-1])
+#define I32(x) static_cast<uint64_t>(static_cast<uint32_t>(x))
+#define BIN32(expr) { const uint32_t b = static_cast<uint32_t>(sp[-1]); const uint32_t a = static_cast<uint32_t>(sp[-2]); --sp; sp[-1] = I32(expr); break; }
+#define BIN64(expr) { const uint64_t b = sp[-1]; const uint64_t a = sp[-2]; --sp; sp[-1] = static_cast<uint64_t>(expr); break; }
+#define CMP64(expr) { const uint64_t b = sp[-1]; const uint64_t a = sp[-2]; --sp; sp[-1] = (expr) ? 1 : 0; break; }
+#define BINF32(expr) { const float b = bitsTo<float>(sp[-1]); const float a = bitsTo<float>(sp[-2]); --sp; sp[-1] = fbits(expr); break; }
+#define BINF64(expr) { const double b = bitsTo<double>(sp[-1]); const double a = bitsTo<double>(sp[-2]); --sp; sp[-1] = dbits(expr); break; }
+#define CMPF32(expr) { const float b = bitsTo<float>(sp[-1]); const float a = bitsTo<float>(sp[-2]); --sp; sp[-1] = (expr) ? 1 : 0; break; }
+#define CMPF64(expr) { const double b = bitsTo<double>(sp[-1]); const double a = bitsTo<double>(sp[-2]); --sp; sp[-1] = (expr) ? 1 : 0; break; }
+#define UNF32(expr) { const float a = bitsTo<float>(sp[-1]); sp[-1] = fbits(expr); break; }
+#define UNF64(expr) { const double a = bitsTo<double>(sp[-1]); sp[-1] = dbits(expr); break; }
+#define LOAD(T, width, conv) { const Insn& in = *(ip - 1); T v; std::memcpy(&v, at(width, in.b, sp[-1]), width); sp[-1] = conv; break; }
+#define STORE(T, width) { const Insn& in = *(ip - 1); const T v = static_cast<T>(sp[-1]); std::memcpy(at(width, in.b, sp[-2]), &v, width); sp -= 2; break; }
+
+    for (;;) {
+        const Insn& in = *ip++;
+        switch (in.op) {
+            case 0x00: trap("unreachable");
+            case kJmp: ip = code + in.a; break;
+            case kJmpIfZero: if (!static_cast<uint32_t>(POP())) ip = code + in.a; break;
+            case kBr: if (!doBranch(in)) return; break;
+            case kBrIf: if (static_cast<uint32_t>(POP()) && !doBranch(in)) return; break;
+            case kBrTable: {
+                const uint32_t i = static_cast<uint32_t>(POP());
+                const Insn& target = ip[std::min(i, in.a)];
+                if (!doBranch(target)) return;
+                break;
+            }
+            case kReturn:
+                std::memmove(frame, sp - in.keep, in.keep * sizeof(uint64_t));
+                return;
+            case 0x10: callFrom(in.a, typeOf(in.a)); break;
             case 0x11: {
-                const uint32_t type_index = uleb();
-                const uint32_t table_index = uleb();
-                const uint32_t i = static_cast<uint32_t>(pop());
-                if (table_index >= tables.size()) trap("unknown table");
-                Table& t = *tables[table_index];
+                const uint32_t i = static_cast<uint32_t>(POP());
+                Table& t = *tables[static_cast<uint32_t>(in.b)];
                 if (i >= t.elems.size()) trap("undefined element");
                 const Ref ref = t.elems[i];
                 if (ref.is_null || !ref.instance) trap("uninitialized element");
-                if (type_index >= module->types.size() || ref.func >= ref.instance->module->func_types.size()) trap("unknown function");
-                if (ref.instance->typeOf(ref.func) != module->types[type_index]) trap("indirect call type mismatch");
+                if (ref.func >= ref.instance->module->func_types.size()) trap("unknown function");
+                const FuncType& ft = module->types[in.a];
+                if (ref.instance->typeOf(ref.func) != ft) trap("indirect call type mismatch");
                 if (ref.instance == this) {
-                    callFunction(ref.func);
+                    callFrom(ref.func, ft);
                 } else {
-                    const FuncType& ft = module->types[type_index];
-                    if (st.size() < ft.params.size()) trap("value stack underflow");
-                    std::vector<uint64_t> a(st.end() - static_cast<ptrdiff_t>(ft.params.size()), st.end());
-                    st.resize(st.size() - ft.params.size());
-                    std::vector<uint64_t> r = ref.instance->call(ref.func, a);
-                    r.resize(ft.results.size(), 0);
-                    st.insert(st.end(), r.begin(), r.end());
+                    uint64_t* args = sp - ft.params.size();
+                    std::vector<uint64_t> a(args, sp);
+                    g_top = static_cast<size_t>(sp - g_stack.data());
+                    std::vector<uint64_t> res = ref.instance->call(ref.func, a);
+                    res.resize(ft.results.size(), 0);
+                    std::copy(res.begin(), res.end(), args);
+                    sp = args + ft.results.size();
+                    refreshMemory();
                 }
                 break;
             }
-            case 0x1a: pop(); break;
-            case 0x1b: case 0x1c: {
-                if (op == 0x1c) for (uint32_t n = uleb(); n > 0; --n) byteAt();
-                const uint32_t c = static_cast<uint32_t>(pop());
-                const uint64_t b = pop();
-                const uint64_t a = pop();
-                st.push_back(c ? a : b);
-                break;
-            }
-            case 0x20: { const uint32_t i = uleb(); if (i >= locals.size()) trap("unknown local"); st.push_back(locals[i]); break; }
-            case 0x21: { const uint32_t i = uleb(); if (i >= locals.size()) trap("unknown local"); locals[i] = pop(); break; }
-            case 0x22: { const uint32_t i = uleb(); if (i >= locals.size() || st.empty()) trap("unknown local"); locals[i] = st.back(); break; }
-            case 0x23: { const uint32_t i = uleb(); if (i >= globals.size()) trap("unknown global"); st.push_back(globals[i]->value); break; }
-            case 0x24: { const uint32_t i = uleb(); if (i >= globals.size()) trap("unknown global"); globals[i]->value = pop(); break; }
+            case 0x1a: --sp; break;
+            case 0x1b: { const uint32_t c = static_cast<uint32_t>(sp[-1]); sp -= 2; if (!c) sp[-1] = sp[0]; break; }
+            case 0x20: *sp++ = frame[in.a]; break;
+            case 0x21: frame[in.a] = POP(); break;
+            case 0x22: frame[in.a] = TOP(); break;
+            case 0x23: *sp++ = globals[in.a]->value; break;
+            case 0x24: globals[in.a]->value = POP(); break;
             case 0x25: case 0x26: {
-                const uint32_t t = uleb();
-                if (t >= tables.size()) trap("unknown table");
-                Table& tb = *tables[t];
-                if (op == 0x25) {
-                    const uint32_t i = static_cast<uint32_t>(pop());
+                if (in.a >= tables.size()) trap("unknown table");
+                Table& tb = *tables[in.a];
+                if (in.op == 0x25) {
+                    const uint32_t i = static_cast<uint32_t>(sp[-1]);
                     if (i >= tb.elems.size()) trap("out of bounds table access");
-                    st.push_back(tb.elems[i].is_null ? 0 : (static_cast<uint64_t>(tb.elems[i].func) | (1ull << 32)));
+                    sp[-1] = tb.elems[i].is_null ? 0 : (static_cast<uint64_t>(tb.elems[i].func) | (1ull << 32));
                 } else {
-                    const uint64_t v = pop();
-                    const uint32_t i = static_cast<uint32_t>(pop());
+                    const uint64_t v = POP();
+                    const uint32_t i = static_cast<uint32_t>(POP());
                     if (i >= tb.elems.size()) trap("out of bounds table access");
                     tb.elems[i] = (v >> 32) ? Ref{this, static_cast<uint32_t>(v), false, nullptr} : Ref{};
                 }
                 break;
             }
-            case 0x28: { uint32_t v; std::memcpy(&v, addr(4), 4); st.push_back(v); break; }
-            case 0x29: { uint64_t v; std::memcpy(&v, addr(8), 8); st.push_back(v); break; }
-            case 0x2a: { uint32_t v; std::memcpy(&v, addr(4), 4); st.push_back(v); break; }
-            case 0x2b: { uint64_t v; std::memcpy(&v, addr(8), 8); st.push_back(v); break; }
-            case 0x2c: { int8_t v; std::memcpy(&v, addr(1), 1); st.push_back(u32bits(static_cast<uint32_t>(static_cast<int32_t>(v)))); break; }
-            case 0x2d: { uint8_t v; std::memcpy(&v, addr(1), 1); st.push_back(v); break; }
-            case 0x2e: { int16_t v; std::memcpy(&v, addr(2), 2); st.push_back(u32bits(static_cast<uint32_t>(static_cast<int32_t>(v)))); break; }
-            case 0x2f: { uint16_t v; std::memcpy(&v, addr(2), 2); st.push_back(v); break; }
-            case 0x30: { int8_t v; std::memcpy(&v, addr(1), 1); st.push_back(static_cast<uint64_t>(static_cast<int64_t>(v))); break; }
-            case 0x31: { uint8_t v; std::memcpy(&v, addr(1), 1); st.push_back(v); break; }
-            case 0x32: { int16_t v; std::memcpy(&v, addr(2), 2); st.push_back(static_cast<uint64_t>(static_cast<int64_t>(v))); break; }
-            case 0x33: { uint16_t v; std::memcpy(&v, addr(2), 2); st.push_back(v); break; }
-            case 0x34: { int32_t v; std::memcpy(&v, addr(4), 4); st.push_back(static_cast<uint64_t>(static_cast<int64_t>(v))); break; }
-            case 0x35: { uint32_t v; std::memcpy(&v, addr(4), 4); st.push_back(v); break; }
-            case 0x36: case 0x38: { uint64_t v; uint8_t* p = storeAddr(4, v); const uint32_t x = static_cast<uint32_t>(v); std::memcpy(p, &x, 4); break; }
-            case 0x37: case 0x39: { uint64_t v; uint8_t* p = storeAddr(8, v); std::memcpy(p, &v, 8); break; }
-            case 0x3a: case 0x3c: { uint64_t v; uint8_t* p = storeAddr(1, v); const uint8_t x = static_cast<uint8_t>(v); std::memcpy(p, &x, 1); break; }
-            case 0x3b: case 0x3d: { uint64_t v; uint8_t* p = storeAddr(2, v); const uint16_t x = static_cast<uint16_t>(v); std::memcpy(p, &x, 2); break; }
-            case 0x3e: { uint64_t v; uint8_t* p = storeAddr(4, v); const uint32_t x = static_cast<uint32_t>(v); std::memcpy(p, &x, 4); break; }
-            case 0x3f: byteAt(); if (!mem) trap("unknown memory"); st.push_back(u32bits(static_cast<uint32_t>(mem->pages()))); break;
+            case 0x28: LOAD(uint32_t, 4, v)
+            case 0x29: LOAD(uint64_t, 8, v)
+            case 0x2a: LOAD(uint32_t, 4, v)
+            case 0x2b: LOAD(uint64_t, 8, v)
+            case 0x2c: LOAD(int8_t, 1, I32(static_cast<int32_t>(v)))
+            case 0x2d: LOAD(uint8_t, 1, v)
+            case 0x2e: LOAD(int16_t, 2, I32(static_cast<int32_t>(v)))
+            case 0x2f: LOAD(uint16_t, 2, v)
+            case 0x30: LOAD(int8_t, 1, static_cast<uint64_t>(static_cast<int64_t>(v)))
+            case 0x31: LOAD(uint8_t, 1, v)
+            case 0x32: LOAD(int16_t, 2, static_cast<uint64_t>(static_cast<int64_t>(v)))
+            case 0x33: LOAD(uint16_t, 2, v)
+            case 0x34: LOAD(int32_t, 4, static_cast<uint64_t>(static_cast<int64_t>(v)))
+            case 0x35: LOAD(uint32_t, 4, v)
+            case 0x36: case 0x38: STORE(uint32_t, 4)
+            case 0x37: case 0x39: STORE(uint64_t, 8)
+            case 0x3a: case 0x3c: STORE(uint8_t, 1)
+            case 0x3b: case 0x3d: STORE(uint16_t, 2)
+            case 0x3e: STORE(uint32_t, 4)
+            case 0x3f: *sp++ = I32(mem ? mem->pages() : 0); break;
             case 0x40: {
-                byteAt();
-                if (!mem) trap("unknown memory");
-                const int64_t old = mem->grow(static_cast<uint32_t>(pop()));
-                st.push_back(u32bits(static_cast<uint32_t>(static_cast<int32_t>(old))));
+                const int64_t old = mem ? mem->grow(static_cast<uint32_t>(sp[-1])) : -1;
+                sp[-1] = I32(static_cast<uint32_t>(static_cast<int32_t>(old)));
+                refreshMemory();
                 break;
             }
-            case 0x41: st.push_back(u32bits(static_cast<uint32_t>(sleb(32)))); break;
-            case 0x42: st.push_back(static_cast<uint64_t>(sleb(64))); break;
-            case 0x43: { if (pc + 4 > size) trap("unexpected end"); uint32_t v; std::memcpy(&v, base + pc, 4); pc += 4; st.push_back(v); break; }
-            case 0x44: { if (pc + 8 > size) trap("unexpected end"); uint64_t v; std::memcpy(&v, base + pc, 8); pc += 8; st.push_back(v); break; }
+            case 0x41: case 0x42: case 0x43: case 0x44: *sp++ = in.b; break;
 
-            case 0x45: st.push_back(static_cast<uint32_t>(pop()) == 0 ? 1 : 0); break;
-            case 0x46: BIN_I32(a == b ? 1u : 0u)
-            case 0x47: BIN_I32(a != b ? 1u : 0u)
-            case 0x48: BIN_I32(static_cast<int32_t>(a) < static_cast<int32_t>(b) ? 1u : 0u)
-            case 0x49: BIN_I32(a < b ? 1u : 0u)
-            case 0x4a: BIN_I32(static_cast<int32_t>(a) > static_cast<int32_t>(b) ? 1u : 0u)
-            case 0x4b: BIN_I32(a > b ? 1u : 0u)
-            case 0x4c: BIN_I32(static_cast<int32_t>(a) <= static_cast<int32_t>(b) ? 1u : 0u)
-            case 0x4d: BIN_I32(a <= b ? 1u : 0u)
-            case 0x4e: BIN_I32(static_cast<int32_t>(a) >= static_cast<int32_t>(b) ? 1u : 0u)
-            case 0x4f: BIN_I32(a >= b ? 1u : 0u)
-            case 0x50: st.push_back(pop() == 0 ? 1 : 0); break;
-            case 0x51: CMP_I64(a == b)
-            case 0x52: CMP_I64(a != b)
-            case 0x53: CMP_I64(static_cast<int64_t>(a) < static_cast<int64_t>(b))
-            case 0x54: CMP_I64(a < b)
-            case 0x55: CMP_I64(static_cast<int64_t>(a) > static_cast<int64_t>(b))
-            case 0x56: CMP_I64(a > b)
-            case 0x57: CMP_I64(static_cast<int64_t>(a) <= static_cast<int64_t>(b))
-            case 0x58: CMP_I64(a <= b)
-            case 0x59: CMP_I64(static_cast<int64_t>(a) >= static_cast<int64_t>(b))
-            case 0x5a: CMP_I64(a >= b)
-            case 0x5b: CMP_F32(a == b)
-            case 0x5c: CMP_F32(a != b)
-            case 0x5d: CMP_F32(a < b)
-            case 0x5e: CMP_F32(a > b)
-            case 0x5f: CMP_F32(a <= b)
-            case 0x60: CMP_F32(a >= b)
-            case 0x61: CMP_F64(a == b)
-            case 0x62: CMP_F64(a != b)
-            case 0x63: CMP_F64(a < b)
-            case 0x64: CMP_F64(a > b)
-            case 0x65: CMP_F64(a <= b)
-            case 0x66: CMP_F64(a >= b)
-
-            case 0x67: { const uint32_t a = static_cast<uint32_t>(pop()); st.push_back(static_cast<uint32_t>(std::countl_zero(a))); break; }
-            case 0x68: { const uint32_t a = static_cast<uint32_t>(pop()); st.push_back(static_cast<uint32_t>(std::countr_zero(a))); break; }
-            case 0x69: { const uint32_t a = static_cast<uint32_t>(pop()); st.push_back(static_cast<uint32_t>(std::popcount(a))); break; }
-            case 0x6a: BIN_I32(a + b)
-            case 0x6b: BIN_I32(a - b)
-            case 0x6c: BIN_I32(a * b)
+            case 0x45: sp[-1] = static_cast<uint32_t>(sp[-1]) == 0 ? 1 : 0; break;
+            case 0x46: BIN32(a == b ? 1u : 0u)
+            case 0x47: BIN32(a != b ? 1u : 0u)
+            case 0x48: BIN32(static_cast<int32_t>(a) < static_cast<int32_t>(b) ? 1u : 0u)
+            case 0x49: BIN32(a < b ? 1u : 0u)
+            case 0x4a: BIN32(static_cast<int32_t>(a) > static_cast<int32_t>(b) ? 1u : 0u)
+            case 0x4b: BIN32(a > b ? 1u : 0u)
+            case 0x4c: BIN32(static_cast<int32_t>(a) <= static_cast<int32_t>(b) ? 1u : 0u)
+            case 0x4d: BIN32(a <= b ? 1u : 0u)
+            case 0x4e: BIN32(static_cast<int32_t>(a) >= static_cast<int32_t>(b) ? 1u : 0u)
+            case 0x4f: BIN32(a >= b ? 1u : 0u)
+            case 0x50: sp[-1] = sp[-1] == 0 ? 1 : 0; break;
+            case 0x51: CMP64(a == b)
+            case 0x52: CMP64(a != b)
+            case 0x53: CMP64(static_cast<int64_t>(a) < static_cast<int64_t>(b))
+            case 0x54: CMP64(a < b)
+            case 0x55: CMP64(static_cast<int64_t>(a) > static_cast<int64_t>(b))
+            case 0x56: CMP64(a > b)
+            case 0x57: CMP64(static_cast<int64_t>(a) <= static_cast<int64_t>(b))
+            case 0x58: CMP64(a <= b)
+            case 0x59: CMP64(static_cast<int64_t>(a) >= static_cast<int64_t>(b))
+            case 0x5a: CMP64(a >= b)
+            case 0x5b: CMPF32(a == b)
+            case 0x5c: CMPF32(a != b)
+            case 0x5d: CMPF32(a < b)
+            case 0x5e: CMPF32(a > b)
+            case 0x5f: CMPF32(a <= b)
+            case 0x60: CMPF32(a >= b)
+            case 0x61: CMPF64(a == b)
+            case 0x62: CMPF64(a != b)
+            case 0x63: CMPF64(a < b)
+            case 0x64: CMPF64(a > b)
+            case 0x65: CMPF64(a <= b)
+            case 0x66: CMPF64(a >= b)
+            case 0x67: sp[-1] = static_cast<uint64_t>(std::countl_zero(static_cast<uint32_t>(sp[-1]))); break;
+            case 0x68: sp[-1] = static_cast<uint64_t>(std::countr_zero(static_cast<uint32_t>(sp[-1]))); break;
+            case 0x69: sp[-1] = static_cast<uint64_t>(std::popcount(static_cast<uint32_t>(sp[-1]))); break;
+            case 0x6a: BIN32(a + b)
+            case 0x6b: BIN32(a - b)
+            case 0x6c: BIN32(a * b)
             case 0x6d: {
-                const int32_t b = static_cast<int32_t>(pop()), a = static_cast<int32_t>(pop());
+                const int32_t b = static_cast<int32_t>(sp[-1]), a = static_cast<int32_t>(sp[-2]);
                 if (b == 0) trap("integer divide by zero");
                 if (a == std::numeric_limits<int32_t>::min() && b == -1) trap("integer overflow");
-                st.push_back(u32bits(static_cast<uint32_t>(a / b)));
+                --sp;
+                sp[-1] = I32(a / b);
                 break;
             }
-            case 0x6e: { const uint32_t b = static_cast<uint32_t>(pop()), a = static_cast<uint32_t>(pop()); if (!b) trap("integer divide by zero"); st.push_back(a / b); break; }
+            case 0x6e: { const uint32_t b = static_cast<uint32_t>(sp[-1]), a = static_cast<uint32_t>(sp[-2]); if (!b) trap("integer divide by zero"); --sp; sp[-1] = a / b; break; }
             case 0x6f: {
-                const int32_t b = static_cast<int32_t>(pop()), a = static_cast<int32_t>(pop());
+                const int32_t b = static_cast<int32_t>(sp[-1]), a = static_cast<int32_t>(sp[-2]);
                 if (b == 0) trap("integer divide by zero");
-                st.push_back(u32bits(b == -1 ? 0u : static_cast<uint32_t>(a % b)));
+                --sp;
+                sp[-1] = I32(b == -1 ? 0 : a % b);
                 break;
             }
-            case 0x70: { const uint32_t b = static_cast<uint32_t>(pop()), a = static_cast<uint32_t>(pop()); if (!b) trap("integer divide by zero"); st.push_back(a % b); break; }
-            case 0x71: BIN_I32(a & b)
-            case 0x72: BIN_I32(a | b)
-            case 0x73: BIN_I32(a ^ b)
-            case 0x74: BIN_I32(a << (b & 31))
-            case 0x75: BIN_I32(static_cast<uint32_t>(static_cast<int32_t>(a) >> (b & 31)))
-            case 0x76: BIN_I32(a >> (b & 31))
-            case 0x77: BIN_I32(std::rotl(a, static_cast<int>(b & 31)))
-            case 0x78: BIN_I32(std::rotr(a, static_cast<int>(b & 31)))
-
-            case 0x79: { const uint64_t a = pop(); st.push_back(static_cast<uint64_t>(std::countl_zero(a))); break; }
-            case 0x7a: { const uint64_t a = pop(); st.push_back(static_cast<uint64_t>(std::countr_zero(a))); break; }
-            case 0x7b: { const uint64_t a = pop(); st.push_back(static_cast<uint64_t>(std::popcount(a))); break; }
-            case 0x7c: BIN_I64(a + b)
-            case 0x7d: BIN_I64(a - b)
-            case 0x7e: BIN_I64(a * b)
+            case 0x70: { const uint32_t b = static_cast<uint32_t>(sp[-1]), a = static_cast<uint32_t>(sp[-2]); if (!b) trap("integer divide by zero"); --sp; sp[-1] = a % b; break; }
+            case 0x71: BIN32(a & b)
+            case 0x72: BIN32(a | b)
+            case 0x73: BIN32(a ^ b)
+            case 0x74: BIN32(a << (b & 31))
+            case 0x75: BIN32(static_cast<uint32_t>(static_cast<int32_t>(a) >> (b & 31)))
+            case 0x76: BIN32(a >> (b & 31))
+            case 0x77: BIN32(std::rotl(a, static_cast<int>(b & 31)))
+            case 0x78: BIN32(std::rotr(a, static_cast<int>(b & 31)))
+            case 0x79: sp[-1] = static_cast<uint64_t>(std::countl_zero(sp[-1])); break;
+            case 0x7a: sp[-1] = static_cast<uint64_t>(std::countr_zero(sp[-1])); break;
+            case 0x7b: sp[-1] = static_cast<uint64_t>(std::popcount(sp[-1])); break;
+            case 0x7c: BIN64(a + b)
+            case 0x7d: BIN64(a - b)
+            case 0x7e: BIN64(a * b)
             case 0x7f: {
-                const int64_t b = static_cast<int64_t>(pop()), a = static_cast<int64_t>(pop());
+                const int64_t b = static_cast<int64_t>(sp[-1]), a = static_cast<int64_t>(sp[-2]);
                 if (b == 0) trap("integer divide by zero");
                 if (a == std::numeric_limits<int64_t>::min() && b == -1) trap("integer overflow");
-                st.push_back(static_cast<uint64_t>(a / b));
+                --sp;
+                sp[-1] = static_cast<uint64_t>(a / b);
                 break;
             }
-            case 0x80: { const uint64_t b = pop(), a = pop(); if (!b) trap("integer divide by zero"); st.push_back(a / b); break; }
+            case 0x80: { const uint64_t b = sp[-1], a = sp[-2]; if (!b) trap("integer divide by zero"); --sp; sp[-1] = a / b; break; }
             case 0x81: {
-                const int64_t b = static_cast<int64_t>(pop()), a = static_cast<int64_t>(pop());
+                const int64_t b = static_cast<int64_t>(sp[-1]), a = static_cast<int64_t>(sp[-2]);
                 if (b == 0) trap("integer divide by zero");
-                st.push_back(b == -1 ? 0 : static_cast<uint64_t>(a % b));
+                --sp;
+                sp[-1] = b == -1 ? 0 : static_cast<uint64_t>(a % b);
                 break;
             }
-            case 0x82: { const uint64_t b = pop(), a = pop(); if (!b) trap("integer divide by zero"); st.push_back(a % b); break; }
-            case 0x83: BIN_I64(a & b)
-            case 0x84: BIN_I64(a | b)
-            case 0x85: BIN_I64(a ^ b)
-            case 0x86: BIN_I64(a << (b & 63))
-            case 0x87: BIN_I64(static_cast<uint64_t>(static_cast<int64_t>(a) >> (b & 63)))
-            case 0x88: BIN_I64(a >> (b & 63))
-            case 0x89: BIN_I64(std::rotl(a, static_cast<int>(b & 63)))
-            case 0x8a: BIN_I64(std::rotr(a, static_cast<int>(b & 63)))
-
-            case 0x8b: UN_F32(std::fabs(a))
-            case 0x8c: UN_F32(-a)
-            case 0x8d: UN_F32(std::ceil(a))
-            case 0x8e: UN_F32(std::floor(a))
-            case 0x8f: UN_F32(std::trunc(a))
-            case 0x90: UN_F32(nearest(a))
-            case 0x91: UN_F32(std::sqrt(a))
-            case 0x92: BIN_F32(a + b)
-            case 0x93: BIN_F32(a - b)
-            case 0x94: BIN_F32(a * b)
-            case 0x95: BIN_F32(a / b)
-            case 0x96: BIN_F32(wasmMin(a, b))
-            case 0x97: BIN_F32(wasmMax(a, b))
-            case 0x98: BIN_F32(std::copysign(a, b))
-            case 0x99: UN_F64(std::fabs(a))
-            case 0x9a: UN_F64(-a)
-            case 0x9b: UN_F64(std::ceil(a))
-            case 0x9c: UN_F64(std::floor(a))
-            case 0x9d: UN_F64(std::trunc(a))
-            case 0x9e: UN_F64(nearest(a))
-            case 0x9f: UN_F64(std::sqrt(a))
-            case 0xa0: BIN_F64(a + b)
-            case 0xa1: BIN_F64(a - b)
-            case 0xa2: BIN_F64(a * b)
-            case 0xa3: BIN_F64(a / b)
-            case 0xa4: BIN_F64(wasmMin(a, b))
-            case 0xa5: BIN_F64(wasmMax(a, b))
-            case 0xa6: BIN_F64(std::copysign(a, b))
-
-            case 0xa7: st.push_back(static_cast<uint32_t>(pop())); break;
-            case 0xa8: st.push_back(u32bits(static_cast<uint32_t>(truncChecked<int32_t>(bitsTo<float>(pop()))))); break;
-            case 0xa9: st.push_back(truncChecked<uint32_t>(bitsTo<float>(pop()))); break;
-            case 0xaa: st.push_back(u32bits(static_cast<uint32_t>(truncChecked<int32_t>(bitsTo<double>(pop()))))); break;
-            case 0xab: st.push_back(truncChecked<uint32_t>(bitsTo<double>(pop()))); break;
-            case 0xac: st.push_back(static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(pop())))); break;
-            case 0xad: st.push_back(static_cast<uint32_t>(pop())); break;
-            case 0xae: st.push_back(static_cast<uint64_t>(truncChecked<int64_t>(bitsTo<float>(pop())))); break;
-            case 0xaf: st.push_back(truncChecked<uint64_t>(bitsTo<float>(pop()))); break;
-            case 0xb0: st.push_back(static_cast<uint64_t>(truncChecked<int64_t>(bitsTo<double>(pop())))); break;
-            case 0xb1: st.push_back(truncChecked<uint64_t>(bitsTo<double>(pop()))); break;
-            case 0xb2: st.push_back(fbits(static_cast<float>(static_cast<int32_t>(pop())))); break;
-            case 0xb3: st.push_back(fbits(static_cast<float>(static_cast<uint32_t>(pop())))); break;
-            case 0xb4: st.push_back(fbits(static_cast<float>(static_cast<int64_t>(pop())))); break;
-            case 0xb5: st.push_back(fbits(static_cast<float>(pop()))); break;
-            case 0xb6: st.push_back(fbits(static_cast<float>(bitsTo<double>(pop())))); break;
-            case 0xb7: st.push_back(dbits(static_cast<double>(static_cast<int32_t>(pop())))); break;
-            case 0xb8: st.push_back(dbits(static_cast<double>(static_cast<uint32_t>(pop())))); break;
-            case 0xb9: st.push_back(dbits(static_cast<double>(static_cast<int64_t>(pop())))); break;
-            case 0xba: st.push_back(dbits(static_cast<double>(pop()))); break;
-            case 0xbb: st.push_back(dbits(static_cast<double>(bitsTo<float>(pop())))); break;
-            case 0xbc: case 0xbe: st.push_back(static_cast<uint32_t>(pop())); break;   // reinterpretations: the bits as they are
+            case 0x82: { const uint64_t b = sp[-1], a = sp[-2]; if (!b) trap("integer divide by zero"); --sp; sp[-1] = a % b; break; }
+            case 0x83: BIN64(a & b)
+            case 0x84: BIN64(a | b)
+            case 0x85: BIN64(a ^ b)
+            case 0x86: BIN64(a << (b & 63))
+            case 0x87: BIN64(static_cast<uint64_t>(static_cast<int64_t>(a) >> (b & 63)))
+            case 0x88: BIN64(a >> (b & 63))
+            case 0x89: BIN64(std::rotl(a, static_cast<int>(b & 63)))
+            case 0x8a: BIN64(std::rotr(a, static_cast<int>(b & 63)))
+            case 0x8b: UNF32(std::fabs(a))
+            case 0x8c: UNF32(-a)
+            case 0x8d: UNF32(std::ceil(a))
+            case 0x8e: UNF32(std::floor(a))
+            case 0x8f: UNF32(std::trunc(a))
+            case 0x90: UNF32(nearest(a))
+            case 0x91: UNF32(std::sqrt(a))
+            case 0x92: BINF32(a + b)
+            case 0x93: BINF32(a - b)
+            case 0x94: BINF32(a * b)
+            case 0x95: BINF32(a / b)
+            case 0x96: BINF32(wasmMin(a, b))
+            case 0x97: BINF32(wasmMax(a, b))
+            case 0x98: BINF32(std::copysign(a, b))
+            case 0x99: UNF64(std::fabs(a))
+            case 0x9a: UNF64(-a)
+            case 0x9b: UNF64(std::ceil(a))
+            case 0x9c: UNF64(std::floor(a))
+            case 0x9d: UNF64(std::trunc(a))
+            case 0x9e: UNF64(nearest(a))
+            case 0x9f: UNF64(std::sqrt(a))
+            case 0xa0: BINF64(a + b)
+            case 0xa1: BINF64(a - b)
+            case 0xa2: BINF64(a * b)
+            case 0xa3: BINF64(a / b)
+            case 0xa4: BINF64(wasmMin(a, b))
+            case 0xa5: BINF64(wasmMax(a, b))
+            case 0xa6: BINF64(std::copysign(a, b))
+            case 0xa7: sp[-1] = static_cast<uint32_t>(sp[-1]); break;
+            case 0xa8: sp[-1] = I32(truncChecked<int32_t>(bitsTo<float>(sp[-1]))); break;
+            case 0xa9: sp[-1] = truncChecked<uint32_t>(bitsTo<float>(sp[-1])); break;
+            case 0xaa: sp[-1] = I32(truncChecked<int32_t>(bitsTo<double>(sp[-1]))); break;
+            case 0xab: sp[-1] = truncChecked<uint32_t>(bitsTo<double>(sp[-1])); break;
+            case 0xac: sp[-1] = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(sp[-1]))); break;
+            case 0xad: sp[-1] = static_cast<uint32_t>(sp[-1]); break;
+            case 0xae: sp[-1] = static_cast<uint64_t>(truncChecked<int64_t>(bitsTo<float>(sp[-1]))); break;
+            case 0xaf: sp[-1] = truncChecked<uint64_t>(bitsTo<float>(sp[-1])); break;
+            case 0xb0: sp[-1] = static_cast<uint64_t>(truncChecked<int64_t>(bitsTo<double>(sp[-1]))); break;
+            case 0xb1: sp[-1] = truncChecked<uint64_t>(bitsTo<double>(sp[-1])); break;
+            case 0xb2: sp[-1] = fbits(static_cast<float>(static_cast<int32_t>(sp[-1]))); break;
+            case 0xb3: sp[-1] = fbits(static_cast<float>(static_cast<uint32_t>(sp[-1]))); break;
+            case 0xb4: sp[-1] = fbits(static_cast<float>(static_cast<int64_t>(sp[-1]))); break;
+            case 0xb5: sp[-1] = fbits(static_cast<float>(sp[-1])); break;
+            case 0xb6: sp[-1] = fbits(static_cast<float>(bitsTo<double>(sp[-1]))); break;
+            case 0xb7: sp[-1] = dbits(static_cast<double>(static_cast<int32_t>(sp[-1]))); break;
+            case 0xb8: sp[-1] = dbits(static_cast<double>(static_cast<uint32_t>(sp[-1]))); break;
+            case 0xb9: sp[-1] = dbits(static_cast<double>(static_cast<int64_t>(sp[-1]))); break;
+            case 0xba: sp[-1] = dbits(static_cast<double>(sp[-1])); break;
+            case 0xbb: sp[-1] = dbits(static_cast<double>(bitsTo<float>(sp[-1]))); break;
+            case 0xbc: case 0xbe: sp[-1] = static_cast<uint32_t>(sp[-1]); break;
             case 0xbd: case 0xbf: break;
-            case 0xc0: st.push_back(u32bits(static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(pop()))))); break;
-            case 0xc1: st.push_back(u32bits(static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(pop()))))); break;
-            case 0xc2: st.push_back(static_cast<uint64_t>(static_cast<int64_t>(static_cast<int8_t>(pop())))); break;
-            case 0xc3: st.push_back(static_cast<uint64_t>(static_cast<int64_t>(static_cast<int16_t>(pop())))); break;
-            case 0xc4: st.push_back(static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(pop())))); break;
-
-            case 0xd0: byteAt(); st.push_back(0); break;
-            case 0xd1: st.push_back(pop() == 0 ? 1 : 0); break;
-            case 0xd2: st.push_back(static_cast<uint64_t>(uleb()) | (1ull << 32)); break;
-
-            case 0xfc00: st.push_back(u32bits(static_cast<uint32_t>(truncSat<int32_t>(bitsTo<float>(pop()))))); break;
-            case 0xfc01: st.push_back(truncSat<uint32_t>(bitsTo<float>(pop()))); break;
-            case 0xfc02: st.push_back(u32bits(static_cast<uint32_t>(truncSat<int32_t>(bitsTo<double>(pop()))))); break;
-            case 0xfc03: st.push_back(truncSat<uint32_t>(bitsTo<double>(pop()))); break;
-            case 0xfc04: st.push_back(static_cast<uint64_t>(truncSat<int64_t>(bitsTo<float>(pop())))); break;
-            case 0xfc05: st.push_back(truncSat<uint64_t>(bitsTo<float>(pop()))); break;
-            case 0xfc06: st.push_back(static_cast<uint64_t>(truncSat<int64_t>(bitsTo<double>(pop())))); break;
-            case 0xfc07: st.push_back(truncSat<uint64_t>(bitsTo<double>(pop()))); break;
-            case 0xfc08: {   // memory.init
-                const uint32_t seg = uleb();
-                byteAt();
-                const uint64_t n = static_cast<uint32_t>(pop()), s = static_cast<uint32_t>(pop()), d = static_cast<uint32_t>(pop());
+            case 0xc0: sp[-1] = I32(static_cast<int32_t>(static_cast<int8_t>(sp[-1]))); break;
+            case 0xc1: sp[-1] = I32(static_cast<int32_t>(static_cast<int16_t>(sp[-1]))); break;
+            case 0xc2: sp[-1] = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int8_t>(sp[-1]))); break;
+            case 0xc3: sp[-1] = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int16_t>(sp[-1]))); break;
+            case 0xc4: sp[-1] = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(sp[-1]))); break;
+            case 0xd0: *sp++ = 0; break;
+            case 0xd1: sp[-1] = sp[-1] == 0 ? 1 : 0; break;
+            case 0xd2: *sp++ = static_cast<uint64_t>(in.a) | (1ull << 32); break;
+            case kFc + 0: sp[-1] = I32(truncSat<int32_t>(bitsTo<float>(sp[-1]))); break;
+            case kFc + 1: sp[-1] = truncSat<uint32_t>(bitsTo<float>(sp[-1])); break;
+            case kFc + 2: sp[-1] = I32(truncSat<int32_t>(bitsTo<double>(sp[-1]))); break;
+            case kFc + 3: sp[-1] = truncSat<uint32_t>(bitsTo<double>(sp[-1])); break;
+            case kFc + 4: sp[-1] = static_cast<uint64_t>(truncSat<int64_t>(bitsTo<float>(sp[-1]))); break;
+            case kFc + 5: sp[-1] = truncSat<uint64_t>(bitsTo<float>(sp[-1])); break;
+            case kFc + 6: sp[-1] = static_cast<uint64_t>(truncSat<int64_t>(bitsTo<double>(sp[-1]))); break;
+            case kFc + 7: sp[-1] = truncSat<uint64_t>(bitsTo<double>(sp[-1])); break;
+            case kFc + 8: {   // memory.init
+                const uint32_t seg = in.a;
+                const uint64_t n = static_cast<uint32_t>(sp[-1]), s = static_cast<uint32_t>(sp[-2]), d = static_cast<uint32_t>(sp[-3]);
+                sp -= 3;
                 if (!mem || seg >= module->datas.size()) trap("unknown data segment");
                 const DataSegment& ds = module->datas[seg];
                 const uint64_t have = dropped_datas[seg] ? 0 : ds.size;
-                auto& bytes = mem->data->bytes;
-                if (s + n > have || d + n > bytes.size()) trap("memory access out of bounds");
-                if (n) std::memcpy(bytes.data() + d, module->bytes.data() + ds.start + s, n);
+                if (s + n > have || d + n > msize) trap("memory access out of bounds");
+                if (n) std::memcpy(mbase + d, module->bytes.data() + ds.start + s, n);
                 break;
             }
-            case 0xfc09: { const uint32_t seg = uleb(); if (seg < dropped_datas.size()) dropped_datas[seg] = true; break; }
-            case 0xfc0a: {   // memory.copy
-                byteAt(); byteAt();
-                const uint64_t n = static_cast<uint32_t>(pop()), s = static_cast<uint32_t>(pop()), d = static_cast<uint32_t>(pop());
-                if (!mem) trap("unknown memory");
-                auto& bytes = mem->data->bytes;
-                if (s + n > bytes.size() || d + n > bytes.size()) trap("memory access out of bounds");
-                if (n) std::memmove(bytes.data() + d, bytes.data() + s, n);
+            case kFc + 9: if (in.a < dropped_datas.size()) dropped_datas[in.a] = true; break;
+            case kFc + 10: {   // memory.copy
+                const uint64_t n = static_cast<uint32_t>(sp[-1]), s = static_cast<uint32_t>(sp[-2]), d = static_cast<uint32_t>(sp[-3]);
+                sp -= 3;
+                if (s + n > msize || d + n > msize) trap("memory access out of bounds");
+                if (n) std::memmove(mbase + d, mbase + s, n);
                 break;
             }
-            case 0xfc0b: {   // memory.fill
-                byteAt();
-                const uint64_t n = static_cast<uint32_t>(pop());
-                const uint8_t v = static_cast<uint8_t>(pop());
-                const uint64_t d = static_cast<uint32_t>(pop());
-                if (!mem) trap("unknown memory");
-                auto& bytes = mem->data->bytes;
-                if (d + n > bytes.size()) trap("memory access out of bounds");
-                if (n) std::memset(bytes.data() + d, v, n);
+            case kFc + 11: {   // memory.fill
+                const uint64_t n = static_cast<uint32_t>(sp[-1]);
+                const uint8_t v = static_cast<uint8_t>(sp[-2]);
+                const uint64_t d = static_cast<uint32_t>(sp[-3]);
+                sp -= 3;
+                if (d + n > msize) trap("memory access out of bounds");
+                if (n) std::memset(mbase + d, v, n);
                 break;
             }
-            case 0xfc0c: {   // table.init
-                const uint32_t seg = uleb(), t = uleb();
-                const uint64_t n = static_cast<uint32_t>(pop()), s = static_cast<uint32_t>(pop()), d = static_cast<uint32_t>(pop());
+            case kFc + 12: {   // table.init
+                const uint32_t seg = in.a, t = static_cast<uint32_t>(in.b);
+                const uint64_t n = static_cast<uint32_t>(sp[-1]), s = static_cast<uint32_t>(sp[-2]), d = static_cast<uint32_t>(sp[-3]);
+                sp -= 3;
                 if (seg >= module->elems.size() || t >= tables.size()) trap("unknown element segment");
                 const ElemSegment& es = module->elems[seg];
                 const uint64_t have = dropped_elems[seg] ? 0 : es.items.size();
@@ -1067,46 +1233,46 @@ std::vector<uint64_t> Instance::call(uint32_t func, const std::vector<uint64_t>&
                 for (uint64_t k = 0; k < n; ++k) {
                     Ref ref;
                     evalConst(es.items[s + k], &ref);
-                    (void)0;   // (its own functions: the table's holder keeps this instance)
                     tb.elems[d + k] = std::move(ref);
                 }
                 break;
             }
-            case 0xfc0d: { const uint32_t seg = uleb(); if (seg < dropped_elems.size()) dropped_elems[seg] = true; break; }
-            case 0xfc0e: {   // table.copy
-                const uint32_t dt = uleb(), sti = uleb();
-                const uint64_t n = static_cast<uint32_t>(pop()), s = static_cast<uint32_t>(pop()), d = static_cast<uint32_t>(pop());
-                if (dt >= tables.size() || sti >= tables.size()) trap("unknown table");
+            case kFc + 13: if (in.a < dropped_elems.size()) dropped_elems[in.a] = true; break;
+            case kFc + 14: {   // table.copy
+                const uint32_t dt = in.a, st = static_cast<uint32_t>(in.b);
+                const uint64_t n = static_cast<uint32_t>(sp[-1]), s = static_cast<uint32_t>(sp[-2]), d = static_cast<uint32_t>(sp[-3]);
+                sp -= 3;
+                if (dt >= tables.size() || st >= tables.size()) trap("unknown table");
                 Table& to = *tables[dt];
-                Table& from = *tables[sti];
+                Table& from = *tables[st];
                 if (s + n > from.elems.size() || d + n > to.elems.size()) trap("out of bounds table access");
                 std::vector<Ref> part(from.elems.begin() + static_cast<ptrdiff_t>(s), from.elems.begin() + static_cast<ptrdiff_t>(s + n));
                 std::copy(part.begin(), part.end(), to.elems.begin() + static_cast<ptrdiff_t>(d));
                 break;
             }
-            case 0xfc0f: {   // table.grow
-                const uint32_t t = uleb();
-                const uint64_t n = static_cast<uint32_t>(pop());
-                const uint64_t v = pop();
-                if (t >= tables.size()) trap("unknown table");
-                Table& tb = *tables[t];
+            case kFc + 15: {   // table.grow
+                const uint64_t n = static_cast<uint32_t>(sp[-1]);
+                const uint64_t v = sp[-2];
+                --sp;
+                if (in.a >= tables.size()) trap("unknown table");
+                Table& tb = *tables[in.a];
                 const uint64_t old = tb.elems.size();
                 if (old + n > tb.max.value_or(10'000'000) || old + n > 10'000'000) {
-                    st.push_back(u32bits(0xffffffffu));
+                    sp[-1] = I32(0xffffffffu);
                 } else {
                     tb.elems.resize(old + n, (v >> 32) ? Ref{this, static_cast<uint32_t>(v), false, nullptr} : Ref{});
-                    st.push_back(u32bits(static_cast<uint32_t>(old)));
+                    sp[-1] = I32(old);
                 }
                 break;
             }
-            case 0xfc10: { const uint32_t t = uleb(); if (t >= tables.size()) trap("unknown table"); st.push_back(u32bits(static_cast<uint32_t>(tables[t]->elems.size()))); break; }
-            case 0xfc11: {   // table.fill
-                const uint32_t t = uleb();
-                const uint64_t n = static_cast<uint32_t>(pop());
-                const uint64_t v = pop();
-                const uint64_t d = static_cast<uint32_t>(pop());
-                if (t >= tables.size()) trap("unknown table");
-                Table& tb = *tables[t];
+            case kFc + 16: if (in.a >= tables.size()) trap("unknown table"); *sp++ = I32(tables[in.a]->elems.size()); break;
+            case kFc + 17: {   // table.fill
+                const uint64_t n = static_cast<uint32_t>(sp[-1]);
+                const uint64_t v = sp[-2];
+                const uint64_t d = static_cast<uint32_t>(sp[-3]);
+                sp -= 3;
+                if (in.a >= tables.size()) trap("unknown table");
+                Table& tb = *tables[in.a];
                 if (d + n > tb.elems.size()) trap("out of bounds table access");
                 for (uint64_t k = 0; k < n; ++k) tb.elems[d + k] = (v >> 32) ? Ref{this, static_cast<uint32_t>(v), false, nullptr} : Ref{};
                 break;
@@ -1114,20 +1280,20 @@ std::vector<uint64_t> Instance::call(uint32_t func, const std::vector<uint64_t>&
             default: trap("unknown instruction");
         }
     }
-#undef BIN_I32
-#undef BIN_I64
-#undef CMP_I64
-#undef BIN_F32
-#undef BIN_F64
-#undef CMP_F32
-#undef CMP_F64
-#undef UN_F32
-#undef UN_F64
-
-    // What it returns: the top of the stack, as many as its type says.
-    const size_t n = type.results.size();
-    if (st.size() < n) trap("value stack underflow");
-    return std::vector<uint64_t>(st.end() - static_cast<ptrdiff_t>(n), st.end());
+#undef POP
+#undef TOP
+#undef I32
+#undef BIN32
+#undef BIN64
+#undef CMP64
+#undef BINF32
+#undef BINF64
+#undef CMPF32
+#undef CMPF64
+#undef UNF32
+#undef UNF64
+#undef LOAD
+#undef STORE
 }
 
 }  // namespace fbx::xweb::js::wasm

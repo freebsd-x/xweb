@@ -365,6 +365,26 @@ Value typedGet(const Object* ta, double index) {
     return getV(ta, static_cast<size_t>(index));
 }
 
+bool typedGetFast(const Object* ta, double index, Value& out) {
+    if (!(index >= 0) || isBigKind(ta->view_kind)) return false;
+    const auto i = static_cast<size_t>(index);
+    if (static_cast<double>(i) != index) return false;
+    const BufferData* b = bufferOf(ta);
+    if (!b || b->detached || i >= typedLength(ta)) return false;
+    out = Value::number(readNumber(b->bytes.data() + ta->view_offset + i * kSizes[ta->view_kind], ta->view_kind));
+    return true;
+}
+
+bool typedSetFast(Object* ta, double index, const Value& v) {
+    if (!v.isNumber() || !(index >= 0) || isBigKind(ta->view_kind)) return false;
+    const auto i = static_cast<size_t>(index);
+    if (static_cast<double>(i) != index) return false;
+    BufferData* b = bufferOf(ta);
+    if (!b || b->detached || i >= typedLength(ta)) return false;
+    writeNumber(b->bytes.data() + ta->view_offset + i * kSizes[ta->view_kind], ta->view_kind, v.asNumber());
+    return true;
+}
+
 bool typedSet(Runtime& rt, Object* ta, double index, const Value& v) {
     const Value d = toElement(rt, ta->view_kind, v);   // even for an index that isn't there
     if (!typedValidIndex(ta, index)) return false;
@@ -531,6 +551,10 @@ void Runtime::installTypedArrays() {
         return Value::number(oob ? 0 : static_cast<double>(o->view_offset));
     });
     getter(P, u"length", u"length", [](Runtime& rt, const Value& t, Args) { return Value::number(static_cast<double>(typedLength(thisTyped(rt, t, "length")))); });
+    {
+        Property len;
+        if (getOwnProperty(P, PropertyKey(u"length"), len)) typed_array_length_getter = len.getter;
+    }
     getter(P, PropertyKey(sym_to_string_tag), u"[Symbol.toStringTag]", [](Runtime&, const Value& t, Args) {
         if (!t.isObject() || t.asObject()->cls != ObjectClass::TypedArray) return Value::undefined();
         return Value::string(kNames[t.asObject()->view_kind]);

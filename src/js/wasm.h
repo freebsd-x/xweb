@@ -79,10 +79,9 @@ struct Code {
     uint32_t type = 0;
     std::vector<uint8_t> locals;    // the declared ones, one per local
     size_t start = 0, end = 0;      // its instructions, in the module's bytes
-    // Where each block, loop and if (by offset from start) ends, and an if's else: made
-    // when the module's checked.
-    std::vector<uint32_t> ends, elses;
 };
+
+struct CompiledFunction;   // (wasm.cc's: a function's instructions, ready to run)
 
 struct Module {
     std::string bytes;
@@ -102,6 +101,7 @@ struct Module {
     // The global types, imported first.
     std::vector<std::pair<uint8_t, bool>> global_types;
     std::vector<uint8_t> table_types;
+    std::vector<std::shared_ptr<CompiledFunction>> compiled;   // each function's, by its index less the imported ones
 };
 
 // Decodes and checks a module; on failure, why (a CompileError's message).
@@ -157,6 +157,9 @@ struct Instance : std::enable_shared_from_this<Instance> {
     Runtime* rt = nullptr;
     // Calls function `func` with `args` (their bits); a trap throws a RuntimeError.
     std::vector<uint64_t> call(uint32_t func, const std::vector<uint64_t>& args);
+    // Runs a function of this module whose arguments are on the stack at `fp`; its
+    // results are left there.
+    void run(uint32_t func, size_t fp);
     // Runs the active segments and the start function; false with why (a LinkError's
     // message, or "!" then a RuntimeError's).
     bool initialize(std::string& error);

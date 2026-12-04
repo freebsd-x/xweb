@@ -2510,9 +2510,22 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                         Node* m = nodes[o[3]];
                         if (r[o[2]].isObject()) {
                             Object* obj = r[o[2]].asObject();
+                            // A typed array's length, in a loop over it: %TypedArray%'s getter's
+                            // answer (when that's what it has: none of its own).
+                            static const PropertyKey k_length(u"length");
+                            if (obj->cls == ObjectClass::TypedArray && rt_.typed_array_length_getter && m->str == u"length" && obj->prototype && obj->prototype->prototype) {
+                                const Property* p = obj->prototype->prototype->own(k_length);
+                                if (p && p->getter == rt_.typed_array_length_getter && !obj->prototype->own(k_length) && !obj->own(k_length)) {
+                                    r[o[1]] = Value::number(static_cast<double>(typedLength(obj)));
+                                    pc += 4;
+                                    break;
+                                }
+                            }
                             if (o[3] < code.get_cache.size())
                                 if (const Property* p = cachedGet(code.get_cache[o[3]], obj)) {
                                     if (!(p->flags & kAccessor)) r[o[1]] = p->value;
+                                    else if (p->getter && p->getter == rt_.typed_array_length_getter && obj->cls == ObjectClass::TypedArray)
+                                        r[o[1]] = Value::number(static_cast<double>(typedLength(obj)));
                                     else r[o[1]] = p->getter ? rt_.call(Value::object(p->getter), Value::object(obj), {}) : Value::undefined();
                                     pc += 4;
                                     break;
@@ -2523,6 +2536,8 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                                 if (fillGet(code.get_cache[o[3]], obj, *m->key)) {
                                     const Property* p = cachedGet(code.get_cache[o[3]], obj);
                                     if (!(p->flags & kAccessor)) r[o[1]] = p->value;
+                                    else if (p->getter && p->getter == rt_.typed_array_length_getter && obj->cls == ObjectClass::TypedArray)
+                                        r[o[1]] = Value::number(static_cast<double>(typedLength(obj)));
                                     else r[o[1]] = p->getter ? rt_.call(Value::object(p->getter), Value::object(obj), {}) : Value::undefined();
                                     pc += 4;
                                     break;
@@ -2571,6 +2586,14 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                                     pc += 4;
                                     break;
                                 }
+                            }
+                        }
+                        if (k.isNumber() && base.isObject() && base.asObject()->cls == ObjectClass::TypedArray) {
+                            Value got;
+                            if (typedGetFast(base.asObject(), k.asNumber(), got)) {
+                                r[o[1]] = got;
+                                pc += 4;
+                                break;
                             }
                         }
                         r[o[1]] = rt_.get(base, rt_.toPropertyKey(k));
@@ -2640,6 +2663,11 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                                     break;
                                 }
                             }
+                        }
+                        if (k.isNumber() && base.isObject() && base.asObject()->cls == ObjectClass::TypedArray &&
+                            typedSetFast(base.asObject(), k.asNumber(), r[o[3]])) {
+                            pc += 4;
+                            break;
                         }
                         rt_.set(base, rt_.toPropertyKey(k), r[o[3]], strict);
                         pc += 4;

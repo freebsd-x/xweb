@@ -892,6 +892,8 @@ public:
     std::vector<Value> extra_roots;   // values bindings keep while a script runs
     Object* construct_target = nullptr;   // while a built-in constructor runs under new
     Object* array_values_ = nullptr;      // Array.prototype.values, for the fast path
+    // %TypedArray%.prototype.length's getter: the VM gives a typed array's length itself.
+    Object* typed_array_length_getter = nullptr;
     // The last successful match, for the legacy RegExp.$1 and friends.
     JSString regexp_last_input;   // shared, not copied: a match against a long string was O(its length)
     std::vector<int> regexp_last_caps;

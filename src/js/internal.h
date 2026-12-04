@@ -272,6 +272,11 @@ bool typedKey(const PropertyKey& key, double& index);
 size_t typedLength(const Object* ta);
 bool typedValidIndex(const Object* ta, double index);
 Value typedGet(const Object* ta, double index);
+// The same for the common case, a number at an index it has (false: anything else, for
+// the general way): what a loop over a typed array's elements does (emscripten's copy
+// into its memory went through property keys at 0.7 microseconds a byte).
+bool typedGetFast(const Object* ta, double index, Value& out);
+bool typedSetFast(Object* ta, double index, const Value& v);
 bool typedSet(Runtime& rt, Object* ta, double index, const Value& v);
 
 // eval: direct (in the caller's scope, `env`) or indirect (the global scope); and the
