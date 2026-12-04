@@ -1500,3 +1500,11 @@ TEST(Text, LineClampWithAFontTallerThanItsLines) {
                           "font-size:20px;line-height:14px;width:40px\">aa bb cc dd ee</div>");
     EXPECT_FLOAT_EQ(r.box("c").h, 28);
 }
+
+// A line may break after an ellipsis, keep-all or not (joongang.co.kr's headlines).
+TEST(Text, BreaksAfterAnEllipsis) {
+    const auto r = layout("<div id=a style=\"width:30px;word-break:keep-all\">ab\xE2\x80\xA6" "cdefgh</div>"
+                          "<div id=b style=\"width:30px\">ab\xE2\x80\xA6" "cdefgh</div>");
+    EXPECT_FLOAT_EQ(r.box("a").h, 20);   // "ab…" / "cdefgh"
+    EXPECT_FLOAT_EQ(r.box("b").h, 20);
+}

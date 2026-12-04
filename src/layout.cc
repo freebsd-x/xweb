@@ -3939,7 +3939,11 @@ private:
                 size_t next_len = 1;
                 const uint32_t cp = decodeAt(word, i, next_len);
                 const bool hyphen = prev == '-' && i - 1 > start;
-                if ((cjkChar(prev) || cjkChar(cp) || hyphen) && !noBreakBefore(cp) && !noBreakAfter(prev)) {
+                // After an ellipsis, a break, in any script and with keep-all too (UAX #14
+                // forbids one only before it: joongang.co.kr's "위협에…암호화폐" went whole
+                // onto the next line).
+                const bool after_ellipsis = prev == 0x2026 || prev == 0x2025 || prev == 0x22EF;
+                if ((cjkChar(prev) || cjkChar(cp) || hyphen || after_ellipsis) && !noBreakBefore(cp) && !noBreakAfter(prev)) {
                     addWord(word.substr(start, i - start), it);
                     flushRun();
                     start = i;
