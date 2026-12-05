@@ -1277,6 +1277,15 @@ public:
     }
     // Styled since the last layout: a box asked about now needs a layout.
     [[nodiscard]] bool layoutStale() const { return restyled_ != nullptr; }
+    // Whether it has changed since a script last asked, or it was last laid out, however
+    // the change was found: the frame (or an image arriving) may have taken a script's
+    // changes first, and the script's next question then had the layout from before them
+    // (mk.co.kr's ticker measured its first line, just shown, as 0 tall: it showed nothing).
+    bool takeUnasked() {
+        if (asked_gen_ == change_gen_) return false;
+        asked_gen_ = change_gen_;
+        return true;
+    }
     // Changed since, and only a chain styled for a script (styleChainForScript).
     [[nodiscard]] bool stale() const { return stale_; }
 
@@ -1514,9 +1523,16 @@ public:
         // Lengths as specified: px, or the percentage when that's what was said.
         const auto len = [&px](const web::Length& l) {
             if (l.is_auto) return std::string("auto");
-            if (l.hasPercent() && l.px == 0) {
+            if (l.percent != 0 && l.px == 0 && !l.expr) {
                 char b[32];
                 std::snprintf(b, sizeof b, "%g%%", l.percent);
+                return std::string(b);
+            }
+            // A percentage and pixels: as calc() says them (it was the pixels alone: donga.com's
+            // max-width: calc((100% + 3rem) / 12 * 8.71) read as 21.775px).
+            if (l.percent != 0 && !l.expr) {
+                char b[64];
+                std::snprintf(b, sizeof b, "calc(%g%% %c %gpx)", l.percent, l.px < 0 ? '-' : '+', std::abs(l.px));
                 return std::string(b);
             }
             return px(l.px);
@@ -1908,6 +1924,7 @@ private:
     }
 
     void relayout(float width, float height) {
+        asked_gen_ = change_gen_;
         ++perf_.layouts;
         Timed timed{perf_.on, perf_.layout_ms};
         if (!page_ || !page_->doc) {
@@ -2909,6 +2926,7 @@ private:
     bool fonts_changed_ = false;   // fonts have come since the layout
     bool page_changed_ = false;    // the styles are another page's
     uint64_t fresh_gen_ = UINT64_MAX;   // the change a script's forced layout was made after
+    uint64_t asked_gen_ = 0;            // the change a script's questions (or a layout) last took in
     std::map<std::string, CachedRaster> rasters_;
     const web::Node* popup_ = nullptr;   // a <select> whose list is open
     int popup_highlight_ = -1, popup_first_ = 0;
@@ -3420,28 +3438,28 @@ private:
         host.rect = [this, raw = page.get()](const web::Node* n) -> std::optional<web::ElementRect> {
             // Laid out again once per change, not per question: a script asking for many
             // boxes or styles in one turn mustn't redo the whole page each time.
-            const bool changed = raw->script && raw->script->takeDirty();
-            if (changed) node_->invalidate(true);
+            if (raw->script && raw->script->takeDirty()) node_->invalidate(true);
+            const bool changed = node_->takeUnasked();
             if (changed || node_->layoutStale() || node_->stale()) node_->refreshForScript();
             if (const web::ElementBox* b = node_->boxOf(n)) return web::ElementRect{b->x, b->y + node_->pinShift(b->pin), b->w, b->h};
             return std::nullopt;
         };
         host.text_rects = [this, raw = page.get()](const web::Node* n) {
-            const bool changed = raw->script && raw->script->takeDirty();
-            if (changed) node_->invalidate(true);
+            if (raw->script && raw->script->takeDirty()) node_->invalidate(true);
+            const bool changed = node_->takeUnasked();
             if (changed || node_->layoutStale() || node_->stale()) node_->refreshForScript();
             return node_->textRectsOf(n);
         };
         host.computed_style = [this, raw = page.get()](const web::Node* n) {
             // Styled again, not laid out: styles are all it asks about.
-            const bool changed = raw->script && raw->script->takeDirty();
-            if (changed) node_->invalidate(true);
+            if (raw->script && raw->script->takeDirty()) node_->invalidate(true);
+            const bool changed = node_->takeUnasked();
             if (changed || node_->stale()) node_->restyleForScript();
             return node_->computedStyleShared(n);
         };
         host.computed_value = [this, raw = page.get()](const web::Node* n, const std::string& name) {
-            const bool changed = raw->script && raw->script->takeDirty();
-            if (changed) node_->invalidate(true);
+            if (raw->script && raw->script->takeDirty()) node_->invalidate(true);
+            const bool changed = node_->takeUnasked();
             return node_->computedValueForScript(n, name, changed);
         };
         Page* raw = page.get();
