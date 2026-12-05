@@ -1830,6 +1830,17 @@ TEST(Script, AttributesAreANamedNodeMapOfAttrs) {
     EXPECT_EQ(p.console, "log:true true 2 t title null function\n") << p.console;
 }
 
+// Computed styles answer the grid and placement properties by their camel-case names too
+// (gridTemplateAreas was undefined, and a page's .slice() on it threw).
+TEST(Script, ComputedStyleHasGridNames) {
+    Page p(R"(<body><div id=a></div><script>
+        const c = getComputedStyle(document.getElementById('a'));
+        console.log(['gridTemplateAreas', 'gridArea', 'gridColumn', 'justifyItems', 'placeItems', 'translate', 'scrollSnapType']
+            .map(k => typeof c[k]).join(','));
+        </script>)");
+    EXPECT_EQ(p.console, "log:string,string,string,string,string,string,string\n") << p.console;
+}
+
 // A Range over text measures its part of the text's boxes (it was 0 by 0 everywhere).
 TEST(Script, RangeMeasuresText) {
     Page p(R"(<body><p id=a>abcdefghij</p><p id=b>xy<i>z</i></p><script>
