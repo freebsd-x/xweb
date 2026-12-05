@@ -5455,11 +5455,13 @@ private:
         op.transform = m;
         out_->ops.push_back(std::move(op));
         transforms_.push_back(transforms_.empty() ? m : transforms_.back().after(m));
+        transform_clips_.push_back(clip_stack_);
         return true;
     }
 
     void endTransform() {
         if (!transforms_.empty()) transforms_.pop_back();
+        if (!transform_clips_.empty()) transform_clips_.pop_back();
         PaintOp op;
         op.kind = PaintKind::TransformEnd;
         out_->ops.push_back(std::move(op));
@@ -5468,10 +5470,22 @@ private:
     // The clips around a positioned box, opened. Those just closed after the last one are
     // left open if they're its too, and what had nothing in it isn't there: of 11st.co.kr's
     // 41000 operations, 40000 were the same few clips closed and opened.
+    // Inside a transform, those it began inside are open already, outside it: opened again
+    // inside, they'd be turned and scaled with it (toss.im's hero, scaled to 0.64 inside a
+    // round-cornered box, was cut to 0.64 of the box).
     struct ClipsOpened {
-        size_t ops, kept, below, positioned;
+        size_t ops, kept, below, positioned, outside = 0;
     };
-    ClipsOpened openClips(const std::vector<Rect>& clips) {
+    [[nodiscard]] size_t clipsOutsideTransform(const std::vector<Rect>& clips) const {
+        if (transform_clips_.empty()) return 0;
+        const std::vector<Rect>& outer = transform_clips_.back();
+        size_t n = 0;
+        while (n < clips.size() && n < outer.size() && clips[n] == outer[n]) ++n;
+        return n;
+    }
+    ClipsOpened openClips(const std::vector<Rect>& all) {
+        const size_t outside = clipsOutsideTransform(all);
+        const std::vector<Rect> clips(all.begin() + static_cast<std::ptrdiff_t>(outside), all.end());
         auto& ops = out_->ops;
         size_t same = 0;
         if (closed_at_ == ops.size())
@@ -5488,9 +5502,10 @@ private:
             op.radius = clips[i].rx;
             op.radius_y = clips[i].ry;
         }
-        return {ops.size(), clips.size() - same, below_content_.size(), positioned_.size()};
+        return {ops.size(), clips.size() - same, below_content_.size(), positioned_.size(), outside};
     }
-    void closeClips(const std::vector<Rect>& clips, const ClipsOpened& opened) {
+    void closeClips(const std::vector<Rect>& all, const ClipsOpened& opened) {
+        const std::vector<Rect> clips(all.begin() + static_cast<std::ptrdiff_t>(std::min(opened.outside, all.size())), all.end());
         auto& ops = out_->ops;
         size_t open = clips.size();
         // (Not where something's to go in between later.)
@@ -5738,6 +5753,7 @@ private:
     size_t closed_at_ = ~size_t{0};
     std::vector<Rect> clip_stack_;   // overflow clips around what's being painted
     std::vector<Matrix> transforms_; // the transforms around what's being painted, composed
+    std::vector<std::vector<Rect>> transform_clips_;   // the clips in force where each began
     // How many of them (from the outside) are the containing block's own clip and its
     // ancestors': those are what clip a box absolutely positioned in it.
     size_t cb_clip_depth_ = 0;

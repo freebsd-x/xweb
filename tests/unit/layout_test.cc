@@ -689,6 +689,23 @@ TEST(ShadowDom, PartRulesReachExposedElements) {
     EXPECT_FLOAT_EQ(r.box("plain").h, 4);
 }
 
+// A clip around a transform isn't opened again inside it, where it would be scaled with
+// it (toss.im's hero: a scaled box holding a scaled video, in an overflow: hidden box,
+// was cut to the outer scale of that box).
+TEST(Paint, ClipsOutsideATransformStayOutside) {
+    const auto r = layout("<style>body{margin:0}</style><div style='position:relative;width:600px;height:400px;overflow:hidden'>"
+                          "<div style='position:absolute;left:0;top:0;width:960px;height:540px;transform:scale(0.75);transform-origin:0 0'>"
+                          "<div style='height:100%;transform:scale(1.2);background:red'></div></div></div>");
+    int transforms = 0;
+    bool clip_inside = false;
+    for (const PaintOp& op : r.page.ops) {
+        if (op.kind == PaintKind::TransformBegin) ++transforms;
+        else if (op.kind == PaintKind::TransformEnd) --transforms;
+        else if (op.kind == PaintKind::ClipBegin && transforms > 0 && op.w == 600 && op.h == 400) clip_inside = true;
+    }
+    EXPECT_FALSE(clip_inside);
+}
+
 TEST(Paint, RotationsAndScalesWrapWhatTheyPaint) {
     const auto r = layout("<style>body{margin:0}</style><div style='width:40px;height:20px;background:red;transform:rotate(90deg) scale(2)'></div>"
                           "<div style='width:10px;height:10px;background:blue;transform-origin:0 0;scale:3'></div><div style='transform:none'></div>");
