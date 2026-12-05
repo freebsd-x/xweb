@@ -4838,9 +4838,13 @@ private:
             const bool placeholder = shown.empty() && ph && !ph->empty();
             const float shown_w = text_.width(placeholder ? *ph : shown, font);
             float align = 0;
+            // (The placeholder by its ::placeholder's, which is the field's unless set:
+            // inven.co.kr centres only its placeholder.)
+            const ComputedStyle* ph_style = placeholder ? styles_.placeholderOf(n) : nullptr;
+            const TextAlign text_align = ph_style ? ph_style->text_align : s.text_align;
             if (shown_w < b.width) {
-                if (s.text_align == TextAlign::Center) align = (b.width - shown_w) / 2;
-                else if (s.text_align == TextAlign::Right) align = b.width - shown_w;
+                if (text_align == TextAlign::Center) align = (b.width - shown_w) / 2;
+                else if (text_align == TextAlign::Right) align = b.width - shown_w;
             }
             clipped([&] {
                 if (shown.empty()) {

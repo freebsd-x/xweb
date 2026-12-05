@@ -312,6 +312,20 @@ TEST(Forms, InputTextAlign) {
     EXPECT_NEAR(texts[1]->x + texts[1]->w, 200, 0.5);
 }
 
+TEST(Forms, PlaceholderTextAlign) {
+    // inven.co.kr's search box now: only its ::placeholder is centred; typed text isn't.
+    const auto r = layout("<style>input::placeholder{text-align:center}</style>"
+                          "<input style='width:200px;padding:0;border:0' placeholder=ab>"
+                          "<input style='width:200px;padding:0;border:0;display:block' placeholder=cd value=ef>");
+    std::vector<const PaintOp*> texts;
+    for (const auto& op : r.page.ops)
+        if (op.kind == PaintKind::Text) texts.push_back(&op);
+    ASSERT_EQ(texts.size(), 2u);
+    EXPECT_NEAR(texts[0]->x + texts[0]->w / 2, 100, 0.5);
+    EXPECT_EQ(texts[1]->text, "ef");
+    EXPECT_NEAR(texts[1]->x, 0, 0.5);
+}
+
 TEST(Floats, AutoWidthFormattingContextNarrowsBesideFloat) {
     // coolenjoy.net: a one-line title (nowrap, overflow hidden) in a flex box beside a right
     // float stays beside it, narrowed, as in Chrome; a float as wide as the line pushes it down.
