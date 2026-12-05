@@ -4195,9 +4195,29 @@ private:
 
     // ── Painting ──────────────────────────────────────────────────────────────
 
-    static Color faded(Color c, float opacity) {
+    static Color fadedRaw(Color c, float opacity) {
         c.a = static_cast<uint8_t>(std::lround(static_cast<float>(c.a) * opacity));
         return c;
+    }
+    // A colour painted: faded, and through the filters of what it's in (all but blur: each
+    // a colour function, so the same done to each colour as to the whole; kbs.co.kr's
+    // dark mode makes its icons white with filter: brightness(0) invert(1), and no element
+    // but a picture had its filter).
+    Color faded(Color c, float opacity) const {
+        c = fadedRaw(c, opacity);
+        for (auto it = color_filters_.rbegin(); it != color_filters_.rend(); ++it) c = filterColor(c, **it);
+        return c;
+    }
+    // A picture's filters: its own, then those of what it's in, innermost first.
+    std::shared_ptr<const std::vector<Filter>> pictureFilters(const ComputedStyle& s) const {
+        if (color_filters_.empty()) return s.filter;
+        auto all = std::make_shared<std::vector<Filter>>();
+        // (Its own colour ones are on the stack already, pushed when it was begun.)
+        if (s.filter)
+            for (const Filter& f : *s.filter)
+                if (f.kind == Filter::Kind::Blur) all->push_back(f);
+        for (auto it = color_filters_.rbegin(); it != color_filters_.rend(); ++it) all->insert(all->end(), (*it)->begin(), (*it)->end());
+        return all;
     }
 
     // Every stop the same colour: the gradient is that colour wherever it's drawn.
@@ -4381,12 +4401,13 @@ private:
                             for (GradientStop& st : copy->stops) st.color = faded(st.color, opacity);
                             op.gradient = std::move(copy);
                         }
-                        op.color = faded(Color{255, 255, 255, 255}, opacity);
+                        op.color = fadedRaw(Color{255, 255, 255, 255}, opacity);
                     } else {
                         op.kind = PaintKind::Image;
                         op.text = image.url;
+                        if (b.style) op.filter = pictureFilters(*b.style);
                         op.tint = tint != nullptr;
-                        op.color = tint ? *tint : faded(Color{255, 255, 255, 255}, opacity);
+                        op.color = tint ? *tint : fadedRaw(Color{255, 255, 255, 255}, opacity);
                     }
                     out_->ops.push_back(std::move(op));
                     if (!rx) break;
@@ -4699,7 +4720,7 @@ private:
             op.y = cy;
             op.w = b.width;
             op.h = b.height;
-            op.color = faded(Color{255, 255, 255, 255}, opacity);
+            op.color = fadedRaw(Color{255, 255, 255, 255}, opacity);
             out_->ops.push_back(std::move(op));
             return;
         }
@@ -4714,8 +4735,8 @@ private:
             op.y = cy;
             op.w = b.width;
             op.h = b.height;
-            op.color = faded(Color{255, 255, 255, 255}, opacity);
-            op.filter = s.filter;
+            op.color = fadedRaw(Color{255, 255, 255, 255}, opacity);
+            op.filter = pictureFilters(s);
             out_->ops.push_back(std::move(op));
             return;
         }
@@ -4731,8 +4752,8 @@ private:
                 PaintOp op;
                 op.kind = PaintKind::Image;
                 op.text = *src;
-                op.color = faded(Color{255, 255, 255, 255}, opacity);
-                op.filter = s.filter;
+                op.color = fadedRaw(Color{255, 255, 255, 255}, opacity);
+                op.filter = pictureFilters(s);
                 fitPicture(op, s, cx, cy, b.width, b.height, *src);
                 if (op.w <= 0 || op.h <= 0) return;
                 // border-radius rounds the picture too: inside its border and padding (when
@@ -5202,6 +5223,13 @@ private:
     // apple.com's menu showed a sliver at each word's end).
     void paintContents(const Box& b, float x, float y, const Rect& cb_in, float opacity_in) {
         const ComputedStyle& s = *b.style;
+        // Its filter's colour functions on all it paints, till it's done.
+        struct Filtered {
+            std::vector<std::shared_ptr<const std::vector<Filter>>>& stack;
+            bool on;
+            ~Filtered() { if (on) stack.pop_back(); }
+        } filtered{color_filters_, s.filter && !s.filter->empty() && color_filters_.size() < 16};
+        if (filtered.on) color_filters_.push_back(s.filter);
         const bool rect_clip = s.clip_kind == 2 && (s.position == Position::Absolute || s.position == Position::Fixed);
         if (s.clip_kind != 1 && !rect_clip) {
             paintContentsInner(b, x, y, cb_in, opacity_in);
@@ -5775,6 +5803,7 @@ private:
     std::vector<Rect> closed_;       // the clips closed last, when that many operations were made
     size_t closed_at_ = ~size_t{0};
     std::vector<Rect> clip_stack_;   // overflow clips around what's being painted
+    std::vector<std::shared_ptr<const std::vector<Filter>>> color_filters_;   // the filters of what's being painted in
     std::vector<Matrix> transforms_; // the transforms around what's being painted, composed
     std::vector<std::vector<Rect>> transform_clips_;   // the clips in force where each began
     // How many of them (from the outside) are the containing block's own clip and its

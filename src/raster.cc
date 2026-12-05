@@ -509,6 +509,17 @@ void applyFilters(Raster& image, const std::vector<Filter>& filters, float scale
     }
 }
 
+Color filterColor(Color c, const std::vector<Filter>& filters) {
+    Raster one;
+    one.width = one.height = 1;
+    one.rgba = {c.r, c.g, c.b, c.a};
+    std::vector<Filter> colour;
+    for (const Filter& f : filters)
+        if (f.kind != Filter::Kind::Blur) colour.push_back(f);
+    applyFilters(one, colour, 1);
+    return Color{one.rgba[0], one.rgba[1], one.rgba[2], one.rgba[3]};
+}
+
 Raster resampled(const Raster& image, uint32_t width, uint32_t height) {
     if (image.width == width && image.height == height) return image;
     Canvas c(width, height);

@@ -119,6 +119,8 @@ void roundCorners(Raster& image, float rx, float ry);
 // CSS filter functions applied to an image, in order. `scale`: its pixels per CSS px
 // (for blur radii).
 void applyFilters(Raster& image, const std::vector<Filter>& filters, float scale);
+// One colour through filters' colour functions (blur, of no single colour, left out).
+[[nodiscard]] Color filterColor(Color c, const std::vector<Filter>& filters);
 // The image redrawn at this many pixels (bilinear).
 [[nodiscard]] Raster resampled(const Raster& image, uint32_t width, uint32_t height);
 

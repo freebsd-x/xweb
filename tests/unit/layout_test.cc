@@ -757,6 +757,27 @@ TEST(Paint, TransformedBoxesKeepTheirLaidOutSize) {
     EXPECT_FLOAT_EQ(b.lh, 40);
 }
 
+// A filter's colour functions on all its element paints and what's in it: kbs.co.kr's dark
+// icons made white with brightness(0) invert(1); only pictures had their filters.
+TEST(Paint, FiltersColourWhatsInThem) {
+    const auto r = layout("<style>body{margin:0}</style><div style='filter:brightness(0) invert(1)'>"
+                          "<div style='width:10px;height:10px;background:#1e1f21'></div><span style='color:#336699'>x</span></div>"
+                          "<div style='filter:grayscale(1)'><div style='width:10px;height:10px;background:#ff0000'></div></div>"
+                          "<div style='width:10px;height:10px;background:#ff0000'></div>");
+    std::vector<Color> rects, texts;
+    for (const PaintOp& op : r.page.ops) {
+        if (op.kind == PaintKind::Rect && op.w == 10) rects.push_back(op.color);
+        if (op.kind == PaintKind::Text) texts.push_back(op.color);
+    }
+    ASSERT_EQ(rects.size(), 3u);
+    EXPECT_EQ(rects[0], (Color{255, 255, 255, 255}));
+    EXPECT_EQ(rects[1].r, rects[1].g);   // grey
+    EXPECT_EQ(rects[1].g, rects[1].b);
+    EXPECT_EQ(rects[2], (Color{255, 0, 0, 255}));   // not in a filter
+    ASSERT_EQ(texts.size(), 1u);
+    EXPECT_EQ(texts[0], (Color{255, 255, 255, 255}));
+}
+
 TEST(Paint, ClipsOutsideATransformStayOutside) {
     const auto r = layout("<style>body{margin:0}</style><div style='position:relative;width:600px;height:400px;overflow:hidden'>"
                           "<div style='position:absolute;left:0;top:0;width:960px;height:540px;transform:scale(0.75);transform-origin:0 0'>"
