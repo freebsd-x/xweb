@@ -312,6 +312,17 @@ TEST(Forms, InputTextAlign) {
     EXPECT_NEAR(texts[1]->x + texts[1]->w, 200, 0.5);
 }
 
+TEST(Floats, PercentHeightOfADefiniteParent) {
+    // ppomppu.co.kr's thumbnails: floats of height: 100% in a list 105px tall are 105px
+    // (they were a line tall); in a parent of auto height, auto.
+    const auto r = layout("<div style='height:105px'><div id=a style='float:left;width:10px;height:100%'>x</div>"
+                          "<div id=b style='float:left;width:10px;height:50%;max-height:40%'>x</div></div>"
+                          "<div><div id=c style='float:left;width:10px;height:100%'>x</div></div>");
+    EXPECT_FLOAT_EQ(r.box("a").h, 105);
+    EXPECT_FLOAT_EQ(r.box("b").h, 42);
+    EXPECT_LT(r.box("c").h, 30);
+}
+
 TEST(Forms, PlaceholderTextAlign) {
     // inven.co.kr's search box now: only its ::placeholder is centred; typed text isn't.
     const auto r = layout("<style>input::placeholder{text-align:center}</style>"

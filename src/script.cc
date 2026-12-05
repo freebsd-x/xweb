@@ -1769,6 +1769,7 @@ void PageScript::Impl::installWindow() {
             accessor(computed_proto, js::utf16(name).c_str(), get);
             const std::string camel = camelName(name);
             if (camel != name) accessor(computed_proto, js::utf16(camel).c_str(), get);
+            if (name == "float") accessor(computed_proto, u"cssFloat", get);   // (float is a keyword)
         }
         method(computed_proto, u"getPropertyValue", 1, [computedValue](Runtime& rt, const Value& t, Args args) {
             return computedValue(rt, t, js::utf8(rt.toStringValue(arg(args, 0))));

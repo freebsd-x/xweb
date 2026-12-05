@@ -1435,14 +1435,20 @@ private:
             width = shrinkToFit(k, std::max(0.0f, cb_width - frame - k.margin[Left] - k.margin[Right]));
         }
         k.width = clampWidth(k, std::max(0.0f, width), cb_width);
+        // A percentage height of its containing block's, where that's definite (ppomppu.co.kr's
+        // thumbnails, floats of height: 100% in a list 105px tall, were a line tall, their
+        // pictures nothing).
+        const std::optional<float> cb_height = k.cb_height_hint >= 0 ? std::optional<float>(k.cb_height_hint) : std::nullopt;
         std::optional<float> own;
-        if (!s.height.is_auto && !s.height.hasPercent()) {
-            float h = s.height.px;
+        if (!s.height.is_auto && (!s.height.hasPercent() || cb_height)) {
+            float h = s.height.resolve(cb_height.value_or(0));
             if (s.border_box) h -= k.frameHeight();
             own = std::max(0.0f, h);
         } else if (s.height.is_auto) {
             own = ratioHeight(k);
         }
+        k.percent_min_h = s.min_height.hasPercent() && cb_height ? s.min_height.resolve(*cb_height) : 0;
+        k.percent_max_h = s.max_height.hasPercent() && cb_height ? s.max_height.resolve(*cb_height) : -1;
         layoutContents(k, own, Flow{});
     }
 

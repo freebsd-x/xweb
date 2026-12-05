@@ -1857,10 +1857,10 @@ TEST(Script, AttributesAreLive) {
 TEST(Script, ComputedStyleHasGridNames) {
     Page p(R"(<body><div id=a></div><script>
         const c = getComputedStyle(document.getElementById('a'));
-        console.log(['gridTemplateAreas', 'gridArea', 'gridColumn', 'justifyItems', 'placeItems', 'translate', 'scrollSnapType']
+        console.log(['gridTemplateAreas', 'gridArea', 'gridColumn', 'justifyItems', 'placeItems', 'translate', 'scrollSnapType', 'cssFloat']
             .map(k => typeof c[k]).join(','));
         </script>)");
-    EXPECT_EQ(p.console, "log:string,string,string,string,string,string,string\n") << p.console;
+    EXPECT_EQ(p.console, "log:string,string,string,string,string,string,string,string\n") << p.console;
 }
 
 // A Range over text measures its part of the text's boxes (it was 0 by 0 everywhere).
