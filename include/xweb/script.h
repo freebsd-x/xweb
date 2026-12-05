@@ -20,6 +20,7 @@ namespace fbx::xweb {
 
 struct ElementRect {
     float x = 0, y = 0, w = 0, h = 0;   // page coordinates
+    float lx = 0, ly = 0, lw = -1, lh = -1;   // laid out, the transforms it's in aside (lw < 0: the same)
 };
 
 class PageScript {

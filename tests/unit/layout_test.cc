@@ -740,6 +740,23 @@ TEST(ShadowDom, PartRulesReachExposedElements) {
 // A clip around a transform isn't opened again inside it, where it would be scaled with
 // it (toss.im's hero: a scaled box holding a scaled video, in an overflow: hidden box,
 // was cut to the outer scale of that box).
+// A box under a transform: its rectangle on the page through it (getBoundingClientRect),
+// and as laid out (offsetWidth, getComputedStyle's width), which the transform doesn't change.
+TEST(Paint, TransformedBoxesKeepTheirLaidOutSize) {
+    const auto r = layout("<style>body{margin:0}</style><div id=a style='width:200px;height:100px;transform:scale(0.5);transform-origin:0 0'>"
+                          "<div id=b style='width:100px;height:40px;margin-left:20px'></div></div>");
+    const ElementBox& a = r.box("a");
+    const ElementBox& b = r.box("b");
+    EXPECT_FLOAT_EQ(a.w, 100);
+    EXPECT_FLOAT_EQ(a.lw, 200);
+    EXPECT_FLOAT_EQ(a.lh, 100);
+    EXPECT_FLOAT_EQ(b.x, 10);
+    EXPECT_FLOAT_EQ(b.w, 50);
+    EXPECT_FLOAT_EQ(b.lx, 20);
+    EXPECT_FLOAT_EQ(b.lw, 100);
+    EXPECT_FLOAT_EQ(b.lh, 40);
+}
+
 TEST(Paint, ClipsOutsideATransformStayOutside) {
     const auto r = layout("<style>body{margin:0}</style><div style='position:relative;width:600px;height:400px;overflow:hidden'>"
                           "<div style='position:absolute;left:0;top:0;width:960px;height:540px;transform:scale(0.75);transform-origin:0 0'>"

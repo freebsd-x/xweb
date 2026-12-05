@@ -130,6 +130,9 @@ struct ElementBox {
     const Node* node = nullptr;
     float x = 0, y = 0, w = 0, h = 0;
     int pin = -1;   // the fixed or sticky box it moves with, if any (PageLayout::pins)
+    // The box laid out, the transforms it's in aside (offsetWidth, getComputedStyle's
+    // width: a slide scaled to half is still its width); lw < 0: x, y, w, h.
+    float lx = 0, ly = 0, lw = -1, lh = -1;
 };
 
 struct PageLayout {

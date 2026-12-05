@@ -651,6 +651,12 @@ void PageScript::Impl::installElement() {
             if (auto got = self->host.rect(n)) r = *got;
         return r;
     };
+    // As laid out, the transforms it's in aside: offsets and client sizes are (Swiper's
+    // slides, scaled down in a coverflow, measured scaled).
+    const auto layoutOf = [rectOf](const Value& t) {
+        const ElementRect r = rectOf(t);
+        return r.lw < 0 ? r : ElementRect{r.lx, r.ly, r.lw, r.lh};
+    };
     method(p, u"getBoundingClientRect", 0, [self, rectOf](Runtime& rt, const Value& t, Args) {
         const ElementRect r = rectOf(t);
         const float sy = self->host.scroll_y ? self->host.scroll_y() : 0;
@@ -684,8 +690,8 @@ void PageScript::Impl::installElement() {
         const Value r = rt.call(rt.get(t, u"getBoundingClientRect"), t, {});
         return Value::object(rt.newArray({r}));
     });
-    accessor(p, u"offsetWidth", [rectOf](Runtime&, const Value& t, Args) { return Value::number(std::round(rectOf(t).w)); });
-    accessor(p, u"offsetHeight", [rectOf](Runtime&, const Value& t, Args) { return Value::number(std::round(rectOf(t).h)); });
+    accessor(p, u"offsetWidth", [layoutOf](Runtime&, const Value& t, Args) { return Value::number(std::round(layoutOf(t).w)); });
+    accessor(p, u"offsetHeight", [layoutOf](Runtime&, const Value& t, Args) { return Value::number(std::round(layoutOf(t).h)); });
     // offsetParent: the nearest positioned ancestor (or table cell, for a static box), else
     // the body; none for the body, the root, a fixed box or one outside the page. Offsets
     // are from it, so summing them up the chain lands on the page position.
@@ -714,15 +720,15 @@ void PageScript::Impl::installElement() {
         return self->doc.body();
     };
     accessor(p, u"offsetParent", [self, offsetParentOf](Runtime&, const Value& t, Args) { return self->wrap(offsetParentOf(self->thisElement(t))); });
-    accessor(p, u"offsetLeft", [self, rectOf, offsetParentOf](Runtime&, const Value& t, Args) {
+    accessor(p, u"offsetLeft", [self, layoutOf, offsetParentOf](Runtime&, const Value& t, Args) {
         const Node* parent = offsetParentOf(self->thisElement(t));
-        const float base = parent && parent != self->doc.body() ? rectOf(self->wrap(const_cast<Node*>(parent))).x : 0;
-        return Value::number(std::round(rectOf(t).x - base));
+        const float base = parent && parent != self->doc.body() ? layoutOf(self->wrap(const_cast<Node*>(parent))).x : 0;
+        return Value::number(std::round(layoutOf(t).x - base));
     });
-    accessor(p, u"offsetTop", [self, rectOf, offsetParentOf](Runtime&, const Value& t, Args) {
+    accessor(p, u"offsetTop", [self, layoutOf, offsetParentOf](Runtime&, const Value& t, Args) {
         const Node* parent = offsetParentOf(self->thisElement(t));
-        const float base = parent && parent != self->doc.body() ? rectOf(self->wrap(const_cast<Node*>(parent))).y : 0;
-        return Value::number(std::round(rectOf(t).y - base));
+        const float base = parent && parent != self->doc.body() ? layoutOf(self->wrap(const_cast<Node*>(parent))).y : 0;
+        return Value::number(std::round(layoutOf(t).y - base));
     });
     // The root element's are the viewport's (documentElement.clientHeight is how scripts
     // ask how much of the page shows: lazy loaders, sticky headers, infinite scroll).
@@ -730,11 +736,11 @@ void PageScript::Impl::installElement() {
         const Node* el = self->thisElement(t);
         return el && el->parent && el->parent->type == NodeType::Document;
     };
-    accessor(p, u"clientWidth", [self, rectOf, isRoot](Runtime&, const Value& t, Args) {
-        return Value::number(isRoot(t) ? self->host.viewport_w : std::round(rectOf(t).w));
+    accessor(p, u"clientWidth", [self, layoutOf, isRoot](Runtime&, const Value& t, Args) {
+        return Value::number(isRoot(t) ? self->host.viewport_w : std::round(layoutOf(t).w));
     });
-    accessor(p, u"clientHeight", [self, rectOf, isRoot](Runtime&, const Value& t, Args) {
-        return Value::number(isRoot(t) ? self->host.viewport_h : std::round(rectOf(t).h));
+    accessor(p, u"clientHeight", [self, layoutOf, isRoot](Runtime&, const Value& t, Args) {
+        return Value::number(isRoot(t) ? self->host.viewport_h : std::round(layoutOf(t).h));
     });
     // Its box, or as far as what's in it reaches past that: its descendants' boxes, but not
     // past one that clips its own (lotteon.com's menu: one line of links, nowrap, longer than

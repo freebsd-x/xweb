@@ -5167,7 +5167,7 @@ private:
             r = std::max(r, q.x);
             bt = std::max(bt, q.y);
         }
-        out_->boxes.push_back({node, l, t, r - l, bt - t, pin_stack_.empty() ? -1 : pin_stack_.back()});
+        out_->boxes.push_back({node, l, t, r - l, bt - t, pin_stack_.empty() ? -1 : pin_stack_.back(), x, y, w, h});
     }
 
     void paintMarker(const Box& b, float cx, float cy, float opacity) {

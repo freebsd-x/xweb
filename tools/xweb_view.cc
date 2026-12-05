@@ -1649,8 +1649,9 @@ public:
             out["transform-origin"] = px(s->transform_origin[0].resolve(bw)) + " " + px(s->transform_origin[1].resolve(bh));
         }
         if (const web::ElementBox* b = want("width") || want("height") ? boxOf(n) : nullptr) {
-            // The used size: its content box, unless it sizes its border box.
-            float w = b->w, h = b->h;
+            // The used size: its content box, unless it sizes its border box (as laid out,
+            // the transforms it's in aside).
+            float w = b->lw >= 0 ? b->lw : b->w, h = b->lh >= 0 ? b->lh : b->h;
             if (!s->border_box) {
                 for (int i : {1, 3}) w -= s->border_width[i] + (s->padding[i].hasPercent() ? 0 : s->padding[i].px);
                 for (int i : {0, 2}) h -= s->border_width[i] + (s->padding[i].hasPercent() ? 0 : s->padding[i].px);
@@ -3558,7 +3559,10 @@ private:
             if (raw->script && raw->script->takeDirty()) node_->invalidate(true);
             const bool changed = node_->takeUnasked();
             if (changed || node_->layoutStale() || node_->stale()) node_->refreshForScript();
-            if (const web::ElementBox* b = node_->boxOf(n)) return web::ElementRect{b->x, b->y + node_->pinShift(b->pin), b->w, b->h};
+            if (const web::ElementBox* b = node_->boxOf(n)) {
+                const float shift = node_->pinShift(b->pin);
+                return web::ElementRect{b->x, b->y + shift, b->w, b->h, b->lx, b->ly + shift, b->lw, b->lh};
+            }
             return std::nullopt;
         };
         host.text_rects = [this, raw = page.get()](const web::Node* n) {
