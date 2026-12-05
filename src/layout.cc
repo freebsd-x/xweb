@@ -4844,7 +4844,11 @@ private:
                 shown = dots;
                 caret = dot_caret;
             }
-            const float ty = cy + (b.height - line_h) / 2;
+            // The text's own box in the middle (a line-height bigger than the text, melon.com's
+            // 38px for 13px, left it at the top), the caret the line's height round it.
+            const float glyph_h = text_.ascent(font) + text_.descent(font);
+            const float ty = cy + (b.height - glyph_h) / 2;
+            const float caret_y = cy + (b.height - line_h) / 2;
             // Scrolled so the caret shows.
             const float caret_x = text_.width(shown.substr(0, caret), font);
             const float scroll = focused ? std::max(0.0f, caret_x - b.width + 1) : 0;
@@ -4867,7 +4871,7 @@ private:
                 } else {
                     text(cx + align - scroll, ty, shown, s.color);
                 }
-                if (focused) addRect(cx + (shown.empty() ? (s.text_align == TextAlign::Center ? b.width / 2 : s.text_align == TextAlign::Right ? b.width - 1 : 0) : align + caret_x) - scroll, ty, 1, line_h, faded(s.color, opacity));
+                if (focused) addRect(cx + (shown.empty() ? (s.text_align == TextAlign::Center ? b.width / 2 : s.text_align == TextAlign::Right ? b.width - 1 : 0) : align + caret_x) - scroll, caret_y, 1, line_h, faded(s.color, opacity));
             });
             return;
         }

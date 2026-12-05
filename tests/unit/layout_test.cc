@@ -323,6 +323,16 @@ TEST(Floats, PercentHeightOfADefiniteParent) {
     EXPECT_LT(r.box("c").h, 30);
 }
 
+TEST(Forms, InputTextCentredWhateverItsLineHeight) {
+    // melon.com's search box: 40px tall, line-height 38px, 13px text: in the middle.
+    const auto r = layout("<style>body{margin:0}</style><input style='height:40px;line-height:38px;font-size:13px;padding:0;border:0' value=ab>");
+    const PaintOp* t = nullptr;
+    for (const auto& op : r.page.ops)
+        if (op.kind == PaintKind::Text) t = &op;
+    ASSERT_TRUE(t);
+    EXPECT_NEAR(t->y + t->h / 2, 20, 1);
+}
+
 TEST(Forms, PlaceholderTextAlign) {
     // inven.co.kr's search box now: only its ::placeholder is centred; typed text isn't.
     const auto r = layout("<style>input::placeholder{text-align:center}</style>"
