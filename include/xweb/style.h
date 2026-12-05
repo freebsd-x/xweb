@@ -258,6 +258,7 @@ struct ComputedStyle {
     TextAlign text_align = TextAlign::Left;
     uint8_t text_align_logical = 1;   // text-align: 1 start (the initial), 2 end, 0 one of its own: worked out by `rtl`
     bool rtl = false;                 // direction: rtl (dir="rtl")
+    bool dark_scheme = false;         // color-scheme: dark (and not light): light-dark()'s second
     // text-align: -webkit-center / -webkit-right (as <center> and align= give it): block
     // children are aligned too. 0 none, 1 centre, 2 right. Inherited; `parent_block_align`
     // is the parent's, which is what places this box.

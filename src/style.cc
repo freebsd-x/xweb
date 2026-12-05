@@ -3606,36 +3606,37 @@ private:
         return true;
     }
 
-    // light-dark(a, b) as `a` (the page is always shown light), wherever it is: in a
+    // light-dark(a, b) as `a`, or `b` where the colour scheme is dark, wherever it is: in a
     // colour it's understood already, but namu.wiki's bar is
     // light-dark(linear-gradient(...), ...), and no background was drawn.
     static bool hasLightDark(const Tokens& v) {
         return std::any_of(v.begin(), v.end(), [](const Token& t) { return t.type == TokenType::Function && lower(t.text) == "light-dark"; });
     }
-    static Tokens lightOf(const Tokens& in) {
+    static Tokens schemeOf(const Tokens& in, bool dark) {
         Tokens out;
         for (size_t i = 0; i < in.size(); ++i) {
             if (in[i].type != TokenType::Function || lower(in[i].text) != "light-dark") {
                 out.push_back(in[i]);
                 continue;
             }
-            // Its first argument: up to the comma straight inside it.
+            // Its first or second argument: either side of the comma straight inside it.
             size_t j = i + 1;
             int nesting = 1;
-            Tokens first;
+            Tokens first, second;
             bool past_comma = false;
             for (; j < in.size(); ++j) {
                 const Token& t = in[j];
                 if (t.type == TokenType::Function || t.type == TokenType::LeftParen) ++nesting;
                 else if (t.type == TokenType::RightParen && --nesting == 0) break;
-                if (nesting == 1 && t.type == TokenType::Comma) past_comma = true;
-                else if (!past_comma) first.push_back(t);
+                if (nesting == 1 && t.type == TokenType::Comma && !past_comma) past_comma = true;
+                else (past_comma ? second : first).push_back(t);
             }
-            while (!first.empty() && first.back().type == TokenType::Whitespace) first.pop_back();
+            Tokens& part = dark && past_comma ? second : first;
+            while (!part.empty() && part.back().type == TokenType::Whitespace) part.pop_back();
             size_t k = 0;
-            while (k < first.size() && first[k].type == TokenType::Whitespace) ++k;
-            const Tokens light = lightOf(Tokens(first.begin() + static_cast<std::ptrdiff_t>(k), first.end()));
-            out.insert(out.end(), light.begin(), light.end());
+            while (k < part.size() && part[k].type == TokenType::Whitespace) ++k;
+            const Tokens picked = schemeOf(Tokens(part.begin() + static_cast<std::ptrdiff_t>(k), part.end()), dark);
+            out.insert(out.end(), picked.begin(), picked.end());
             i = j;   // its ")"
         }
         return out;
@@ -4741,7 +4742,7 @@ private:
         }
         Tokens lightened;
         if (hasLightDark(*vp)) {
-            lightened = lightOf(*vp);
+            lightened = schemeOf(*vp, s.dark_scheme);
             vp = &lightened;
         }
         const Tokens& v = *vp;
@@ -5632,6 +5633,7 @@ private:
         s.text_align = parent.text_align;
         s.text_align_logical = parent.text_align_logical;
         s.rtl = parent.rtl;
+        s.dark_scheme = parent.dark_scheme;
         s.block_align = parent.block_align;
         s.parent_block_align = parent.block_align;
         s.text_transform = parent.text_transform;
@@ -5949,9 +5951,26 @@ private:
             s.custom = std::move(layer);
         }
 
+        // Its colour scheme, which light-dark() in the rest picks by: dark where it's
+        // dark only (the page is shown light where it may be either). MDN's hero is
+        // color-scheme: dark, its colours light-dark(...): it was light.
+        for (const MatchedDecl& m : matched) {
+            if (m.decl->name != "color-scheme") continue;
+            const std::string kw = keyword(m.decl->value);
+            if (kw == "inherit" || kw == "unset" || kw == "revert") { s.dark_scheme = parent.dark_scheme; continue; }
+            bool light = false, dark = false;
+            for (const Token& t : m.decl->value)
+                if (t.type == TokenType::Ident) {
+                    const std::string w = lower(t.text);
+                    light = light || w == "light";
+                    dark = dark || w == "dark";
+                }
+            s.dark_scheme = dark && !light;
+        }
+
         // Then what other values are computed from: the font size and the colour.
         const auto first = [](const std::string& p) {
-            return p == "font-size" || p == "font" || p == "font-family" || p == "color";
+            return p == "font-size" || p == "font" || p == "font-family" || p == "color" || p == "color-scheme";
         };
         for (const MatchedDecl& m : matched) {
             const std::string& p = m.decl->name;
@@ -6028,6 +6047,11 @@ private:
                 const std::string kw = keyword(*v);
                 if (kw == "inherit" || kw == "unset" || kw == "revert" || kw == "currentcolor") { s.color = parent.color; continue; }
                 if (kw == "initial") { s.color = {0, 0, 0, 255}; continue; }
+                Tokens picked;
+                if (hasLightDark(*v)) {
+                    picked = schemeOf(*v, s.dark_scheme);
+                    v = &picked;
+                }
                 Color c;
                 if (parseColor(*v, parent.color, c)) s.color = c;
             }

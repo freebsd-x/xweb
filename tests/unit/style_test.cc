@@ -255,6 +255,18 @@ TEST(CustomProperties, InvalidVariablesTakeTheFallback) {
     EXPECT_EQ(s.of("b").color, kBlue);
 }
 
+// light-dark() picks by the element's colour scheme: its second where that's dark only
+// (MDN's hero, color-scheme: dark, its colours light-dark(...) through variables, was light).
+TEST(CustomProperties, LightDarkFollowsColorScheme) {
+    const auto s = style("<style>:root{color-scheme:light dark;--bg:light-dark(red,blue)}.d{color-scheme:dark}"
+                         "#a,#b{background-color:var(--bg);color:light-dark(blue,red)}</style>"
+                         "<div id=a></div><div class=d><div id=b></div></div>");
+    EXPECT_EQ(s.of("a").background, kRed);
+    EXPECT_EQ(s.of("a").color, kBlue);
+    EXPECT_EQ(s.of("b").background, kBlue);
+    EXPECT_EQ(s.of("b").color, kRed);
+}
+
 TEST(CustomProperties, FailedFallbacksDontMultiply) {
     std::string css = "<style>:root{--v0:var(--missing)";
     for (int i = 1; i < 40; ++i)
