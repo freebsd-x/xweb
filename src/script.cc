@@ -586,44 +586,11 @@ void PageScript::Impl::installElement() {
         for (const auto& at : self->thisElement(t)->attrs) out.push_back(str(at.name));
         return Value::object(rt.newArray(std::move(out)));
     });
-    accessor(p, u"attributes", [self](Runtime& rt, const Value& t, Args) {
+    accessor(p, u"attributes", [self](Runtime&, const Value& t, Args) {
         // A NamedNodeMap: Attr objects by index and by name, the same map and the same Attr
-        // for an attribute each time (el.attributes === el.attributes), brought up to date.
-        Node* el = self->thisElement(t);
-        Impl::AttrMap& m = self->attrmaps[el];
-        if (!m.map) {
-            m.map = rt.newArray({});
-            if (self->proto_attrmap) m.map->prototype = self->proto_attrmap;   // item() and getNamedItem() there
-        }
-        for (const auto& [name, attr] : m.attrs)
-            if (name != "length") rt.deleteProperty(m.map, PropertyKey(js::utf16(name)));
-        std::vector<std::pair<std::string, Object*>> now;
-        for (const auto& at : el->attrs) {
-            Object* o = nullptr;
-            for (const auto& [name, attr] : m.attrs)
-                if (name == at.name) o = attr;
-            if (!o) {
-                o = self->proto_attr ? rt.newObject(self->proto_attr) : rt.newObject();
-                rt.put(o, u"name", str(at.name), js::kEnumerable);
-                rt.put(o, u"localName", str(at.name), js::kEnumerable);
-                rt.put(o, u"nodeName", str(at.name), js::kEnumerable);
-                rt.put(o, u"nodeType", Value::number(2), js::kEnumerable);
-                rt.put(o, u"specified", Value::boolean(true), js::kEnumerable);
-                rt.put(o, u"namespaceURI", Value::null(), js::kEnumerable);
-                rt.put(o, u"ownerElement", t, js::kEnumerable);
-            }
-            rt.put(o, u"value", str(at.value), js::kEnumerable | js::kWritable);
-            rt.put(o, u"nodeValue", str(at.value), js::kEnumerable);
-            now.emplace_back(at.name, o);
-        }
-        m.map->elements.clear();   // by index: the array's own elements
-        for (const auto& [name, attr] : now) m.map->elements.push_back(Value::object(attr));
-        for (const auto& [name, attr] : now) {
-            const std::u16string key = js::utf16(name);
-            if (!m.map->own(PropertyKey(key))) rt.put(m.map, key, Value::object(attr), js::kConfigurable);
-        }
-        m.attrs = std::move(now);
-        return Value::object(m.map);
+        // for an attribute each time (el.attributes === el.attributes), kept up to date as
+        // they change (React empties one with while (attrs.length) removeAttributeNode(attrs[0])).
+        return Value::object(self->syncAttrMap(self->thisElement(t)));
     });
     accessor(p, u"dataset", [self](Runtime& rt, const Value& t, Args) {
         // A copy of the data-* attributes: reading works; writing goes nowhere yet.

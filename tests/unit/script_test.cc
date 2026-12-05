@@ -1830,6 +1830,21 @@ TEST(Script, AttributesAreANamedNodeMapOfAttrs) {
     EXPECT_EQ(p.console, "log:true true 2 t title null function\n") << p.console;
 }
 
+// el.attributes is live: React empties an element with
+// for (c = el.attributes; c.length;) el.removeAttributeNode(c[0]), which never ended
+// (baemin.com stopped for 12 s, till the watchdog).
+TEST(Script, AttributesAreLive) {
+    Page p(R"(<body><div id=d a=1 b=2></div><script>
+        const d = document.getElementById('d');
+        const c = d.attributes;
+        let turns = 0;
+        for (; c.length && turns < 10; ++turns) d.removeAttributeNode(c[0]);
+        d.setAttribute('z', '9');
+        console.log(turns, c.length, c[0].name, c.z.value, d.attributes === c);
+        </script>)");
+    EXPECT_EQ(p.console, "log:3 1 z 9 true\n") << p.console;
+}
+
 // Computed styles answer the grid and placement properties by their camel-case names too
 // (gridTemplateAreas was undefined, and a page's .slice() on it threw).
 TEST(Script, ComputedStyleHasGridNames) {

@@ -772,6 +772,47 @@ struct PageScript::Impl {
         return out + serializeChildren(*n) + "</" + n->name + ">";
     }
 
+    // el.attributes, brought up to date with the element's attributes.
+    Object* syncAttrMap(Node* el) {
+        AttrMap& m = attrmaps[el];
+        if (!m.map) {
+            m.map = rt.newArray({});
+            if (proto_attrmap) m.map->prototype = proto_attrmap;   // item() and getNamedItem() there
+        }
+        for (const auto& [name, attr] : m.attrs)
+            if (name != "length") rt.deleteProperty(m.map, PropertyKey(js::utf16(name)));
+        std::vector<std::pair<std::string, Object*>> now;
+        for (const auto& at : el->attrs) {
+            Object* o = nullptr;
+            for (const auto& [name, attr] : m.attrs)
+                if (name == at.name) o = attr;
+            if (!o) {
+                o = proto_attr ? rt.newObject(proto_attr) : rt.newObject();
+                rt.put(o, u"name", Value::string(js::utf16(at.name)), js::kEnumerable);
+                rt.put(o, u"localName", Value::string(js::utf16(at.name)), js::kEnumerable);
+                rt.put(o, u"nodeName", Value::string(js::utf16(at.name)), js::kEnumerable);
+                rt.put(o, u"nodeType", Value::number(2), js::kEnumerable);
+                rt.put(o, u"specified", Value::boolean(true), js::kEnumerable);
+                rt.put(o, u"namespaceURI", Value::null(), js::kEnumerable);
+                rt.put(o, u"ownerElement", wrap(el), js::kEnumerable);
+            }
+            rt.put(o, u"value", Value::string(js::utf16(at.value)), js::kEnumerable | js::kWritable);
+            rt.put(o, u"nodeValue", Value::string(js::utf16(at.value)), js::kEnumerable);
+            now.emplace_back(at.name, o);
+        }
+        m.map->elements.clear();   // by index: the array's own elements
+        for (const auto& [name, attr] : now) m.map->elements.push_back(Value::object(attr));
+        for (const auto& [name, attr] : now) {
+            const std::u16string key = js::utf16(name);
+            if (!m.map->own(PropertyKey(key))) rt.put(m.map, key, Value::object(attr), js::kConfigurable);
+        }
+        m.attrs = std::move(now);
+        return m.map;
+    }
+    void attrsChanged(Node* n) {
+        if (const auto it = attrmaps.find(n); it != attrmaps.end() && it->second.map) syncAttrMap(n);
+    }
+
     void setAttr(Node* n, const std::string& name, const std::string& value) {
         for (auto& a : n->attrs)
             if (a.name == name) {
@@ -781,11 +822,13 @@ struct PageScript::Impl {
                 // again. microsoft.com's scripts set its <html> class and a style,
                 // unchanged, 20 times a second.)
                 if (old != value) attributeChanged(n, name);
+                if (old != value) attrsChanged(n);
                 afterAttr(n, name, &old);
                 return;
             }
         n->attrs.push_back({name, value});
         attributeChanged(n, name);
+        attrsChanged(n);
         afterAttr(n, name, nullptr);
     }
     void attributeChanged(const Node* n, const std::string& name) {
@@ -801,6 +844,7 @@ struct PageScript::Impl {
         const auto it = std::remove_if(n->attrs.begin(), n->attrs.end(), [&](const Attribute& a) { return a.name == name; });
         n->attrs.erase(it, n->attrs.end());
         attributeChanged(n, name);
+        attrsChanged(n);
         afterAttr(n, name, &old);
     }
 
