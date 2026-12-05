@@ -2331,14 +2331,23 @@ private:
 
         // Lines
         std::vector<std::vector<FlexItem*>> lines;
-        if (s.flex_wrap && main_avail) {
+        // Where lines break: the main size, or a column's max-height where its height isn't
+        // definite (donga.com's sections and side column: column wrap, max-height set from
+        // what's in them; it was one long column).
+        std::optional<float> wrap_at = main_avail;
+        if (!wrap_at && !row && s.flex_wrap) {
+            const float frame = s.border_box ? c.frameHeight() : 0;
+            if (!s.max_height.is_auto && !s.max_height.hasPercent()) wrap_at = std::max(0.0f, s.max_height.px - frame);
+            else if (c.percent_max_h >= 0) wrap_at = std::max(0.0f, c.percent_max_h - frame);
+        }
+        if (s.flex_wrap && wrap_at) {
             std::vector<FlexItem*> line;
             float used = 0;
             for (FlexItem& it : items) {
                 const float hyp = std::clamp(it.base, it.min_main, it.max_main) + it.frame_main;
                 // A hair over is rounding, not overflow: a wrapping box as wide as its items'
                 // max-content (nature.com's header menu) summed them in another order.
-                if (!line.empty() && used + gap_main + hyp > *main_avail + 0.01f) {
+                if (!line.empty() && used + gap_main + hyp > *wrap_at + 0.01f) {
                     lines.push_back(std::move(line));
                     line.clear();
                     used = 0;

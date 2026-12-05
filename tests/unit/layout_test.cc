@@ -493,6 +493,19 @@ TEST(Flex, GrowsAndJustifies) {
     EXPECT_FLOAT_EQ(r.box("e").x, 45);
 }
 
+TEST(Flex, ColumnWrapsAtMaxHeight) {
+    // donga.com: a column that wraps, of no height but a max-height, breaks its lines there
+    // (it was one long column, the side column under the rest).
+    const auto r = layout("<style>body{margin:0}</style><div style='display:flex;flex-flow:column wrap;align-items:flex-start;max-height:100px;width:300px'>"
+                          "<div id=a style='height:60px;width:100px'></div><div id=b style='height:60px;width:100px'></div>"
+                          "<div id=c style='height:30px;width:100px'></div></div>");
+    EXPECT_FLOAT_EQ(r.box("a").x, 0);
+    EXPECT_FLOAT_EQ(r.box("b").y, 0);
+    EXPECT_GT(r.box("b").x, 99);
+    EXPECT_FLOAT_EQ(r.box("c").x, r.box("b").x);
+    EXPECT_FLOAT_EQ(r.box("c").y, 60);
+}
+
 TEST(Flex, ShrinksStretchesAndWraps) {
     const auto r = layout("<div style='display:flex;width:100px'><div id=a style='flex-basis:100px;min-width:0'></div><div id=b style='flex-basis:100px;flex-shrink:3;min-width:0'></div></div>"
                           "<div style='display:flex;height:40px'><div id=c></div></div>"
