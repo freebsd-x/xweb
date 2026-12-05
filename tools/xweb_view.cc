@@ -3167,10 +3167,77 @@ public:
             for (const std::string& url : page->failed_images) page->script->imageLoaded(url, false);
             if (page->script->takeDirty()) node_->refresh();
         }
+        noteRefresh(*page);
         static const bool perf = std::getenv("XWEB_DEBUG_PERF") != nullptr;
         if (perf) std::fprintf(stderr, "[perf] load scripts run at %.0f ms\n",
                                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - load_started_).count());
         XApplication::post([this] { XApplication::setTitle(node_->title().empty() ? "Web" : node_->title()); });
+    }
+
+    // <meta http-equiv="refresh" content="0; url=main/">: there, after so many seconds
+    // (kyochon.com's front page is nothing else: it stayed blank). With no address (the
+    // page again) it's left alone.
+    void noteRefresh(const Page& page) {
+        refresh_url_.clear();
+        if (!page.doc) return;
+        const auto lower = [](std::string v) {
+            for (char& ch : v) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            return v;
+        };
+        std::vector<const web::Node*> todo{page.doc->root()};
+        while (!todo.empty()) {
+            const web::Node* n = todo.back();
+            todo.pop_back();
+            if (n->isHtml("body")) continue;   // (in the head, as browsers look)
+            if (n->isHtml("meta")) {
+                const std::string* eq = n->attr("http-equiv");
+                const std::string* content = n->attr("content");
+                if (eq && content && lower(*eq) == "refresh") {
+                    const std::string& c = *content;
+                    char* end = nullptr;
+                    const double secs = std::strtod(c.c_str(), &end);
+                    if (end == c.c_str() || !(secs >= 0) || secs > 3600) return;
+                    std::string rest(end);
+                    const std::string low = lower(rest);
+                    const size_t u = low.find("url");
+                    if (u == std::string::npos) return;
+                    size_t at = rest.find('=', u);
+                    if (at == std::string::npos) return;
+                    std::string url = rest.substr(at + 1);
+                    while (!url.empty() && (url.front() == ' ' || url.front() == '\'' || url.front() == '"')) url.erase(url.begin());
+                    while (!url.empty() && (url.back() == ' ' || url.back() == '\'' || url.back() == '"' || url.back() == ';')) url.pop_back();
+                    if (url.empty()) return;
+                    refresh_url_ = web::resolveUrl(page.base, url);
+                    refresh_at_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(static_cast<int64_t>(secs * 1000));
+                    refresh_replaces_ = secs <= 1;
+                    refresh_gen_ = generation_.load();
+                    XApplication::wakeIn(secs * 1000);
+                    return;
+                }
+            }
+            todo.insert(todo.end(), n->children.rbegin(), n->children.rend());
+        }
+    }
+    void refreshIfDue() {
+        if (refresh_url_.empty()) return;
+        if (refresh_gen_ != generation_.load()) {
+            refresh_url_.clear();
+            return;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now < refresh_at_) {
+            XApplication::wakeIn(std::chrono::duration<double, std::milli>(refresh_at_ - now).count());
+            return;
+        }
+        const std::string url = std::move(refresh_url_);
+        refresh_url_.clear();
+        // (A redirect, at once: where it led takes its place, as Back would only bounce.)
+        if (refresh_replaces_ && index_ < history_.size()) {
+            history_[index_].url = url;
+            navigate(url, Mode::History);
+        } else {
+            navigate(url, Mode::New);
+        }
     }
 
     // A frame with nothing but the page's timers to it: whether to lay out and draw.
@@ -3182,6 +3249,7 @@ public:
     }
 
     void onFrame() {
+        refreshIfDue();
         // A page shown last frame: its scripts now. (Something posted, so the loop comes
         // round again rather than wait for input.)
         if (scripts_pending_) {
@@ -3217,6 +3285,10 @@ public:
 private:
     enum class Mode { New, Reload, History };
 
+    std::string refresh_url_;   // a <meta http-equiv=refresh>'s, and when
+    std::chrono::steady_clock::time_point refresh_at_;
+    bool refresh_replaces_ = false;
+    uint64_t refresh_gen_ = 0;
     std::shared_ptr<Page> scripts_running_;   // its scripts are being run, a few at a time
     std::shared_ptr<Page> scripts_pending_;   // installed, its scripts not run yet
     int scripts_wait_frames_ = 0;
