@@ -42,6 +42,8 @@ struct Page {
         host.console = [this](std::string_view level, const std::string& text) { console += std::string(level) + ":" + text + "\n"; };
         host.navigate = [this](const std::string& url) { navigated = url; };
         host.rect = [](const Node*) { return std::optional<ElementRect>(ElementRect{10, 20, 300, 40}); };
+        // A pretend text layout: every text node one line 100px wide at (10, 20).
+        host.text_rects = [](const Node*) { return std::vector<ElementRect>{ElementRect{10, 20, 100, 16}}; };
         // A pretend style: each element's display is its id, and it's red.
         host.computed_style = [](const Node* n) {
             auto m = std::make_shared<std::unordered_map<std::string, std::string>>();
@@ -1826,6 +1828,20 @@ TEST(Script, AttributesAreANamedNodeMapOfAttrs) {
                     m.item(5), typeof NamedNodeMap.prototype.getNamedItem);
         </script>)");
     EXPECT_EQ(p.console, "log:true true 2 t title null function\n") << p.console;
+}
+
+// A Range over text measures its part of the text's boxes (it was 0 by 0 everywhere).
+TEST(Script, RangeMeasuresText) {
+    Page p(R"(<body><p id=a>abcdefghij</p><p id=b>xy<i>z</i></p><script>
+        const t = document.getElementById('a').firstChild;
+        const r = document.createRange();
+        r.setStart(t, 2); r.setEnd(t, 5);
+        const b = r.getBoundingClientRect();
+        const r2 = document.createRange();
+        r2.selectNodeContents(document.getElementById('b'));
+        console.log(b.x, b.y, b.width, b.height, r2.getClientRects().length, r2.getBoundingClientRect().width);
+        </script>)");
+    EXPECT_EQ(p.console, "log:30 20 30 16 2 100\n") << p.console;   // (characters 2 to 5 of 10, over 100px)
 }
 
 // A <video> plays through the browser: play() asks it, and resolves once it says it's

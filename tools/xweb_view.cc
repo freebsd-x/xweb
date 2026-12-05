@@ -1601,6 +1601,19 @@ public:
         return pin >= 0 && static_cast<size_t>(pin) < pin_shift_.size() ? pin_shift_[static_cast<size_t>(pin)] : 0;
     }
 
+    // A text node's runs as last laid out, each where it's shown (moved with its pin).
+    [[nodiscard]] std::vector<web::ElementRect> textRectsOf(const web::Node* n) const {
+        std::vector<web::ElementRect> out;
+        std::vector<int> pins;
+        for (const web::PaintOp& op : layout_.ops) {
+            if (op.kind == web::PaintKind::PinBegin) pins.push_back(op.pin);
+            else if (op.kind == web::PaintKind::PinEnd && !pins.empty()) pins.pop_back();
+            else if (op.kind == web::PaintKind::Text && op.node == n && out.size() < 1000)
+                out.push_back(web::ElementRect{op.x, op.y + (pins.empty() ? 0 : pinShift(pins.back())), op.w, op.h});
+        }
+        return out;
+    }
+
     [[nodiscard]] const web::ElementBox* boxOf(const web::Node* n) const {
         for (const web::ElementBox& b : layout_.boxes)
             if (b.node == n) return &b;
@@ -3403,6 +3416,12 @@ private:
             if (changed || node_->layoutStale() || node_->stale()) node_->refreshForScript();
             if (const web::ElementBox* b = node_->boxOf(n)) return web::ElementRect{b->x, b->y + node_->pinShift(b->pin), b->w, b->h};
             return std::nullopt;
+        };
+        host.text_rects = [this, raw = page.get()](const web::Node* n) {
+            const bool changed = raw->script && raw->script->takeDirty();
+            if (changed) node_->invalidate(true);
+            if (changed || node_->layoutStale() || node_->stale()) node_->refreshForScript();
+            return node_->textRectsOf(n);
         };
         host.computed_style = [this, raw = page.get()](const web::Node* n) {
             // Styled again, not laid out: styles are all it asks about.

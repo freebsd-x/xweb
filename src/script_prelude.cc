@@ -481,6 +481,8 @@ const char* const kScriptPrelude = R"JS(
   // browser's __xwebFetch.
   const queueTask = global.__xwebTask || ((f) => setTimeout(f, 0));
   delete global.__xwebTask;
+  const textRects = global.__xwebTextRects || (() => []);   // (a text node's boxes: Range)
+  delete global.__xwebTextRects;
   const native = global.__xwebFetch;
   delete global.__xwebFetch;
   const bytes = Symbol('bytes');
@@ -2656,11 +2658,61 @@ const char* const kScriptPrelude = R"JS(
       while (t.content.firstChild) f.appendChild(t.content.firstChild);
       return f;
     }
-    getBoundingClientRect() {
-      const n = this.startContainer;
-      return n && n.getBoundingClientRect ? n.getBoundingClientRect() : { x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 };
+    // Its text's boxes, a line's worth each (part of one text node: that part of its
+    // boxes, by how far into it the offsets are), and the elements wholly in it; their union.
+    getClientRects() {
+      const rect = (x, y, w, h) => (typeof DOMRect === 'function' ? new DOMRect(x, y, w, h)
+                                    : { x, y, width: w, height: h, left: x, top: y, right: x + w, bottom: y + h });
+      const out = [];
+      const textBoxes = (t, from, to) => {
+        const len = t.data.length;
+        const boxes = textRects(t);
+        if (!boxes.length || !len) return;
+        // The offsets as a share of the text, laid over its boxes one after another.
+        const total = boxes.reduce((s, b) => s + b[2], 0);
+        let a = total * Math.max(0, Math.min(from, len)) / len, z = total * Math.max(0, Math.min(to, len)) / len, at = 0;
+        for (const b of boxes) {
+          const s = Math.max(a, at), e = Math.min(z, at + b[2]);
+          if (e > s || (s === e && from === to && s >= at && s <= at + b[2])) out.push(rect(b[0] + s - at, b[1], e - s, b[3]));
+          at += b[2];
+        }
+      };
+      const sc = this.startContainer, ec = this.endContainer;
+      if (!sc) return out;
+      if (sc === ec && sc.nodeType === 3) { textBoxes(sc, this.startOffset, this.endOffset); return out; }
+      if (sc === ec && sc.nodeType === 1 && this.endOffset - this.startOffset === 1 && sc.childNodes[this.startOffset] && sc.childNodes[this.startOffset].nodeType === 1)
+        return Array.from(sc.childNodes[this.startOffset].getClientRects());
+      const root = this.commonAncestorContainer;
+      const follows = (a, b) => !!(a.compareDocumentPosition(b) & 4);   // b after a
+      const so = this.startOffset, eo = this.endOffset;
+      const afterStart = (t) => {
+        if (sc.nodeType === 3) return t === sc || follows(sc, t);
+        const b = sc.childNodes[so];
+        return b ? b === t || b.contains(t) || follows(b, t) : !sc.contains(t) && follows(sc, t);
+      };
+      const beforeEnd = (t) => {
+        if (ec.nodeType === 3) return t === ec || follows(t, ec);
+        const b = ec.childNodes[eo];
+        return b ? follows(t, b) && !b.contains(t) : ec.contains(t) || follows(t, ec);
+      };
+      const walker = document.createTreeWalker(root, 4);
+      for (let t = root.nodeType === 3 ? root : walker.nextNode(); t; t = walker.nextNode()) {
+        if (!afterStart(t) || !beforeEnd(t)) continue;
+        textBoxes(t, t === sc ? so : 0, t === ec ? eo : t.data.length);
+      }
+      return out;
     }
-    getClientRects() { return []; }
+    getBoundingClientRect() {
+      const boxes = this.getClientRects().filter(b => b.width > 0 || b.height > 0);
+      if (!boxes.length) {
+        const n = this.startContainer && this.startContainer.nodeType === 1 ? this.startContainer : this.startContainer && this.startContainer.parentElement;
+        if (this.collapsed && n && n.getBoundingClientRect) { const r = n.getBoundingClientRect(); return { x: r.x, y: r.y, width: 0, height: 0, left: r.x, top: r.y, right: r.x, bottom: r.y }; }
+        return { x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 };
+      }
+      const l = Math.min(...boxes.map(b => b.left)), t = Math.min(...boxes.map(b => b.top));
+      const r = Math.max(...boxes.map(b => b.right)), b = Math.max(...boxes.map(b => b.bottom));
+      return typeof DOMRect === 'function' ? new DOMRect(l, t, r - l, b - t) : { x: l, y: t, width: r - l, height: b - t, left: l, top: t, right: r, bottom: b };
+    }
     deleteContents() {}
     detach() {}
     toString() { return ''; }

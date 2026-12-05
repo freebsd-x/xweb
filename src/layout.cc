@@ -109,6 +109,7 @@ struct Box {
         Color background{0, 0, 0, 0};
         const std::string* link = nullptr;
         const Box* deco = nullptr;      // the innermost inline it's in
+        const Node* source = nullptr;   // the text node it's of (text only)
         float baseline = 0;             // its line's
         uint32_t line = 0;              // which line of the block
     };
@@ -3359,6 +3360,7 @@ private:
         Color background{0, 0, 0, 0};
         const std::string* link = nullptr;
         const Box* deco = nullptr;
+        const Node* source = nullptr;   // a text item's text node
     };
 
     struct InlineContext {
@@ -3379,6 +3381,7 @@ private:
                     it.background = ctx.background;
                     it.link = ctx.link;
                     it.deco = ctx.deco;
+                    it.source = k.node;
                     items.push_back(std::move(it));
                     break;
                 }
@@ -3739,6 +3742,7 @@ private:
             const std::string* link = nullptr;
             Box* atomic = nullptr;
             const Box* deco = nullptr;
+            const Node* source = nullptr;
         };
 
         // The free span for a line starting at y_, floats taken out.
@@ -3866,17 +3870,21 @@ private:
             f.background = c.background;
             f.link = c.link;
             f.deco = c.deco;
+            f.source = c.source;
             if (c.kind == Chunk::Atomic) {
                 f.atomic = c.atomic;
                 line_has_content_ = true;
                 line_.push_back(std::move(f));
             } else if (!c.text.empty()) {
                 // Next to text in the same style: extend it, so it's drawn as one run.
+                // (Of one text node, a space being no one's: a text range's boxes are its node's.)
                 if (!line_.empty() && !line_.back().atomic && line_.back().style == c.style &&
                     line_.back().background == c.background && line_.back().link == c.link && line_.back().deco == c.deco &&
+                    (!c.source || !line_.back().source || c.source == line_.back().source) &&
                     std::abs(line_.back().x + line_.back().w - x_) < 0.01f) {
                     line_.back().text += c.text;
                     line_.back().w += c.width;
+                    if (!line_.back().source) line_.back().source = c.source;
                 } else {
                     f.text = c.text;
                     line_.push_back(std::move(f));
@@ -3900,6 +3908,7 @@ private:
             c.style = it.style;
             c.background = it.background;
             c.link = it.link;
+            c.source = it.source;
             c.deco = it.deco;
             pushChunk(std::move(c));
             after_space_ = false;
@@ -4575,9 +4584,10 @@ private:
         if (rt > 0 && side_h > 0) addRect(x + w - rt, side_top, rt * (1 + grow), side_h, faded(s.border_color[Right], opacity));
     }
 
-    void addText(float x, float y, const std::string& text, const ComputedStyle& s, float opacity) {
+    void addText(float x, float y, const std::string& text, const ComputedStyle& s, float opacity, const Node* source = nullptr) {
         PaintOp op;
         op.kind = PaintKind::Text;
+        op.node = source;   // (its text node: what a Range over it measures)
         op.x = x;
         op.y = y;
         op.text = text;
@@ -5073,7 +5083,7 @@ private:
             if (f.link) out_->links.push_back({fx, fy, f.w, f.box_h, *f.link, currentPin()});
             if (s.hidden) continue;
             if (f.background.visible()) addRect(fx, fy, f.w, f.box_h, faded(f.background, opacity));
-            if (!f.text.empty()) addText(fx, fy, f.text, s, opacity);
+            if (!f.text.empty()) addText(fx, fy, f.text, s, opacity, f.source);
             const float thickness = std::max(1.0f, s.font_size / 14.0f);
             if (s.underline) {
                 const float baseline = fy + text_.ascent(fontOf(s));

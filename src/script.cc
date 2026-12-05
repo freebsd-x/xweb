@@ -698,6 +698,18 @@ void PageScript::Impl::installElement() {
         rt.put(o, u"bottom", Value::number(r.y - sy + r.h), js::kDefaultFlags);
         return Value::object(o);
     });
+    // __xwebTextRects(text node): its boxes as [x, y, width, height], in the viewport.
+    method(rt.global(), u"__xwebTextRects", 1, [self](Runtime& rt, const Value&, Args a) {
+        std::vector<Value> out;
+        const Value v = arg(a, 0);
+        Node* n = v.isObject() ? self->node(v) : nullptr;
+        if (n && n->type == NodeType::Text && self->host.text_rects) {
+            const float sy = self->host.scroll_y ? self->host.scroll_y() : 0;
+            for (const ElementRect& r : self->host.text_rects(n))
+                out.push_back(Value::object(rt.newArray({Value::number(r.x), Value::number(r.y - sy), Value::number(r.w), Value::number(r.h)})));
+        }
+        return Value::object(rt.newArray(std::move(out)));
+    });
     method(p, u"getClientRects", 0, [self](Runtime& rt, const Value& t, Args) {
         // None for an element without a box (display:none, or in one): jQuery's :hidden.
         Node* el = self->thisElement(t);

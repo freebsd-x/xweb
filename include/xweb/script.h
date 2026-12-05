@@ -33,6 +33,8 @@ public:
         std::function<void(std::string_view level, const std::string& text)> console;
         std::function<void(const std::string& url)> navigate;
         std::function<std::optional<ElementRect>(const Node*)> rect;
+        // A text node's boxes, a line's worth each, on the page (for a Range over it).
+        std::function<std::vector<ElementRect>(const Node* text)> text_rects;
         // The element shown at a point of the page (not the window); null if none.
         std::function<Node*(float page_x, float page_y)> element_at;
         // For 2D canvases. Text in a CSS font at `scale` times its size: its coverage (in
