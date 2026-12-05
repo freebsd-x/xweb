@@ -377,6 +377,35 @@ TEST(Svg, TextThroughTheResolver) {
     EXPECT_EQ(at(r, 35, 15).a, 0);
 }
 
+// Text on a <textPath>: each character where it falls along the path, turned with it
+// (MDN's mandala, text round circles, wasn't drawn). Here a path straight down: the
+// characters go down it, the first at the top.
+TEST(Svg, TextAlongAPath) {
+    const auto doc = parseHtml("<svg viewBox='0 0 40 100' width='40' height='100'><defs><path id='p' d='M20,0 L20,100'/></defs>"
+                               "<text fill='#ff0000' font-size='10'><textPath href='#p'>ab<tspan fill='#00ff00'>c</tspan></textPath></text></svg>");
+    const Node& svg = *doc->body()->children[0];
+    std::string asked;
+    const SvgTextResolver block = [&](const std::string& text, const std::string&, float scale) -> std::optional<SvgTextRun> {
+        asked += text;
+        SvgTextRun r;
+        r.mask.width = r.mask.height = static_cast<uint32_t>(10 * scale);
+        r.mask.rgba.assign(static_cast<size_t>(r.mask.width) * r.mask.height * 4, 255);
+        r.advance = 10;
+        r.ascent = 8;
+        return r;
+    };
+    const Raster r = renderSvg(svg, 40, 100, nullptr, {}, nullptr, nullptr, nullptr, &block);
+    EXPECT_EQ(asked, "abc");   // a character at a time
+    // Turned a quarter clockwise, tops to the right: each 10 down the path, from 2 left of
+    // it (below its baseline) to 8 right (above).
+    EXPECT_EQ(at(r, 24, 5).r, 255);    // a
+    EXPECT_EQ(at(r, 24, 15).r, 255);   // b
+    EXPECT_EQ(at(r, 24, 25).g, 255);   // c, in the tspan's green
+    EXPECT_EQ(at(r, 24, 25).r, 0);
+    EXPECT_EQ(at(r, 24, 45).a, 0);     // past the text
+    EXPECT_EQ(at(r, 12, 15).a, 0);     // beside it
+}
+
 TEST(Svg, StyleSheetInsideTheFile) {
     const Raster r = svgOf("<svg width='10' height='10'><style>.x{fill:#0f0}</style><rect class='x' width='10' height='10' fill='red'/></svg>", 10, 10);
     EXPECT_EQ(at(r, 5, 5).g, 255);

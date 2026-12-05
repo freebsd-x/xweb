@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <optional>
 #include <set>
 #include <unordered_map>
@@ -309,8 +310,129 @@ public:
         std::snprintf(px, sizeof px, "%d %gpx ", f.weight, static_cast<double>(f.size));
         return (f.italic ? std::string("italic ") : std::string()) + px + f.family;
     }
+    // A <text> whose words follow a <textPath>'s path (MDN's mandala, text round circles):
+    // each character at its distance along the path (from startOffset, spread to
+    // textLength if given), turned to the path's direction there, dy across it.
+    void drawTextOnPath(const Node* n, const Node* tp, const State& s, Canvas& into, float opacity) {
+        const std::string* href = hrefOf(tp);
+        if (!href || href->empty()) return;
+        const Node* target = lookup(*href);
+        if (!target || target->ns != Namespace::Svg || target->name != "path") return;
+        const Shape shape = shapeOf(target, s);
+        // The path as distances along it, its pieces one after another (a move between
+        // them adds nothing: "M200,200 m-150,0 a..." is a lone point and then a circle).
+        std::vector<Point> pts;
+        std::vector<float> at;
+        for (const auto& [contour, closed] : shape.contours) {
+            for (size_t i = 0; i <= contour.size(); ++i) {
+                if (i == contour.size() && !(closed && contour.size() > 1)) break;
+                const Point p = contour[i % contour.size()];
+                const bool jump = i == 0;   // (from the last piece: no length)
+                at.push_back(pts.empty() ? 0 : at.back() + (jump ? 0 : std::hypot(p.x - pts.back().x, p.y - pts.back().y)));
+                pts.push_back(p);
+            }
+        }
+        if (pts.size() < 2) return;
+        const float total = at.back();
+        if (!(total > 0)) return;
+        // The characters, each with the element whose fill it takes.
+        struct Ch {
+            const Node* el;
+            std::string text;
+        };
+        std::vector<Ch> chars;
+        bool space = true;
+        const auto collect = [&](const auto& self, const Node* el) -> void {
+            for (const Node* c : el->children) {
+                if (c->type == NodeType::Text) {
+                    const std::string& d = c->data;
+                    for (size_t i = 0; i < d.size() && chars.size() < 4000;) {
+                        const unsigned char b = static_cast<unsigned char>(d[i]);
+                        const size_t len = b < 0x80 ? 1 : b < 0xE0 ? 2 : b < 0xF0 ? 3 : 4;
+                        const std::string one = d.substr(i, len);
+                        i += len;
+                        const bool white = one == " " || one == "\n" || one == "\t" || one == "\r";
+                        if (white) {
+                            if (!space) chars.push_back({el, " "});
+                            space = true;
+                        } else {
+                            chars.push_back({el, one == "\xC2\xA0" ? std::string(" ") : one});
+                            space = false;
+                        }
+                    }
+                } else if (c->isElement() && c->ns == Namespace::Svg && (c->name == "tspan" || c->name == "a")) {
+                    self(self, c);
+                }
+            }
+        };
+        collect(collect, tp);
+        while (!chars.empty() && chars.back().text == " ") chars.pop_back();
+        if (chars.empty()) return;
+        const float scale = std::clamp(s.m.scale(), 0.25f, 8.0f);
+        std::map<std::string, std::optional<SvgTextRun>> cache;   // by font and character
+        std::vector<const std::optional<SvgTextRun>*> glyphs(chars.size(), nullptr);
+        float advance = 0;
+        for (size_t i = 0; i < chars.size(); ++i) {
+            float size = 16;
+            const std::string font = fontOf(chars[i].el, size);
+            const std::string key = font + '\n' + chars[i].text;
+            auto it = cache.find(key);
+            if (it == cache.end()) it = cache.emplace(key, (*texts_)(chars[i].text, font, scale)).first;
+            glyphs[i] = &it->second;
+            if (it->second) advance += it->second->advance;
+        }
+        float em = 16;
+        (void)fontOf(n, em);
+        float pos = textLength(tp->attr("startOffset"), em, total, 0);
+        if (const std::string* so = tp->attr("startOffset"); so && so->find('%') != std::string::npos) pos = total * std::strtof(so->c_str(), nullptr) / 100;
+        pos += textLength(n->attr("dx"), em, s.vp_w, 0);
+        const float across = textLength(n->attr("dy"), em, s.vp_h, 0) + textLength(tp->attr("dy"), em, s.vp_h, 0);
+        // textLength: the space between the characters made up to it (lengthAdjust="spacing").
+        float spacing = 0;
+        if (const std::string* tl = tp->attr("textLength") ? tp->attr("textLength") : n->attr("textLength"))
+            if (const float want = textLength(tl, em, total, 0); want > 0 && chars.size() > 1) spacing = (want - advance) / static_cast<float>(chars.size());
+        const std::string anchor = tp->attr("text-anchor") ? anchorOf(tp) : anchorOf(n);
+        if (anchor == "middle") pos -= (advance + spacing * static_cast<float>(chars.size())) / 2;
+        else if (anchor == "end") pos -= advance + spacing * static_cast<float>(chars.size());
+        size_t seg = 1;
+        for (size_t i = 0; i < chars.size(); ++i) {
+            const std::optional<SvgTextRun>& g = *glyphs[i];
+            if (!g) continue;
+            const float mid = pos + g->advance / 2;
+            pos += g->advance + spacing;
+            if (mid < 0 || mid > total || g->mask.empty()) continue;   // off the path: not drawn
+            while (seg + 1 < at.size() && at[seg] < mid) ++seg;
+            while (seg > 1 && at[seg - 1] > mid) --seg;
+            const Point a = pts[seg - 1], b = pts[seg];
+            const float len = at[seg] - at[seg - 1];
+            const float t = len > 0 ? (mid - at[seg - 1]) / len : 0;
+            const Point here{a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t};
+            const float angle = len > 0 ? std::atan2(b.y - a.y, b.x - a.x) : 0;
+            // Its fill: the textPath's and each tspan's it's in, outermost first.
+            State rs = s;
+            std::vector<const Node*> chain;
+            for (const Node* up = chars[i].el; up && up != n && chain.size() < 16; up = up->parent) chain.push_back(up);
+            for (auto e = chain.rbegin(); e != chain.rend(); ++e) apply(*e, rs);
+            const Shape none;
+            const std::optional<Paint> paint = paintFor(rs.fill, rs, none, rs.fill_opacity * opacity);
+            if (!paint) continue;
+            Color color = paint->gradient && !paint->gradient->stops.empty() ? paint->gradient->stops.front().color : paint->color;
+            const float alpha = paint->opacity * static_cast<float>(color.a) / 255.0f;
+            color.a = 255;
+            const float cs = std::cos(angle), sn = std::sin(angle);
+            const Matrix turn{cs, sn, -sn, cs, here.x, here.y};
+            const Matrix place{1 / scale, 0, 0, 1 / scale, -g->advance / 2, across - g->ascent};
+            into.drawRaster(g->mask, s.m.after(turn).after(place), alpha, &color);
+        }
+    }
+
     void drawText(const Node* n, const State& s, Canvas& into, float opacity) {
         if (!texts_ || !*texts_) return;
+        for (const Node* c : n->children)
+            if (c->isElement() && c->ns == Namespace::Svg && c->name == "textPath") {
+                drawTextOnPath(n, c, s, into, opacity);
+                return;
+            }
         struct Run {
             const Node* el;
             std::string text;
