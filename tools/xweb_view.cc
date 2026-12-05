@@ -350,6 +350,9 @@ inline void retireVideo(std::shared_ptr<fbx::xkit::VideoDecoder> decoder) {
     if (decoder) std::thread([d = std::move(decoder)]() mutable { d.reset(); }).detach();
 }
 
+// The user's last click or key (UI thread): what lets a video play with sound.
+std::chrono::steady_clock::time_point g_last_activation{};
+
 struct VideoPlayer {
     std::string url;
     std::shared_ptr<fbx::xkit::VideoDecoder> decoder;   // once it's loaded
@@ -358,8 +361,21 @@ struct VideoPlayer {
     double rate = 1, seek_to = -1;      // asked for before it loaded
     uint64_t version = 0;               // the frame shown
     double time_said = 0;               // when "timeupdate" was last said (seconds)
+    // Sound: muted (the page's say, its muted attribute to begin with) and its volume;
+    // heard only once a user's click or key started it, as browsers allow.
+    bool muted = true, sound_allowed = false;
+    double volume = 1;
+    uint32_t stream_id = 0;             // its audio service stream, once open
+    bool stream_asked = false;
     std::atomic<bool> frame_due{false}; // a frame's waiting for the UI thread
-    ~VideoPlayer() { retireVideo(std::move(decoder)); }
+    ~VideoPlayer() {
+        if (stream_id) {   // (the window's bus: a player goes on the UI thread, with its page)
+            if (fbx::xkit::XBusClient* bus = XApplication::getBus())
+                bus->Call("com.freebsdx.Audio", static_cast<uint32_t>(fbx::shared::AudioOpcode::CloseStream),
+                          {reinterpret_cast<const uint8_t*>(&stream_id), sizeof(stream_id)}, [](const fbx::shared::XBusMessage&) {});
+        }
+        retireVideo(std::move(decoder));
+    }
 };
 
 struct Page {
@@ -3524,9 +3540,18 @@ private:
                 return;
             }
             std::shared_ptr<VideoPlayer>& v = p->videos[n];
-            if (!v) v = std::make_shared<VideoPlayer>();
-            if (op == "play") v->want_play = true, v->rate = value > 0 ? value : 1;
-            else if (op == "pause") v->want_play = false;
+            if (!v) {
+                v = std::make_shared<VideoPlayer>();
+                v->muted = n->attr("muted") != nullptr;
+            }
+            if (op == "play") {
+                v->want_play = true, v->rate = value > 0 ? value : 1;
+                // Started by the user (a click or key just now): it may be heard.
+                if (std::chrono::steady_clock::now() - g_last_activation < std::chrono::seconds(5)) v->sound_allowed = true;
+            } else if (op == "pause") v->want_play = false;
+            else if (op == "muted") v->muted = value != 0;
+            else if (op == "volume") v->volume = value;
+            if (op == "muted" || op == "volume" || op == "play") syncSound(*v);
             else if (op == "seek") v->seek_to = value;
             else if (op == "rate") v->rate = value;
             if (v->decoder) {
@@ -3557,6 +3582,7 @@ private:
             std::shared_ptr<Page> p = weak.lock();
             if (!p || !n->attr("autoplay") || p->videos.count(n)) return;
             p->videos[n] = std::make_shared<VideoPlayer>();
+            p->videos[n]->muted = n->attr("muted") != nullptr;
             XApplication::post([this, weak, n] {
                 if (std::shared_ptr<Page> q = weak.lock()) loadVideo(q, n);
             });
@@ -3672,9 +3698,56 @@ private:
 
     // Fetches and opens a video, off the UI thread; then shows its first frame and says so
     // (and plays it, if that's been asked for, or it has autoplay).
+    // A video's sound as the page and the user have it: heard (its stream opened with the
+    // audio service the first time) when not muted and started by the user; else silent.
+    void syncSound(VideoPlayer& v) {
+        if (!v.decoder) return;
+        const bool heard = !v.muted && v.sound_allowed && v.decoder->hasAudio();
+        v.decoder->setVolume(v.volume);
+        if (heard && !v.stream_asked) {
+            v.stream_asked = true;
+            const int fd = v.decoder->attachAudio();
+            fbx::xkit::XBusClient* bus = XApplication::getBus();
+            if (fd < 0 || !bus) {
+                if (fd >= 0) ::close(fd);
+            } else {
+                fbx::shared::AudioStreamRequest req{};
+                req.sample_rate_ = 44100;
+                req.channels_ = 2;
+                req.bit_depth_ = 16;
+                req.buffer_size_ = static_cast<uint32_t>(v.decoder->audioRingBytes());
+                req.flags_ = fbx::shared::kAudioStreamClocked;
+                std::weak_ptr<VideoPlayer> wv;   // (the reply's id, for closing it)
+                VideoPlayer* raw = &v;
+                bus->Call("com.freebsdx.Audio", static_cast<uint32_t>(fbx::shared::AudioOpcode::OpenStream),
+                          {reinterpret_cast<const uint8_t*>(&req), sizeof(req)},
+                          [this, raw](const fbx::shared::XBusMessage& m) {
+                              uint32_t id = 0;
+                              std::memcpy(&id, m.payload_, sizeof(id));
+                              // Still a player of the page shown? (Else it's gone: close it.)
+                              bool live = false;
+                              if (Page* p = node_->page())
+                                  for (auto& [node, pl] : p->videos)
+                                      if (pl.get() == raw) live = true;
+                              if (live) raw->stream_id = id;
+                              else if (id) {
+                                  if (fbx::xkit::XBusClient* b = XApplication::getBus())
+                                      b->Call("com.freebsdx.Audio", static_cast<uint32_t>(fbx::shared::AudioOpcode::CloseStream),
+                                              {reinterpret_cast<const uint8_t*>(&id), sizeof(id)}, [](const fbx::shared::XBusMessage&) {});
+                              }
+                          },
+                          fbx::xserver::UniqueFd(fd));
+            }
+        }
+        v.decoder->setMuted(!heard);
+    }
+
     void loadVideo(const std::shared_ptr<Page>& page, const web::Node* n) {
         std::shared_ptr<VideoPlayer>& slot = page->videos[n];
-        if (!slot) slot = std::make_shared<VideoPlayer>();
+        if (!slot) {
+            slot = std::make_shared<VideoPlayer>();
+            slot->muted = n->attr("muted") != nullptr;
+        }
         std::shared_ptr<VideoPlayer> v = slot;
         if (v->loading || v->decoder || v->failed) return;
         v->url = videoUrl(*page, n);
@@ -3807,6 +3880,7 @@ private:
                 v->loading = false;
                 if (!p) return;
                 v->decoder = decoder;
+                syncSound(*v);
                 decoder->setLoop(v->loop);
                 decoder->setRate(v->rate);
                 if (v->seek_to >= 0) decoder->seek(v->seek_to);
@@ -4107,6 +4181,7 @@ public:
                 page->forms.pressed = down ? node_->nodeAt(x, y) : nullptr;
                 if (page->forms.pressed != pressed_on) node_->stateChanged();
             }
+            if (down) g_last_activation = std::chrono::steady_clock::now();   // (what lets a video play with sound)
             if (down && page && page->script) {
                 // A press a script cancels moves no focus.
                 const bool go_on = page->script->pointerPressed(node_->nodeAt(x, y), true, x, y);
@@ -4194,6 +4269,7 @@ public:
             else if (key == "Backspace") code = 8;
             else if (key == "Tab") code = 9;
             else if (key.starts_with("Arrow")) code = key == "ArrowLeft" ? 37 : key == "ArrowUp" ? 38 : key == "ArrowRight" ? 39 : 40;
+            if (down) g_last_activation = std::chrono::steady_clock::now();
             const bool go_on = page->script->key(const_cast<web::Node*>(field), down, key, code, event.modifiers_);
             if (page->script->takeDirty()) changed();
             if (!go_on && field) return true;

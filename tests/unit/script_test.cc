@@ -1853,7 +1853,7 @@ TEST(Script, VideoPlaysThroughTheBrowser) {
     p.script->click(p.byId("b"), 1, 1);
     EXPECT_EQ(p.console, "log:true 0 true maybe true probably true https://example.org/dir/a.mp4\n"
                          "log:play,loadedmetadata,playing,resolved false 4 10 2.5 320x180\n") << p.console;
-    EXPECT_EQ(p.media_ops, "play(1) pause(0) seek(4) ");
+    EXPECT_EQ(p.media_ops, "muted(0) volume(1) play(1) pause(0) seek(4) ");   // (its sound settings told before it plays)
 }
 
 // A synchronous XMLHttpRequest has its answer when send() returns (jQuery's async: false);

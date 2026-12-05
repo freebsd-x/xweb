@@ -2989,12 +2989,12 @@ const char* const kScriptPrelude = R"JS(
       return '';
     });
     def('muted', function () { const s = S(this); return s.muted === null ? this.hasAttribute('muted') : s.muted; },
-        function (v) { const was = this.muted; S(this).muted = !!v; if (was !== !!v) later(this, 'volumechange'); });
+        function (v) { const was = this.muted; S(this).muted = !!v; media(this, 'muted', v ? 1 : 0); if (was !== !!v) later(this, 'volumechange'); });
     flag('defaultMuted', 'muted');
     def('volume', function () { return S(this).volume; }, function (v) {
       v = Number(v);
       if (!(v >= 0 && v <= 1)) throw domException("The volume provided (" + v + ") is outside the range [0, 1].", 'IndexSizeError');
-      if (S(this).volume !== v) { S(this).volume = v; later(this, 'volumechange'); }
+      if (S(this).volume !== v) { S(this).volume = v; media(this, 'volume', v); later(this, 'volumechange'); }
     });
     def('playbackRate', function () { return S(this).rate; }, function (v) { v = Number(v); S(this).rate = v; media(this, 'rate', v); later(this, 'ratechange'); });
     def('defaultPlaybackRate', function () { return S(this).defaultRate; }, function (v) { S(this).defaultRate = Number(v); });
@@ -3012,6 +3012,8 @@ const char* const kScriptPrelude = R"JS(
         if (!el.currentSrc) return reject(domException('The element has no supported sources.', 'NotSupportedError'));
         const was = s.paused;
         s.paused = false; s.started = true;
+        media(el, 'muted', el.muted ? 1 : 0);   // (as the page has it now, before it plays)
+        media(el, 'volume', s.volume);
         if (was) later(el, 'play');
         if (!media(el, 'play', s.rate)) {
           s.paused = true;
