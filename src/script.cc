@@ -1477,6 +1477,8 @@ void PageScript::Impl::installWindow() {
     rt.put(g, u"top", Value::object(g));
     rt.put(g, u"parent", Value::object(g));
     rt.put(g, u"frames", Value::object(g));
+    rt.put(g, u"opener", Value::null());       // (no window opened this one)
+    rt.put(g, u"frameElement", Value::null()); // (nor is it in a frame)
     rt.put(g, u"document", wrap(doc.root()), 0);
     rt.put(g, u"name", str(""));
     rt.put(g, u"closed", Value::boolean(false));

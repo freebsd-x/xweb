@@ -1830,6 +1830,13 @@ TEST(Script, AttributesAreANamedNodeMapOfAttrs) {
     EXPECT_EQ(p.console, "log:true true 2 t title null function\n") << p.console;
 }
 
+// A window nothing opened, in no frame: opener and frameElement are null, not missing
+// (lguplus.com's "opener && ..." threw a ReferenceError).
+TEST(Script, OpenerIsNull) {
+    Page p(R"(<body><script>console.log(opener, frameElement, 'opener' in window);</script>)");
+    EXPECT_EQ(p.console, "log:null null true\n") << p.console;
+}
+
 // el.attributes is live: React empties an element with
 // for (c = el.attributes; c.length;) el.removeAttributeNode(c[0]), which never ended
 // (baemin.com stopped for 12 s, till the watchdog).
