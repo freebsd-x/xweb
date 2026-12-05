@@ -7,6 +7,7 @@
 // like the parsers; nothing here touches the GPU, so it runs in the sandbox and in tests.
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -209,8 +210,11 @@ using SvgTextResolver = std::function<std::optional<SvgTextRun>(const std::strin
 // An SVG file, parsed and styled once, drawn at whatever sizes it's asked for.
 class SvgImage {
 public:
-    // Null if it holds no <svg>.
-    [[nodiscard]] static std::shared_ptr<const SvgImage> parse(std::string_view text);
+    // How a bitmap's bytes become pixels (the embedder's decoder), or null if they don't.
+    using Decoder = std::function<std::shared_ptr<const Raster>(const std::string& bytes, const std::string& content_type)>;
+    // Null if it holds no <svg>. With a decoder, its <image>s of data: pictures are decoded
+    // (a picture in an SVG shown as an image may only be one of its own, not fetched).
+    [[nodiscard]] static std::shared_ptr<const SvgImage> parse(std::string_view text, const Decoder& decoder = nullptr);
     [[nodiscard]] const SvgSize& size() const noexcept { return size_; }
     [[nodiscard]] Raster render(uint32_t width, uint32_t height) const;
     // Its element with this id (for a <use> elsewhere that points into it), or null.
@@ -223,6 +227,7 @@ private:
     std::unique_ptr<StyledDocument> styles_;
     const Node* root_ = nullptr;
     SvgSize size_;
+    std::map<std::string, std::shared_ptr<const Raster>> pictures_;   // its data: <image>s, by href
 };
 
 }  // namespace fbx::xweb

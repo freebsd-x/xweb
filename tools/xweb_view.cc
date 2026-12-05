@@ -332,7 +332,7 @@ struct LoadedImage {
 };
 
 // A <video>'s playing: fetched whole, decoded off the UI thread, its frames shown as the
-// image web::videoSource(node) names. (No sound yet.)
+// image web::videoSource(node) names, its sound through the audio service.
 // A video's bytes as they're fetched, a part at a time: shared by the players of one
 // address on a page (posco.co.kr has three of the same 90 MB video), each part fetched once.
 struct VideoParts {
@@ -759,8 +759,17 @@ std::vector<std::string> imageSources(const Page& page) {
 
 std::optional<LoadedImage> decodeImage(const std::string& url, const std::string& bytes, const std::string& type) {
     if (web::SvgImage::sniff(bytes, type, url)) {
-        // Parsed here, drawn later at the size it turns out to be shown.
-        auto svg = web::SvgImage::parse(bytes);
+        // Parsed here, drawn later at the size it turns out to be shown; the bitmaps it
+        // holds as data: decoded now.
+        const web::SvgImage::Decoder bitmap = [](const std::string& b, const std::string& t) -> std::shared_ptr<const web::Raster> {
+            if (web::SvgImage::sniff(b, t, "")) return nullptr;
+            const std::string ext = t.find("jpeg") != std::string::npos ? "jpg" : t.find("webp") != std::string::npos ? "webp"
+                                  : t.find("gif") != std::string::npos ? "gif" : "png";
+            auto image = decodeImage("file:///picture." + ext, b, t);
+            if (!image || image->svg || image->width == 0) return nullptr;
+            return std::make_shared<web::Raster>(web::Raster{image->width, image->height, std::move(image->pixels)});
+        };
+        auto svg = web::SvgImage::parse(bytes, bitmap);
         if (!svg) return std::nullopt;
         LoadedImage image;
         image.svg = std::move(svg);

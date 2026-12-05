@@ -420,6 +420,30 @@ TEST(Svg, NaturalSize) {
     EXPECT_FALSE(SvgImage::parse("<html>not an image</html>"));
 }
 
+// An SVG shown as an image draws the bitmaps it holds as data: (zum.com's icons), through
+// the embedder's decoder; ones it would have to fetch, it doesn't.
+TEST(Svg, ImageDrawsItsDataPictures) {
+    std::string seen;
+    const SvgImage::Decoder decoder = [&seen](const std::string& bytes, const std::string& type) {
+        seen += type + ":" + bytes + ";";
+        auto r = std::make_shared<Raster>();
+        r->width = r->height = 2;
+        r->rgba.assign(16, 0);
+        for (size_t i = 0; i < 16; i += 4) r->rgba[i + 1] = r->rgba[i + 3] = 255;   // green
+        return std::shared_ptr<const Raster>(r);
+    };
+    auto img = SvgImage::parse("<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' width='20' height='10' viewBox='0 0 20 10'>"
+                               "<image width='10' height='10' xlink:href='data:image/png,PIX'/><image x='10' width='10' height='10' href='far.png'/></svg>",
+                               decoder);
+    ASSERT_TRUE(img);
+    EXPECT_EQ(seen, "image/png:PIX;");
+    const Raster r = img->render(20, 10);
+    ASSERT_EQ(r.width, 20u);
+    EXPECT_EQ(at(r, 5, 5).g, 255);
+    EXPECT_EQ(at(r, 5, 5).a, 255);
+    EXPECT_EQ(at(r, 15, 5).a, 0);
+}
+
 TEST(Layout, BackgroundTilesAndWantedImages) {
     const auto doc = parseHtml("<style>body{margin:0}#a{width:35px;height:20px;background:url(a.png) repeat-x}"
                                "#b{width:10px;height:10px;background:url(missing.png)}"

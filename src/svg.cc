@@ -15,6 +15,7 @@
 #include "xweb/css.h"
 #include "xweb/html_parser.h"
 #include "xweb/paint.h"
+#include "xweb/url.h"
 
 namespace fbx::xweb {
 
@@ -954,7 +955,7 @@ Raster renderSvg(const Node& svg, uint32_t width, uint32_t height, const StyledD
     return canvas.toRaster();
 }
 
-std::shared_ptr<const SvgImage> SvgImage::parse(std::string_view text) {
+std::shared_ptr<const SvgImage> SvgImage::parse(std::string_view text, const Decoder& decoder) {
     auto out = std::make_shared<SvgImage>();
     // The HTML parser reads SVG well enough: <svg> takes it into foreign content, where
     // self-closing tags and CDATA mean what they do in XML.
@@ -969,6 +970,21 @@ std::shared_ptr<const SvgImage> SvgImage::parse(std::string_view text) {
     out->size_ = svgNaturalSize(*out->root_);
     const float w = out->size_.width.value_or(300), h = out->size_.height.value_or(150);
     out->styles_ = std::make_unique<StyledDocument>(*out->doc_, css::MediaContext{w, h});
+    if (decoder) {
+        // Its <image>s of data: bitmaps (zum.com's menu icons are a PNG in an SVG).
+        std::vector<const Node*> todo{out->root_};
+        while (!todo.empty() && out->pictures_.size() < 32) {
+            const Node* n = todo.back();
+            todo.pop_back();
+            if (n->isElement() && n->ns == Namespace::Svg && n->name == "image")
+                if (const std::string* href = hrefOf(n); href && href->starts_with("data:") && !out->pictures_.count(*href)) {
+                    std::string body, type;
+                    if (decodeDataUrl(*href, body, type) && !type.starts_with("image/svg"))
+                        if (auto pixels = decoder(body, type); pixels && !pixels->empty()) out->pictures_.emplace(*href, std::move(pixels));
+                }
+            todo.insert(todo.end(), n->children.begin(), n->children.end());
+        }
+    }
     return out;
 }
 
@@ -986,7 +1002,12 @@ const Node* SvgImage::elementById(std::string_view id) const {
 }
 
 Raster SvgImage::render(uint32_t width, uint32_t height) const {
-    return renderSvg(*root_, width, height, styles_.get(), Color{0, 0, 0, 255}, &size_);
+    if (pictures_.empty()) return renderSvg(*root_, width, height, styles_.get(), Color{0, 0, 0, 255}, &size_);
+    const SvgImageResolver pictures = [this](const std::string& href, uint32_t, uint32_t) -> std::shared_ptr<const Raster> {
+        const auto it = pictures_.find(href);
+        return it == pictures_.end() ? nullptr : it->second;
+    };
+    return renderSvg(*root_, width, height, styles_.get(), Color{0, 0, 0, 255}, &size_, nullptr, &pictures);
 }
 
 bool SvgImage::sniff(std::string_view bytes, std::string_view content_type, std::string_view url) {
