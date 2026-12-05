@@ -2611,7 +2611,7 @@ public:
     // about one element's style, not the whole page's 9000). False if it isn't shown
     // takes more (a shadow tree or a slot) or isn't styled (too deep, or in display: none):
     // a full run then.
-    bool runChain(const Node* target) {
+    bool runChain(const Node* target, const std::vector<const Node*>* changed = nullptr) {
         // Up the composed tree: from a shadow tree to its host, from what's slotted to its slot.
         struct Link {
             const Node* el;
@@ -2644,9 +2644,77 @@ public:
         uint64_t parent_key = 0, parent_full_key = 0;
         size_t pushed = 0;
         bool ok = true;
+        // Only style attributes changed, of these: the ancestors above the first of them
+        // styled as they were (a script setting a slide's width then asking the next slide's
+        // margin, Swiper's way, had the whole chain matched again each time: 20 ms a question
+        // on gsshop.com, its page all but frozen).
+        size_t reuse_until = 0;
+        // A selector asking about a style attribute where it isn't the subject may change
+        // others with it: what's in it ([style] .x: below, as matched here anyway), what
+        // follows it (~, +: its later siblings), and what :has() it (the anchors above it,
+        // as restyle finds them). Those aren't taken either.
+        if (changed && previous_) {
+            const bool context = previous_->asks_style_ && style_in_context_;
+            const bool unanchored = uses_has_ && (has_any_anchor_ || !has_args_.empty() || !has_host_anchors_.empty());
+            if (!(context && unanchored)) {
+                std::unordered_set<const Node*> affected(changed->begin(), changed->end());
+                if (context) {
+                    const auto anchor = [&](const Node* e) { return e->isElement() && (anchorIn(e, has_anchors_) || anchorIn(e, has_context_anchors_)); };
+                    for (const Node* x0 : *changed) {
+                        if (sibling_matters_ && x0->parent) {
+                            bool after = false;
+                            for (const Node* sib : x0->parent->children) {
+                                if (after) affected.insert(sib);
+                                if (sib == x0) after = true;
+                            }
+                        }
+                        if (!uses_has_) continue;
+                        for (const Node* x = x0; x && x->isElement(); x = x->parent) {
+                            if (anchor(x)) affected.insert(x);
+                            if (x->parent)
+                                for (const Node* sib : x->parent->children) {
+                                    if (sib == x) break;
+                                    if (anchor(sib)) affected.insert(sib);
+                                }
+                        }
+                    }
+                }
+                reuse_until = chain.size() - 1;   // (never the target itself)
+                for (size_t i = 0; i < chain.size(); ++i)
+                    if (affected.count(chain[i].el)) {
+                        reuse_until = std::min(reuse_until, i);
+                        break;
+                    }
+            }
+        }
         for (size_t i = 0; i < chain.size(); ++i) {
             const Node* el = chain[i].el;
             const Scope* scope = scopeFor(el);
+            if (i < reuse_until && scope == doc_p_ && !chain[i].slot && !chain[i + 1].slot) {
+                const auto st = previous_->styles_.find(el);
+                if (st != previous_->styles_.end() && st->second) {
+                    const ComputedStyle* style = st->second;
+                    if (copy_kept_) {
+                        out_.storage_->push_back(*style);
+                        style = &out_.storage_->back();
+                    }
+                    out_.styles_[el] = style;
+                    if (style->display == Display::None && el->ns != Namespace::Svg) {
+                        ok = false;
+                        break;
+                    }
+                    if (chain[i + 1].el->parent == el && !host_context_ && bloomCovers(el)) {
+                        bloomPush(el);
+                        ++pushed;
+                    }
+                    parent = style;
+                    parent_key = 0;   // (no sharing keyed by it)
+                    const auto k = previous_->keys_.find(el);
+                    parent_full_key = k != previous_->keys_.end() ? k->second : 0;
+                    continue;
+                }
+                reuse_until = 0;   // (not there: matched from here on)
+            }
             const auto [style, key, children_key] = visit(el, *parent, scope, chain[i].slot, parent_key, parent_full_key);
             if (el != target && style->display == Display::None && el->ns != Namespace::Svg) {
                 ok = false;
@@ -6566,9 +6634,12 @@ private:
     static bool asksStyleInContext(const ComplexSelector& sel) {
         for (size_t i = 0; i < sel.parts.size(); ++i)
             for (const SimpleSelector& x : sel.parts[i].simple) {
-                if (i + 1 < sel.parts.size() && x.kind == SimpleKind::Attribute && lower(x.name) == "style") return true;
+                const bool context = i + 1 < sel.parts.size();
+                if (context && x.kind == SimpleKind::Attribute && lower(x.name) == "style") return true;
+                // (:not([style*=none]) on the subject asks only of it; :has() asks of what's
+                // in it, and a selector of its own of what's round it.)
                 for (const ComplexSelector& a : x.args)
-                    if (asksForStyleAttribute(a)) return true;
+                    if (asksForStyleAttribute(a) && (context || lower(x.name) == "has" || a.parts.size() > 1)) return true;
             }
         return false;
     }
@@ -6892,12 +6963,13 @@ std::unique_ptr<StyledDocument> StyledDocument::withStyleAttributes(const std::v
 
 std::unique_ptr<StyledDocument> StyledDocument::chainOf(const Node* target, const Document& doc, css::MediaContext media,
                                                         const SheetLoader& loader, const ChMeasure& measure_ch, const FormState* forms,
-                                                        const StyledDocument* previous, bool same_rules) {
+                                                        const StyledDocument* previous, bool same_rules,
+                                                        const std::vector<const Node*>* changed_style_attributes) {
     std::unique_ptr<StyledDocument> out(new StyledDocument(media, measure_ch, forms));
     std::optional<StyleResolver> resolver;
     if (same_rules && previous && StyleResolver::canStyleAgain(*previous, *out)) resolver.emplace(doc, *out, loader, *previous, StyleResolver::Again{false});
     else resolver.emplace(doc, *out, loader, previous);
-    if (!resolver->runChain(target)) {
+    if (!resolver->runChain(target, same_rules ? changed_style_attributes : nullptr)) {
         // It isn't shown: no style, as styling the whole page would give it none.
         out->styles_.erase(target);
     }

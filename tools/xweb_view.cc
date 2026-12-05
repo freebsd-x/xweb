@@ -1294,7 +1294,10 @@ public:
     // and its ancestors', when that will do).
     std::optional<std::string> computedValueForScript(const web::Node* n, const std::string& name, bool changed) {
         if (name == "width" || name == "height") {
-            if (changed || layoutStale() || stale_) refreshForScript();
+            if (changed || layoutStale() || stale_) {
+                if (auto fixed = fixedSizeForScript(n, name, changed)) return fixed;
+                refreshForScript();
+            }
         } else if (changed || stale_) {
             if (changed) {
                 computed_cache_.clear();
@@ -1313,6 +1316,47 @@ public:
             restyleForScript();
         }
         return computedValue(n, name);
+    }
+
+    // A width or height its style alone says, without laying the page out again: so many
+    // px, and nothing that would stretch or shrink it (no percentages, not a table's part
+    // or inline, not a flex item along its main axis that may grow or shrink). Swiper asks
+    // each slide's width after setting its transform aside, a whole layout a question
+    // (gsshop.com: 69 of them, 90 ms each, the page all but frozen). Null otherwise.
+    std::optional<std::string> fixedSizeForScript(const web::Node* n, const std::string& name, bool changed) {
+        if (!n || !n->isElement() || !n->parent || !n->parent->isElement()) return std::nullopt;
+        if (changed) {
+            computed_cache_.clear();
+            computed_values_.clear();
+        }
+        const web::StyledDocument* styles = unchangedStyles(n);
+        if (!styles && styleChainForScript(n)) styles = chain_styles_.get();
+        if (!styles) return std::nullopt;
+        const web::ComputedStyle* st = styles->styleOf(n);
+        const web::ComputedStyle* ps = styles->styleOf(n->parent);
+        if (!st || !ps) return std::nullopt;
+        const bool width = name == "width";
+        const web::Length& size = width ? st->width : st->height;
+        const web::Length& lo = width ? st->min_width : st->min_height;
+        const web::Length& hi = width ? st->max_width : st->max_height;
+        if (size.is_auto || size.hasPercent() || lo.hasPercent() || (!hi.is_auto && hi.hasPercent())) return std::nullopt;
+        using web::Display;
+        const auto plain = [](Display d) {
+            return d == Display::Block || d == Display::InlineBlock || d == Display::Flex || d == Display::InlineFlex ||
+                   d == Display::Grid || d == Display::InlineGrid;
+        };
+        if (!plain(st->display) || !(plain(ps->display) || ps->display == Display::Inline)) return std::nullopt;
+        if (ps->display == Display::Flex || ps->display == Display::InlineFlex) {
+            const bool main = width ? !ps->flex_column : ps->flex_column;
+            if (main && (st->flex_grow != 0 || st->flex_shrink != 0 || !st->flex_basis.is_auto)) return std::nullopt;
+        }
+        float v = size.px;
+        if (!hi.is_auto) v = std::min(v, hi.px);
+        if (!lo.is_auto) v = std::max(v, lo.px);
+        stale_ = true;   // (a box asked for next is laid out again)
+        char b[32];
+        std::snprintf(b, sizeof b, "%gpx", std::max(0.0f, v));
+        return std::string(b);
     }
 
     // One property of computedStyleOf (none: not one it gives), kept until the styles or
@@ -1853,7 +1897,8 @@ private:
                                                   sheetLoader(missing),
                                                   [this](const web::ComputedStyle& s) { return web::chWidth(measurer_, s); },
                                                   &page_->forms, previous,
-                                                  !styles_other_ && page_->script && page_->script->onlyStyleAttributes());
+                                                  !styles_other_ && page_->script && page_->script->onlyStyleAttributes(),
+                                                  !styles_other_ && page_->script ? page_->script->onlyStyleAttributes() : nullptr);
         if (!missing.empty()) return false;
         // What starts moving does so from its style as it's asked for now: styled whole.
         if (animates()) {

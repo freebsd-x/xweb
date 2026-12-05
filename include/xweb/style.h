@@ -443,10 +443,13 @@ public:
                                                                              const StyledDocument& previous);
     // Only `target` and its ancestors styled, as a whole document's styling would (with
     // `previous` as that does): for one element's style, in a fraction of the time. It has
-    // none if it isn't shown. `same_rules`: nothing but style attributes has changed since.
+    // none if it isn't shown. `same_rules`: nothing but style attributes has changed since,
+    // of `changed_style_attributes` if given: the ancestors above the first of those are as
+    // they were in `previous`, and taken from it unmatched.
     [[nodiscard]] static std::unique_ptr<StyledDocument> chainOf(const Node* target, const Document& doc, css::MediaContext media,
                                                                  const SheetLoader& loader, const ChMeasure& measure_ch,
-                                                                 const class FormState* forms, const StyledDocument* previous, bool same_rules = false);
+                                                                 const class FormState* forms, const StyledDocument* previous, bool same_rules = false,
+                                                                 const std::vector<const Node*>* changed_style_attributes = nullptr);
 
     // Nullptr for anything that has no box-generating style (or is too deep).
     [[nodiscard]] const ComputedStyle* styleOf(const Node* element) const;

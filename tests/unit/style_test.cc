@@ -890,6 +890,42 @@ TEST(Restyle, AChainOfAncestorsStylesAsTheWholePage) {
     EXPECT_FALSE(StyledDocument::chainOf(elementById(*doc, "hidden"), *doc, css::MediaContext{800, 600}, {}, {}, nullptr, styles.get())->styleOf(elementById(*doc, "hidden")));
 }
 
+// Only style attributes changed: the chain takes the ancestors above the first changed one
+// as they were, and styles the rest as the whole page would (gsshop.com's Swiper asked each
+// slide's style after setting another's: the whole chain was matched each time). Where a
+// style attribute is asked about before or above something (~ and :has()), that something
+// isn't taken as it was.
+TEST(Restyle, AChainAfterStyleAttributesTakesWhatCantHaveChanged) {
+    // Each change reaches the element asked about only through what it inherits: from an
+    // ancestor after a sibling asked about (~), from a body that :has() something, from an
+    // ancestor's own style attribute.
+    auto doc = parseHtml(R"(<!doctype html><style>
+        .wrap { font-size: 20px } #x[style*="blue"] ~ .after { color: rgb(0, 0, 200) }
+        body:has(#y[style*="green"]) { color: rgb(0, 150, 0) }
+      </style>
+      <div class=wrap id=wrap><div id=x></div><div class=after><p id=t>t</p></div></div>
+      <div id=y></div><div><p id=t2>t2</p></div>)");
+    auto styles = std::make_unique<StyledDocument>(*doc, css::MediaContext{800, 600});
+    const auto chainSameAsFresh = [&](const char* id, std::vector<const Node*> changed, const char* step) {
+        const Node* n = elementById(*doc, id);
+        auto chain = StyledDocument::chainOf(n, *doc, css::MediaContext{800, 600}, {}, {}, nullptr, styles.get(), true, &changed);
+        ASSERT_TRUE(chain) << step;
+        ASSERT_TRUE(chain->styleOf(n)) << step;
+        const StyledDocument fresh(*doc, css::MediaContext{800, 600});
+        EXPECT_EQ(chain->styleOf(n)->color, fresh.styleOf(n)->color) << step;
+        EXPECT_EQ(chain->styleOf(n)->font_size, fresh.styleOf(n)->font_size) << step;
+        EXPECT_EQ(chain->styleOf(n)->width.px, fresh.styleOf(n)->width.px) << step;
+    };
+    setAttribute(elementById(*doc, "t"), "style", "width: 7px");
+    chainSameAsFresh("t", {elementById(*doc, "t")}, "its own");
+    setAttribute(elementById(*doc, "x"), "style", "color: blue");
+    chainSameAsFresh("t", {elementById(*doc, "x")}, "an ancestor's sibling before it, asked about");
+    setAttribute(elementById(*doc, "y"), "style", "color: green");
+    chainSameAsFresh("t2", {elementById(*doc, "y")}, "what a :has() above it looks for");
+    setAttribute(elementById(*doc, "wrap"), "style", "font-size: 30px");
+    chainSameAsFresh("t", {elementById(*doc, "wrap")}, "an ancestor's own");
+}
+
 // Siblings: one added after an element changes nothing of it, unless it can be asked
 // about those after it (:last-child), and one added before does.
 TEST(Restyle, SiblingsAddedAfterKeepWhatsBefore) {
