@@ -65,6 +65,7 @@ namespace fs = std::filesystem;
 namespace web = fbx::xweb;
 
 namespace {
+void openInChromium(const std::string& url);   // (below: the Browser's other engine)
 
 constexpr float kOffscreenMargin = 256;     // painted past the window, for smooth scrolling
 constexpr float kMaxWindowHeight = 8192;
@@ -3169,6 +3170,7 @@ public:
             if (page->script->takeDirty()) node_->refresh();
         }
         noteRefresh(*page);
+        handOffIfChallenged(*page);
         static const bool perf = std::getenv("XWEB_DEBUG_PERF") != nullptr;
         if (perf) std::fprintf(stderr, "[perf] load scripts run at %.0f ms\n",
                                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - load_started_).count());
@@ -3219,6 +3221,32 @@ public:
             todo.insert(todo.end(), n->children.rbegin(), n->children.rend());
         }
     }
+    // A page that's Cloudflare's check that this is a browser it knows ("Just a moment",
+    // "Browser not supported": claude.ai's, among others): we don't pass it, and won't
+    // pretend to be what we aren't, so the page goes to Chromium, where it does, once
+    // a load (not on going back to it). The check is told by its own script.
+    void handOffIfChallenged(const Page& page) {
+        if (!page.doc || handed_off_.count(page.url)) return;
+        std::vector<const web::Node*> todo{page.doc->root()};
+        bool challenge = false;
+        while (!todo.empty() && !challenge) {
+            const web::Node* n = todo.back();
+            todo.pop_back();
+            if (n->isHtml("script")) {
+                const std::string* src = n->attr("src");
+                if (src && src->find("/cdn-cgi/challenge-platform/") != std::string::npos) challenge = true;
+                for (const web::Node* c : n->children)
+                    if (c->type == web::NodeType::Text && c->data.find("_cf_chl_opt") != std::string::npos) challenge = true;
+            }
+            todo.insert(todo.end(), n->children.begin(), n->children.end());
+        }
+        if (!challenge) return;
+        handed_off_.insert(page.url);
+        XApplication::setTitle("Opening in Chromium (this site checks the browser)");
+        openInChromium(page.url);
+    }
+    std::set<std::string> handed_off_;
+
     void refreshIfDue() {
         if (refresh_url_.empty()) return;
         if (refresh_gen_ != generation_.load()) {
