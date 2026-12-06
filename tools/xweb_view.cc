@@ -999,15 +999,17 @@ public:
         std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
         int paints = 0, layouts = 0, script_restyles = 0, script_layouts = 0, script_chains = 0, script_kept = 0, script_same = 0, styled_parts = 0;
         double paint_ms = 0, layout_ms = 0, layout_style_ms = 0, script_restyle_ms = 0, script_layout_ms = 0;
+        mutable int prints = 0;   // contentPrint: how often, and what it took
+        mutable double print_ms = 0;
         // (Also from a script's questions: a long task paints nothing meanwhile.)
         void report() {
             const auto now = std::chrono::steady_clock::now();
             if (!on || now - since < std::chrono::seconds(5)) return;
-            std::fprintf(stderr, "[perf] 5s: %d paints (%.0f ms), %d layouts (%.0f ms, styling %.0f); for scripts %d restyles (%.0f ms), %d layouts (%.0f ms; %d kept, %d same), %d chains; %d styled in part\n",
-                         paints, paint_ms, layouts, layout_ms, layout_style_ms, script_restyles, script_restyle_ms, script_layouts, script_layout_ms, script_kept, script_same, script_chains, styled_parts);
+            std::fprintf(stderr, "[perf] 5s: %d paints (%.0f ms), %d layouts (%.0f ms, styling %.0f); for scripts %d restyles (%.0f ms), %d layouts (%.0f ms; %d kept, %d same), %d chains; %d styled in part; %d prints (%.0f ms)\n",
+                         paints, paint_ms, layouts, layout_ms, layout_style_ms, script_restyles, script_restyle_ms, script_layouts, script_layout_ms, script_kept, script_same, script_chains, styled_parts, prints, print_ms);
             since = now;
-            paints = layouts = script_restyles = script_layouts = script_chains = script_kept = script_same = styled_parts = 0;
-            paint_ms = layout_ms = layout_style_ms = script_restyle_ms = script_layout_ms = 0;
+            paints = layouts = script_restyles = script_layouts = script_chains = script_kept = script_same = styled_parts = prints = 0;
+            paint_ms = layout_ms = layout_style_ms = script_restyle_ms = script_layout_ms = print_ms = 0;
         }
     } perf_;
     struct Timed {
@@ -1915,6 +1917,8 @@ private:
     // images are here, and what's in the form controls.
     // (`attributes`: and with what styles depend on too. The same then, nothing has changed.)
     [[nodiscard]] uint64_t contentPrint(bool attributes) const {
+        ++perf_.prints;
+        Timed timed{perf_.on, perf_.print_ms};
         uint64_t h = 1469598103934665603ull;
         const auto mix = [&h](uint64_t v) { h = (h ^ v) * 0x9E3779B97F4A7C15ull; h ^= h >> 29; };
         std::vector<const web::Node*> todo{page_->doc->root()};

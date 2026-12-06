@@ -118,103 +118,123 @@ class Value {
 public:
     enum class Type : uint8_t { Undefined, Null, Boolean, Number, String, Symbol, Object, Empty, BigInt };
 
+    // One word (NaN-boxing). A number is its double, every NaN made the one quiet NaN; the
+    // rest are in the NaN space no number then has: the top 16 bits 0xFFF8-0xFFFF say
+    // which, and below them a pointer (user space is under 2^47) or a boolean. Registers,
+    // arrays and properties are half the size they were, and a type is one comparison.
     Value() noexcept = default;
-    [[gnu::always_inline]] Value(const Value& o) noexcept : type_(o.type_), bits_(o.bits_) { if (counted()) ++s_->refs; }
-    [[gnu::always_inline]] Value(Value&& o) noexcept : type_(o.type_), bits_(o.bits_) { o.type_ = Type::Undefined; }
+    [[gnu::always_inline]] Value(const Value& o) noexcept : bits_(o.bits_) { if (counted()) ++rep()->refs; }
+    [[gnu::always_inline]] Value(Value&& o) noexcept : bits_(o.bits_) { o.bits_ = kUndefinedBits; }
     // (Numbers, objects and the like over the same: copied, no counts to keep. The
     // interpreter's every register move is one.)
     [[gnu::always_inline]] Value& operator=(const Value& o) noexcept {
-        if (!counts(type_) && !counts(o.type_)) [[likely]] {
-            type_ = o.type_;
+        if (!countedBits(bits_) && !countedBits(o.bits_)) [[likely]] {
             bits_ = o.bits_;
             return *this;
         }
-        if (o.counted()) ++o.s_->refs;
+        if (o.counted()) ++o.rep()->refs;
         release();
-        type_ = o.type_;
         bits_ = o.bits_;
         return *this;
     }
     [[gnu::always_inline]] Value& operator=(Value&& o) noexcept {
         if (this != &o) {
-            if (counts(type_)) release();
-            type_ = o.type_;
+            if (countedBits(bits_)) release();
             bits_ = o.bits_;
-            o.type_ = Type::Undefined;
+            o.bits_ = kUndefinedBits;
         }
         return *this;
     }
-    [[gnu::always_inline]] ~Value() { if (counts(type_)) release(); }
+    [[gnu::always_inline]] ~Value() { if (countedBits(bits_)) release(); }
     static Value undefined() { return {}; }
-    static Value null() { Value v; v.type_ = Type::Null; return v; }
-    static Value empty() { Value v; v.type_ = Type::Empty; return v; }   // an array's hole
-    static Value boolean(bool b) { Value v; v.type_ = Type::Boolean; v.b_ = b; return v; }
-    static Value number(double d) { Value v; v.type_ = Type::Number; v.n_ = d; return v; }
-    static Value string(JSString s) { Value v; v.type_ = Type::String; v.s_ = s.r_; s.r_ = nullptr; return v; }
+    static Value null() { return fromBits(kNullBits); }
+    static Value empty() { return fromBits(tagged(kTagEmpty, 0)); }   // an array's hole
+    static Value boolean(bool b) { return fromBits(tagged(kTagBoolean, b ? 1 : 0)); }
+    static Value number(double d) { return fromBits(numberBits(d)); }
+    static Value string(JSString s) { Value v = fromBits(tagged(kTagString, reinterpret_cast<uintptr_t>(s.r_))); s.r_ = nullptr; return v; }
     static Value string(std::u16string s);
     // A BigInt, its digits encoded (bigint.h) in the string slot.
-    static Value bigint(JSString digits) { Value v; v.type_ = Type::BigInt; v.s_ = digits.r_; digits.r_ = nullptr; return v; }
-    static Value object(Object* o) { Value v; v.type_ = o ? Type::Object : Type::Null; v.o_ = o; return v; }
-    static Value symbol(Symbol* s) { Value v; v.type_ = Type::Symbol; v.sym_ = s; return v; }
+    static Value bigint(JSString digits) { Value v = fromBits(tagged(kTagBigInt, reinterpret_cast<uintptr_t>(digits.r_))); digits.r_ = nullptr; return v; }
+    static Value object(Object* o) { return fromBits(o ? tagged(kTagObject, reinterpret_cast<uintptr_t>(o)) : kNullBits); }
+    static Value symbol(Symbol* s) { return fromBits(tagged(kTagSymbol, reinterpret_cast<uintptr_t>(s))); }
 
     // As assigning number(d) and boolean(b), in place.
     void setNumber(double d) noexcept {
-        if (counted()) release();
-        type_ = Type::Number;
-        n_ = d;
+        if (countedBits(bits_)) release();
+        bits_ = numberBits(d);
     }
     void setBoolean(bool b) noexcept {
-        if (counted()) release();
-        type_ = Type::Boolean;
-        b_ = b;
+        if (countedBits(bits_)) release();
+        bits_ = tagged(kTagBoolean, b ? 1 : 0);
     }
 
-    [[nodiscard]] Type type() const noexcept { return type_; }
-    [[nodiscard]] bool isUndefined() const noexcept { return type_ == Type::Undefined; }
-    [[nodiscard]] bool isNull() const noexcept { return type_ == Type::Null; }
-    [[nodiscard]] bool isNullish() const noexcept { return type_ == Type::Undefined || type_ == Type::Null; }
-    [[nodiscard]] bool isBoolean() const noexcept { return type_ == Type::Boolean; }
-    [[nodiscard]] bool isNumber() const noexcept { return type_ == Type::Number; }
-    [[nodiscard]] bool isString() const noexcept { return type_ == Type::String; }
-    [[nodiscard]] bool isSymbol() const noexcept { return type_ == Type::Symbol; }
-    [[nodiscard]] bool isObject() const noexcept { return type_ == Type::Object; }
-    [[nodiscard]] bool isEmpty() const noexcept { return type_ == Type::Empty; }
-    [[nodiscard]] bool isBigInt() const noexcept { return type_ == Type::BigInt; }
-    [[nodiscard]] const std::u16string& bigintDigits() const noexcept { return s_->flat(); }
+    [[nodiscard]] Type type() const noexcept {
+        static constexpr Type kByTag[8] = {Type::Undefined, Type::Null, Type::Boolean, Type::Empty, Type::Object, Type::Symbol, Type::String, Type::BigInt};
+        return bits_ < kTagBase ? Type::Number : kByTag[(bits_ >> 48) & 7];
+    }
+    [[nodiscard]] bool isUndefined() const noexcept { return bits_ == kUndefinedBits; }
+    [[nodiscard]] bool isNull() const noexcept { return bits_ == kNullBits; }
+    [[nodiscard]] bool isNullish() const noexcept { return (bits_ | (uint64_t{1} << 48)) == kNullBits; }   // (their tags differ in that bit alone)
+    [[nodiscard]] bool isBoolean() const noexcept { return tag() == kTagBoolean; }
+    [[nodiscard]] bool isNumber() const noexcept { return bits_ < kTagBase; }
+    [[nodiscard]] bool isString() const noexcept { return tag() == kTagString; }
+    [[nodiscard]] bool isSymbol() const noexcept { return tag() == kTagSymbol; }
+    [[nodiscard]] bool isObject() const noexcept { return tag() == kTagObject; }
+    [[nodiscard]] bool isEmpty() const noexcept { return tag() == kTagEmpty; }
+    [[nodiscard]] bool isBigInt() const noexcept { return tag() == kTagBigInt; }
+    [[nodiscard]] const std::u16string& bigintDigits() const noexcept { return rep()->flat(); }
 
-    [[nodiscard]] bool asBoolean() const noexcept { return b_; }
-    [[nodiscard]] double asNumber() const noexcept { return n_; }
-    [[nodiscard]] const std::u16string& asString() const noexcept { return s_->flat(); }
+    [[nodiscard]] bool asBoolean() const noexcept { return (bits_ & 1) != 0; }
+    [[nodiscard]] double asNumber() const noexcept {
+        double d;
+        __builtin_memcpy(&d, &bits_, sizeof d);
+        return d;
+    }
+    [[nodiscard]] const std::u16string& asString() const noexcept { return rep()->flat(); }
     // Without making a slice its own copy.
-    [[nodiscard]] std::u16string_view stringView() const noexcept { return s_->view(); }
-    [[nodiscard]] size_t stringLength() const noexcept { return s_->length(); }
+    [[nodiscard]] std::u16string_view stringView() const noexcept { return rep()->view(); }
+    [[nodiscard]] size_t stringLength() const noexcept { return rep()->length(); }
     // The characters, shared (another holder of them, counted).
-    [[nodiscard]] JSString stringRef() const noexcept { JSString j; j.r_ = s_; if (s_) ++s_->refs; return j; }
+    [[nodiscard]] JSString stringRef() const noexcept { JSString j; j.r_ = rep(); if (j.r_) ++j.r_->refs; return j; }
     // Whether these are its characters' only holder (they may be changed in place).
-    [[nodiscard]] bool stringUnshared() const noexcept { return s_ && s_->refs == 1; }
-    [[nodiscard]] bool sameString(const Value& o) const noexcept { return s_ == o.s_; }
-    [[nodiscard]] std::u16string& mutableString() noexcept { return s_->flat(); }
-    [[nodiscard]] Object* asObject() const noexcept { return o_; }
-    [[nodiscard]] Symbol* asSymbol() const noexcept { return sym_; }
+    [[nodiscard]] bool stringUnshared() const noexcept { return rep() && rep()->refs == 1; }
+    [[nodiscard]] bool sameString(const Value& o) const noexcept { return rep() == o.rep(); }
+    [[nodiscard]] std::u16string& mutableString() noexcept { return rep()->flat(); }
+    [[nodiscard]] Object* asObject() const noexcept { return reinterpret_cast<Object*>(bits_ & kPayload); }
+    [[nodiscard]] Symbol* asSymbol() const noexcept { return reinterpret_cast<Symbol*>(bits_ & kPayload); }
+
+    // For the conservative scan of machine stacks: where a boxed pointer points (or the
+    // word as it is, which may be one unboxed).
+    static constexpr uint64_t kPayload = (uint64_t{1} << 48) - 1;
+    [[nodiscard]] static bool boxedPointer(uint64_t w) noexcept { return w >= tagged(kTagObject, 0); }
 
 private:
-    [[nodiscard]] static bool counts(Type t) noexcept { return t == Type::String || t == Type::BigInt; }
-    [[nodiscard]] bool counted() const noexcept { return counts(type_) && s_; }
-    void release() noexcept {
-        if (counted() && --s_->refs == 0) delete s_;
-        type_ = Type::Undefined;
+    static constexpr uint64_t kTagUndefined = 0xFFF8, kTagNull = 0xFFF9, kTagBoolean = 0xFFFA, kTagEmpty = 0xFFFB, kTagObject = 0xFFFC,
+                              kTagSymbol = 0xFFFD, kTagString = 0xFFFE, kTagBigInt = 0xFFFF;
+    static constexpr uint64_t tagged(uint64_t tag, uint64_t payload) noexcept { return (tag << 48) | payload; }
+    static constexpr uint64_t kTagBase = kTagUndefined << 48;
+    static constexpr uint64_t kUndefinedBits = kTagUndefined << 48;
+    static constexpr uint64_t kNullBits = kTagNull << 48;
+    static constexpr uint64_t kNaNBits = 0x7FF8000000000000ull;
+    static Value fromBits(uint64_t b) noexcept { Value v; v.bits_ = b; return v; }
+    static uint64_t numberBits(double d) noexcept {
+        uint64_t b;
+        __builtin_memcpy(&b, &d, sizeof b);
+        return d == d ? b : kNaNBits;
     }
-    Type type_ = Type::Undefined;
-    union {
-        double n_ = 0;
-        bool b_;
-        Object* o_;
-        Symbol* sym_;
-        JSString::Rep* s_;   // a String's or BigInt's
-        uint64_t bits_;      // any of them, for copying
-    };
+    [[nodiscard]] uint64_t tag() const noexcept { return bits_ >> 48; }
+    // A String or a BigInt (0xFFFE, 0xFFFF): those hold a count of their characters.
+    [[nodiscard]] static bool countedBits(uint64_t b) noexcept { return (b >> 49) == (kTagString >> 1); }
+    [[nodiscard]] JSString::Rep* rep() const noexcept { return reinterpret_cast<JSString::Rep*>(bits_ & kPayload); }
+    [[nodiscard]] bool counted() const noexcept { return countedBits(bits_) && rep(); }
+    void release() noexcept {
+        if (countedBits(bits_))
+            if (JSString::Rep* r = rep(); r && --r->refs == 0) delete r;
+        bits_ = kUndefinedBits;
+    }
+    uint64_t bits_ = kUndefinedBits;
 };
-static_assert(sizeof(Value) == 16);
+static_assert(sizeof(Value) == 8);
 
 // A property's name: a string, or a symbol.
 // A property's name, shared: an object's properties have the same one as the code that

@@ -1306,6 +1306,7 @@ void Runtime::collect(bool mid_script) {
         cells_sorted_ = cells_.size();
     };
     const auto markWord = [&](uintptr_t w) {
+        if (Value::boxedPointer(w)) w &= Value::kPayload;   // (a Value in a register or on the stack: its object's address)
         auto it = std::upper_bound(sorted.begin(), sorted.end(), w, [](uintptr_t x, Cell* c) { return x < reinterpret_cast<uintptr_t>(c); });
         if (it == sorted.begin()) return;
         Cell* c = *--it;
