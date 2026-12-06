@@ -1631,9 +1631,19 @@ TEST(Script, ImageLoadFiresOncePerSource) {
         };
         setTimeout(again, 1);
         setTimeout(again, 3);
-        setTimeout(() => console.log('counts ' + A + ',' + B + ',' + C), 6);
-        setTimeout(() => { document.getElementById('a').src = 'g.png'; }, 8);
-        setTimeout(() => console.log('after ' + A), 12);
+        // Counted once both have come round (and a little longer, for any extra), then a
+        // new source; each waits for what it's after, not a time (a slow run, ASan's,
+        // had its timers all run before the pictures came).
+        const counted = () => {
+          if (B < 2 || C < 2) return setTimeout(counted, 1);
+          setTimeout(() => {
+            console.log('counts ' + A + ',' + B + ',' + C);
+            document.getElementById('a').src = 'g.png';
+            const after = () => A < 2 ? setTimeout(after, 1) : setTimeout(() => console.log('after ' + A), 4);
+            after();
+          }, 5);
+        };
+        setTimeout(counted, 1);
         </script>)");
     std::vector<std::string> asked;
     std::string console;
@@ -1647,7 +1657,7 @@ TEST(Script, ImageLoadFiresOncePerSource) {
     // Whatever was asked for comes (from the cache), as often as it's asked; the page's own
     // <img> too, and its picture once more as for another of it.
     script.imageLoaded("https://example.org/dir/r.png", true);
-    for (int i = 0; i < 400 && script.busy(); ++i) {
+    for (int i = 0; i < 3000 && console.find("after ") == std::string::npos; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         script.tick();
         for (int round = 0; round < 20 && !asked.empty(); ++round) {
@@ -1662,6 +1672,35 @@ TEST(Script, ImageLoadFiresOncePerSource) {
     EXPECT_NE(console.find("counts 1,2,2\n"), std::string::npos) << console;
     // A new source is a new load.
     EXPECT_NE(console.find("after 2\n"), std::string::npos) << console;
+}
+
+// An <img> put in after a picture came (by markup: not one a script gave a src) still has
+// its load when its own picture comes; the page's <img>s are looked up again once it's changed.
+TEST(Script, ImageLoadFindsImagesAddedSinceTheLast) {
+    auto doc = parseHtml(R"(<body><img id=a src="a.png"><img id=a2 srcset="a.png 1x"><script>
+        var got = [];
+        document.getElementById('a').onload = () => got.push('a');
+        document.getElementById('a2').onload = () => got.push('a2');
+        setTimeout(() => {
+          document.body.insertAdjacentHTML('beforeend', '<div><img id=c src="c.png"></div>');
+          document.getElementById('c').onload = () => { got.push('c'); console.log('got ' + got.join()); };
+        }, 1);
+        </script>)");
+    std::string console;
+    PageScript::Host host;
+    host.url = "https://example.org/dir/page.html";
+    host.base = host.url;
+    host.console = [&console](std::string_view, const std::string& text) { console += text + "\n"; };
+    PageScript script(*doc, host);
+    script.run([](const std::string&) { return std::nullopt; });
+    script.imageLoaded("https://example.org/dir/a.png", true);
+    // (Until c's own load has said so: a slow run takes several ticks to put c in.)
+    for (int i = 0; i < 2000 && console.find("got ") == std::string::npos; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        script.tick();
+        script.imageLoaded("https://example.org/dir/c.png", true);
+    }
+    EXPECT_NE(console.find("got a,a2,c\n"), std::string::npos) << console;
 }
 
 // A style's values read back as browsers serialize them: numbers with their leading zero

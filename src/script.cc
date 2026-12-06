@@ -2275,15 +2275,26 @@ void PageScript::resized(float w, float h) {
 
 void PageScript::imageLoaded(const std::string& url, bool ok) {
     Impl& s = *impl_;
-    std::vector<Node*> imgs, todo{s.doc.root()};
-    while (!todo.empty()) {
-        Node* n = todo.back();
-        todo.pop_back();
-        if (n->isHtml("img"))
-            if (const auto src = imageSourceOf(n, {s.host.viewport_w, s.host.viewport_h}); src && resolveUrl(s.host.base, *src) == url) imgs.push_back(n);
-        todo.insert(todo.end(), n->children.rbegin(), n->children.rend());
-        if (n->shadow_root) todo.push_back(n->shadow_root);
+    if (s.imgs_by_source_changes != s.dirty.changes || s.imgs_by_source_w != s.host.viewport_w || s.imgs_by_source_h != s.host.viewport_h ||
+        s.imgs_by_source_base != s.host.base) {
+        s.imgs_by_source.clear();
+        std::vector<Node*> todo{s.doc.root()};
+        while (!todo.empty()) {
+            Node* n = todo.back();
+            todo.pop_back();
+            if (n->isHtml("img"))
+                if (const auto src = imageSourceOf(n, {s.host.viewport_w, s.host.viewport_h}))
+                    s.imgs_by_source[resolveUrl(s.host.base, *src)].push_back(n);
+            todo.insert(todo.end(), n->children.rbegin(), n->children.rend());
+            if (n->shadow_root) todo.push_back(n->shadow_root);
+        }
+        s.imgs_by_source_changes = s.dirty.changes;
+        s.imgs_by_source_w = s.host.viewport_w;
+        s.imgs_by_source_h = s.host.viewport_h;
+        s.imgs_by_source_base = s.host.base;
     }
+    std::vector<Node*> imgs;
+    if (const auto found = s.imgs_by_source.find(url); found != s.imgs_by_source.end()) imgs = found->second;
     for (Node* n : s.script_images)
         if (std::find(imgs.begin(), imgs.end(), n) == imgs.end())
             if (const auto src = imageSourceOf(n, {s.host.viewport_w, s.host.viewport_h}); src && resolveUrl(s.host.base, *src) == url) imgs.push_back(n);

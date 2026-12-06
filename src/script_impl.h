@@ -295,6 +295,7 @@ struct PageScript::Impl {
     // anything but some elements' style attributes.
     struct Dirty {
         bool set = false, other = false;
+        uint64_t changes = 0;   // every change counted (never reset): what's built from the page is stale when it moves
         std::vector<const Node*> style_attributes;
         // XWEB_DEBUG_DIRTY=1: what marks the page changed (for finding a page that's laid out
         // again and again with nothing to show for it): a node's name, or for anything else
@@ -305,6 +306,7 @@ struct PageScript::Impl {
         }
         [[gnu::noinline]] Dirty& operator=(bool v) {
             if (v && debug()) std::fprintf(stderr, "[dirty] all, from %p\n", __builtin_return_address(0));
+            if (v) ++changes;
             set = v;
             other = other || v;
             return *this;
@@ -312,6 +314,7 @@ struct PageScript::Impl {
         operator bool() const { return set; }
         void style(const Node* n) {
             if (debug()) std::fprintf(stderr, "[dirty] style of <%s>\n", n->name.c_str());
+            ++changes;
             set = true;
             if (style_attributes.size() >= 4096) other = true;
             else if (style_attributes.empty() || style_attributes.back() != n) style_attributes.push_back(n);
@@ -321,6 +324,7 @@ struct PageScript::Impl {
         std::vector<const Node*> attributes;
         void attribute(const Node* n) {
             if (debug()) std::fprintf(stderr, "[dirty] in <%s>\n", n ? n->name.c_str() : "?");
+            ++changes;
             set = true;
             if (!n || !n->isElement() || attributes.size() >= 4096 || sheetLike(n)) other = true;
             else if (attributes.empty() || attributes.back() != n) attributes.push_back(n);
@@ -1263,6 +1267,13 @@ struct PageScript::Impl {
     // the cache). One whose onload made another of the same picture had its handlers run
     // twice as often each time round: jtbc.co.kr's page went 16 s between frames.
     std::unordered_map<const Node*, std::string> image_fired;
+    // The document's <img>s by the source each shows (in tree order), as of dirty.changes
+    // and the viewport (srcset's choice): a picture coming in looked through the whole
+    // document, every <img>'s source resolved, each time (Aladin's hundreds of pictures).
+    std::unordered_map<std::string, std::vector<Node*>> imgs_by_source;
+    uint64_t imgs_by_source_changes = ~uint64_t{0};
+    float imgs_by_source_w = -1, imgs_by_source_h = -1;
+    std::string imgs_by_source_base;
     std::unordered_map<std::string, Node*> ids_found;   // getElementById's answers, and what it found none of
     std::unordered_set<std::string> ids_absent;
     // Every id and name there's been on an element (once asked, kept up as they come in):
