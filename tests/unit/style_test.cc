@@ -659,6 +659,40 @@ TEST(Selectors, HasLooksInsideAndAfter) {
     EXPECT_EQ(color("e"), 0);           // its <i> is a sibling, not inside
 }
 
+// :has() of an ID is looked up by the ID: under the element or not, with what comes
+// before it in the argument, and with the ID twice in the page.
+TEST(Selectors, HasOfAnId) {
+    auto doc = parseHtml("<style>div{color:#000} .f:has(#t){color:#f00} .g:has(> #u){color:#0f0} .h:has(.k #v){color:#00f}"
+                         " .m:has(#w){color:#fff} .n:has(#nowhere){color:#f0f}</style>"
+                         "<div id=f1 class=f><p><b id=t></b></p></div><div id=f2 class=f></div>"
+                         "<div id=g1 class=g><i id=u></i></div><div id=g2 class=g><p><i id=u></i></p></div>"
+                         "<div id=h1 class=h><p class=k><i id=v></i></p></div><div id=h2 class=h><p><i id=v></i></p></div>"
+                         "<span id=w></span><div id=m1 class=m><span id=w></span></div><div id=m2 class=m></div>"
+                         "<div id=n1 class=n><b></b></div>");
+    StyledDocument styles(*doc, css::MediaContext{800, 600});
+    const auto color = [&](const char* id) {
+        const Node* found = nullptr;
+        std::vector<const Node*> todo{doc->root()};
+        while (!todo.empty() && !found) {
+            const Node* n = todo.back();
+            todo.pop_back();
+            if (const std::string* v = n->attr("id"); v && *v == id) found = n;
+            for (auto it = n->children.rbegin(); it != n->children.rend(); ++it) todo.push_back(*it);
+        }
+        const Color c = styles.styleOf(found)->color;
+        return (c.r << 16) | (c.g << 8) | c.b;
+    };
+    EXPECT_EQ(color("f1"), 0xff0000);
+    EXPECT_EQ(color("f2"), 0);          // the #t is in another
+    EXPECT_EQ(color("g1"), 0x00ff00);
+    EXPECT_EQ(color("g2"), 0);          // not a child
+    EXPECT_EQ(color("h1"), 0x0000ff);
+    EXPECT_EQ(color("h2"), 0);          // no .k on the way
+    EXPECT_EQ(color("m1"), 0xffffff);   // the second #w, inside it
+    EXPECT_EQ(color("m2"), 0);
+    EXPECT_EQ(color("n1"), 0);
+}
+
 TEST(Selectors, NestedRulesApply) {
     // velog.io's CSS modules: .Header_block{.Header_inner{display:flex}} and the like.
     auto doc = parseHtml("<style>.a{color:#f00; .b{color:#0f0} &.c{color:#00f} > i{color:#fff} &:hover{color:#123}"

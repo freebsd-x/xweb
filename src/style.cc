@@ -3187,6 +3187,24 @@ private:
             for (const ComplexSelector& a : s.args) {
                 if (a.parts.size() < 2 || hit) continue;
                 const bool siblings = a.parts[1].combinator == Combinator::NextSibling || a.parts[1].combinator == Combinator::SubsequentSibling;
+                // Ending in an ID (`:has(#cart)`, `:has(.x > #cart)`): the elements with it,
+                // from the document's index, those under this one — not every element under
+                // it walked for every anchor (GS Shop's body:has(#...) rules were each a walk
+                // of the page).
+                if (!siblings && !of_host) {
+                    if (const std::string* id = lastId(a)) {
+                        for (const Node* c : elementsWithId(*id)) {
+                            if (fuel_-- <= 0) break;
+                            bool under = false;
+                            for (const Node* p = c->parent; p && !under; p = p->parent) under = p == el;
+                            if (under && matchComplex(c, a)) {
+                                hit = true;
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                }
                 std::vector<const Node*> todo;
                 if (of_host) {
                     if (!siblings) todo.assign(el->shadow_root->children.begin(), el->shadow_root->children.end());
@@ -6906,6 +6924,34 @@ private:
     int element_fuel_ = kElementFuel;
     const Node* has_anchor_ = nullptr;   // the element a :has() is being asked about
     bool border_none_[4] = {true, true, true, true};
+
+    // The ID a selector's last compound asks for, if it does.
+    static const std::string* lastId(const ComplexSelector& a) {
+        for (const SimpleSelector& x : a.parts.back().simple)
+            if (x.kind == SimpleKind::Id) return &x.name;
+        return nullptr;
+    }
+    // Elements by ID, the document's and its shadow trees', in tree order: made the
+    // first time it's asked for this run (the document doesn't change during one).
+    const std::vector<const Node*>& elementsWithId(const std::string& id) {
+        if (!ids_indexed_) {
+            ids_indexed_ = true;
+            std::vector<const Node*> todo{doc_.root()};
+            while (!todo.empty()) {
+                const Node* n = todo.back();
+                todo.pop_back();
+                if (n->isElement())
+                    if (const std::string* v = n->attr("id"); v && !v->empty()) by_id_[*v].push_back(n);
+                if (n->shadow_root) todo.push_back(n->shadow_root);
+                todo.insert(todo.end(), n->children.rbegin(), n->children.rend());
+            }
+        }
+        static const std::vector<const Node*> none;
+        const auto it = by_id_.find(id);
+        return it == by_id_.end() ? none : it->second;
+    }
+    bool ids_indexed_ = false;
+    std::unordered_map<std::string, std::vector<const Node*>> by_id_;
 };
 
 StyledDocument::StyledDocument(const Document& doc, css::MediaContext media, const SheetLoader& loader, const ChMeasure& measure_ch,
