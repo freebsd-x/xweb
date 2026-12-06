@@ -2643,10 +2643,49 @@ private:
                                             fbx::xrender::DisplayList& dl) {
         web::Canvas canvas(pw, ph);
         group_ = &canvas;
+        // Rounded clips (overflow hidden with border-radius, inside the group): what's in
+        // them drawn into a layer of its own, then onto the group through their shapes'
+        // coverage, as the box around a clip can only cut a rectangle. One layer for a
+        // run of ops in the same rounded clips.
+        std::unique_ptr<web::Canvas> layer, mask;
+        std::vector<const web::PaintOp*> layer_clips;
+        const auto flush = [&] {
+            if (layer) {
+                canvas.resetClip();
+                canvas.composite(*layer, 1, mask.get());
+            }
+            layer.reset();
+            mask.reset();
+            layer_clips.clear();
+            group_ = &canvas;
+        };
         eachTransformed(begin, end, [&](const web::PaintOp& op, const web::Matrix& m) {
             const web::Matrix page_to_canvas = unscaled ? to_canvas : to_canvas.after(m);
+            std::vector<const web::PaintOp*> rounded;
+            for (const auto& [c, cm] : group_clips_)
+                if (c->radius > 0) rounded.push_back(c);
+            if (rounded != layer_clips) {
+                flush();
+                if (!rounded.empty()) {
+                    std::vector<float> alpha(static_cast<size_t>(pw) * static_cast<size_t>(ph), 1.0f);
+                    for (const auto& [c, cm] : group_clips_) {
+                        if (c->radius <= 0) continue;
+                        const web::Matrix to = unscaled ? to_canvas : to_canvas.after(cm);
+                        const web::Canvas cover = web::Canvas::coverage(
+                            static_cast<uint32_t>(pw), static_cast<uint32_t>(ph),
+                            web::transformed(web::roundedRect(c->x, c->y, c->w, c->h, c->radius, c->radius), to), false);
+                        const std::vector<float>& px = cover.pixels();
+                        for (size_t k = 0; k < alpha.size(); ++k) alpha[k] *= px[k * 4 + 3];
+                    }
+                    mask = std::make_unique<web::Canvas>(web::Canvas::fromAlpha(static_cast<uint32_t>(pw), static_cast<uint32_t>(ph), alpha));
+                    layer = std::make_unique<web::Canvas>(static_cast<uint32_t>(pw), static_cast<uint32_t>(ph));
+                    layer_clips = std::move(rounded);
+                    group_ = layer.get();
+                }
+            }
+            web::Canvas& target = *group_;
             // The clips inside the group (a turned one by the box around it).
-            canvas.resetClip();
+            target.resetClip();
             if (!group_clips_.empty()) {
                 float l = 0, t = 0, r = static_cast<float>(pw), b = static_cast<float>(ph);
                 for (const auto& [c, cm] : group_clips_) {
@@ -2658,14 +2697,14 @@ private:
                     b = std::min(b, std::max({q[0].y, q[1].y, q[2].y, q[3].y}));
                 }
                 if (!(r > l && b > t)) return;
-                canvas.setClip(l, t, r - l, b - t);
+                target.setClip(l, t, r - l, b - t);
             }
             if (op.kind == web::PaintKind::Text) {
                 groupText(op, page_to_canvas);
                 return;
             }
             if (op.kind == web::PaintKind::Rect) {
-                canvas.fill(web::transformed(web::roundedRect(op.x, op.y, op.w, op.h, op.radius, op.radius), page_to_canvas), false, web::Paint{op.color, nullptr, 1});
+                target.fill(web::transformed(web::roundedRect(op.x, op.y, op.w, op.h, op.radius, op.radius), page_to_canvas), false, web::Paint{op.color, nullptr, 1});
                 return;
             }
             // The helpers place things on screen: back to the page, then through.
@@ -2679,6 +2718,7 @@ private:
                 default: break;
             }
         });
+        flush();
         group_ = nullptr;
         return canvas.toRaster();
     }
