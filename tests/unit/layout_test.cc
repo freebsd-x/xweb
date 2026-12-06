@@ -778,6 +778,21 @@ TEST(Paint, FiltersColourWhatsInThem) {
     EXPECT_EQ(texts[0], (Color{255, 255, 255, 255}));
 }
 
+// filter: blur() on a box (not a picture): a group carrying the blur, untransformed.
+TEST(Paint, ABlurredBoxIsAGroup) {
+    const auto r = layout("<style>body{margin:0}</style><div style='width:40px;height:20px;background:red;filter:blur(4px) blur(3px)'>a</div>"
+                          "<img style='filter:blur(2px)' width=10 height=10>");
+    int groups = 0;
+    for (const PaintOp& op : r.page.ops)
+        if (op.kind == PaintKind::TransformBegin) {
+            ++groups;
+            EXPECT_FLOAT_EQ(op.blur, 5);
+            EXPECT_FLOAT_EQ(op.transform.a, 1);
+            EXPECT_FLOAT_EQ(op.transform.e, 0);
+        }
+    EXPECT_EQ(groups, 1);   // (the picture blurs itself)
+}
+
 TEST(Paint, ClipsOutsideATransformStayOutside) {
     const auto r = layout("<style>body{margin:0}</style><div style='position:relative;width:600px;height:400px;overflow:hidden'>"
                           "<div style='position:absolute;left:0;top:0;width:960px;height:540px;transform:scale(0.75);transform-origin:0 0'>"

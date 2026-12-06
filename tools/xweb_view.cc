@@ -2599,7 +2599,7 @@ private:
             mix(geom, sizeof geom);
             mix(&op.color, sizeof op.color);
             switch (op.kind) {
-                case web::PaintKind::TransformBegin: mix(&op.transform, sizeof op.transform); break;
+                case web::PaintKind::TransformBegin: mix(&op.transform, sizeof op.transform); mix(&op.blur, sizeof op.blur); break;
                 case web::PaintKind::Image: {
                     str(op.text);
                     const bool here = images_.find(op.text) != nullptr;
@@ -2825,6 +2825,8 @@ private:
     // `round`: the clip it's in, if that has rounded corners (the engine's clips are
     // rectangles): a group that covers it is drawn cut to it, its corners rounded.
     bool drawTransformed(fbx::xrender::DisplayList& dl, size_t begin, size_t end, Offset at, const web::PaintOp* round = nullptr) {
+        // filter: blur(): always drawn as one picture (text too), with room for the blur.
+        const float blur = begin < layout_.ops.size() ? layout_.ops[begin].blur : 0;
         bool text = false, plain = true, unshaped = false;
         float l = INFINITY, t = INFINITY, r = -INFINITY, b = -INFINITY;
         eachTransformed(begin, end, [&](const web::PaintOp& op, const web::Matrix& m) {
@@ -2850,10 +2852,16 @@ private:
             eachTransformed(begin, end, [&](const web::PaintOp&, const web::Matrix&) { any = true; });
             if (any) return true;
         }
+        if (blur > 0) {
+            l -= blur * 3;
+            t -= blur * 3;
+            r += blur * 3;
+            b += blur * 3;
+        }
         // Covering a rounded clip (toss.im's hero video, scaled down into its round-cornered
         // box): drawn as one picture of the clip's area, its corners rounded like the box's.
         constexpr float kSlack = 0.5f;
-        const bool rounded = round && !text && l <= round->x + kSlack && t <= round->y + kSlack && r >= round->x + round->w - kSlack &&
+        const bool rounded = round && !text && blur == 0 && l <= round->x + kSlack && t <= round->y + kSlack && r >= round->x + round->w - kSlack &&
                              b >= round->y + round->h - kSlack && round->w > 0 && round->h > 0;
         if (rounded) {
             l = round->x;
@@ -2861,8 +2869,8 @@ private:
             r = round->x + round->w;
             b = round->y + round->h;
         }
-        if (text && (plain || unshaped)) return false;
-        if (!text && !rounded && drawScaled(dl, begin, end, at)) return true;
+        if (text && (plain || unshaped) && blur == 0) return false;
+        if (!text && !rounded && blur == 0 && drawScaled(dl, begin, end, at)) return true;
         if (!(r > l && b > t) || !std::isfinite(l) || !std::isfinite(t) || !std::isfinite(r) || !std::isfinite(b)) return true;
         if (text) {
             // Only what can be seen, in steps of 512 px: sharp text of a whole page turned
@@ -2892,6 +2900,8 @@ private:
         const float shown_w = r - l, shown_h = b - t;
         const CachedRaster* drawn = cached(key, [&, pw = pw, ph = ph] {
             web::Raster out = renderGroup(begin, end, to_canvas, pw, ph, at, false, dl);
+            if (blur > 0 && out.width > 0 && shown_w > 0)
+                web::applyFilters(out, {web::Filter{web::Filter::Kind::Blur, blur}}, static_cast<float>(out.width) / shown_w);
             if (rx > 0 && out.width > 0 && out.height > 0)
                 web::roundCorners(out, rx * static_cast<float>(out.width) / shown_w, ry * static_cast<float>(out.height) / shown_h);
             return out;

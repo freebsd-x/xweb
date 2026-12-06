@@ -5489,7 +5489,13 @@ private:
     // rotate, scale, then transform's own rotations, scales and skews, about the origin.
     bool beginTransform(const Box& b, float x, float y) {
         const ComputedStyle& s = *b.style;
-        if (!s.linearlyTransformed()) return false;
+        // filter: blur() on anything but a picture (which blurs itself): the element is a
+        // group, drawn and then blurred. (Several blurs: one of their combined deviation.)
+        float blur = 0;
+        if (s.filter && b.kind != BoxKind::Replaced)
+            for (const Filter& f : *s.filter)
+                if (f.kind == Filter::Kind::Blur && f.amount > 0) blur = std::sqrt(blur * blur + f.amount * f.amount);
+        if (!s.linearlyTransformed() && blur == 0) return false;
         const float w = b.outerWidth(), h = b.outerHeight();
         const float ox = x + s.transform_origin[0].resolve(w), oy = y + s.transform_origin[1].resolve(h);
         const double r = s.rotate_deg * M_PI / 180.0;
@@ -5504,6 +5510,7 @@ private:
         op.w = w;
         op.h = h;
         op.transform = m;
+        op.blur = blur;
         out_->ops.push_back(std::move(op));
         transforms_.push_back(transforms_.empty() ? m : transforms_.back().after(m));
         transform_clips_.push_back(clip_stack_);

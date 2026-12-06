@@ -115,6 +115,7 @@ struct PaintOp {
     const Node* node = nullptr;
     std::shared_ptr<const BoxPaint> box;
     Matrix transform;      // TransformBegin
+    float blur = 0;        // TransformBegin: the group blurred, this deviation (px; filter: blur())
     float opacity = 1;     // Svg, Box: all of it. (An Image's is its colour's alpha, but a tint's.)
     int pin = -1;          // PinBegin: which
 };
