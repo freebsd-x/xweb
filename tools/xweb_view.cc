@@ -4203,6 +4203,11 @@ private:
             auto decoder = std::make_shared<fbx::xkit::VideoDecoder>();
             if (audio)
                 decoder->setAudioSource([audio, cancel](int64_t offset, uint8_t* out, int64_t size) { return audio->read(offset, out, size, *cancel); });
+            // Sought: read again from where it's sought to (the page appends what's there).
+            decoder->setStreamSeek(
+                [stream, cancel](double t) -> fbx::xkit::VideoDecoder::Source { return stream->readerFrom(t, cancel); },
+                audio ? fbx::xkit::VideoDecoder::SeekSource([audio, cancel](double t) -> fbx::xkit::VideoDecoder::Source { return audio->readerFrom(t, cancel); })
+                      : nullptr);
             const bool opened = decoder->open([stream, cancel](int64_t offset, uint8_t* out, int64_t size) { return stream->read(offset, out, size, *cancel); },
                                               -1, stream->video() ? "media.mp4" : "media.m4a");
             if (std::getenv("XWEB_DEBUG_IMAGES"))

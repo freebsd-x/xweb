@@ -111,6 +111,39 @@ TEST(MediaSource, Supports) {
     EXPECT_FALSE(mediaSourceSupports(""));
 }
 
+// Read from a time: the init segment, then from the fragment with that time on; one not
+// there yet is waited for.
+TEST(MediaSource, ReaderFromATime) {
+    MediaStream s("video/mp4");
+    const std::string head = init(1000, 100);
+    const std::string f0 = fragment(0, 10), f1 = fragment(1000, 10), f2 = fragment(2000, 10);
+    ASSERT_TRUE(s.append(head + f0 + f1));
+    auto cancel = std::make_shared<std::atomic<bool>>(false);
+    const auto readAll = [](const MediaStream::StreamReader& r, size_t n) {
+        std::string out(n, '\0');
+        size_t got = 0;
+        while (got < n) {
+            const int64_t k = r(static_cast<int64_t>(got), reinterpret_cast<uint8_t*>(out.data() + got), static_cast<int64_t>(n - got));
+            if (k <= 0) break;
+            got += static_cast<size_t>(k);
+        }
+        out.resize(got);
+        return out;
+    };
+    EXPECT_EQ(readAll(s.readerFrom(1.5, cancel), head.size() + f1.size()), head + f1);
+    EXPECT_EQ(readAll(s.readerFrom(0, cancel), head.size() + f0.size() + f1.size()), head + f0 + f1);
+    // Not come yet: waits for it.
+    std::string got;
+    std::thread reader([&] { got = readAll(s.readerFrom(2.5, cancel), head.size() + f2.size()); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    ASSERT_TRUE(s.append(f2));
+    reader.join();
+    EXPECT_EQ(got, head + f2);
+    // At the end, a time after all of it: the last before it.
+    s.end();
+    EXPECT_EQ(readAll(s.readerFrom(9, cancel), head.size() + f2.size()), head + f2);
+}
+
 // Which buffer the pictures come from, and the sound when it's apart from them.
 TEST(MediaSource, StreamsForPicturesAndSound) {
     MediaSourceStreams both;

@@ -11,6 +11,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -47,6 +48,13 @@ public:
     // A reader waiting is to look at its `cancel` again.
     void wake();
 
+    // A reader of the stream as if it began at time `seconds`: the initialization segment
+    // its fragment follows, then the bytes from that fragment on (read as read() does).
+    // Its first read waits for a fragment with that time to come (or the end: then the
+    // last before it). For seeking.
+    using StreamReader = std::function<int64_t(int64_t offset, uint8_t* out, int64_t size)>;
+    [[nodiscard]] StreamReader readerFrom(double seconds, std::shared_ptr<const std::atomic<bool>> cancel);
+
     // How many bytes have come (and been let go of: the first ones, once far behind a reader).
     [[nodiscard]] int64_t appended() const;
 
@@ -69,6 +77,18 @@ private:
     std::map<uint32_t, Track> tracks_;
     std::vector<std::pair<double, double>> ranges_;   // in order, not touching
     void addRange(double start, double end);
+    // Each initialization segment (its boxes up to the first fragment after it), and each
+    // fragment: where its moof starts, its times, the init segment it follows.
+    std::vector<std::string> inits_;
+    struct Fragment {
+        int64_t offset;
+        double start, end;
+        size_t init;
+    };
+    std::vector<Fragment> fragments_;
+    bool init_open_ = false;   // (boxes before a fragment, since the last: the init segment's)
+    // The fragment to read from for `seconds` (of those not let go of), if one has come.
+    [[nodiscard]] const Fragment* fragmentFor(double seconds) const;
 };
 
 // A page's MediaSource: its SourceBuffers' streams, by the order they were added.

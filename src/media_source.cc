@@ -136,6 +136,14 @@ void MediaStream::parse() {
         }
         if (bytes_.size() - at < size) return;   // not all here yet
         const std::string_view content(bytes_.data() + at + r.at, size - r.at);
+        // The boxes of an initialization segment (ftyp, moov...), kept for seeking.
+        if (type != "moof" && type != "mdat" && type != "styp" && type != "sidx" && type != "emsg" && type != "prft") {
+            if (!init_open_) inits_.emplace_back();
+            init_open_ = true;
+            inits_.back().append(bytes_.data() + at, static_cast<size_t>(size));
+        } else if (type == "moof") {
+            init_open_ = false;
+        }
         if (type == "moov") {
             eachBox(content, [this](std::string_view t, std::string_view c) {
                 if (t == "trak") {
@@ -217,10 +225,56 @@ void MediaStream::parse() {
                 first = false;
                 const double scale = track->second.timescale;
                 addRange(static_cast<double>(start) / scale, static_cast<double>(start + duration) / scale);
+                if (!inits_.empty())
+                    fragments_.push_back({parsed_, static_cast<double>(start) / scale, static_cast<double>(start + duration) / scale, inits_.size() - 1});
             });
         }
         parsed_ += static_cast<int64_t>(size);
     }
+}
+
+const MediaStream::Fragment* MediaStream::fragmentFor(double seconds) const {
+    // The last appended with that time (a page appends again what it wants instead),
+    // else, at the end, the last before it.
+    const Fragment* before = nullptr;
+    for (auto it = fragments_.rbegin(); it != fragments_.rend(); ++it) {
+        if (it->offset < base_) continue;   // let go of
+        if (it->start <= seconds + 0.001 && seconds < it->end) return &*it;
+        if (it->start <= seconds && (!before || it->start > before->start)) before = &*it;
+    }
+    return ended_ ? before : nullptr;
+}
+
+MediaStream::StreamReader MediaStream::readerFrom(double seconds, std::shared_ptr<const std::atomic<bool>> cancel) {
+    struct State {
+        bool resolved = false;
+        std::string init;
+        int64_t from = 0;
+    };
+    auto state = std::make_shared<State>();
+    return [this, seconds, cancel, state](int64_t offset, uint8_t* out, int64_t size) -> int64_t {
+        if (!state->resolved) {
+            std::unique_lock<std::mutex> lock(mu_);
+            for (;;) {
+                if (cancel->load()) return -1;
+                if (const Fragment* f = fragmentFor(seconds)) {
+                    state->init = inits_[f->init];
+                    state->from = f->offset;
+                    break;
+                }
+                if (ended_) return 0;   // nothing there, and nothing more to come
+                cv_.wait_for(lock, std::chrono::milliseconds(100));
+            }
+            state->resolved = true;
+        }
+        const auto init = static_cast<int64_t>(state->init.size());
+        if (offset < init) {
+            const int64_t n = std::min(size, init - offset);
+            std::memcpy(out, state->init.data() + offset, static_cast<size_t>(n));
+            return n;
+        }
+        return read(state->from + (offset - init), out, size, *cancel);
+    };
 }
 
 int64_t MediaStream::read(int64_t offset, uint8_t* out, int64_t size, const std::atomic<bool>& cancel) {
