@@ -618,6 +618,15 @@ void Runtime::installTypedArrays() {
             const size_t n = typedLength(s);
             if (off + static_cast<double>(n) > static_cast<double>(len)) rt.throwError("RangeError", "the source doesn't fit");
             if (isBigKind(s->view_kind) != isBigKind(o->view_kind)) rt.throwError("TypeError", "BigInt and number typed arrays don't mix");
+            // The same type: its bytes, as they are (memmove: they may share a buffer).
+            if (s->view_kind == o->view_kind) {
+                if (n) {
+                    const size_t size = kSizes[o->view_kind];
+                    std::memmove(bufferOf(o)->bytes.data() + o->view_offset + static_cast<size_t>(off) * size,
+                                 bufferOf(s)->bytes.data() + s->view_offset, n * size);
+                }
+                return Value::undefined();
+            }
             std::vector<Value> vals(n);   // read first: they may share a buffer
             for (size_t i = 0; i < n; ++i) vals[i] = getV(s, i);
             for (size_t i = 0; i < n; ++i) setV(o, static_cast<size_t>(off) + i, vals[i]);
@@ -651,7 +660,22 @@ void Runtime::installTypedArrays() {
         if (n) {
             validTyped(rt, t, "slice");
             const size_t now = typedLength(o);
-            for (size_t i = 0; i < n && first + i < now; ++i) setV(out, i, getV(o, first + i));
+            const size_t count = first < now ? std::min(n, now - first) : 0;
+            if (out->view_kind == o->view_kind) {   // the same type: its bytes (as the spec has it)
+                bool oob = false;
+                if (count && viewBytes(out, oob) >= count * kSizes[o->view_kind] && !oob) {
+                    const size_t size = kSizes[o->view_kind];
+                    uint8_t* to = bufferOf(out)->bytes.data() + out->view_offset;
+                    const uint8_t* from = bufferOf(o)->bytes.data() + o->view_offset + first * size;
+                    // (One buffer: byte by byte from the start, as the spec copies, overlap and all.)
+                    if (bufferOf(out) == bufferOf(o))
+                        for (size_t i = 0; i < count * size; ++i) to[i] = from[i];
+                    else
+                        std::memcpy(to, from, count * size);
+                }
+            } else {
+                for (size_t i = 0; i < count; ++i) setV(out, i, getV(o, first + i));
+            }
         }
         return Value::object(out);
     });

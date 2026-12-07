@@ -4137,7 +4137,14 @@ private:
         decoder->on_frame = [this, weak, wv, n] {
             auto vp = wv.lock();
             if (!vp || vp->frame_due.exchange(true)) return;   // (one waiting is enough)
-            XApplication::post([this, weak, wv, n] { videoFrame(weak, wv, n); });
+            static const bool debug = std::getenv("XWEB_DEBUG_IMAGES") != nullptr;
+            const auto posted = std::chrono::steady_clock::now();
+            XApplication::post([this, weak, wv, n, posted] {
+                if (debug)
+                    if (const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - posted).count(); ms > 100)
+                        std::fprintf(stderr, "[video] a frame waited %.0f ms for the UI thread\n", ms);
+                videoFrame(weak, wv, n);
+            });
         };
         decoder->on_ended = [weak, n] {
             XApplication::post([weak, n] {
