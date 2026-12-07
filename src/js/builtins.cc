@@ -1509,7 +1509,7 @@ void Runtime::installBuiltins() {
     method(math, u"max", 2, minmax(true));
     method(math, u"min", 2, minmax(false));
     method(math, u"random", 0, [](Runtime&, const Value&, Args) {
-        static std::mt19937_64 rng{std::random_device{}()};
+        static thread_local std::mt19937_64 rng{std::random_device{}()};   // (workers: each thread its own)
         return Value::number(std::uniform_real_distribution<double>(0, 1)(rng));
     });
 

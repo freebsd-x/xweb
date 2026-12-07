@@ -2046,6 +2046,13 @@ private:
         }
         common(reinterpret_cast<uintptr_t>(page_->forms.focused));
         common(page_->forms.caret);
+        // Its frames' controls: what's ticked, typed and focused in them.
+        for (const auto& [iframe, frame] : frames_)
+            if (frame.page) {
+                common(frame.page->forms.version);
+                common(reinterpret_cast<uintptr_t>(frame.page->forms.focused));
+                common(frame.page->forms.caret);
+            }
         return {h, f};
     }
 
@@ -2387,7 +2394,9 @@ private:
     }
 
     static std::string boxKey(const web::BoxPaint& b) {
-        std::string k = keyNum(static_cast<int>(b.part));
+        std::string k = keyNum(static_cast<int>(b.part)) + (b.checked ? "x" : "o");
+        for (const auto& g : b.gradients)
+            if (g) k += "[" + gradientKey(*g) + "]";
         const auto f = [&](float v) { k += "," + keyNum(v); };
         f(b.w); f(b.h); f(b.ox); f(b.oy);
         for (const auto& r : b.radii) { f(r[0]); f(r[1]); }
@@ -4699,6 +4708,7 @@ public:
             const web::Node* control = page ? node_->controlAt(x, y) : nullptr;
             const web::ControlKind kind = web::controlKind(control);
             web::Node* pressed_on = page ? const_cast<web::Node*>(page->forms.pressed) : nullptr;
+            if (down && !key_frame_.expired()) keysTo(nullptr);
             if (page) {
                 page->forms.pressed = down ? node_->nodeAt(x, y) : nullptr;
                 if (page->forms.pressed != pressed_on) node_->stateChanged();
@@ -4760,6 +4770,7 @@ public:
             changed();
             return true;
         }
+        page = inputPage();
         const web::Node* field = page->forms.focused;
         if (page->script && event.type_ == InputEventType::KeyPress) {
             // keydown and keyup, to the field being typed into or the page.
@@ -4885,6 +4896,11 @@ private:
                 if (target) go_on = child->script->click(target, hit->x, hit->y);
                 if (child->script->takeDirty()) node_->invalidate();
             }
+            if (go_on && press.control && target && web::isOrHolds(press.control, target) && !web::isTypedInto(web::controlKind(press.control)) &&
+                !web::isDisabled(press.control) && inputPage() == child.get()) {
+                activate(press.control);
+                return true;
+            }
             if (go_on && hit && !hit->link.empty() && hit->link == press.link) {
                 // Where it says: the frame, or the window (_top, _parent, _blank: no tabs here).
                 std::string where;
@@ -4935,9 +4951,19 @@ private:
         // Pressed.
         g_last_activation = std::chrono::steady_clock::now();
         frame_press_ = {hit->page, hit->iframe, hit->link};
+        bool go_on = true;
         if (child.script) {
-            (void)child.script->pointerPressed(hit->node, true, hit->x, hit->y);
+            go_on = child.script->pointerPressed(hit->node, true, hit->x, hit->y);
             if (child.script->takeDirty()) node_->invalidate();
+        }
+        keysTo(hit->page);
+        if (go_on) {
+            const web::Node* control = nullptr;
+            for (const web::Node* n = hit->node; n && !control; n = n->parent)
+                if (web::controlKind(n) != web::ControlKind::None) control = n;
+            if (control && web::isTypedInto(web::controlKind(control)) && !web::isDisabled(control)) focusField(control, child.forms.value(control).size());
+            else blur();
+            frame_press_.control = control;
         }
         return true;
     }
@@ -4945,7 +4971,9 @@ private:
         std::weak_ptr<Page> page;
         const web::Node* iframe = nullptr;
         std::string link;
+        const web::Node* control = nullptr;   // the form control pressed on
     };
+    std::weak_ptr<Page> key_frame_;   // the frame typed into (none: the page)
     FramePress frame_press_;
     std::weak_ptr<Page> frame_over_;
     web::Node* frame_over_node_ = nullptr;
@@ -4972,8 +5000,23 @@ private:
     void changed() { node_->invalidate(); }
 
     // Keyboard focus to a field, and the input method with it (but not for a password).
+    // The page typed into: the frame last pressed in (while it's still shown), or the page.
+    Page* inputPage() {
+        if (std::shared_ptr<Page> f = key_frame_.lock())
+            for (const auto& [iframe, child] : node_->framePages())
+                if (child == f) return f.get();
+        key_frame_.reset();
+        return node_->page();
+    }
+    // The input page's focus moved to a frame's page (nullptr: the page's own).
+    void keysTo(const std::shared_ptr<Page>& frame) {
+        if (frame == key_frame_.lock()) return;
+        blur();   // (what had the focus loses it)
+        key_frame_ = frame;
+    }
+
     void focusField(const web::Node* field, size_t caret) {
-        Page* page = node_->page();
+        Page* page = inputPage();
         if (!page) return;
         auto* from = const_cast<web::Node*>(page->forms.focused);
         page->forms.focused = field;
@@ -4993,7 +5036,7 @@ private:
     }
 
     void blur() {
-        Page* page = node_->page();
+        Page* page = inputPage();
         if (!page || !page->forms.focused) return;
         auto* from = const_cast<web::Node*>(page->forms.focused);
         page->forms.focused = nullptr;
@@ -5006,7 +5049,7 @@ private:
     // An edit to the focused field, through the toolkit's own editing rules.
     template <typename F>
     void edit(F&& f) {
-        Page* page = node_->page();
+        Page* page = inputPage();
         if (!page || !page->forms.focused) return;
         const web::Node* field = page->forms.focused;
         TextEditState e;
@@ -5028,8 +5071,9 @@ private:
 
     // A click that does something to a control (its press already took the focus).
     void activate(const web::Node* control) {
-        Page* page = node_->page();
+        Page* page = inputPage();
         if (!page) return;
+        const bool framed = page != node_->page();
         switch (web::controlKind(control)) {
             case web::ControlKind::Checkbox:
             case web::ControlKind::Radio:
@@ -5041,6 +5085,7 @@ private:
                 changed();
                 break;
             case web::ControlKind::Select:
+                if (framed) break;   // (its list is drawn over the page's layout: not a frame's yet)
                 node_->openSelect(control);
                 XApplication::requestFocus(shared_from_this());
                 changed();
@@ -5071,12 +5116,13 @@ private:
     }
 
     void submit(const web::Node* form, const web::Node* submitter) {
-        Page* page = node_->page();
+        Page* page = inputPage();
         if (!page || !form) return;
         if (page->script && !page->script->submit(const_cast<web::Node*>(form), const_cast<web::Node*>(submitter))) {
             if (page->script->takeDirty()) changed();
             return;
         }
+        if (page != node_->page()) return;   // (a frame's form, sent: not yet, only its script hears it)
         auto sub = web::submitForm(form, submitter, page->forms, page->base, page->charset);
         if (!sub) return;
         Browser* browser = browser_;
@@ -5086,7 +5132,7 @@ private:
     // Tab and Shift+Tab: the next field that takes typing, in document order.
     void focusNext(int direction) {
         Page* page = node_->page();
-        if (!page || !page->doc) return;
+        if (!page || !page->doc || inputPage() != page) return;   // (a frame's fields: not by Tab yet)
         std::vector<const web::Node*> fields;
         std::vector<const web::Node*> todo{page->doc->root()};
         while (!todo.empty()) {
