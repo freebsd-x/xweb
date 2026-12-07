@@ -2216,3 +2216,54 @@ TEST(Script, TextTracks) {
     }
     EXPECT_EQ(console, "got 1 true metadata id3 hidden; 2 ab true true; 1 null; NotFoundError; null; TypeError; TypeError; true; addtrack metadata\n");
 }
+
+// Web Workers: a script on a thread of its own. Messages there and back (a transferred
+// buffer left detached; a Map that holds itself); the worker's scope is no window; what
+// it throws is the Worker's "error"; terminate() ends one that never stops.
+TEST(Script, Workers) {
+    auto doc = parseHtml(R"(<body><script>
+        const out = [];
+        const src = `
+          const seen = [typeof window, typeof document, typeof importScripts, self instanceof WorkerGlobalScope, typeof postMessage, name];
+          onmessage = (e) => {
+            if (typeof e.data !== 'object') return;
+            const { bytes, map } = e.data;
+            let sum = 0;
+            for (const b of bytes) sum += b;
+            const back = new Float64Array([sum, bytes.length]);
+            postMessage({ seen, back, self: map.get('me') === map, size: map.size, when: e.data.when instanceof Date }, [back.buffer]);
+          };
+          addEventListener('message', (e) => { if (e.data === 'throw') throw new RangeError('on purpose'); });
+        `;
+        const w = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })), { name: 'calc' });
+        const bytes = new Uint8Array([1, 2, 3, 250]);
+        const map = new Map(); map.set('me', map);
+        w.onmessage = (e) => {
+          const d = e.data;
+          out.push(d.seen.join(','), d.back[0] + '/' + d.back[1], d.back instanceof Float64Array, d.self, d.size, d.when);
+          w.postMessage('throw');
+        };
+        w.onerror = (e) => { out.push('error ' + /on purpose/.test(e.message)); };
+        w.postMessage({ bytes, map, when: new Date(0) }, [bytes.buffer]);
+        out.push('sent ' + bytes.byteLength);
+        const loop = new Worker(URL.createObjectURL(new Blob(['for (;;) {}'])));
+        setTimeout(() => loop.terminate(), 50);
+        const check = () => { if (out.length >= 8) console.log('got ' + out.join('; ')); else setTimeout(check, 10); };
+        check();
+        </script>)");
+    std::string console;
+    PageScript::Host host;
+    host.url = "https://example.org/page.html";
+    host.base = host.url;
+    host.console = [&console](std::string_view level, const std::string& text) {
+        if (text.find("on purpose") == std::string::npos) console += std::string(level) + ":" + text + "\n";
+    };
+    auto script = std::make_unique<PageScript>(*doc, host);
+    script->run([](const std::string&) { return std::nullopt; });
+    for (int i = 0; i < 4000 && console.find("got") == std::string::npos; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        script->tick();
+    }
+    EXPECT_EQ(console, "log:got sent 0; undefined,undefined,function,true,function,calc; 256/4; true; true; 1; true; error true\n");
+    script.reset();   // (the looping worker ended with terminate(); the other ends here)
+}

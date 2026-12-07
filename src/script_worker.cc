@@ -1,0 +1,292 @@
+// Web Workers: each its own script engine, on its own thread.
+//
+// A worker is a PageScript of its own (on an empty document) on a thread of its own: the
+// engine keeps what it shares in thread_local state, and no value of one engine is ever
+// touched by another. What crosses is a message's wire (the prelude's wire.encode: a flat
+// list of primitives and ArrayBuffers), copied out of the one engine into plain C++ and
+// into the other as new values. Each side has an inbox, jobs run by its own thread: the
+// page's are run as tick() comes round (host.wake brings it), a worker's by its loop.
+// What a worker asks of the browser (fetch) goes by way of its page, on the page's thread,
+// and the answer comes back to the worker's inbox.
+
+#include "script_impl.h"
+
+#include <future>
+
+namespace fbx::xweb {
+
+namespace {
+
+// One item of a wire, out of any engine.
+struct WireItem {
+    enum Kind : uint8_t { Undefined, Null, Boolean, Number, String, Buffer } kind = Undefined;
+    double number = 0;
+    std::u16string text;     // a String's
+    std::string bytes;       // a Buffer's
+};
+using Wire = std::vector<WireItem>;
+
+PropertyKey indexKey(uint64_t i) {
+    std::u16string k;
+    for (const char c : std::to_string(i)) k += static_cast<char16_t>(c);
+    return PropertyKey(std::move(k));
+}
+
+// A wire, read out of this engine (it's an array the prelude made).
+std::optional<Wire> wireFrom(Runtime& rt, const Value& v) {
+    if (!v.isObject()) return std::nullopt;
+    Object* a = v.asObject();
+    const uint64_t n = rt.lengthOf(a);
+    Wire w;
+    w.reserve(n);
+    for (uint64_t i = 0; i < n; ++i) {
+        const Value x = rt.get(v, indexKey(i));
+        WireItem item;
+        if (x.isUndefined()) item.kind = WireItem::Undefined;
+        else if (x.isNull()) item.kind = WireItem::Null;
+        else if (x.isBoolean()) item.kind = WireItem::Boolean, item.number = x.asBoolean() ? 1 : 0;
+        else if (x.isNumber()) item.kind = WireItem::Number, item.number = x.asNumber();
+        else if (x.isString()) item.kind = WireItem::String, item.text = x.asString();
+        else if (x.isObject() && rt.bufferBytes(x, item.bytes)) item.kind = WireItem::Buffer;
+        else return std::nullopt;
+        w.push_back(std::move(item));
+    }
+    return w;
+}
+
+// The same, made again in this engine: its strings and buffers new.
+Value wireTo(Runtime& rt, const Wire& w) {
+    std::vector<Value> out;
+    out.reserve(w.size());
+    for (const WireItem& item : w) {
+        switch (item.kind) {
+            case WireItem::Undefined: out.push_back(Value::undefined()); break;
+            case WireItem::Null: out.push_back(Value::null()); break;
+            case WireItem::Boolean: out.push_back(Value::boolean(item.number != 0)); break;
+            case WireItem::Number: out.push_back(Value::number(item.number)); break;
+            case WireItem::String: out.push_back(Value::string(item.text)); break;
+            case WireItem::Buffer: out.push_back(Value::object(rt.newArrayBuffer(item.bytes))); break;
+        }
+    }
+    return Value::object(rt.newArray(std::move(out)));
+}
+
+// The transferred ArrayBuffers: left detached, as moved ones are (their bytes went with the message).
+void detachAll(Runtime& rt, const Value& list) {
+    if (!list.isObject()) return;
+    const uint64_t n = rt.lengthOf(list.asObject());
+    for (uint64_t i = 0; i < n && i < 4096; ++i) (void)rt.detachArrayBuffer(rt.get(list, indexKey(i)));
+}
+
+// What a worker's scope is, past the prelude a page has: run once it's evaluated.
+constexpr const char* kWorkerScope = R"JS(
+(function (global) {
+  const toParent = __xwebWorkerToParent, closeNative = __xwebWorkerClose, wire = __xwebWire, name = __xwebWorkerName;
+  for (const k of ['__xwebWorkerToParent', '__xwebWorkerClose', '__xwebWorkerName']) delete global[k];
+  // Not a window: what only a window has goes (code tells where it runs by these).
+  for (const k of ['window', 'document', 'top', 'parent', 'frames', 'opener', 'frameElement', 'localStorage', 'sessionStorage',
+                   'alert', 'confirm', 'prompt', 'print', 'open', 'history', 'customElements', 'visualViewport', 'screen',
+                   'innerWidth', 'innerHeight', 'outerWidth', 'outerHeight', 'devicePixelRatio', 'scrollX', 'scrollY',
+                   'pageXOffset', 'pageYOffset', 'requestAnimationFrame', 'cancelAnimationFrame'])
+    try { delete global[k]; } catch (e) {}
+  const define = (k, value) => Object.defineProperty(global, k, { value, writable: true, configurable: true, enumerable: true });
+  class WorkerGlobalScope extends EventTarget {
+    constructor() { super(); throw new TypeError('Illegal constructor'); }
+    static [Symbol.hasInstance](v) { return v === global; }
+  }
+  class DedicatedWorkerGlobalScope extends WorkerGlobalScope {
+    static [Symbol.hasInstance](v) { return v === global; }
+  }
+  for (const [k, v] of [['WorkerGlobalScope', WorkerGlobalScope], ['DedicatedWorkerGlobalScope', DedicatedWorkerGlobalScope]])
+    Object.defineProperty(global, k, { value: v, writable: true, configurable: true, enumerable: false });
+  define('name', name);
+  define('postMessage', function postMessage(message, transfer) {
+    const list = Array.isArray(transfer) ? transfer : (transfer && transfer.transfer) || [];
+    toParent(wire.encode(message), list);
+  });
+  define('close', function close() { closeNative(); });
+  define('importScripts', function importScripts(...urls) {
+    for (const u of urls) {
+      const href = new URL(String(u), location.href).href;
+      const x = new XMLHttpRequest();
+      x.open('GET', href, false);
+      x.send();
+      if (x.status && (x.status < 200 || x.status >= 300)) throw new DOMException("Failed to execute 'importScripts' on 'WorkerGlobalScope': The script at '" + href + "' failed to load.", 'NetworkError');
+      (0, eval)(x.responseText);
+    }
+  });
+  Object.defineProperty(global, '__xwebWorkerReceive', { value: (items) => {
+    let data;
+    try { data = wire.decode(items); } catch (e) { global.dispatchEvent(new MessageEvent('messageerror', {})); return; }
+    global.dispatchEvent(new MessageEvent('message', { data, origin: '', lastEventId: '', ports: [] }));
+  }, configurable: true });
+  define('onmessage', null);
+  define('onmessageerror', null);
+})(this);
+)JS";
+
+}  // namespace
+
+// Calls a function the prelude left on the global (it's there by name: nothing to root).
+void PageScript::Impl::callGlobal(const char16_t* name, std::vector<Value> args) {
+    const Value fn = rt.get(Value::object(rt.global()), PropertyKey(name));
+    if (rt.isCallable(fn)) rt.call(fn, Value::undefined(), args);
+}
+
+PageScript::Impl::WorkerThread::~WorkerThread() {
+    inbox->stop = true;
+    inbox->cv.notify_all();
+    if (thread.joinable()) thread.join();
+}
+
+void PageScript::Impl::Inbox::post(std::function<void(Impl&)> job) {
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        if (stop) return;
+        jobs.push_back(std::move(job));
+        ++count;
+    }
+    cv.notify_all();
+    if (wake) wake();
+}
+
+void PageScript::Impl::drainInbox() {
+    if (inbox->count.load() == 0) return;
+    std::deque<std::function<void(Impl&)>> jobs;
+    {
+        std::lock_guard<std::mutex> lock(inbox->mu);
+        jobs.swap(inbox->jobs);
+        inbox->count = 0;
+    }
+    for (auto& job : jobs) {
+        task([&] { job(*this); });
+        drainMicrotasks();
+    }
+    dirty = true;
+}
+
+// A worker's life: made, its script run, then its inbox and timers until it's closed or
+// terminated. All on its own thread, the PageScript too.
+void PageScript::Impl::runWorker(std::shared_ptr<Inbox> parent, std::shared_ptr<Inbox> own, int id, std::string url, std::string source,
+                                 std::string name) {
+    const auto toParent = [parent, own](std::function<void(Impl&)> job) {
+        if (!own->stop) parent->post(std::move(job));
+    };
+    std::unique_ptr<Document> doc = parseHtml("");
+    Host h;
+    h.url = url;
+    h.base = url;
+    h.worker = true;
+    h.console = [toParent, id](std::string_view level, const std::string& text) {
+        // What escaped one of its tasks (Impl::task reports it so): the Worker's "error" too.
+        const bool uncaught = level == "error" && text.starts_with("Uncaught ");
+        toParent([level = std::string(level), text, uncaught, id](Impl& p) {
+            if (p.host.console) p.host.console(level, "[worker] " + text);
+            if (uncaught) p.callGlobal(u"__xwebWorkerEvent", {Value::number(id), Value::string(u"error"), Value::string(js::utf16(text.substr(9)))});
+        });
+    };
+    h.breathe = [own] {
+        if (own->stop) throw js::Terminated{"the worker was terminated"};
+    };
+    h.fetch = [toParent, own](const Host::Request& req, std::function<void(Host::Response)> done) {
+        toParent([req, done, own](Impl& p) {
+            if (!p.host.fetch) {
+                Host::Response r;
+                r.error = "no network";
+                own->post([done, r](Impl&) { done(r); });
+                return;
+            }
+            p.host.fetch(req, [own, done](Host::Response r) { own->post([done, r = std::move(r)](Impl&) { done(r); }); });
+        });
+    };
+    h.fetch_sync = [toParent, own, parent](const Host::Request& req) -> std::optional<Host::Response> {
+        auto answer = std::make_shared<std::promise<std::optional<Host::Response>>>();
+        std::future<std::optional<Host::Response>> got = answer->get_future();
+        toParent([req, answer](Impl& p) { answer->set_value(p.host.fetch_sync ? p.host.fetch_sync(req) : std::nullopt); });
+        while (got.wait_for(std::chrono::milliseconds(50)) != std::future_status::ready) {
+            if (own->stop) throw js::Terminated{"the worker was terminated"};
+            if (parent->stop) return std::nullopt;
+        }
+        try {
+            return got.get();
+        } catch (...) {
+            return std::nullopt;   // (its page went first)
+        }
+    };
+    PageScript script(*doc, std::move(h));
+    Impl& s = *script.impl_;
+    s.inbox = own;
+    s.parent = parent;
+    s.worker_id = id;
+    s.rt.method(s.rt.global(), u"__xwebWorkerToParent", 2, [toParent, id](Runtime& rt, const Value&, Args a) {
+        std::optional<Wire> w = wireFrom(rt, arg(a, 0));
+        if (!w) rt.throwError("TypeError", "a message that couldn't be sent");
+        detachAll(rt, arg(a, 1));
+        toParent([id, w = std::move(*w)](Impl& p) { p.callGlobal(u"__xwebWorkerEvent", {Value::number(id), Value::string(u"message"), wireTo(p.rt, w)}); });
+        return Value::undefined();
+    });
+    s.rt.method(s.rt.global(), u"__xwebWorkerClose", 0, [&s](Runtime&, const Value&, Args) {
+        s.worker_closing = true;
+        return Value::undefined();
+    });
+    s.rt.put(s.rt.global(), u"__xwebWorkerName", Value::string(js::utf16(name)));
+    s.task([&] {
+        const Runtime::Result r = s.rt.evaluate(kWorkerScope, "worker scope", false);
+        if (!r.ok) s.report("the worker's scope failed: " + r.error);
+    });
+    // Its script, then what came for it meanwhile.
+    s.task([&] {
+        const Runtime::Result r = s.rt.evaluate(source, url, false);
+        if (!r.ok) s.report("Uncaught " + r.error + r.where);   // (the Worker's "error": see h.console)
+    });
+    s.drainMicrotasks();
+    while (!own->stop && !s.worker_closing) {
+        script.tick(false);
+        if (s.worker_closing) break;
+        std::unique_lock<std::mutex> lock(own->mu);
+        const auto ready = [&] { return own->stop || own->count.load() > 0; };
+        if (ready()) continue;
+        if (const std::optional<double> due = script.dueIn()) {
+            if (*due > 0) own->cv.wait_for(lock, std::chrono::duration<double, std::milli>(std::min(*due, 60000.0)), ready);
+        } else {
+            own->cv.wait(lock, ready);
+        }
+    }
+    own->stop = true;
+    // Its own workers stop with it (the Impl's going does that), then it.
+}
+
+// The page's side: new Worker() starts one; its messages go to its inbox.
+void PageScript::Impl::installWorkers() {
+    Impl* self = this;
+    // __xwebWorkerStart(id, url, source, name)
+    method(rt.global(), u"__xwebWorkerStart", 4, [self](Runtime& rt, const Value&, Args a) {
+        const int id = static_cast<int>(rt.toNumber(arg(a, 0)));
+        if (self->workers.size() >= 64) rt.throwError("Error", "too many workers");
+        auto w = std::make_unique<WorkerThread>();
+        w->inbox = std::make_shared<Inbox>();
+        w->thread = std::thread(&Impl::runWorker, self->inbox, w->inbox, id, js::utf8(rt.toStringValue(arg(a, 1))),
+                                js::utf8(rt.toStringValue(arg(a, 2))), js::utf8(rt.toStringValue(arg(a, 3))));
+        self->workers[id] = std::move(w);
+        return Value::undefined();
+    });
+    // __xwebWorkerPost(id, wire, transfer): to the worker (none: only the transfer's detached).
+    method(rt.global(), u"__xwebWorkerPost", 3, [self](Runtime& rt, const Value&, Args a) {
+        const int id = static_cast<int>(rt.toNumber(arg(a, 0)));
+        const auto it = self->workers.find(id);
+        if (it != self->workers.end()) {
+            std::optional<Wire> w = wireFrom(rt, arg(a, 1));
+            if (!w) rt.throwError("TypeError", "a message that couldn't be sent");
+            it->second->inbox->post([w = std::move(*w)](Impl& s) { s.callGlobal(u"__xwebWorkerReceive", {wireTo(s.rt, w)}); });
+        }
+        detachAll(rt, arg(a, 2));
+        return Value::undefined();
+    });
+    // __xwebWorkerStop(id): terminate().
+    method(rt.global(), u"__xwebWorkerStop", 1, [self](Runtime& rt, const Value&, Args a) {
+        self->workers.erase(static_cast<int>(rt.toNumber(arg(a, 0))));
+        return Value::undefined();
+    });
+}
+
+}  // namespace fbx::xweb

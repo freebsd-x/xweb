@@ -1485,7 +1485,7 @@ void PageScript::Impl::installWindow() {
     rt.put(g, u"frames", Value::object(g));
     rt.put(g, u"opener", Value::null());       // (no window opened this one)
     rt.put(g, u"frameElement", Value::null()); // (nor is it in a frame)
-    rt.put(g, u"document", wrap(doc.root()), 0);
+    rt.put(g, u"document", wrap(doc.root()), host.worker ? js::kConfigurable : 0);   // (a worker's goes)
     rt.put(g, u"name", str(""));
     rt.put(g, u"closed", Value::boolean(false));
     rt.put(g, u"isSecureContext", Value::boolean(parseUrl(host.url).scheme == "https"));
@@ -2063,11 +2063,13 @@ void PageScript::Impl::install() {
     installWindow();
     installDom();
     installCanvas();
+    installWorkers();
+    inbox->wake = host.wake;
     // What's written in JavaScript itself (URL, URLSearchParams).
     const Runtime::Result prelude = rt.evaluate(kScriptPrelude, "prelude");
     if (!prelude.ok) report("the script prelude failed: " + prelude.error);
     // XWEB_EARLY=<script>: for finding what a page does, run before any of its own.
-    if (const char* early = std::getenv("XWEB_EARLY")) {
+    if (const char* early = host.worker ? nullptr : std::getenv("XWEB_EARLY")) {
         const Runtime::Result r = rt.evaluate(early, "early");
         if (!r.ok) report("XWEB_EARLY failed: " + r.error);
     }
@@ -2361,7 +2363,7 @@ std::shared_ptr<MediaSourceStreams> PageScript::mediaSource(const std::string& u
 
 std::optional<double> PageScript::dueIn() const {
     const Impl& s = *impl_;
-    if (!s.tasks.empty() || !s.sheet_events.empty()) return 0;
+    if (!s.tasks.empty() || !s.sheet_events.empty() || s.inbox->count.load() > 0) return 0;
     std::optional<double> in;
     const double now = impl_->now();
     for (const Impl::Timer& t : s.timers) in = std::min(in.value_or(1e9), t.due - now);
@@ -2420,6 +2422,7 @@ void PageScript::tick(bool draw) {
             std::fprintf(stderr, "[perf] %s %.0f ms: %s\n", what, ms, text.substr(0, 200).c_str());
         }
     };
+    s.drainInbox();   // (workers' messages, and their answers)
     if (!s.sheet_events.empty()) {
         std::vector<std::pair<Node*, bool>> events;
         events.swap(s.sheet_events);
@@ -2473,7 +2476,7 @@ void PageScript::tick(bool draw) {
 
 bool PageScript::busy() const {
     static const bool probing = std::getenv("XWEB_PROBE") != nullptr;
-    return !impl_->timers.empty() || !impl_->tasks.empty() || !impl_->frames.empty() || !impl_->sheet_events.empty() ||
+    return !impl_->timers.empty() || !impl_->tasks.empty() || !impl_->frames.empty() || !impl_->sheet_events.empty() || impl_->inbox->count.load() > 0 ||
            (probing && !impl_->probe_done);
 }
 

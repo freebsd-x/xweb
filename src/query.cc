@@ -10,7 +10,7 @@
 namespace fbx::xweb {
 
 namespace {
-const FormState* g_query_forms = nullptr;
+thread_local const FormState* g_query_forms = nullptr;
 }
 void setQueryForms(const FormState* forms) { g_query_forms = forms; }
 const FormState* queryForms() { return g_query_forms; }

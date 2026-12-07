@@ -4194,6 +4194,176 @@ const char* const kScriptPrelude = R"JS(
   // crypto.subtle (Web Cryptography), what pages use of it: digest (SHA-1/256/384/512);
   // AES-CBC, AES-CTR, AES-GCM and HMAC keys (raw, generated or imported); encrypt,
   // decrypt, sign, verify; exportKey raw. The arithmetic is native (__xwebSubtle).
+  // A message between a page and its workers, as it goes from one script engine to
+  // another: a flat list of primitives and ArrayBuffers (the engines copy those), which
+  // decode() makes into the value again. Structured clone's types, cycles kept.
+  const wire = (() => {
+    const fail = (what) => { throw domException(what + ' could not be cloned.', 'DataCloneError'); };
+    const encode = (value) => {
+      const out = [], refs = new Map();
+      const put = (v) => {
+        if (v === null || (typeof v !== 'object' && typeof v !== 'function')) {
+          if (typeof v === 'symbol') fail('A symbol');
+          if (typeof v === 'bigint') out.push('n', String(v)); else out.push('p', v);
+          return;
+        }
+        if (typeof v === 'function') fail('A function');
+        if (refs.has(v)) { out.push('X', refs.get(v)); return; }
+        refs.set(v, refs.size);
+        if (Array.isArray(v)) {
+          const keys = Object.keys(v);
+          out.push('A', v.length, keys.length);
+          for (const k of keys) { out.push(k); put(v[k]); }
+        } else if (v instanceof ArrayBuffer) out.push('B', v);
+        else if (ArrayBuffer.isView(v)) {
+          const dv = v instanceof DataView;
+          out.push('V', dv ? 'DataView' : v.constructor.name, v.byteOffset, dv ? v.byteLength : v.length);
+          put(v.buffer);
+        } else if (v instanceof Date) out.push('D', v.getTime());
+        else if (v instanceof RegExp) out.push('R', v.source, v.flags);
+        else if (v instanceof Map) { out.push('M', v.size); for (const [k, x] of v) { put(k); put(x); } }
+        else if (v instanceof Set) { out.push('S', v.size); for (const x of v) put(x); }
+        else if (v instanceof Error) out.push('E', String(v.name), String(v.message), String(v.stack || ''));
+        else if (v instanceof Blob) {
+          out.push('L', v.type, v instanceof File ? v.name : null, v instanceof File ? v.lastModified : 0);
+          put(v[bytes].slice().buffer);
+        } else if (v instanceof Boolean || v instanceof Number || v instanceof String) out.push('W', v.valueOf());
+        else if (typeof Node === 'function' && v instanceof Node) fail('A DOM node');
+        else if (v instanceof Promise || v instanceof WeakMap || v instanceof WeakSet || v instanceof MessagePort) fail('This object');
+        else {
+          const keys = Object.keys(v);
+          out.push('O', keys.length);
+          for (const k of keys) { out.push(k); put(v[k]); }
+        }
+      };
+      put(value);
+      return out;
+    };
+    const decode = (items) => {
+      let i = 0;
+      const refs = [];
+      const take = () => {
+        const tag = items[i++];
+        switch (tag) {
+          case 'p': return items[i++];
+          case 'n': return BigInt(items[i++]);
+          case 'X': return refs[items[i++]];
+          case 'A': {
+            const a = new Array(items[i++]), n = items[i++];
+            refs.push(a);
+            for (let k = 0; k < n; k++) { const key = items[i++]; a[key] = take(); }
+            return a;
+          }
+          case 'O': {
+            const o = {}, n = items[i++];
+            refs.push(o);
+            for (let k = 0; k < n; k++) { const key = items[i++]; o[key] = take(); }
+            return o;
+          }
+          case 'B': { const b = items[i++]; refs.push(b); return b; }
+          case 'V': {
+            const kind = items[i++], off = items[i++], len = items[i++], slot = refs.length;
+            refs.push(null);
+            const buffer = take();
+            const C = kind === 'DataView' ? DataView : global[kind];
+            if (typeof C !== 'function' || !(C === DataView || ArrayBuffer.isView(C.prototype) || C.BYTES_PER_ELEMENT)) fail('A view');
+            return refs[slot] = new C(buffer, off, len);
+          }
+          case 'D': { const d = new Date(items[i++]); refs.push(d); return d; }
+          case 'R': { const r = new RegExp(items[i++], items[i++]); refs.push(r); return r; }
+          case 'M': { const m = new Map(), n = items[i++]; refs.push(m); for (let k = 0; k < n; k++) { const key = take(); m.set(key, take()); } return m; }
+          case 'S': { const s = new Set(), n = items[i++]; refs.push(s); for (let k = 0; k < n; k++) s.add(take()); return s; }
+          case 'E': {
+            const name = items[i++], message = items[i++], stack = items[i++];
+            const C = { EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError }[name] || Error;
+            const e = new C(message);
+            if (stack) Object.defineProperty(e, 'stack', { value: stack, writable: true, configurable: true });
+            refs.push(e);
+            return e;
+          }
+          case 'L': {
+            const type = items[i++], name = items[i++], modified = items[i++], slot = refs.length;
+            refs.push(null);
+            const b = take();
+            return refs[slot] = name === null ? new Blob([b], { type }) : new File([b], name, { type, lastModified: modified });
+          }
+          case 'W': { const w = Object(items[i++]); refs.push(w); return w; }
+          default: fail('A message');
+        }
+      };
+      return take();
+    };
+    return { encode, decode };
+  })();
+  Object.defineProperty(global, '__xwebWire', { value: wire, configurable: true });
+
+  // Web Workers: new Worker(url) runs that script in an engine of its own, on its own
+  // thread; postMessage and "message" events go between (by wire, above).
+  if (typeof __xwebWorkerStart === 'function') {
+    const start = __xwebWorkerStart, post = __xwebWorkerPost, stop = __xwebWorkerStop;
+    for (const k of ['__xwebWorkerStart', '__xwebWorkerPost', '__xwebWorkerStop']) delete global[k];
+    const live = new Map(), state = new WeakMap();
+    let lastId = 0;
+    const buffersCopied = (items) => items.map((x) => x instanceof ArrayBuffer ? x.slice(0) : x);
+    class Worker extends EventTarget {
+      constructor(url, options = {}) {
+        super();
+        if (arguments.length < 1) throw new TypeError("Failed to construct 'Worker': 1 argument required, but only 0 present.");
+        let href;
+        try { href = new URL(String(url), typeof document === 'object' && document ? document.baseURI : location.href).href; }
+        catch (e) { throw domException("Failed to construct 'Worker': The URL '" + url + "' is invalid.", 'SyntaxError'); }
+        const id = ++lastId, w = { id, started: false, ended: false, pending: [] };
+        state.set(this, w);
+        live.set(id, this);
+        this.onmessage = null; this.onerror = null; this.onmessageerror = null;
+        const name = options && options.name !== undefined ? String(options.name) : '';
+        const begin = (source) => {
+          if (w.ended) return;
+          start(id, href, source, name);
+          w.started = true;
+          for (const items of w.pending) post(id, items, []);
+          w.pending.length = 0;
+        };
+        const failed = () => { if (!w.ended) this.dispatchEvent(new Event('error', { cancelable: true })); };
+        if (href.startsWith('blob:')) {
+          const b = blobUrls.get(href);
+          if (b) begin(new TextDecoder().decode(b[bytes])); else queueTask(failed);
+        } else {
+          fetch(href).then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.text(); }).then(begin, failed);
+        }
+      }
+      postMessage(message, transfer) {
+        const w = state.get(this);
+        if (!w) throw new TypeError('Illegal invocation');
+        const list = Array.isArray(transfer) ? transfer : (transfer && transfer.transfer) || [];
+        const items = wire.encode(message);
+        if (w.ended) return;
+        if (w.started) post(w.id, items, list);
+        else { w.pending.push(buffersCopied(items)); post(0, [], list); }
+      }
+      terminate() {
+        const w = state.get(this);
+        if (!w || w.ended) return;
+        w.ended = true;
+        live.delete(w.id);
+        stop(w.id);
+      }
+      get [Symbol.toStringTag]() { return 'Worker'; }
+    }
+    Object.defineProperty(global, '__xwebWorkerEvent', { value: (id, kind, payload) => {
+      const w = live.get(id);
+      if (!w) return;
+      if (kind === 'message') {
+        let data;
+        try { data = wire.decode(payload); } catch (e) { w.dispatchEvent(new MessageEvent('messageerror', {})); return; }
+        w.dispatchEvent(new MessageEvent('message', { data, origin: '', lastEventId: '', ports: [] }));
+      } else if (kind === 'error') {
+        w.dispatchEvent(new ErrorEvent('error', { message: String(payload), cancelable: true }));
+      }
+    }, configurable: true });
+    Object.defineProperty(global, 'Worker', { value: Worker, writable: true, configurable: true, enumerable: false });
+  }
+
   if (typeof crypto === 'object' && crypto && !crypto.subtle && typeof __xwebSubtle === 'function') {
     const native = __xwebSubtle;
     const slots = new WeakMap();

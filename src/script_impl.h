@@ -9,7 +9,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <atomic>
+#include <condition_variable>
 #include <deque>
+#include <mutex>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <cctype>
@@ -1318,6 +1322,33 @@ struct PageScript::Impl {
     void installElement();
     void installDocument();
     void installWindow();
+
+    // ── Web Workers (script_worker.cc) ──
+    // Jobs for this script's thread, from others: run by tick().
+    struct Inbox {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::deque<std::function<void(Impl&)>> jobs;
+        std::atomic<size_t> count{0};
+        std::function<void()> wake;     // (set before any other thread has it)
+        std::atomic<bool> stop{false};  // a worker's: terminated, or ended
+        void post(std::function<void(Impl&)> job);
+    };
+    struct WorkerThread {
+        std::shared_ptr<Inbox> inbox;
+        std::thread thread;
+        ~WorkerThread();   // stops it, and waits for it to end
+    };
+    std::shared_ptr<Inbox> inbox = std::make_shared<Inbox>();
+    std::shared_ptr<Inbox> parent;   // a worker's: its page's
+    int worker_id = 0;
+    bool worker_closing = false;      // a worker's: it called close()
+    void installWorkers();
+    void drainInbox();
+    void callGlobal(const char16_t* name, std::vector<Value> args);
+    static void runWorker(std::shared_ptr<Inbox> parent, std::shared_ptr<Inbox> own, int id, std::string url, std::string source, std::string name);
+    // Last, so the first to go: its workers end before what they might ask of it.
+    std::map<int, std::unique_ptr<WorkerThread>> workers;
 };
 
 }  // namespace fbx::xweb
