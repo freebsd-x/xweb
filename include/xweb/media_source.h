@@ -82,6 +82,18 @@ struct MediaSourceStreams {
             if (b->video()) return b;
         return buffers.empty() ? nullptr : buffers.front();
     }
+    // The sound's, when it's in a buffer apart from the pictures' (the first audio/ one,
+    // with a video/ one too); else none.
+    [[nodiscard]] std::shared_ptr<MediaStream> audioStream() {
+        std::lock_guard<std::mutex> lock(mu);
+        bool pictures = false;
+        std::shared_ptr<MediaStream> sound;
+        for (const auto& b : buffers) {
+            if (b->video()) pictures = true;
+            else if (!sound && b->mime().rfind("audio/", 0) == 0) sound = b;
+        }
+        return pictures ? sound : nullptr;
+    }
 };
 
 // Whether a SourceBuffer may be made for this type (MediaSource.isTypeSupported):

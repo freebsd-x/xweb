@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <memory>
 #include <chrono>
 #include <string>
 #include <thread>
@@ -108,6 +109,23 @@ TEST(MediaSource, Supports) {
     EXPECT_FALSE(mediaSourceSupports("video/mp4; codecs=\"avc1.42E01E, ec-3, vp09.00.10.08\""));
     EXPECT_FALSE(mediaSourceSupports("video/mp2t"));
     EXPECT_FALSE(mediaSourceSupports(""));
+}
+
+// Which buffer the pictures come from, and the sound when it's apart from them.
+TEST(MediaSource, StreamsForPicturesAndSound) {
+    MediaSourceStreams both;
+    both.buffers.push_back(std::make_shared<MediaStream>("audio/mp4; codecs=mp4a.40.2"));
+    both.buffers.push_back(std::make_shared<MediaStream>("video/mp4; codecs=avc1.64001f"));
+    EXPECT_EQ(both.videoStream(), both.buffers[1]);
+    EXPECT_EQ(both.audioStream(), both.buffers[0]);
+    MediaSourceStreams together;   // one buffer with both: its own sound
+    together.buffers.push_back(std::make_shared<MediaStream>("video/mp4; codecs=\"avc1.64001f, mp4a.40.2\""));
+    EXPECT_EQ(together.videoStream(), together.buffers[0]);
+    EXPECT_EQ(together.audioStream(), nullptr);
+    MediaSourceStreams sound_only;
+    sound_only.buffers.push_back(std::make_shared<MediaStream>("audio/mp4"));
+    EXPECT_EQ(sound_only.videoStream(), sound_only.buffers[0]);
+    EXPECT_EQ(sound_only.audioStream(), nullptr);
 }
 
 }  // namespace

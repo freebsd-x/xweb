@@ -371,12 +371,13 @@ struct VideoPlayer {
     bool stream_asked = false;
     std::atomic<bool> frame_due{false}; // a frame's waiting for the UI thread
     // A MediaSource's (blob: URL): the stream read, and what stops a read waiting on it.
-    std::shared_ptr<web::MediaStream> stream;
+    std::shared_ptr<web::MediaStream> stream, audio_stream;   // (the sound's, when apart)
     std::shared_ptr<std::atomic<bool>> stream_cancel;
     ~VideoPlayer() {
         if (stream_cancel) {   // (a decoder waiting for more of the stream: not any more)
             *stream_cancel = true;
             if (stream) stream->wake();
+            if (audio_stream) audio_stream->wake();
         }
         if (stream_id) {   // (the window's bus: a player goes on the UI thread, with its page)
             if (fbx::xkit::XBusClient* bus = XApplication::getBus())
@@ -4188,14 +4189,18 @@ private:
         if (!stream) return;
         v->loading = true;
         v->stream = stream;
+        v->audio_stream = source->audioStream();
         v->stream_cancel = std::make_shared<std::atomic<bool>>(false);
         std::weak_ptr<Page> weak = page;
-        std::thread([this, weak, n, v, failed, stream, cancel = v->stream_cancel] {
+        std::thread([this, weak, n, v, failed, stream, audio = v->audio_stream, cancel = v->stream_cancel] {
             auto decoder = std::make_shared<fbx::xkit::VideoDecoder>();
+            if (audio)
+                decoder->setAudioSource([audio, cancel](int64_t offset, uint8_t* out, int64_t size) { return audio->read(offset, out, size, *cancel); });
             const bool opened = decoder->open([stream, cancel](int64_t offset, uint8_t* out, int64_t size) { return stream->read(offset, out, size, *cancel); },
                                               -1, stream->video() ? "media.mp4" : "media.m4a");
             if (std::getenv("XWEB_DEBUG_IMAGES"))
-                std::fprintf(stderr, "[video] MediaSource %s: %s (%ux%u)\n", stream->mime().c_str(), opened ? "playing" : "FAILED", decoder->width(), decoder->height());
+                std::fprintf(stderr, "[video] MediaSource %s: %s (%ux%u)%s\n", stream->mime().c_str(), opened ? "playing" : "FAILED", decoder->width(), decoder->height(),
+                             audio ? (decoder->hasAudio() ? ", sound apart" : ", sound apart FAILED") : "");
             videoOpened(weak, v, n, decoder, opened, failed);
         }).detach();
     }
