@@ -906,6 +906,11 @@ public:
         frames_[iframe].page = std::move(frame);
         invalidate();
     }
+    // What a frame wants shown now (empty: no such frame).
+    [[nodiscard]] std::string frameUrl(const web::Node* iframe) const {
+        const auto it = frames_.find(iframe);
+        return it == frames_.end() ? std::string{} : it->second.url;
+    }
     // The frames' pages there are, by their <iframe>s.
     [[nodiscard]] std::vector<std::pair<const web::Node*, std::shared_ptr<Page>>> framePages() const {
         std::vector<std::pair<const web::Node*, std::shared_ptr<Page>>> out;
@@ -922,6 +927,42 @@ public:
             if (f.page.get() == page) return n;
         return nullptr;
     }
+    // What of a frame is at this point of the page, if a frame's page is shown there: the
+    // frame, its page, the point in it, the element there and the link (resolved).
+    struct FrameHit {
+        const web::Node* iframe = nullptr;
+        std::shared_ptr<Page> page;
+        float x = 0, y = 0;
+        web::Node* node = nullptr;
+        std::string link;
+    };
+    [[nodiscard]] std::optional<FrameHit> frameAt(const web::Node* iframe, float page_x, float page_y) const {
+        const auto it = frames_.find(iframe);
+        if (it == frames_.end() || !it->second.page || !it->second.page->doc) return std::nullopt;
+        const Frame& f = it->second;
+        FrameHit hit{iframe, f.page, page_x - f.x, page_y - f.y, nullptr, {}};
+        if (hit.x < 0 || hit.y < 0 || hit.x >= f.w || hit.y >= f.h) return std::nullopt;
+        for (auto b = f.boxes.rbegin(); b != f.boxes.rend(); ++b)
+            if (hit.x >= b->x && hit.x < b->x + b->w && hit.y >= b->y && hit.y < b->y + b->h) {
+                hit.node = const_cast<web::Node*>(b->node);
+                break;
+            }
+        for (auto l = f.links.rbegin(); l != f.links.rend(); ++l)
+            if (hit.x >= l->x && hit.x < l->x + l->w && hit.y >= l->y && hit.y < l->y + l->h) {
+                hit.link = web::resolveUrl(f.page->base, l->href);
+                break;
+            }
+        return hit;
+    }
+    // A frame's page gone on to another (a link in it followed there).
+    void navigateFrame(const web::Node* iframe, const std::string& url) {
+        const auto it = frames_.find(iframe);
+        if (it == frames_.end() || !page_) return;
+        it->second.url = url;
+        it->second.page.reset();
+        if (on_frame_) on_frame_(page_, iframe, url);
+    }
+
     // Its area's size, as last laid out (0: not yet).
     [[nodiscard]] std::pair<float, float> frameSize(const web::Node* iframe) const {
         const auto it = frames_.find(iframe);
@@ -1962,40 +2003,50 @@ private:
     // images are here, and what's in the form controls.
     // (`attributes`: and with what styles depend on too. The same then, nothing has changed.)
     [[nodiscard]] uint64_t contentPrint(bool attributes) const {
+        const auto [plain, full] = contentPrints(attributes);
+        return attributes ? full : plain;
+    }
+    // Both (`both` false: the one without attributes only), from one walk of the tree: a
+    // layout records both, and on a big page each walk took most of a millisecond.
+    [[nodiscard]] std::pair<uint64_t, uint64_t> contentPrints(bool both) const {
         ++perf_.prints;
         Timed timed{perf_.on, perf_.print_ms};
-        uint64_t h = 1469598103934665603ull;
-        const auto mix = [&h](uint64_t v) { h = (h ^ v) * 0x9E3779B97F4A7C15ull; h ^= h >> 29; };
+        uint64_t h = 1469598103934665603ull, f = h;
+        const auto mix = [](uint64_t& x, uint64_t v) { x = (x ^ v) * 0x9E3779B97F4A7C15ull; x ^= x >> 29; };
+        const auto common = [&](uint64_t v) {
+            mix(h, v);
+            if (both) mix(f, v);
+        };
         std::vector<const web::Node*> todo{page_->doc->root()};
         while (!todo.empty()) {
             const web::Node* n = todo.back();
             todo.pop_back();
-            mix(reinterpret_cast<uintptr_t>(n));
-            if (n->type == web::NodeType::Text) mix(std::hash<std::string>{}(n->data));
+            common(reinterpret_cast<uintptr_t>(n));
+            if (n->type == web::NodeType::Text) common(std::hash<std::string>{}(n->data));
             if (n->shadow_root) todo.push_back(n->shadow_root);
-            if (attributes) {
+            if (both) {
                 for (const web::Attribute& a : n->attrs) {
-                    mix(std::hash<std::string>{}(a.name));
-                    mix(std::hash<std::string>{}(a.value));
+                    mix(f, std::hash<std::string>{}(a.name));
+                    mix(f, std::hash<std::string>{}(a.value));
                 }
-                for (const web::SheetText& css : n->adopted_css) mix(std::hash<web::SheetText>{}(css));
-                mix(n->custom_state);
+                for (const web::SheetText& css : n->adopted_css) mix(f, std::hash<web::SheetText>{}(css));
+                mix(f, n->custom_state);
             }
-            mix(n->children.size());
+            common(n->children.size());
             todo.insert(todo.end(), n->children.rbegin(), n->children.rend());
         }
-        if (attributes) mix(page_->sheets.size());
-        mix(page_->images.size());
-        mix(page_->failed_images.size());
-        mix(page_->requested.size() >= kMaxImages);
-        mix(page_->forms.version);
-        if (attributes) {
-            mix(reinterpret_cast<uintptr_t>(page_->forms.hovered));
-            mix(reinterpret_cast<uintptr_t>(page_->forms.pressed));
+        if (both) mix(f, page_->sheets.size());
+        common(page_->images.size());
+        common(page_->failed_images.size());
+        common(page_->requested.size() >= kMaxImages);
+        common(page_->forms.version);
+        if (both) {
+            mix(f, reinterpret_cast<uintptr_t>(page_->forms.hovered));
+            mix(f, reinterpret_cast<uintptr_t>(page_->forms.pressed));
         }
-        mix(reinterpret_cast<uintptr_t>(page_->forms.focused));
-        mix(page_->forms.caret);
-        return h;
+        common(reinterpret_cast<uintptr_t>(page_->forms.focused));
+        common(page_->forms.caret);
+        return {h, f};
     }
 
     bool containersChanged() {
@@ -2079,8 +2130,7 @@ private:
         }
         laid_out_for_w_ = width;
         laid_out_for_h_ = height;
-        laid_out_print_ = contentPrint(false);
-        laid_out_full_print_ = contentPrint(true);
+        std::tie(laid_out_print_, laid_out_full_print_) = contentPrints(true);
         content_as_laid_out_ = true;
         spliceFrames();
         ++layout_gen_;
@@ -2978,9 +3028,13 @@ private:
     std::function<void(const std::shared_ptr<Page>&, std::vector<std::string>)> on_sheets_;
     std::function<void(const std::shared_ptr<Page>&, const web::Node*, std::string)> on_frame_;
     struct Frame {
-        std::string url;                 // what was asked for
+        std::string src;                 // its src, resolved
+        std::string url;                 // what was asked for (src, or where a link took it)
         std::shared_ptr<Page> page;      // once it's here
         float w = 0, h = 0;              // its area, as last laid out
+        float x = 0, y = 0;              // (on the page)
+        std::vector<web::ElementBox> boxes;   // its page's, in the frame's own coordinates
+        std::vector<web::LinkArea> links;
     };
     std::map<const web::Node*, Frame> frames_;
 
@@ -3005,10 +3059,10 @@ private:
             }
             const std::string* src = op.node->attr("src");
             const std::string url = src && !src->empty() ? web::resolveUrl(page_->base, *src) : std::string{};
-            if (url.empty() || !(url.starts_with("http://") || url.starts_with("https://"))) continue;
+            if (url.empty() || !(url.starts_with("http://") || url.starts_with("https://") || (url.starts_with("file:") && page_->url.starts_with("file:")))) continue;
             Frame& f = frames_[op.node];
-            if (f.url != url) {
-                f.url = url;
+            if (f.src != url) {
+                f.src = f.url = url;
                 f.page.reset();
                 if (on_frame_ && frames_.size() <= 32) on_frame_(page_, op.node, url);
                 continue;
@@ -3027,6 +3081,10 @@ private:
             web::PageLayout inner = web::layoutPage(*child.doc, styles, measurer_, &images_, op.w, op.h, &child.forms);
             for (const std::string& want : inner.images_wanted) layout_.images_wanted.push_back(web::resolveUrl(child.base, want));
             const float dx = op.x, dy = op.y;
+            f.x = dx;
+            f.y = dy;
+            f.boxes = std::move(inner.boxes);
+            f.links = std::move(inner.links);
             web::PaintOp clip;
             clip.kind = web::PaintKind::ClipBegin;
             clip.x = dx;
@@ -3034,6 +3092,17 @@ private:
             clip.w = op.w;
             clip.h = op.h;
             out.push_back(clip);
+            if (inner.canvas_given) {
+                // Its page's background: the canvas, which no op paints.
+                web::PaintOp bg;
+                bg.kind = web::PaintKind::Rect;
+                bg.x = dx;
+                bg.y = dy;
+                bg.w = op.w;
+                bg.h = op.h;
+                bg.color = inner.canvas;
+                out.push_back(bg);
+            }
             for (web::PaintOp& k : inner.ops) {
                 // (A frame doesn't scroll here: what's fixed in it stays where it was laid out.)
                 if (k.kind == web::PaintKind::PinBegin || k.kind == web::PaintKind::PinEnd) continue;
@@ -3157,8 +3226,9 @@ public:
                 // XWEB_DEBUG_FRAMES=1: each frame's page as it comes.
                 if (std::getenv("XWEB_DEBUG_FRAMES"))
                     std::fprintf(stderr, "[frame] %s: %zu scripts%s\n", child->url.c_str(), child->scripts.size(), scripted ? "" : " (sandboxed: not run)");
-                XApplication::post([this, page, iframe, child, mine, scripted] {
+                XApplication::post([this, page, iframe, child, mine, scripted, url] {
                     if (generation_.load() != mine || node_->page() != page.get()) return;
+                    if (node_->frameUrl(iframe) != url) return;   // (gone on to another since)
                     node_->setFrame(iframe, child);
                     relayout_wanted_ = true;
                     if (scripted && !std::getenv("XWEB_NO_FRAME_SCRIPTS")) {
@@ -4592,6 +4662,8 @@ public:
         const float x = static_cast<float>(event.value_a_) - at.x_;
         const float y = static_cast<float>(event.value_b_) - at.y_;
         Page* page = node_->page();
+        if ((event.type_ == InputEventType::MouseMove || event.type_ == InputEventType::MouseButton) && page && !node_->openPopup())
+            if (handleFramePointer(event, x, y)) return true;
         if (event.type_ == InputEventType::MouseMove) {
             const web::Node* c = node_->controlAt(x, y);
             const web::ControlKind k = web::controlKind(c);
@@ -4791,6 +4863,93 @@ public:
     }
 
 private:
+    // The pointer over a frame, or pressed in one: the frame's script hears it, at where it
+    // is in the frame; a click on a link there follows it. False: not a frame's.
+    bool handleFramePointer(const fbx::shared::InputMessage& event, float x, float y) {
+        using fbx::shared::InputEventType;
+        Page* page = node_->page();
+        web::Node* over = node_->nodeAt(x, y);
+        // (Pressed in a frame: its letting go is the frame's too, wherever it is.)
+        std::optional<RenderWebPage::FrameHit> hit;
+        if (over && over->isHtml("iframe")) hit = node_->frameAt(over, x, y);
+        const bool up = event.type_ == InputEventType::MouseButton && event.char_value_ == 0;
+        if (up && frame_press_.page.lock()) {
+            std::shared_ptr<Page> child = frame_press_.page.lock();
+            const FramePress press = std::move(frame_press_);
+            frame_press_ = {};
+            if (!hit || hit->page != child) hit = node_->frameAt(press.iframe, x, y);
+            web::Node* target = hit && hit->page == child ? hit->node : nullptr;
+            bool go_on = true;
+            if (child->script) {
+                (void)child->script->pointerPressed(target, false, hit ? hit->x : 0, hit ? hit->y : 0);
+                if (target) go_on = child->script->click(target, hit->x, hit->y);
+                if (child->script->takeDirty()) node_->invalidate();
+            }
+            if (go_on && hit && !hit->link.empty() && hit->link == press.link) {
+                // Where it says: the frame, or the window (_top, _parent, _blank: no tabs here).
+                std::string where;
+                for (const web::Node* a = target; a; a = a->parent)
+                    if (a->isHtml("a") && a->attr("href")) {
+                        if (const std::string* t = a->attr("target")) where = *t;
+                        break;
+                    }
+                const std::string href = hit->link;
+                if (where == "_top" || where == "_parent" || where == "_blank") {
+                    Browser* browser = browser_;
+                    XApplication::post([browser, href] { browser->follow(href); });
+                } else {
+                    const web::Node* iframe = press.iframe;
+                    XApplication::post([this, iframe, href] { node_->navigateFrame(iframe, href); });
+                }
+            }
+            return true;
+        }
+        if (!hit) {
+            if (frame_over_.lock() && event.type_ == InputEventType::MouseMove) {
+                // Gone out of the frame: what it was over hears it's left.
+                if (std::shared_ptr<Page> was = frame_over_.lock(); was && was->script) {
+                    was->script->pointerMoved(nullptr, frame_over_node_, 0, 0);
+                    if (was->script->takeDirty()) node_->invalidate();
+                }
+                frame_over_.reset();
+                frame_over_node_ = nullptr;
+            }
+            return false;
+        }
+        if (page && page->forms.hovered != over) {
+            page->forms.hovered = over;
+            node_->stateChanged();
+        }
+        Page& child = *hit->page;
+        if (event.type_ == InputEventType::MouseMove) {
+            node_->setCursor(!hit->link.empty() ? CursorShape::Pointer : CursorShape::Default);
+            web::Node* from = frame_over_.lock() == hit->page ? frame_over_node_ : nullptr;
+            if (child.script) {
+                child.script->pointerMoved(hit->node, from, hit->x, hit->y);
+                if (child.script->takeDirty()) node_->invalidate();
+            }
+            frame_over_ = hit->page;
+            frame_over_node_ = hit->node;
+            return true;
+        }
+        // Pressed.
+        g_last_activation = std::chrono::steady_clock::now();
+        frame_press_ = {hit->page, hit->iframe, hit->link};
+        if (child.script) {
+            (void)child.script->pointerPressed(hit->node, true, hit->x, hit->y);
+            if (child.script->takeDirty()) node_->invalidate();
+        }
+        return true;
+    }
+    struct FramePress {
+        std::weak_ptr<Page> page;
+        const web::Node* iframe = nullptr;
+        std::string link;
+    };
+    FramePress frame_press_;
+    std::weak_ptr<Page> frame_over_;
+    web::Node* frame_over_node_ = nullptr;
+
     bool handleLinkClick(bool down, float x, float y) {
         // A click: pressed and released on the same link.
         const std::string* link = node_->linkAt(x, y);

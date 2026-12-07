@@ -387,6 +387,7 @@ public:
             for (const auto& k : root->kids)
                 if (k->node == body) skip_bg = k.get();
         }
+        page.canvas_given = page.canvas.visible();
         if (!page.canvas.visible()) page.canvas = {255, 255, 255, 255};
         else if (page.canvas.a != 255) {
             // Over the white a browser starts from.

@@ -139,6 +139,7 @@ struct ElementBox {
 struct PageLayout {
     float width = 0, height = 0;
     Color canvas{255, 255, 255, 255};
+    bool canvas_given = false;   // the root's or the body's background (not white for want of one)
     std::vector<PaintOp> ops;
     std::vector<LinkArea> links;
     std::vector<ElementBox> boxes;
