@@ -2488,7 +2488,14 @@ private:
         if (loaded->svg || op.tint || op.radius > 0 || filtered || (cropped && group_)) {
             // Drawn for this size (an SVG), or only its alpha in a colour (a mask).
             // An SVG, or rounded corners, at the size shown; a mask at the image's own.
-            const auto [pw, ph] = loaded->svg || op.radius > 0 || filtered ? rasterSize(op.w, op.h) : std::pair<uint32_t, uint32_t>{loaded->width, loaded->height};
+            // Rounded corners alone, on a picture no smaller than it's shown or a video's
+            // frame (a new one each time: resampled, it cost ~20 ms a frame), at its own
+            // size too: its corners are cut there and the GPU scales it.
+            const bool own_size = !loaded->svg && !filtered && op.radius > 0 &&
+                                  ((op.node && op.node->isHtml("video")) ||
+                                   (static_cast<float>(loaded->width) * (op.u1 - op.u0) >= op.w && static_cast<float>(loaded->height) * (op.v1 - op.v0) >= op.h));
+            const auto [pw, ph] = !own_size && (loaded->svg || op.radius > 0 || filtered) ? rasterSize(op.w, op.h)
+                                                                                         : std::pair<uint32_t, uint32_t>{loaded->width, loaded->height};
             char ptr[32];
             std::snprintf(ptr, sizeof ptr, "%p#%u", static_cast<const void*>(loaded), loaded->id);
             std::string filter_key;
@@ -2517,7 +2524,7 @@ private:
                     out.height = loaded->height;
                     out.rgba = loaded->pixels;
                     out = croppedTo(std::move(out), op);
-                    if (out.width != pw || out.height != ph) out = web::resampled(out, pw, ph);
+                    if (!own_size && (out.width != pw || out.height != ph)) out = web::resampled(out, pw, ph);
                 }
                 if (filtered && shown_w > 0) web::applyFilters(out, *op.filter, static_cast<float>(out.width) / shown_w);
                 if (rx > 0 && shown_w > 0 && shown_h > 0)
