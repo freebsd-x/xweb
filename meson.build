@@ -18,6 +18,7 @@ libxweb = static_library('xweb',
   'src/raster.cc',
   'src/svg.cc',
   'src/forms.cc',
+  'src/web_crypto.cc',
   'src/media_source.cc',
   'src/animation.cc',
   'src/query.cc',
@@ -46,7 +47,7 @@ libxweb = static_library('xweb',
   include_directories : xweb_inc,
 )
 
-xweb_dep = declare_dependency(link_with : libxweb, include_directories : xweb_inc)
+xweb_dep = declare_dependency(link_with : libxweb, include_directories : xweb_inc, dependencies : [libcrypto_dep])
 
 # Runs scripts on our JavaScript engine.
 xjs = executable('xjs', 'tools/xjs.cc', dependencies : [xweb_dep])

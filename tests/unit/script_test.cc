@@ -2127,3 +2127,92 @@ TEST(Script, SelectorTextWithoutComments) {
         </script>)");
     EXPECT_EQ(p.console, "log:[.x .a, .y .a] [a[title=\"a,  b\"]] true\n") << p.console;
 }
+
+// crypto.subtle: known answers (SHA-256 "abc"; HMAC-SHA256 of the quick brown fox; AES-CBC
+// as `openssl enc` has it), a round trip through AES-GCM, and the errors pages see.
+TEST(Script, WebCrypto) {
+    auto doc = parseHtml(R"(<body><script>
+        const hex = (b) => [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join('');
+        const te = new TextEncoder();
+        (async () => {
+          const out = [];
+          out.push(hex(await crypto.subtle.digest('SHA-256', te.encode('abc'))));
+          const hk = await crypto.subtle.importKey('raw', te.encode('key'), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+          const mac = await crypto.subtle.sign('HMAC', hk, te.encode('The quick brown fox jumps over the lazy dog'));
+          out.push(hex(mac));
+          out.push(await crypto.subtle.verify('HMAC', hk, mac, te.encode('The quick brown fox jumps over the lazy dog')));
+          const key = await crypto.subtle.importKey('raw', new Uint8Array([...Array(16).keys()]), 'AES-CBC', true, ['encrypt', 'decrypt']);
+          const iv = new Uint8Array([...Array(16).keys()].reverse());
+          const ct = await crypto.subtle.encrypt({ name: 'AES-CBC', iv }, key, te.encode('hello webcrypto'));
+          out.push(hex(ct));
+          out.push(new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-CBC', iv }, key, ct)));
+          out.push(key.algorithm.name + ' ' + key.algorithm.length + ' ' + key.type + ' ' + key.usages.join('+') + ' ' + (key instanceof CryptoKey));
+          out.push(hex(await crypto.subtle.exportKey('raw', key)).length);
+          const g = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+          const giv = crypto.getRandomValues(new Uint8Array(12));
+          const sealed = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: giv, additionalData: te.encode('ad') }, g, te.encode('secret'));
+          out.push(sealed.byteLength);
+          out.push(new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: giv, additionalData: te.encode('ad') }, g, sealed)));
+          const bad = new Uint8Array(sealed); bad[0] ^= 1;
+          try { await crypto.subtle.decrypt({ name: 'AES-GCM', iv: giv, additionalData: te.encode('ad') }, g, bad); out.push('opened'); } catch (e) { out.push(e.name); }
+          try { await crypto.subtle.exportKey('raw', g); } catch (e) { out.push(e.name); }
+          try { await crypto.subtle.importKey('raw', new Uint8Array(5), 'AES-CBC', false, ['encrypt']); } catch (e) { out.push(e.name); }
+          try { await crypto.subtle.sign('HMAC', key, te.encode('x')); } catch (e) { out.push(e.name); }
+          try { await crypto.subtle.digest('MD5', te.encode('x')); } catch (e) { out.push(e.name); }
+          console.log('got ' + out.join('; '));
+        })();
+        </script>)");
+    std::string console;
+    PageScript::Host host;
+    host.url = "https://example.org/page.html";
+    host.base = host.url;
+    host.console = [&console](std::string_view, const std::string& text) { console += text + "\n"; };
+    PageScript script(*doc, host);
+    script.run([](const std::string&) { return std::nullopt; });
+    for (int i = 0; i < 400 && console.find("got") == std::string::npos; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        script.tick();
+    }
+    EXPECT_EQ(console,
+              "got ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad; "
+              "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8; true; "
+              "daee7f11c6a8cb772da2e16d5630dcc2; hello webcrypto; AES-CBC 128 secret encrypt+decrypt true; 32; "
+              "22; secret; OperationError; InvalidAccessError; DataError; InvalidAccessError; NotSupportedError\n");
+}
+
+// Text tracks: a player's metadata cues (JW Player's hls.js provider makes them with
+// new (VTTCue || TextTrackCue)), kept in order, found by id; the list says what's added.
+TEST(Script, TextTracks) {
+    auto doc = parseHtml(R"(<body><video id=v></video><script>
+        const v = document.getElementById('v'), out = [];
+        v.textTracks.onaddtrack = (e) => out.push('addtrack ' + e.track.kind);
+        const t = v.addTextTrack('metadata', 'id3');
+        out.push(v.textTracks.length + ' ' + (v.textTracks[0] === t) + ' ' + t.kind + ' ' + t.label + ' ' + t.mode);
+        const Cue = window.VTTCue || window.TextTrackCue;
+        const a = new Cue(5, 6, 'b'), b = new Cue(1, 2, 'a');
+        b.id = 'first';
+        t.addCue(a); t.addCue(b);
+        out.push(t.cues.length + ' ' + t.cues[0].text + t.cues[1].text + ' ' + (t.cues.getCueById('first') === b) + ' ' + (a.track === t));
+        t.removeCue(a);
+        out.push(t.cues.length + ' ' + a.track);
+        try { t.removeCue(a); } catch (e) { out.push(e.name); }
+        t.mode = 'disabled';
+        out.push(String(t.cues));
+        try { new TextTrackCue(0, 1); } catch (e) { out.push(e.name); }
+        try { v.addTextTrack('nonsense'); } catch (e) { out.push(e.name); }
+        out.push(v.textTracks instanceof TextTrackList);
+        setTimeout(() => console.log('got ' + out.join('; ')), 0);
+        </script>)");
+    std::string console;
+    PageScript::Host host;
+    host.url = "https://example.org/page.html";
+    host.base = host.url;
+    host.console = [&console](std::string_view, const std::string& text) { console += text + "\n"; };
+    PageScript script(*doc, host);
+    script.run([](const std::string&) { return std::nullopt; });
+    for (int i = 0; i < 400 && console.find("got") == std::string::npos; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        script.tick();
+    }
+    EXPECT_EQ(console, "got 1 true metadata id3 hidden; 2 ab true true; 1 null; NotFoundError; null; TypeError; TypeError; true; addtrack metadata\n");
+}

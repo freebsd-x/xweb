@@ -5,6 +5,7 @@
 
 #include "script_impl.h"
 #include "xweb/picture.h"
+#include "xweb/web_crypto.h"
 
 #include <stdlib.h>
 
@@ -956,6 +957,29 @@ void PageScript::Impl::installDom() {
             });
     }
 
+    // __xwebSubtle(op, name, key, data, iv, additional, tagBits): crypto.subtle's
+    // arithmetic (the prelude has the rest): an ArrayBuffer, or null when it can't be done.
+    //   ('digest', hash, _, data) | ('encrypt'|'decrypt', AES-*, key, data, iv, additional, tagBits)
+    //   | ('hmac', hash, key, data)
+    method(rt.global(), u"__xwebSubtle", 7, [](Runtime& rt, const Value&, Args a) {
+        const std::string op = js::utf8(rt.toStringValue(arg(a, 0)));
+        const std::string name = js::utf8(rt.toStringValue(arg(a, 1)));
+        std::string key, data, iv, additional;
+        if (!arg(a, 2).isNullish()) (void)rt.bufferBytes(arg(a, 2), key);
+        if (!rt.bufferBytes(arg(a, 3), data)) return Value::null();
+        if (!arg(a, 4).isNullish()) (void)rt.bufferBytes(arg(a, 4), iv);
+        if (!arg(a, 5).isNullish()) (void)rt.bufferBytes(arg(a, 5), additional);
+        std::optional<std::string> out;
+        if (op == "digest") out = web_crypto::digest(name, data);
+        else if (op == "hmac") out = web_crypto::hmac(name, key, data);
+        else if (op == "encrypt" || op == "decrypt") {
+            const double bits = arg(a, 6).isUndefined() ? 128 : rt.toNumber(arg(a, 6));
+            out = web_crypto::aes(op == "encrypt", name, key, iv, data, additional, bits > 0 && bits <= 128 ? static_cast<unsigned>(bits) : 0);
+        }
+        if (!out) return Value::null();
+        return Value::object(rt.newArrayBuffer(*out));
+    });
+
     // crypto: random values from the system (arc4random, which the sandbox allows).
     {
         Object* crypto = rt.newObject();
@@ -1404,5 +1428,5 @@ void PageScript::Impl::installDom() {
     adoptedAccessor(proto_document, true);
 }
 
-}  // namespace fbx::xweb#include "xweb/picture.h"
+}  // namespace fbx::xweb
 

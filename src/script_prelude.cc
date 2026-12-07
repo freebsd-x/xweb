@@ -3056,7 +3056,108 @@ const char* const kScriptPrelude = R"JS(
     def('preload', function () { const v = (this.getAttribute('preload') || '').toLowerCase(); return v === 'none' || v === 'metadata' ? v : 'auto'; },
         function (v) { this.setAttribute('preload', String(v)); });
     def('crossOrigin', function () { return this.getAttribute('crossorigin'); }, function (v) { if (v === null) this.removeAttribute('crossorigin'); else this.setAttribute('crossorigin', String(v)); });
-    def('textTracks', function () { return S(this).tracks || (S(this).tracks = Object.assign(new EventTarget(), { length: 0, getTrackById() { return null; } })); });
+    // Text tracks (captions, chapters, a player's metadata cues): kept, not drawn yet.
+    const cueSlots = new WeakMap(), trackSlots = new WeakMap();
+    const listOf = (items, extra) => {
+      const list = Object.assign(Object.create(extra.proto), { _items: items });
+      return list;
+    };
+    class TextTrackCueList {
+      constructor() { throw new TypeError('Illegal constructor'); }
+      get length() { return this._items.length; }
+      getCueById(id) { return this._items.find(c => c.id === String(id)) || null; }
+      [Symbol.iterator]() { return this._items[Symbol.iterator](); }
+    }
+    const cueList = (items) => new Proxy(listOf(items, { proto: TextTrackCueList.prototype }), {
+      get(t, k, r) { if (typeof k === 'string' && /^(0|[1-9]\d*)$/.test(k)) return t._items[+k]; return Reflect.get(t, k, r); },
+      has(t, k) { if (typeof k === 'string' && /^(0|[1-9]\d*)$/.test(k)) return +k < t._items.length; return Reflect.has(t, k); },
+    });
+    class TextTrackCue extends EventTarget {
+      constructor(startTime, endTime) {
+        super();
+        if (new.target === TextTrackCue) throw new TypeError('Illegal constructor');
+        cueSlots.set(this, { track: null });
+        this.id = ''; this.startTime = Number(startTime); this.endTime = Number(endTime); this.pauseOnExit = false;
+        this.onenter = null; this.onexit = null;
+      }
+      get track() { return (cueSlots.get(this) || {}).track || null; }
+    }
+    class VTTCue extends TextTrackCue {
+      constructor(startTime, endTime, text) {
+        if (arguments.length < 3) throw new TypeError("Failed to construct 'VTTCue': 3 arguments required, but only " + arguments.length + ' present.');
+        super(startTime, endTime);
+        this.text = String(text); this.region = null; this.vertical = ''; this.snapToLines = true; this.line = 'auto';
+        this.lineAlign = 'start'; this.position = 'auto'; this.positionAlign = 'auto'; this.size = 100; this.align = 'center';
+      }
+      getCueAsHTML() { const f = document.createDocumentFragment(); f.appendChild(document.createTextNode(this.text)); return f; }
+    }
+    class TextTrack extends EventTarget {
+      constructor() { throw new TypeError('Illegal constructor'); }
+      get kind() { return trackSlots.get(this).kind; }
+      get label() { return trackSlots.get(this).label; }
+      get language() { return trackSlots.get(this).language; }
+      get id() { return trackSlots.get(this).id; }
+      get inBandMetadataTrackDispatchType() { return ''; }
+      get mode() { return trackSlots.get(this).mode; }
+      set mode(v) {
+        const t = trackSlots.get(this);
+        if (!['disabled', 'hidden', 'showing'].includes(v) || t.mode === v) return;
+        t.mode = v;
+        if (t.list) later(t.list, 'change');
+      }
+      get cues() { const t = trackSlots.get(this); return t.mode === 'disabled' ? null : t.cueList; }
+      get activeCues() { const t = trackSlots.get(this); return t.mode === 'disabled' ? null : cueList([]); }
+      addCue(cue) {
+        if (!(cue instanceof TextTrackCue)) throw new TypeError("Failed to execute 'addCue' on 'TextTrack': parameter 1 is not of type 'TextTrackCue'.");
+        const slot = cueSlots.get(cue);
+        if (slot.track && slot.track !== this) slot.track.removeCue(cue);
+        const items = trackSlots.get(this).cues;
+        if (items.includes(cue)) return;
+        slot.track = this;
+        let at = items.length;
+        while (at > 0 && (items[at - 1].startTime > cue.startTime || (items[at - 1].startTime === cue.startTime && items[at - 1].endTime < cue.endTime))) at--;
+        items.splice(at, 0, cue);
+      }
+      removeCue(cue) {
+        const items = trackSlots.get(this).cues, i = items.indexOf(cue);
+        if (i < 0) throw domException("Failed to execute 'removeCue' on 'TextTrack': The specified cue is not listed in the TextTrack's list of cues.", 'NotFoundError');
+        items.splice(i, 1);
+        cueSlots.get(cue).track = null;
+      }
+    }
+    for (const n of ['oncuechange']) Object.defineProperty(TextTrack.prototype, n, { get() { return trackSlots.get(this)[n] || null; }, set(f) {
+      const t = trackSlots.get(this); if (t[n]) this.removeEventListener(n.slice(2), t[n]); t[n] = typeof f === 'function' ? f : null; if (t[n]) this.addEventListener(n.slice(2), t[n]); }, configurable: true, enumerable: true });
+    class TextTrackList extends EventTarget {
+      constructor() { throw new TypeError('Illegal constructor'); }
+      get length() { return this._items.length; }
+      getTrackById(id) { return this._items.find(t => t.id === String(id)) || null; }
+      [Symbol.iterator]() { return this._items[Symbol.iterator](); }
+    }
+    for (const n of ['onaddtrack', 'onremovetrack', 'onchange']) Object.defineProperty(TextTrackList.prototype, n, { get() { return this['_' + n] || null; }, set(f) {
+      if (this['_' + n]) this.removeEventListener(n.slice(2), this['_' + n]); this['_' + n] = typeof f === 'function' ? f : null; if (this['_' + n]) this.addEventListener(n.slice(2), this['_' + n]); }, configurable: true, enumerable: true });
+    const trackList = (el) => {
+      const s = S(el);
+      if (s.tracks) return s.tracks;
+      const target = new EventTarget();
+      Object.setPrototypeOf(target, TextTrackList.prototype);
+      target._items = [];
+      return s.tracks = new Proxy(target, {
+        get(t, k) { if (typeof k === 'string' && /^(0|[1-9]\d*)$/.test(k)) return t._items[+k]; const v = Reflect.get(t, k, t); return typeof v === 'function' ? v.bind(t) : v; },
+        set(t, k, v) { return Reflect.set(t, k, v, t); },
+        has(t, k) { if (typeof k === 'string' && /^(0|[1-9]\d*)$/.test(k)) return +k < t._items.length; return Reflect.has(t, k); },
+        getPrototypeOf() { return TextTrackList.prototype; },
+      });
+    };
+    const newTrack = (kind, label, language, list) => {
+      const t = new EventTarget();
+      Object.setPrototypeOf(t, TextTrack.prototype);
+      const items = [];
+      trackSlots.set(t, { kind, label, language, id: '', mode: 'hidden', cues: items, cueList: cueList(items), list });
+      return t;
+    };
+    def('textTracks', function () { return trackList(this); });
+    for (const [name, value] of [['TextTrack', TextTrack], ['TextTrackList', TextTrackList], ['TextTrackCue', TextTrackCue], ['VTTCue', VTTCue], ['TextTrackCueList', TextTrackCueList]])
+      if (!global[name]) Object.defineProperty(global, name, { value, writable: true, configurable: true, enumerable: false });
     def('srcObject', function () { return S(this).srcObject || null; }, function (v) { S(this).srcObject = v; });
     P.play = function () {
       const el = this, s = S(el);
@@ -3100,7 +3201,17 @@ const char* const kScriptPrelude = R"JS(
       if (!/^(video\/(mp4|webm|ogg|quicktime|x-m4v|mpeg)|audio\/(mp4|mpeg|mp3|webm|ogg|wav|x-wav|aac|flac|x-m4a))\b/.test(t)) return '';
       return /codecs=/.test(t) ? 'probably' : 'maybe';
     };
-    P.addTextTrack = function () { return Object.assign(new EventTarget(), { cues: [], mode: 'disabled', addCue() {}, removeCue() {} }); };
+    P.addTextTrack = function (kind, label = '', language = '') {
+      kind = String(kind);
+      if (!['subtitles', 'captions', 'descriptions', 'chapters', 'metadata'].includes(kind))
+        throw new TypeError("Failed to execute 'addTextTrack' on 'HTMLMediaElement': The provided value '" + kind + "' is not a valid enum value of type TextTrackKind.");
+      const list = trackList(this), raw = list._items;
+      const t = newTrack(kind, String(label), String(language), list);
+      raw.push(t);
+      const e = new Event('addtrack'); e.track = t;
+      queueTask(() => list.dispatchEvent(e));
+      return t;
+    };
     if (typeof HTMLVideoElement === 'function') {
       const V = HTMLVideoElement.prototype;
       Object.defineProperty(V, 'videoWidth', { get() { return info(this)[4]; }, configurable: true, enumerable: true });
@@ -4079,6 +4190,158 @@ const char* const kScriptPrelude = R"JS(
                                ['AbortSignal', AbortSignal], ['NodeFilter', NodeFilter], ['TreeWalker', TreeWalker],
                                ['NodeIterator', NodeIterator]])
     Object.defineProperty(global, name, { value, writable: true, configurable: true, enumerable: false });
+
+  // crypto.subtle (Web Cryptography), what pages use of it: digest (SHA-1/256/384/512);
+  // AES-CBC, AES-CTR, AES-GCM and HMAC keys (raw, generated or imported); encrypt,
+  // decrypt, sign, verify; exportKey raw. The arithmetic is native (__xwebSubtle).
+  if (typeof crypto === 'object' && crypto && !crypto.subtle && typeof __xwebSubtle === 'function') {
+    const native = __xwebSubtle;
+    const slots = new WeakMap();
+    const canonical = { 'aes-cbc': 'AES-CBC', 'aes-ctr': 'AES-CTR', 'aes-gcm': 'AES-GCM', 'hmac': 'HMAC',
+                        'sha-1': 'SHA-1', 'sha-256': 'SHA-256', 'sha-384': 'SHA-384', 'sha-512': 'SHA-512' };
+    const fail = (name, message) => { throw domException(message, name); };
+    const algorithm = (a) => {
+      if (typeof a === 'string') a = { name: a };
+      if (!a || typeof a !== 'object' || a.name === undefined) throw new TypeError("Algorithm: the 'name' member is required");
+      const name = canonical[String(a.name).toLowerCase()];
+      if (!name) fail('NotSupportedError', 'Unrecognized algorithm name');
+      return Object.assign({}, a, { name });
+    };
+    const hashOf = (a) => { const h = algorithm(a.hash); if (!h.name.startsWith('SHA-')) fail('NotSupportedError', 'Unrecognized hash'); return h.name; };
+    const bytesOf = (d, what) => {
+      if (d instanceof ArrayBuffer) return new Uint8Array(d.slice(0));
+      if (ArrayBuffer.isView(d)) return new Uint8Array(d.buffer, d.byteOffset, d.byteLength).slice();
+      throw new TypeError("Failed to execute '" + what + "' on 'SubtleCrypto': The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.");
+    };
+    class CryptoKey {
+      constructor() { throw new TypeError('Illegal constructor'); }
+      get type() { return slots.get(this).type; }
+      get extractable() { return slots.get(this).extractable; }
+      get algorithm() { return slots.get(this).algorithm; }
+      get usages() { return slots.get(this).usages.slice(); }
+      get [Symbol.toStringTag]() { return 'CryptoKey'; }
+    }
+    const makeKey = (alg, raw, extractable, usages) => {
+      const k = Object.create(CryptoKey.prototype);
+      const shown = alg.name === 'HMAC' ? { name: 'HMAC', hash: { name: alg.hash }, length: raw.length * 8 } : { name: alg.name, length: raw.length * 8 };
+      slots.set(k, { type: 'secret', extractable: !!extractable, algorithm: Object.freeze(shown), usages: Object.freeze([...usages]), raw, hash: alg.hash });
+      return k;
+    };
+    const allowed = { 'AES-CBC': ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey'], 'AES-CTR': ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey'],
+                      'AES-GCM': ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey'], 'HMAC': ['sign', 'verify'] };
+    const checkUsages = (name, usages) => {
+      usages = [...usages];
+      for (const u of usages) if (!allowed[name] || !allowed[name].includes(u)) fail('SyntaxError', "Cannot create a key using the specified key usages.");
+      if (!usages.length) fail('SyntaxError', 'Usages cannot be empty when creating a key.');
+      return usages;
+    };
+    const keyFor = (key, name, usage) => {
+      const s = key && slots.get(key);
+      if (!s) throw new TypeError("parameter 2 is not of type 'CryptoKey'.");
+      if (s.algorithm.name !== name || !s.usages.includes(usage)) fail('InvalidAccessError', 'The requested operation is not valid for the provided key');
+      return s;
+    };
+    // (Each answer in a promise, and later: as the spec has the work go in parallel.)
+    const later = (f) => new Promise((resolve, reject) => { queueTask(() => { try { resolve(f()); } catch (e) { reject(e); } }); });
+    const now = (f) => { try { return f(); } catch (e) { return () => { throw e; }; } };
+    const run = (prepare) => { const work = now(prepare); return later(work); };
+    const aes = (op) => function (alg, key, data) {
+      return run(() => {
+        const a = algorithm(alg), d = bytesOf(data, op);
+        const s = keyFor(key, a.name, op);
+        let iv = null, extra = null, tag = 128;
+        if (a.name === 'AES-CBC') { iv = bytesOf(a.iv, op); if (iv.length !== 16) fail('OperationError', 'The provided iv must be 16 bytes'); }
+        else if (a.name === 'AES-CTR') {
+          iv = bytesOf(a.counter, op);
+          if (iv.length !== 16) fail('OperationError', 'The provided counter must be 16 bytes');
+          if (!(a.length >= 1 && a.length <= 128)) fail('OperationError', 'The provided length must be between 1 and 128');
+        } else {
+          iv = bytesOf(a.iv, op);
+          if (a.additionalData !== undefined) extra = bytesOf(a.additionalData, op);
+          if (a.tagLength !== undefined) { tag = a.tagLength; if (![32, 64, 96, 104, 112, 120, 128].includes(tag)) fail('OperationError', 'The tag length is not valid'); }
+        }
+        return () => {
+          const out = native(op, a.name, s.raw, d, iv, extra, tag);
+          if (out === null) fail('OperationError', 'The operation failed for an operation-specific reason');
+          return out;
+        };
+      });
+    };
+    const subtle = {
+      digest(alg, data) {
+        return run(() => { const a = algorithm(alg), d = bytesOf(data, 'digest'); if (!a.name.startsWith('SHA-')) fail('NotSupportedError', 'Unrecognized algorithm name');
+          return () => native('digest', a.name, null, d); });
+      },
+      importKey(format, keyData, alg, extractable, usages) {
+        return run(() => {
+          const a = algorithm(alg);
+          if (a.name.startsWith('SHA-')) fail('NotSupportedError', 'Unrecognized algorithm name');
+          let raw;
+          if (format === 'raw') raw = bytesOf(keyData, 'importKey');
+          else if (format === 'jwk') {
+            if (!keyData || keyData.kty !== 'oct' || typeof keyData.k !== 'string') fail('DataError', 'The JWK is not a secret key');
+            const b = atob(keyData.k.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((keyData.k.length + 3) % 4));
+            raw = Uint8Array.from(b, (c) => c.charCodeAt(0));
+          } else fail('NotSupportedError', 'The key format is not supported');
+          if (a.name !== 'HMAC' && ![16, 24, 32].includes(raw.length)) fail('DataError', 'AES key data must be 128, 192 or 256 bits');
+          const u = checkUsages(a.name, usages);
+          const full = a.name === 'HMAC' ? Object.assign({}, a, { hash: hashOf(a) }) : a;
+          if (a.name === 'HMAC' && !raw.length) fail('DataError', 'HMAC key data must not be empty');
+          return () => makeKey(full, raw, extractable, u);
+        });
+      },
+      generateKey(alg, extractable, usages) {
+        return run(() => {
+          const a = algorithm(alg);
+          if (a.name.startsWith('SHA-')) fail('NotSupportedError', 'Unrecognized algorithm name');
+          const full = a.name === 'HMAC' ? Object.assign({}, a, { hash: hashOf(a) }) : a;
+          const bits = a.name === 'HMAC' ? (a.length || { 'SHA-1': 512, 'SHA-256': 512, 'SHA-384': 1024, 'SHA-512': 1024 }[full.hash]) : a.length;
+          if (a.name !== 'HMAC' && ![128, 192, 256].includes(bits)) fail('OperationError', 'AES key length must be 128, 192 or 256 bits');
+          const u = checkUsages(a.name, usages);
+          return () => makeKey(full, crypto.getRandomValues(new Uint8Array(Math.ceil(bits / 8))), extractable, u);
+        });
+      },
+      exportKey(format, key) {
+        return run(() => {
+          const s = key && slots.get(key);
+          if (!s) throw new TypeError("parameter 2 is not of type 'CryptoKey'.");
+          if (!s.extractable) fail('InvalidAccessError', 'key is not extractable');
+          if (format === 'raw') return () => s.raw.slice().buffer;
+          if (format === 'jwk') {
+            const k = btoa(String.fromCharCode(...s.raw)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+            const alg = s.algorithm.name === 'HMAC' ? 'HS' + s.hash.slice(4) : 'A' + s.raw.length * 8 + s.algorithm.name.slice(4);
+            return () => ({ kty: 'oct', k, alg, ext: true, key_ops: [...s.usages] });
+          }
+          fail('NotSupportedError', 'The key format is not supported');
+        });
+      },
+      encrypt: aes('encrypt'),
+      decrypt: aes('decrypt'),
+      sign(alg, key, data) {
+        return run(() => { const a = algorithm(alg), d = bytesOf(data, 'sign'); const s = keyFor(key, a.name, 'sign');
+          return () => native('hmac', s.hash, s.raw, d); });
+      },
+      verify(alg, key, signature, data) {
+        return run(() => {
+          const a = algorithm(alg), sig = bytesOf(signature, 'verify'), d = bytesOf(data, 'verify');
+          const s = keyFor(key, a.name, 'verify');
+          return () => {
+            const mac = new Uint8Array(native('hmac', s.hash, s.raw, d));
+            if (mac.length !== sig.length) return false;
+            let diff = 0;
+            for (let i = 0; i < mac.length; i++) diff |= mac[i] ^ sig[i];
+            return diff === 0;
+          };
+        });
+      },
+    };
+    class SubtleCrypto { constructor() { throw new TypeError('Illegal constructor'); } get [Symbol.toStringTag]() { return 'SubtleCrypto'; } }
+    for (const [k, f] of Object.entries(subtle)) Object.defineProperty(SubtleCrypto.prototype, k, { value: f, writable: true, configurable: true, enumerable: true });
+    const instance = Object.create(SubtleCrypto.prototype);
+    Object.defineProperty(crypto, 'subtle', { get() { return instance; }, configurable: true, enumerable: true });
+    for (const [name, value] of [['CryptoKey', CryptoKey], ['SubtleCrypto', SubtleCrypto]])
+      Object.defineProperty(global, name, { value, writable: true, configurable: true, enumerable: false });
+  }
 })(this);
 )JS";
 
