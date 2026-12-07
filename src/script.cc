@@ -1486,7 +1486,7 @@ void PageScript::Impl::installWindow() {
     rt.put(g, u"opener", Value::null());       // (no window opened this one)
     rt.put(g, u"frameElement", Value::null()); // (nor is it in a frame)
     rt.put(g, u"document", wrap(doc.root()), host.worker ? js::kConfigurable : 0);   // (a worker's goes)
-    rt.put(g, u"name", str(""));
+    rt.put(g, u"name", str(host.window_name));   // (a frame's: its <iframe>'s name, how SafeFrame hands an ad over)
     rt.put(g, u"closed", Value::boolean(false));
     rt.put(g, u"isSecureContext", Value::boolean(parseUrl(host.url).scheme == "https"));
     rt.put(g, u"origin", str([&] {
@@ -2069,7 +2069,7 @@ void PageScript::Impl::install() {
     const Runtime::Result prelude = rt.evaluate(kScriptPrelude, "prelude");
     if (!prelude.ok) report("the script prelude failed: " + prelude.error);
     // XWEB_EARLY=<script>: for finding what a page does, run before any of its own.
-    if (const char* early = host.worker ? nullptr : std::getenv("XWEB_EARLY")) {
+    if (const char* early = host.worker || host.framed ? nullptr : std::getenv("XWEB_EARLY")) {   // (the page's, not its frames')
         const Runtime::Result r = rt.evaluate(early, "early");
         if (!r.ok) report("XWEB_EARLY failed: " + r.error);
     }

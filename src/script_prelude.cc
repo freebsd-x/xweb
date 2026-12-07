@@ -2046,6 +2046,9 @@ const char* const kScriptPrelude = R"JS(
 
   // An <iframe>'s window, as a cross-origin one looks from outside: we don't run what's
   // inside, so messages to it go nowhere, but scripts that post to it carry on.
+  const framePost = global.__xwebFramePost, parentPost = global.__xwebParentPost;
+  delete global.__xwebFramePost;
+  delete global.__xwebParentPost;
   if (typeof HTMLIFrameElement === 'function') {
     const frames = new WeakMap();
     Object.defineProperty(HTMLIFrameElement.prototype, 'contentWindow', {
@@ -2058,7 +2061,13 @@ const char* const kScriptPrelude = R"JS(
           // constructors from a frame's (rrweb's contentWindow.Element.prototype, a clean
           // Array or fetch), and there's only the one realm to give them.
           const own = {
-            postMessage() {}, focus() {}, blur() {}, close() {},
+            postMessage(data, targetOrigin, transfer) {
+              if (typeof framePost !== 'function') return;
+              let target = targetOrigin && typeof targetOrigin === 'object' ? targetOrigin.targetOrigin : targetOrigin;
+              target = target === undefined ? '/' : String(target);
+              framePost(frame, wire.encode(data), target === '/' ? location.origin : target);
+            },
+            focus() {}, blur() {}, close() {},
             addEventListener() {}, removeEventListener() {}, dispatchEvent() { return true; },
             get closed() { return !frame.isConnected; },
             get parent() { return global; }, get top() { return global; }, get opener() { return null; },
@@ -4296,6 +4305,38 @@ const char* const kScriptPrelude = R"JS(
     return { encode, decode };
   })();
   Object.defineProperty(global, '__xwebWire', { value: wire, configurable: true });
+
+  // A framed page's window.parent and top: its page's window, as one of another origin
+  // looks (postMessage, and little else to reach).
+  let parentWindow = null;
+  if (global.__xwebFramed) {
+    delete global.__xwebFramed;
+    parentWindow = {
+      postMessage(data, targetOrigin, transfer) {
+        let target = targetOrigin && typeof targetOrigin === 'object' ? targetOrigin.targetOrigin : targetOrigin;
+        target = target === undefined ? '/' : String(target);
+        if (typeof parentPost === 'function') parentPost(wire.encode(data), target === '/' ? location.origin : target);
+      },
+      focus() {}, blur() {}, close() {},
+      get closed() { return false; }, get length() { return 1; }, get opener() { return null; },
+      get location() { throw domException("Blocked a frame from accessing a cross-origin frame.", 'SecurityError'); },
+      get document() { throw domException("Blocked a frame from accessing a cross-origin frame.", 'SecurityError'); },
+    };
+    for (const k of ['self', 'window', 'parent', 'top', 'frames'])
+      Object.defineProperty(parentWindow, k, { get() { return parentWindow; }, configurable: true });
+    for (const k of ['parent', 'top'])
+      Object.defineProperty(global, k, { get() { return parentWindow; }, set(v) {}, configurable: true, enumerable: true });
+    Object.defineProperty(global, 'frameElement', { value: null, writable: true, configurable: true, enumerable: true });
+  }
+  // A message from the page this one's framed in, or from a frame of this one: a task.
+  Object.defineProperty(global, '__xwebFrameMessage', { value: (items, origin, iframe) => {
+    let data;
+    try { data = wire.decode(items); } catch (e) { return; }
+    queueTask(() => {
+      const source = iframe ? iframe.contentWindow : parentWindow;
+      global.dispatchEvent(new MessageEvent('message', { data, origin, source, lastEventId: '', ports: [] }));
+    });
+  }, configurable: true });
 
   // Web Workers: new Worker(url) runs that script in an engine of its own, on its own
   // thread; postMessage and "message" events go between (by wire, above).

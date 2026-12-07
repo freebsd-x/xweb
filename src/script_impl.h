@@ -233,6 +233,22 @@ inline const char* kStyleProperties[] = {
 }  // namespace script_detail
 using namespace script_detail;
 
+// One item of a message's wire (the prelude's wire.encode: primitives and ArrayBuffers),
+// out of any engine: script_worker.cc.
+struct WireItem {
+    enum Kind : uint8_t { Undefined, Null, Boolean, Number, String, Buffer } kind = Undefined;
+    double number = 0;
+    std::u16string text;     // a String's
+    std::string bytes;       // a Buffer's
+};
+using Wire = std::vector<WireItem>;
+struct CrossMessage {
+    Wire items;
+};
+std::optional<Wire> wireFrom(Runtime& rt, const Value& v);
+Value wireTo(Runtime& rt, const Wire& w);
+void detachAll(Runtime& rt, const Value& list);
+
 struct PageScript::Impl {
     double probe_at = 0;      // XWEB_PROBE: when (page time, ms)
     bool probe_done = false;

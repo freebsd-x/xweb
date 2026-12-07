@@ -17,20 +17,13 @@ namespace fbx::xweb {
 
 namespace {
 
-// One item of a wire, out of any engine.
-struct WireItem {
-    enum Kind : uint8_t { Undefined, Null, Boolean, Number, String, Buffer } kind = Undefined;
-    double number = 0;
-    std::u16string text;     // a String's
-    std::string bytes;       // a Buffer's
-};
-using Wire = std::vector<WireItem>;
-
 PropertyKey indexKey(uint64_t i) {
     std::u16string k;
     for (const char c : std::to_string(i)) k += static_cast<char16_t>(c);
     return PropertyKey(std::move(k));
 }
+
+}  // namespace
 
 // A wire, read out of this engine (it's an array the prelude made).
 std::optional<Wire> wireFrom(Runtime& rt, const Value& v) {
@@ -77,6 +70,8 @@ void detachAll(Runtime& rt, const Value& list) {
     const uint64_t n = rt.lengthOf(list.asObject());
     for (uint64_t i = 0; i < n && i < 4096; ++i) (void)rt.detachArrayBuffer(rt.get(list, indexKey(i)));
 }
+
+namespace {
 
 // What a worker's scope is, past the prelude a page has: run once it's evaluated.
 constexpr const char* kWorkerScope = R"JS(
@@ -256,9 +251,41 @@ void PageScript::Impl::runWorker(std::shared_ptr<Inbox> parent, std::shared_ptr<
     // Its own workers stop with it (the Impl's going does that), then it.
 }
 
-// The page's side: new Worker() starts one; its messages go to its inbox.
+void PageScript::receiveMessage(std::shared_ptr<const CrossMessage> message, const std::string& origin, const Node* from_frame) {
+    Impl& s = *impl_;
+    if (!message) return;
+    s.task([&] {
+        s.callGlobal(u"__xwebFrameMessage", {wireTo(s.rt, message->items), Value::string(js::utf16(origin)), from_frame ? s.wrap(from_frame) : Value::null()});
+    });
+    s.drainMicrotasks();
+}
+
+// The page's side: new Worker() starts one; its messages go to its inbox. And a frame's
+// window's postMessage, either way.
 void PageScript::Impl::installWorkers() {
     Impl* self = this;
+    if (host.framed) rt.put(rt.global(), u"__xwebFramed", Value::boolean(true));
+    // __xwebFramePost(iframe, wire, targetOrigin): to a frame of this page.
+    method(rt.global(), u"__xwebFramePost", 3, [self](Runtime& rt, const Value&, Args a) {
+        if (!self->host.post_to_frame || !arg(a, 0).isObject()) return Value::undefined();
+        const Node* frame = self->thisElement(arg(a, 0));
+        std::optional<Wire> w = wireFrom(rt, arg(a, 1));
+        if (!w) rt.throwError("TypeError", "a message that couldn't be sent");
+        auto m = std::make_shared<CrossMessage>();
+        m->items = std::move(*w);
+        self->host.post_to_frame(frame, std::move(m), js::utf8(rt.toStringValue(arg(a, 2))));
+        return Value::undefined();
+    });
+    // __xwebParentPost(wire, targetOrigin): from this frame to its page.
+    method(rt.global(), u"__xwebParentPost", 2, [self](Runtime& rt, const Value&, Args a) {
+        if (!self->host.post_to_parent) return Value::undefined();
+        std::optional<Wire> w = wireFrom(rt, arg(a, 0));
+        if (!w) rt.throwError("TypeError", "a message that couldn't be sent");
+        auto m = std::make_shared<CrossMessage>();
+        m->items = std::move(*w);
+        self->host.post_to_parent(std::move(m), js::utf8(rt.toStringValue(arg(a, 1))));
+        return Value::undefined();
+    });
     // __xwebWorkerStart(id, url, source, name)
     method(rt.global(), u"__xwebWorkerStart", 4, [self](Runtime& rt, const Value&, Args a) {
         const int id = static_cast<int>(rt.toNumber(arg(a, 0)));

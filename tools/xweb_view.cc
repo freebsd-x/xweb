@@ -416,6 +416,20 @@ struct Page {
     std::unique_ptr<web::PageScript> script;      // its scripts' world; UI thread only. Last: it refers to doc
 };
 
+// scheme://host[:port], as a page's origin is said.
+std::string webOrigin(const std::string& url) {
+    const web::Url u = web::parseUrl(url);
+    if (u.scheme != "http" && u.scheme != "https") return "null";
+    return u.scheme + "://" + u.authority;
+}
+
+// Whether a message posted for `target` (postMessage's targetOrigin: "*", or a URL whose
+// origin it's for) may go to the page at `url`.
+bool originAllows(const std::string& target, const std::string& url) {
+    if (target == "*") return true;
+    return webOrigin(target) == webOrigin(url) && webOrigin(url) != "null";
+}
+
 std::string findBase(const web::Document& doc, const std::string& url) {
     std::vector<const web::Node*> todo{doc.root()};
     while (!todo.empty()) {
@@ -887,15 +901,37 @@ public:
     void onSheetsWanted(std::function<void(const std::shared_ptr<Page>&, std::vector<std::string>)> f) { on_sheets_ = std::move(f); }
     // An <iframe>'s page wanted: (the page, the iframe, its absolute URL).
     void onFrameWanted(std::function<void(const std::shared_ptr<Page>&, const web::Node*, std::string)> f) { on_frame_ = std::move(f); }
-    // An <iframe>'s page, fetched with its stylesheets (not its scripts): drawn in its area.
+    // An <iframe>'s page, fetched with its stylesheets and scripts: drawn in its area.
     void setFrame(const web::Node* iframe, std::shared_ptr<Page> frame) {
         frames_[iframe].page = std::move(frame);
         invalidate();
+    }
+    // The frames' pages there are, by their <iframe>s.
+    [[nodiscard]] std::vector<std::pair<const web::Node*, std::shared_ptr<Page>>> framePages() const {
+        std::vector<std::pair<const web::Node*, std::shared_ptr<Page>>> out;
+        for (const auto& [n, f] : frames_)
+            if (f.page) out.emplace_back(n, f.page);
+        return out;
+    }
+    [[nodiscard]] std::shared_ptr<Page> framePage(const web::Node* iframe) const {
+        const auto it = frames_.find(iframe);
+        return it == frames_.end() ? nullptr : it->second.page;
+    }
+    [[nodiscard]] const web::Node* frameOf(const Page* page) const {
+        for (const auto& [n, f] : frames_)
+            if (f.page.get() == page) return n;
+        return nullptr;
+    }
+    // Its area's size, as last laid out (0: not yet).
+    [[nodiscard]] std::pair<float, float> frameSize(const web::Node* iframe) const {
+        const auto it = frames_.find(iframe);
+        return it == frames_.end() ? std::pair<float, float>{0, 0} : std::pair<float, float>{it->second.w, it->second.h};
     }
 
     void show(std::shared_ptr<Page> page) {
         popup_ = nullptr;
         page_ = std::move(page);
+        frames_.clear();   // (the last page's, by nodes of its that are gone)
         // (Nothing of the last page's: its nodes are gone.)
         animator_.clear();
         container_sizes_.clear();
@@ -2944,6 +2980,7 @@ private:
     struct Frame {
         std::string url;                 // what was asked for
         std::shared_ptr<Page> page;      // once it's here
+        float w = 0, h = 0;              // its area, as last laid out
     };
     std::map<const web::Node*, Frame> frames_;
 
@@ -2976,6 +3013,8 @@ private:
                 if (on_frame_ && frames_.size() <= 32) on_frame_(page_, op.node, url);
                 continue;
             }
+            f.w = op.w;
+            f.h = op.h;
             if (!f.page || !f.page->doc || ++frames_drawn > 16) continue;
             Page& child = *f.page;
             std::vector<std::string> missing;
@@ -3071,7 +3110,10 @@ public:
         });
         node_->onFrameWanted([this](const std::shared_ptr<Page>& page, const web::Node* iframe, std::string url) {
             const uint64_t mine = generation_.load();
-            std::thread([this, page, iframe, url = std::move(url), mine] {
+            // <iframe sandbox> without allow-scripts: its scripts don't run.
+            bool scripted = true;
+            if (const std::string* sb = iframe->attr("sandbox")) scripted = (" " + *sb + " ").find(" allow-scripts ") != std::string::npos;
+            std::thread([this, page, iframe, url = std::move(url), mine, scripted] {
                 Resource got = load(url, web::sameSite(page->url, url), referrerFor(page->url, url));
                 if (!got.ok || got.http_status >= 400 || generation_.load() != mine) return;
                 if (!got.content_type.empty() && got.content_type.find("html") == std::string::npos) return;
@@ -3111,10 +3153,18 @@ public:
                     todo.insert(todo.end(), n->children.rbegin(), n->children.rend());
                 }
                 loadSheets(*child, generation_, mine);
-                XApplication::post([this, page, iframe, child, mine] {
+                if (scripted) loadScripts(*child, generation_, mine);
+                // XWEB_DEBUG_FRAMES=1: each frame's page as it comes.
+                if (std::getenv("XWEB_DEBUG_FRAMES"))
+                    std::fprintf(stderr, "[frame] %s: %zu scripts%s\n", child->url.c_str(), child->scripts.size(), scripted ? "" : " (sandboxed: not run)");
+                XApplication::post([this, page, iframe, child, mine, scripted] {
                     if (generation_.load() != mine || node_->page() != page.get()) return;
                     node_->setFrame(iframe, child);
                     relayout_wanted_ = true;
+                    if (scripted && !std::getenv("XWEB_NO_FRAME_SCRIPTS")) {
+                        startScripts(child, iframe);
+                        frame_scripts_running_.push_back(child);
+                    }
                 });
             }).detach();
         });
@@ -3364,6 +3414,20 @@ public:
                     page->script->animationEvent(const_cast<web::Node*>(e.node), e.type, e.name, e.elapsed, e.pseudo);
                 if (page->script->takeDirty()) node_->invalidate(true);
             }
+        // Frames' scripts: some more of those starting, and the timers of the rest.
+        for (const auto& [iframe, child] : node_->framePages()) {
+            if (!child->script) continue;
+            if (const auto it = std::find_if(frame_scripts_running_.begin(), frame_scripts_running_.end(), [&](const auto& w) { return w.lock() == child; });
+                it != frame_scripts_running_.end()) {
+                if (child->script->runSome(20)) frame_scripts_running_.erase(it);
+                else XApplication::wakeIn(0);
+            } else if (child->script->busy()) {
+                child->script->tick(child->script->framesDue() && node_->mayDraw());
+            }
+            if (child->script->takeDirty()) node_->invalidate();
+            if (const auto due = child->script->dueIn()) XApplication::wakeIn(*due);
+        }
+        std::erase_if(frame_scripts_running_, [](const std::weak_ptr<Page>& w) { return w.expired(); });
         // The page's event loop: timers and animation frames.
         if (Page* page = node_->page(); page && page->script) {
             // Its animation frames when there may be a draw after them.
@@ -3390,6 +3454,7 @@ private:
     uint64_t refresh_gen_ = 0;
     std::shared_ptr<Page> scripts_running_;   // its scripts are being run, a few at a time
     std::shared_ptr<Page> scripts_pending_;   // installed, its scripts not run yet
+    std::vector<std::weak_ptr<Page>> frame_scripts_running_;   // frames' pages whose scripts are still starting
     int scripts_wait_frames_ = 0;
     std::chrono::steady_clock::time_point load_started_ = std::chrono::steady_clock::now();
 
@@ -3639,7 +3704,9 @@ private:
 
     // The page's scripts run once it's shown, in its own world; what they ask of the
     // browser goes through these.
-    void startScripts(const std::shared_ptr<Page>& page) {
+    // A frame's (`frame`: its <iframe> in the page shown) run in a world of their own too,
+    // by way of what of this a frame's can have (not the page's geometry, nor its media).
+    void startScripts(const std::shared_ptr<Page>& page, const web::Node* frame = nullptr) {
         web::PageScript::Host host;
         host.url = page->url;
         host.base = page->base;
@@ -3647,6 +3714,12 @@ private:
         XApplication::windowSize(w, h);
         host.viewport_w = w > 0 ? static_cast<float>(w) : 1000;
         host.viewport_h = h > 0 ? static_cast<float>(h) - kToolbarHeight : 800;
+        if (frame) {
+            if (const std::string* name = frame->attr("name")) host.window_name = *name;
+            const auto [fw, fh] = node_->frameSize(frame);
+            host.viewport_w = fw > 0 ? fw : 300;
+            host.viewport_h = fh > 0 ? fh : 150;
+        }
         host.forms = &page->forms;
         host.breathe = [] { XApplication::breathe(); };
         host.wake = [] { XApplication::post([] {}); };
@@ -3939,6 +4012,53 @@ private:
                 });
             }).detach();
         };
+        // postMessage: a page's to its frames, a frame's to its page; each where its
+        // target origin allows, as a task of the other's.
+        if (!frame) {
+            host.post_to_frame = [this, from = webOrigin(page->url)](const web::Node* iframe, std::shared_ptr<const web::CrossMessage> m, const std::string& target) {
+                std::shared_ptr<Page> child = node_->framePage(iframe);
+                if (std::getenv("XWEB_DEBUG_FRAMES"))
+                    std::fprintf(stderr, "[frame] page -> %s (for %s)%s\n", child ? child->url.substr(0, 80).c_str() : "(no frame page)", target.c_str(),
+                                 child && child->script && originAllows(target, child->url) ? "" : ", not delivered");
+                if (!child || !child->script || !originAllows(target, child->url)) return;
+                XApplication::post([this, weak = std::weak_ptr<Page>(child), m, from] {
+                    std::shared_ptr<Page> c = weak.lock();
+                    if (!c || !c->script) return;
+                    c->script->receiveMessage(m, from, nullptr);
+                    if (c->script->takeDirty()) node_->invalidate();
+                });
+            };
+        } else {
+            host.framed = true;
+            host.post_to_parent = [this, weak = std::weak_ptr<Page>(page), from = webOrigin(page->url)](std::shared_ptr<const web::CrossMessage> m, const std::string& target) {
+                XApplication::post([this, weak, m, from, target] {
+                    std::shared_ptr<Page> child = weak.lock();
+                    Page* top = node_->page();
+                    const web::Node* iframe = child ? node_->frameOf(child.get()) : nullptr;
+                    if (std::getenv("XWEB_DEBUG_FRAMES"))
+                        std::fprintf(stderr, "[frame] %s -> page (for %s)%s\n", child ? child->url.substr(0, 80).c_str() : "(gone)", target.c_str(),
+                                     iframe && top && top->script && originAllows(target, top->url) ? "" : ", not delivered");
+                    if (!iframe || !top || !top->script || !originAllows(target, top->url)) return;
+                    top->script->receiveMessage(m, from, iframe);
+                    if (top->script->takeDirty()) node_->invalidate(true);
+                });
+            };
+            // Not the page's: where things are on it, its scrolling, its media, its links.
+            host.console = [](std::string_view level, const std::string& text) { std::cerr << "[frame " << level << "] " << text << "\n"; };
+            host.navigate = nullptr;
+            host.rect = [](const web::Node*) -> std::optional<web::ElementRect> { return std::nullopt; };
+            host.text_rects = [](const web::Node*) { return std::vector<web::ElementRect>{}; };
+            host.element_at = [](float, float) -> web::Node* { return nullptr; };
+            host.computed_style = [](const web::Node*) -> std::shared_ptr<const std::unordered_map<std::string, std::string>> { return nullptr; };
+            host.computed_value = [](const web::Node*, const std::string&) -> std::optional<std::string> { return std::nullopt; };
+            host.media_control = [](const web::Node*, const std::string&, double) {};
+            host.media_state = [](const web::Node*) -> std::optional<web::PageScript::Host::MediaState> { return std::nullopt; };
+            host.activate = nullptr;
+            host.submit = nullptr;
+            host.focus = nullptr;
+            host.scroll_to = nullptr;
+            host.scroll_y = nullptr;
+        }
         page->script = std::make_unique<web::PageScript>(*page->doc, std::move(host));
         page->script->begin([raw](const std::string& url) -> std::optional<std::string> {
             const auto it = raw->scripts.find(url);

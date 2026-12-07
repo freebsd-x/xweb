@@ -2267,3 +2267,73 @@ TEST(Script, Workers) {
     EXPECT_EQ(console, "log:got sent 0; undefined,undefined,function,true,function,calc; 256/4; true; true; 1; true; error true\n");
     script.reset();   // (the looping worker ended with terminate(); the other ends here)
 }
+
+// A page and a frame in it, each its own engine: postMessage both ways (the browser's
+// part, which checks the target origin, played here). The frame's parent is its page's
+// window, not its own; a message's source is the window it came from.
+TEST(Script, FrameMessages) {
+    auto outer_doc = parseHtml(R"(<body><iframe id=f src="https://frame.example/w.html"></iframe><script>
+        const f = document.getElementById('f'), out = [];
+        addEventListener('message', (e) => {
+          out.push(e.origin + ' ' + (e.source === f.contentWindow) + ' ' + e.data.n + ' ' + e.data.buf.byteLength);
+          if (out.length === 1) f.contentWindow.postMessage({ n: e.data.n + 1 }, 'https://frame.example');
+          else console.log('page got ' + out.join('; '));
+        });
+        f.contentWindow.postMessage('wrong origin', 'https://elsewhere.example');
+        </script>)");
+    auto inner_doc = parseHtml(R"(<body><script>
+        const seen = [parent === window, top === parent, window.frameElement];
+        try { parent.location.href; } catch (e) { seen.push(e.name); }
+        addEventListener('message', (e) => {
+          console.log('frame got ' + e.origin + ' ' + (e.source === parent) + ' ' + JSON.stringify(e.data) + ' ' + seen.join(','));
+          parent.postMessage({ n: e.data.n + 1, buf: new ArrayBuffer(3) }, '*');
+        });
+        parent.postMessage({ n: 1, buf: new ArrayBuffer(2) }, '*');
+        </script>)");
+    const auto frameNode = [&]() -> const Node* {
+        std::vector<Node*> todo{outer_doc->root()};
+        while (!todo.empty()) {
+            Node* n = todo.back();
+            todo.pop_back();
+            if (n->isHtml("iframe")) return n;
+            todo.insert(todo.end(), n->children.begin(), n->children.end());
+        }
+        return nullptr;
+    };
+    std::string console;
+    std::unique_ptr<PageScript> outer, inner;
+    std::vector<std::function<void()>> posted;   // (the browser's loop, as it were)
+    const Node* iframe = nullptr;
+    PageScript::Host oh;
+    oh.url = "https://example.org/page.html";
+    oh.base = oh.url;
+    oh.console = [&console](std::string_view, const std::string& text) { console += text + "\n"; };
+    oh.post_to_frame = [&](const Node* f, std::shared_ptr<const CrossMessage> m, const std::string& target) {
+        if (target != "*" && target != "https://frame.example") return;   // (not that frame's origin)
+        posted.push_back([&, m] { inner->receiveMessage(m, "https://example.org", nullptr); });
+        iframe = f;
+    };
+    PageScript::Host ih;
+    ih.url = "https://frame.example/w.html";
+    ih.base = ih.url;
+    ih.framed = true;
+    ih.console = oh.console;
+    ih.post_to_parent = [&](std::shared_ptr<const CrossMessage> m, const std::string& target) {
+        if (target != "*" && target != "https://example.org") return;
+        posted.push_back([&, m] { outer->receiveMessage(m, "https://frame.example", frameNode()); });
+    };
+    outer = std::make_unique<PageScript>(*outer_doc, oh);
+    outer->run([](const std::string&) { return std::nullopt; });
+    inner = std::make_unique<PageScript>(*inner_doc, ih);
+    inner->run([](const std::string&) { return std::nullopt; });
+    for (int i = 0; i < 200 && console.find("page got") == std::string::npos; ++i) {
+        std::vector<std::function<void()>> now;
+        now.swap(posted);
+        for (auto& f : now) f();
+        outer->tick();
+        inner->tick();
+    }
+    EXPECT_EQ(console, "frame got https://example.org true {\"n\":2} false,true,,SecurityError\n"
+                       "page got https://frame.example true 1 2; https://frame.example true 3 3\n");
+    EXPECT_EQ(iframe, frameNode());
+}

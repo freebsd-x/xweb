@@ -24,6 +24,10 @@ struct ElementRect {
     float lx = 0, ly = 0, lw = -1, lh = -1;   // laid out, the transforms it's in aside (lw < 0: the same)
 };
 
+// A message's data between two scripts' engines (a page and its frame, or its worker): copied
+// out of the one, made again in the other. Opaque outside the script code.
+struct CrossMessage;
+
 class PageScript {
 public:
     // What the page's scripts can ask of the browser around them.
@@ -84,6 +88,13 @@ public:
         // message): brings the page's loop round.
         std::function<void()> wake;
         bool worker = false;   // a worker's script (script_worker.cc makes those)
+        // A frame's: its window.parent and top are its page's (posted to, not reached into).
+        bool framed = false;
+        std::string window_name;   // window.name to begin with (a frame's: its <iframe name>)
+        // postMessage to a frame of this page (the <iframe>), or from a frame to its page:
+        // the browser hands it to that one's receiveMessage if target_origin allows.
+        std::function<void(const Node* iframe, std::shared_ptr<const struct CrossMessage> message, const std::string& target_origin)> post_to_frame;
+        std::function<void(std::shared_ptr<const struct CrossMessage> message, const std::string& target_origin)> post_to_parent;
         std::function<void(const std::string& url, const std::string& charset, bool module, std::function<void(std::optional<std::string>)> done)> fetch_script;
         // fetch() and XMLHttpRequest: the request, and later on this thread its response.
         // The browser decides what a page may reach (see the viewer's policy).
@@ -189,6 +200,10 @@ public:
     // A <canvas>'s pixels as its scripts drew them, and a number that changes whenever
     // they do (null: nothing was drawn on it).
     [[nodiscard]] std::shared_ptr<const Raster> canvasImage(const Node* canvas, uint64_t& version) const;
+
+    // A message posted to this page's window: from the page it's framed in (from_frame null,
+    // `origin` the page's), or from its frame `from_frame` (an <iframe> of this page).
+    void receiveMessage(std::shared_ptr<const CrossMessage> message, const std::string& origin, const Node* from_frame);
 
 private:
     struct Impl;
