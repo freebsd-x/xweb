@@ -2354,6 +2354,11 @@ void PageScript::mediaEvent(Node* media, const std::string& type) {
 
 void PageScript::scrolled() { impl_->fire(nullptr, u"scroll", false, false); }
 
+std::shared_ptr<MediaSourceStreams> PageScript::mediaSource(const std::string& url) const {
+    const auto it = impl_->media_source_urls.find(url);
+    return it == impl_->media_source_urls.end() ? nullptr : it->second;
+}
+
 std::optional<double> PageScript::dueIn() const {
     const Impl& s = *impl_;
     if (!s.tasks.empty() || !s.sheet_events.empty()) return 0;
@@ -2401,7 +2406,9 @@ void PageScript::tick(bool draw) {
         const double t0 = perf ? s.now() : 0;
         run();
         if (!perf) return;
-        if (const double ms = s.now() - t0; ms >= 50) {
+        // (XWEB_DEBUG_PERF_MS=n: those that took n ms or more, not 50.)
+        static const double slow = std::getenv("XWEB_DEBUG_PERF_MS") ? std::strtod(std::getenv("XWEB_DEBUG_PERF_MS"), nullptr) : 50;
+        if (const double ms = s.now() - t0; ms >= slow) {
             std::string text;
             try {
                 const Value proto = s.rt.get(s.rt.get(Value::object(s.rt.global()), u"Function"), u"prototype");

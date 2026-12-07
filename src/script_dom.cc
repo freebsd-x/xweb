@@ -761,6 +761,75 @@ void PageScript::Impl::installDom() {
         self->host.media_control(n, js::utf8(rt.toStringValue(arg(a, 1))), rt.toNumber(arg(a, 2)));
         return Value::boolean(true);
     });
+    // __xwebMse(op, ...): Media Source Extensions' native side, for the prelude.
+    //   "supports", type -> bool              "create" -> a MediaSource's number
+    //   "add", source, type -> a SourceBuffer's number
+    //   "url", source, url                     "revoke", url
+    //   "append", buffer, bytes -> false if they aren't fragmented MP4
+    //   "buffered", buffer -> [start, end, start, end...]
+    //   "remove", buffer, start, end           "end", source
+    method(rt.global(), u"__xwebMse", 4, [self](Runtime& rt, const Value&, Args a) -> Value {
+        const std::string op = js::utf8(rt.toStringValue(arg(a, 0)));
+        const int id = static_cast<int>(rt.toNumber(arg(a, 1)));
+        const auto buffer = [&]() -> std::shared_ptr<MediaStream> {
+            const auto it = self->media_buffers.find(id);
+            return it == self->media_buffers.end() ? nullptr : it->second;
+        };
+        if (op == "supports") return Value::boolean(mediaSourceSupports(js::utf8(rt.toStringValue(arg(a, 1)))));
+        if (op == "create") {
+            const int n = ++self->media_next;
+            self->media_sources[n] = std::make_shared<MediaSourceStreams>();
+            return Value::number(n);
+        }
+        if (op == "add") {
+            const auto it = self->media_sources.find(id);
+            if (it == self->media_sources.end()) return Value::null();
+            auto stream = std::make_shared<MediaStream>(js::utf8(rt.toStringValue(arg(a, 2))));
+            {
+                std::lock_guard<std::mutex> lock(it->second->mu);
+                it->second->buffers.push_back(stream);
+            }
+            const int n = ++self->media_next;
+            self->media_buffers[n] = std::move(stream);
+            return Value::number(n);
+        }
+        if (op == "url") {
+            if (const auto it = self->media_sources.find(id); it != self->media_sources.end())
+                if (self->media_source_urls.size() < 1000) self->media_source_urls[js::utf8(rt.toStringValue(arg(a, 2)))] = it->second;
+            return Value::undefined();
+        }
+        if (op == "revoke") {
+            self->media_source_urls.erase(js::utf8(rt.toStringValue(arg(a, 1))));
+            return Value::undefined();
+        }
+        if (op == "append") {
+            std::string bytes;
+            const auto b = buffer();
+            if (!b || !rt.bufferBytes(arg(a, 2), bytes)) return Value::boolean(false);
+            return Value::boolean(b->append(bytes));
+        }
+        if (op == "buffered") {
+            std::vector<Value> out;
+            if (const auto b = buffer())
+                for (const auto& [s, e] : b->buffered()) {
+                    out.push_back(Value::number(s));
+                    out.push_back(Value::number(e));
+                }
+            return Value::object(rt.newArray(out));
+        }
+        if (op == "remove") {
+            if (const auto b = buffer()) b->remove(rt.toNumber(arg(a, 2)), rt.toNumber(arg(a, 3)));
+            return Value::undefined();
+        }
+        if (op == "end") {
+            if (const auto it = self->media_sources.find(id); it != self->media_sources.end()) {
+                std::lock_guard<std::mutex> lock(it->second->mu);
+                for (const auto& b : it->second->buffers) b->end();
+            }
+            return Value::undefined();
+        }
+        return Value::undefined();
+    });
     // __xwebMediaState(element): [loaded, ended, duration, time, width, height], or null.
     method(rt.global(), u"__xwebMediaState", 1, [self](Runtime& rt, const Value&, Args a) {
         if (!self->host.media_state || !arg(a, 0).isObject()) return Value::null();

@@ -14,6 +14,7 @@
 
 #include "xweb/dom.h"
 #include "xweb/forms.h"
+#include "xweb/media_source.h"
 #include "xweb/paint.h"
 
 namespace fbx::xweb {
@@ -157,6 +158,9 @@ public:
     void mediaEvent(Node* media, const std::string& type);
     // An image has come (or failed): "load" (or "error") at each <img> showing it.
     void imageLoaded(const std::string& url, bool ok);
+    // The MediaSource a blob: URL was made for (URL.createObjectURL), with what its
+    // SourceBuffers have been given: what a <video> showing that URL plays. Null if none.
+    [[nodiscard]] std::shared_ptr<MediaSourceStreams> mediaSource(const std::string& url) const;
     // A stylesheet has come (or failed): "load" (or "error") at each <link> that names it,
     // as a stylesheet or a style preload (loadCSS's onload switches rel to stylesheet).
     void sheetLoaded(const std::string& url, bool ok);

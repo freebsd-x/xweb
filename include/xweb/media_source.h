@@ -1,0 +1,92 @@
+#pragma once
+
+// Media Source Extensions: what a page's script appends to a SourceBuffer, kept here as
+// one byte stream (its initialization segment, then its media segments, in the order
+// they came) for the browser's decoder to read as it plays. Fragmented MP4: what each
+// media segment holds is worked out from its boxes, for `buffered`.
+//
+// Appended to on the page's thread; read on a decoder's, which waits for what hasn't
+// come yet.
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace fbx::xweb {
+
+class MediaStream {
+public:
+    explicit MediaStream(std::string mime) : mime_(std::move(mime)) {}
+
+    // What it was made for ("video/mp4; codecs=...").
+    [[nodiscard]] const std::string& mime() const noexcept { return mime_; }
+    [[nodiscard]] bool video() const noexcept { return mime_.rfind("video/", 0) == 0; }
+
+    // More of it. False if what came isn't fragmented MP4 as far as it was read (the
+    // page's SourceBuffer then has an error).
+    bool append(std::string_view bytes);
+    // No more will come (endOfStream()): a reader at the end has it all.
+    void end();
+    // What's in it, as time ranges (seconds), merged where they meet.
+    [[nodiscard]] std::vector<std::pair<double, double>> buffered() const;
+    // Those times taken out of what it says it has (SourceBuffer.remove()). (The bytes
+    // stay, for a reader that's on its way through them.)
+    void remove(double start, double end);
+
+    // Up to `size` bytes at `offset` into `out`, waiting for them to come: how many; 0 at
+    // the end (it's ended and all's been read); -1 once `cancel` is set (and wake()
+    // called) or the bytes there were let go of.
+    int64_t read(int64_t offset, uint8_t* out, int64_t size, const std::atomic<bool>& cancel);
+    // A reader waiting is to look at its `cancel` again.
+    void wake();
+
+    // How many bytes have come (and been let go of: the first ones, once far behind a reader).
+    [[nodiscard]] int64_t appended() const;
+
+private:
+    void parse();   // the boxes that have come in whole since the last time
+
+    const std::string mime_;
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    std::string bytes_;   // from base_ on
+    int64_t base_ = 0;
+    int64_t parsed_ = 0;     // (an offset) where the next top-level box starts
+    int64_t read_to_ = 0;    // the furthest a reader has read
+    bool ended_ = false, broken_ = false;
+    // From the initialization segment: each track's timescale and default sample duration.
+    struct Track {
+        uint32_t timescale = 0;
+        uint32_t default_duration = 0;
+    };
+    std::map<uint32_t, Track> tracks_;
+    std::vector<std::pair<double, double>> ranges_;   // in order, not touching
+    void addRange(double start, double end);
+};
+
+// A page's MediaSource: its SourceBuffers' streams, by the order they were added.
+struct MediaSourceStreams {
+    std::mutex mu;
+    std::vector<std::shared_ptr<MediaStream>> buffers;
+    // The one the pictures come from (the first for video/, else the first).
+    [[nodiscard]] std::shared_ptr<MediaStream> videoStream() {
+        std::lock_guard<std::mutex> lock(mu);
+        for (const auto& b : buffers)
+            if (b->video()) return b;
+        return buffers.empty() ? nullptr : buffers.front();
+    }
+};
+
+// Whether a SourceBuffer may be made for this type (MediaSource.isTypeSupported):
+// fragmented MP4 of what FFmpeg here decodes (H.264, H.265, AV1 and VP9 pictures; AAC,
+// MP3, Opus, AC-3 sound).
+[[nodiscard]] bool mediaSourceSupports(std::string_view type);
+
+}  // namespace fbx::xweb

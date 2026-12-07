@@ -1620,6 +1620,72 @@ TEST(Script, NamesComingLaterAreFound) {
 // An image's load event comes once for its source, not again each time that picture comes
 // back (another new Image() of it, answered from the cache): an onload that made another
 // of the same picture ran twice as often each time round (jtbc.co.kr's page stalled).
+// Media Source Extensions: a MediaSource given to a <video> by its URL opens a task later;
+// what's appended to its SourceBuffer is buffered as its fragments' times say, for the
+// buffer and the element, and the element loads as it comes.
+TEST(Script, MediaSourceAppends) {
+    const auto be = [](uint64_t v, int bytes) {
+        std::string s;
+        for (int i = bytes - 1; i >= 0; --i) s += static_cast<char>((v >> (8 * i)) & 0xFF);
+        return s;
+    };
+    const auto box = [&](const char* type, const std::string& c) { return be(c.size() + 8, 4) + type + c; };
+    const auto full = [&](int version, uint32_t flags) { return be(static_cast<uint64_t>(version), 1) + be(flags, 3); };
+    const std::string init = box("ftyp", "iso5" + be(0, 4)) +
+        box("moov", box("trak", box("tkhd", full(0, 3) + be(0, 8) + be(1, 4) + std::string(60, '\0')) +
+                                    box("mdia", box("mdhd", full(0, 0) + be(0, 8) + be(1000, 4) + be(0, 8)))) +
+                    box("mvex", box("trex", full(0, 0) + be(1, 4) + be(1, 4) + be(100, 4) + be(0, 8))));
+    const auto fragment = [&](uint64_t base) {
+        return box("moof", box("traf", box("tfhd", full(0, 0) + be(1, 4)) + box("tfdt", full(1, 0) + be(base, 8)) + box("trun", full(0, 0) + be(20, 4)))) +
+               box("mdat", "xxxx");
+    };
+    const auto array = [](const std::string& b) {
+        std::string out = "new Uint8Array([";
+        for (const unsigned char c : b) out += std::to_string(c) + ",";
+        return out + "])";
+    };
+    auto doc = parseHtml("<body><video id=v></video><script>var INIT = " + array(init) + ", A = " + array(fragment(0)) + ", B = " + array(fragment(5000)) + R"(;
+        var out = [], v = document.getElementById('v'), ms = new MediaSource();
+        var ranges = function(r) { var s = []; for (var i = 0; i < r.length; i++) s.push(r.start(i) + '-' + r.end(i)); return s.join(' ') || 'none'; };
+        out.push(MediaSource.isTypeSupported('video/mp4; codecs="avc1.4d401f"') + ' ' + MediaSource.isTypeSupported('video/webm; codecs="vp9"'));
+        ['loadedmetadata', 'durationchange', 'canplay'].forEach(function(e) { v.addEventListener(e, function() { out.push(e); }); });
+        v.src = URL.createObjectURL(ms);
+        out.push(ms.readyState + ' ' + v.src.slice(0, 5));
+        ms.onsourceopen = function() {
+          out.push('open ' + ms.readyState + ' ' + isNaN(ms.duration));
+          var sb = ms.addSourceBuffer('video/mp4; codecs="avc1.4d401f"'), step = 0;
+          out.push(ms.sourceBuffers.length + ' ' + (ms.sourceBuffers[0] === sb));
+          sb.onupdateend = function() {
+            step++;
+            if (step === 1) { sb.appendBuffer(A); try { sb.appendBuffer(B); } catch (e) { out.push(e.name); } return; }
+            if (step === 2) { out.push(ms.duration + ' ' + ranges(sb.buffered) + ' ' + v.readyState); sb.appendBuffer(B); return; }
+            out.push(ranges(sb.buffered) + ' / ' + ranges(v.buffered));
+            ms.endOfStream();
+            out.push(ms.readyState + ' ' + ms.duration);
+            setTimeout(function() { console.log('got ' + out.join('; ')); }, 0);
+          };
+          sb.appendBuffer(INIT);
+        };
+        </script>)");
+    std::string console;
+    PageScript::Host host;
+    host.url = "https://example.org/page.html";
+    host.base = host.url;
+    host.console = [&console](std::string_view, const std::string& text) { console += text + "\n"; };
+    PageScript script(*doc, host);
+    script.run([](const std::string&) { return std::nullopt; });
+    for (int i = 0; i < 400 && console.find("got") == std::string::npos; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        script.tick();
+    }
+    // (The element's events are tasks after the buffer's: loadedmetadata after the second updateend.)
+    EXPECT_NE(console.find("got true false; closed blob:; open open true; 1 true; InvalidStateError; Infinity 0-2 4; durationchange; loadedmetadata; "
+                           "0-2 5-7 / 0-2 5-7; ended 7\n"),
+              std::string::npos)
+        << console;
+    EXPECT_EQ(script.mediaSource("blob:nothing"), nullptr);
+}
+
 TEST(Script, ImageLoadFiresOncePerSource) {
     auto doc = parseHtml(R"(<body><img id=a src="r.png"><script>
         var A = 0, B = 0, C = 0;

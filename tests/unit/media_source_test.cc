@@ -1,0 +1,114 @@
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <chrono>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "xweb/media_source.h"
+
+namespace fbx::xweb {
+namespace {
+
+// Fragmented MP4, made by hand: boxes of what's needed for times.
+std::string be(uint64_t v, int bytes) {
+    std::string s;
+    for (int i = bytes - 1; i >= 0; --i) s += static_cast<char>((v >> (8 * i)) & 0xFF);
+    return s;
+}
+std::string box(const char* type, const std::string& content) { return be(content.size() + 8, 4) + type + content; }
+std::string full(int version, uint32_t flags) { return be(static_cast<uint64_t>(version), 1) + be(flags, 3); }
+
+// One track (id 1) of `timescale`, its samples `default_duration` long unless said.
+std::string init(uint32_t timescale, uint32_t default_duration) {
+    const std::string tkhd = box("tkhd", full(0, 3) + be(0, 4) + be(0, 4) + be(1, 4) + std::string(60, '\0'));
+    const std::string mdhd = box("mdhd", full(0, 0) + be(0, 4) + be(0, 4) + be(timescale, 4) + be(0, 4) + be(0, 4));
+    const std::string trex = box("trex", full(0, 0) + be(1, 4) + be(1, 4) + be(default_duration, 4) + be(0, 4) + be(0, 4));
+    return box("ftyp", "iso5" + be(0, 4)) + box("moov", box("mvhd", full(0, 0) + std::string(96, '\0')) + box("trak", tkhd + box("mdia", mdhd)) +
+                                                         box("mvex", trex));
+}
+
+// A media segment of `count` samples from `base`: each of the default duration, or those given.
+std::string fragment(uint64_t base, uint32_t count, const std::vector<uint32_t>& durations = {}) {
+    std::string trun = full(0, durations.empty() ? 0 : 0x100) + be(count, 4);
+    for (const uint32_t d : durations) trun += be(d, 4);
+    const std::string traf = box("tfhd", full(0, 0) + be(1, 4)) + box("tfdt", full(1, 0) + be(base, 8)) + box("trun", trun);
+    return box("moof", box("mfhd", full(0, 0) + be(1, 4)) + box("traf", traf)) + box("mdat", std::string(32, 'x'));
+}
+
+using Ranges = std::vector<std::pair<double, double>>;
+
+TEST(MediaSource, RangesFromFragments) {
+    MediaStream s("video/mp4");
+    ASSERT_TRUE(s.append(init(1000, 100)));
+    EXPECT_TRUE(s.buffered().empty());
+    ASSERT_TRUE(s.append(fragment(2000, 10)));
+    EXPECT_EQ(s.buffered(), (Ranges{{2, 3}}));
+    ASSERT_TRUE(s.append(fragment(3000, 5, {200, 200, 200, 200, 200})));   // durations of its own: meets the last
+    EXPECT_EQ(s.buffered(), (Ranges{{2, 4}}));
+    ASSERT_TRUE(s.append(fragment(6000, 10)));   // a gap
+    EXPECT_EQ(s.buffered(), (Ranges{{2, 4}, {6, 7}}));
+    ASSERT_TRUE(s.append(fragment(0, 10)));   // before the rest
+    EXPECT_EQ(s.buffered(), (Ranges{{0, 1}, {2, 4}, {6, 7}}));
+    s.remove(2.5, 3.5);
+    EXPECT_EQ(s.buffered(), (Ranges{{0, 1}, {2, 2.5}, {3.5, 4}, {6, 7}}));
+}
+
+// What comes a few bytes at a time is read as it would whole.
+TEST(MediaSource, BoxesAcrossAppends) {
+    MediaStream s("video/mp4");
+    const std::string all = init(90000, 3000) + fragment(90000, 30) + fragment(180000, 30);
+    for (size_t at = 0; at < all.size(); at += 7) ASSERT_TRUE(s.append(std::string_view(all).substr(at, 7)));
+    EXPECT_EQ(s.buffered(), (Ranges{{1, 3}}));
+    EXPECT_EQ(s.appended(), static_cast<int64_t>(all.size()));
+}
+
+// A reader waits for what hasn't come; at the end it has 0; cancelled, -1.
+TEST(MediaSource, ReadsWaitForMore) {
+    MediaStream s("video/mp4");
+    const std::string first = init(1000, 100);
+    ASSERT_TRUE(s.append(first));
+    std::atomic<bool> cancel{false};
+    uint8_t buf[64];
+    EXPECT_EQ(s.read(0, buf, 8, cancel), 8);
+    std::atomic<int64_t> got{-2};
+    std::thread reader([&] {
+        uint8_t b[16];
+        got = s.read(static_cast<int64_t>(first.size()), b, 16, cancel);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    EXPECT_EQ(got.load(), -2);   // still waiting
+    ASSERT_TRUE(s.append(fragment(0, 1)));
+    reader.join();
+    EXPECT_EQ(got.load(), 16);
+    s.end();
+    EXPECT_EQ(s.read(s.appended(), buf, 8, cancel), 0);
+    s.append(fragment(100, 1));   // more after all: open again
+    std::thread waiting([&] { got = s.read(s.appended(), buf, 8, cancel); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    cancel = true;
+    s.wake();
+    waiting.join();
+    EXPECT_EQ(got.load(), -1);
+}
+
+TEST(MediaSource, NotMp4) {
+    MediaStream s("video/mp4");
+    EXPECT_FALSE(s.append(std::string("\0\0\0\2abcd", 8)));   // a box smaller than its header
+}
+
+TEST(MediaSource, Supports) {
+    EXPECT_TRUE(mediaSourceSupports("video/mp4"));
+    EXPECT_TRUE(mediaSourceSupports("video/mp4; codecs=\"avc1.42E01E, mp4a.40.2\""));
+    EXPECT_TRUE(mediaSourceSupports("audio/mp4;codecs=\"mp4a.40.5\""));
+    EXPECT_TRUE(mediaSourceSupports("VIDEO/MP4; codecs=avc1.64001f"));
+    EXPECT_FALSE(mediaSourceSupports("video/webm; codecs=\"vp9\""));
+    EXPECT_FALSE(mediaSourceSupports("video/mp4; codecs=\"hev1.1.6.L93.B0\""));
+    EXPECT_FALSE(mediaSourceSupports("video/mp4; codecs=\"avc1.42E01E, ec-3, vp09.00.10.08\""));
+    EXPECT_FALSE(mediaSourceSupports("video/mp2t"));
+    EXPECT_FALSE(mediaSourceSupports(""));
+}
+
+}  // namespace
+}  // namespace fbx::xweb

@@ -1267,6 +1267,12 @@ struct PageScript::Impl {
     // the cache). One whose onload made another of the same picture had its handlers run
     // twice as often each time round: jtbc.co.kr's page went 16 s between frames.
     std::unordered_map<const Node*, std::string> image_fired;
+    // Media Source Extensions (__xwebMse): each MediaSource's streams, by the prelude's
+    // number for it, and by the blob: URLs made for it; each SourceBuffer's, by its number.
+    std::unordered_map<int, std::shared_ptr<MediaSourceStreams>> media_sources;
+    std::unordered_map<int, std::shared_ptr<MediaStream>> media_buffers;
+    std::unordered_map<std::string, std::shared_ptr<MediaSourceStreams>> media_source_urls;
+    int media_next = 0;
     // The document's <img>s by the source each shows (in tree order), as of dirty.changes
     // and the viewport (srcset's choice): a picture coming in looked through the whole
     // document, every <img>'s source resolved, each time (Aladin's hundreds of pictures).

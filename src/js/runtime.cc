@@ -524,7 +524,9 @@ void Runtime::stepSlow() {
             const std::string url = t.url ? t.url->substr(0, 70) : "?";
             ++at[url + ":" + std::to_string(t.line) + ":" + std::to_string(t.offset >= line ? t.offset - line : 0)];
             std::string calls;
-            for (size_t i = callFrames().size(), k = 0; i-- > 0 && k < 6; ++k) calls += (k ? " < " : "") + (callFrames()[i].name ? utf8(*callFrames()[i].name) : "");
+            // (XWEB_DEBUG_HOT_DEPTH=n: that many calls out, not 6.)
+            static const size_t depth = std::getenv("XWEB_DEBUG_HOT_DEPTH") ? std::strtoul(std::getenv("XWEB_DEBUG_HOT_DEPTH"), nullptr, 10) : 6;
+            for (size_t i = callFrames().size(), k = 0; i-- > 0 && k < depth; ++k) calls += (k ? " < " : "") + (callFrames()[i].name ? utf8(*callFrames()[i].name) : "");
             ++whose[calls];
             if (++n % 200 == 0)
                 for (const auto* m : {&at, &whose}) {

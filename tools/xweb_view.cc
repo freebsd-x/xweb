@@ -362,6 +362,7 @@ struct VideoPlayer {
     double rate = 1, seek_to = -1;      // asked for before it loaded
     uint64_t version = 0;               // the frame shown
     double time_said = 0;               // when "timeupdate" was last said (seconds)
+    uint32_t shown_w = 0, shown_h = 0;   // its pictures' size, as last shown
     // Sound: muted (the page's say, its muted attribute to begin with) and its volume;
     // heard only once a user's click or key started it, as browsers allow.
     bool muted = true, sound_allowed = false;
@@ -369,7 +370,14 @@ struct VideoPlayer {
     uint32_t stream_id = 0;             // its audio service stream, once open
     bool stream_asked = false;
     std::atomic<bool> frame_due{false}; // a frame's waiting for the UI thread
+    // A MediaSource's (blob: URL): the stream read, and what stops a read waiting on it.
+    std::shared_ptr<web::MediaStream> stream;
+    std::shared_ptr<std::atomic<bool>> stream_cancel;
     ~VideoPlayer() {
+        if (stream_cancel) {   // (a decoder waiting for more of the stream: not any more)
+            *stream_cancel = true;
+            if (stream) stream->wake();
+        }
         if (stream_id) {   // (the window's bus: a player goes on the UI thread, with its page)
             if (fbx::xkit::XBusClient* bus = XApplication::getBus())
                 bus->Call("com.freebsdx.Audio", static_cast<uint32_t>(fbx::shared::AudioOpcode::CloseStream),
@@ -4007,6 +4015,10 @@ private:
             if (auto p = weak.lock(); p && p->script) p->script->mediaEvent(const_cast<web::Node*>(n), "error");
         };
         const web::Url u = web::parseUrl(v->url);
+        if (u.scheme == "blob") {
+            loadStreamVideo(page, n, v, failed);
+            return;
+        }
         if (v->url.empty() || (u.scheme != "http" && u.scheme != "https")) {
             XApplication::post(failed);
             return;
@@ -4109,43 +4121,82 @@ private:
             if (std::getenv("XWEB_DEBUG_IMAGES"))
                 std::fprintf(stderr, "[video] %s: %s (%lld bytes, %ux%u, %.1f s)\n", v->url.c_str(), opened ? "playing" : "FAILED", static_cast<long long>(total),
                              decoder->width(), decoder->height(), decoder->duration());
-            if (!opened) {
-                XApplication::post([v, failed] { v->loading = false; failed(); });
-                return;
-            }
-            std::weak_ptr<VideoPlayer> wv = v;
-            decoder->on_frame = [this, weak, wv, n] {
-                auto vp = wv.lock();
-                if (!vp || vp->frame_due.exchange(true)) return;   // (one waiting is enough)
-                XApplication::post([this, weak, wv, n] { videoFrame(weak, wv, n); });
-            };
-            decoder->on_ended = [weak, n] {
-                XApplication::post([weak, n] {
-                    if (auto p = weak.lock(); p && p->script) p->script->mediaEvent(const_cast<web::Node*>(n), "ended");
-                });
-            };
-            XApplication::post([this, weak, v, n, decoder] {
-                std::shared_ptr<Page> p = weak.lock();
-                v->loading = false;
-                if (!p) return;
-                v->decoder = decoder;
-                syncSound(*v);
-                decoder->setLoop(v->loop);
-                decoder->setRate(v->rate);
-                if (v->seek_to >= 0) decoder->seek(v->seek_to);
-                videoFrame(weak, v, n);   // its first frame, and its size: laid out again
-                node_->invalidate(true);
-                if (!p->script && n->attr("autoplay")) v->want_play = true;   // a page without scripts: autoplay is the browser's
-                const bool asked = v->want_play;   // play() before it loaded
-                if (asked) decoder->play();
-                if (p->script) {
+            videoOpened(weak, v, n, decoder, opened, failed);
+        }).detach();
+    }
+
+    // A video opened (or not), on its loading thread: said to the page, and played if asked.
+    void videoOpened(const std::weak_ptr<Page>& weak, const std::shared_ptr<VideoPlayer>& v, const web::Node* n,
+                     const std::shared_ptr<fbx::xkit::VideoDecoder>& decoder, bool opened, const std::function<void()>& failed) {
+        if (!opened) {
+            XApplication::post([v, failed] { v->loading = false; failed(); });
+            return;
+        }
+        std::weak_ptr<VideoPlayer> wv = v;
+        decoder->on_frame = [this, weak, wv, n] {
+            auto vp = wv.lock();
+            if (!vp || vp->frame_due.exchange(true)) return;   // (one waiting is enough)
+            XApplication::post([this, weak, wv, n] { videoFrame(weak, wv, n); });
+        };
+        decoder->on_ended = [weak, n] {
+            XApplication::post([weak, n] {
+                if (auto p = weak.lock(); p && p->script) p->script->mediaEvent(const_cast<web::Node*>(n), "ended");
+            });
+        };
+        XApplication::post([this, weak, v, n, decoder] {
+            std::shared_ptr<Page> p = weak.lock();
+            v->loading = false;
+            if (!p) return;
+            v->decoder = decoder;
+            syncSound(*v);
+            decoder->setLoop(v->loop);
+            decoder->setRate(v->rate);
+            if (v->seek_to >= 0) decoder->seek(v->seek_to);
+            videoFrame(weak, v, n);   // its first frame, and its size: laid out again
+            node_->invalidate(true);
+            if (!p->script && n->attr("autoplay")) v->want_play = true;   // a page without scripts: autoplay is the browser's
+            const bool asked = v->want_play;   // play() before it loaded
+            if (asked) decoder->play();
+            if (p->script) {
+                // (A MediaSource's loading is the page's to say, from what it appended.)
+                if (!v->stream)
                     for (const char* e : {"durationchange", "loadedmetadata", "loadeddata", "canplay", "canplaythrough"})
                         p->script->mediaEvent(const_cast<web::Node*>(n), e);
-                    if (asked) p->script->mediaEvent(const_cast<web::Node*>(n), "playing");
-                    else if (n->attr("autoplay")) p->script->mediaEvent(const_cast<web::Node*>(n), "autoplay");
-                }
-                if (p->script && p->script->takeDirty()) node_->invalidate(true);
-            });
+                if (asked) p->script->mediaEvent(const_cast<web::Node*>(n), "playing");
+                else if (n->attr("autoplay")) p->script->mediaEvent(const_cast<web::Node*>(n), "autoplay");
+            }
+            if (p->script && p->script->takeDirty()) node_->invalidate(true);
+        });
+    }
+
+    // A <video> showing a MediaSource (its src a blob: URL made for one): played from what
+    // the page appends to it, the pictures from its video SourceBuffer. (Opening waits, on
+    // its own thread, for the stream's first frame.)
+    void loadStreamVideo(const std::shared_ptr<Page>& page, const web::Node* n, const std::shared_ptr<VideoPlayer>& v, const std::function<void()>& failed) {
+        std::shared_ptr<web::MediaSourceStreams> source;
+        if (page->script) {
+            const std::string* src = n->attr("src");
+            source = page->script->mediaSource(src ? *src : v->url);
+            if (!source) source = page->script->mediaSource(v->url);
+        }
+        if (!source) {
+            XApplication::post(failed);
+            return;
+        }
+        // (No SourceBuffer yet: asked again as the page appends to one.)
+        std::shared_ptr<web::MediaStream> stream = source->videoStream();
+        if (!stream) return;
+        v->loading = true;
+        v->stream = stream;
+        v->stream_cancel = std::make_shared<std::atomic<bool>>(false);
+        std::weak_ptr<Page> weak = page;
+        std::thread([this, weak, n, v, failed, stream, cancel = v->stream_cancel] {
+            auto decoder = std::make_shared<fbx::xkit::VideoDecoder>();
+            const bool opened = decoder->open([stream, cancel](int64_t offset, uint8_t* out, int64_t size) { return stream->read(offset, out, size, *cancel); },
+                                              -1, stream->video() ? "media.mp4" : "media.m4a");
+            if (std::getenv("XWEB_DEBUG_IMAGES"))
+                std::fprintf(stderr, "[video] MediaSource %s: %s (%ux%u)\n", stream->mime().c_str(), opened ? "playing" : "FAILED", decoder->width(), decoder->height());
+            videoOpened(weak, v, n, decoder, opened, failed);
         }).detach();
     }
 
@@ -4157,14 +4208,19 @@ private:
         if (!p || !v || !v->decoder) return;
         v->frame_due = false;
         auto image = std::make_shared<LoadedImage>();
-        if (!v->decoder->frame(v->version, image->pixels)) return;
-        image->width = v->decoder->width();
-        image->height = v->decoder->height();
+        if (!v->decoder->frame(v->version, image->pixels, image->width, image->height)) return;
+        const bool resized = v->shown_w && (image->width != v->shown_w || image->height != v->shown_h);
+        v->shown_w = image->width;
+        v->shown_h = image->height;
         image->id = nextImageId();
         p->images[web::videoSource(n)] = std::move(image);
         if (p.get() == node_->page()) {
             node_->repaint();
             XApplication::post([] {});   // (the loop comes round to draw it)
+        }
+        if (resized && p->script) {
+            p->script->mediaEvent(const_cast<web::Node*>(n), "resize");
+            if (p->script->takeDirty()) node_->invalidate(true);
         }
         const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
         if (p->script && v->decoder->playing() && now - v->time_said >= 0.25) {
