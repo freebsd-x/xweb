@@ -2507,6 +2507,10 @@ const std::vector<const Node*>* PageScript::onlyStyleAttributes() const {
     return impl_->dirty.other || !impl_->dirty.attributes.empty() ? nullptr : &impl_->dirty.style_attributes;
 }
 
+const std::vector<const Node*>* PageScript::onlyChangedIn() const {
+    return impl_->dirty.other || !impl_->dirty.style_attributes.empty() ? nullptr : &impl_->dirty.attributes;
+}
+
 bool PageScript::takeChanges(std::vector<const Node*>& style_attributes, std::vector<const Node*>& attributes) {
     Impl& s = *impl_;
     const bool other = std::exchange(s.dirty.other, false);

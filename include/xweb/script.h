@@ -198,6 +198,9 @@ public:
     bool takeChanges(std::vector<const Node*>& style_attributes, std::vector<const Node*>& attributes);
     // As takeChanges would, leaving them: null if anything else has.
     [[nodiscard]] const std::vector<const Node*>* onlyStyleAttributes() const;
+    // The elements changed in since the changes were last taken (their attributes, the text
+    // right in them, which elements are in them), when that's all that has changed.
+    [[nodiscard]] const std::vector<const Node*>* onlyChangedIn() const;
     // The same, without forgetting it (a script asking where something is now).
     [[nodiscard]] bool dirty() const;
     // A <canvas>'s pixels as its scripts drew them, and a number that changes whenever

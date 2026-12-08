@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
 
 #include <string>
+#include <unordered_map>
+#include <vector>
 
 #include "xweb/html_parser.h"
 #include "xweb/forms.h"
@@ -1699,4 +1701,43 @@ TEST(Motion, HeldAnimationLetsTheRestOfTheStyleChange) {
     restyle(3);
     EXPECT_EQ(of("a")->display, Display::Block);
     EXPECT_EQ(of("b")->display, Display::None);
+}
+
+// NodeMap does as std::unordered_map does, through growing and erasing.
+TEST(NodeMap, AsUnorderedMap) {
+    std::vector<char> nodes(4096);   // (only addresses: never looked at)
+    const auto node = [&](size_t i) { return reinterpret_cast<const Node*>(&nodes[i * 8 % nodes.size()]); };
+    NodeMap<int> map;
+    std::unordered_map<const Node*, int> want;
+    uint64_t r = 12345;
+    for (int step = 0; step < 200000; ++step) {
+        r = r * 6364136223846793005ull + 1442695040888963407ull;
+        const Node* k = node((r >> 33) % 512);
+        switch ((r >> 20) % 5) {
+            case 0:
+            case 1: map[k] = step; want[k] = step; break;
+            case 2: EXPECT_EQ(map.erase(k), want.erase(k)); break;
+            case 3: {
+                const auto it = map.find(k);
+                const auto w = want.find(k);
+                ASSERT_EQ(it == map.end(), w == want.end());
+                if (w != want.end()) EXPECT_EQ(it->second, w->second);
+                break;
+            }
+            default:
+                if ((r >> 40) % 1000 == 0) {
+                    map.clear();
+                    want.clear();
+                }
+        }
+        ASSERT_EQ(map.size(), want.size());
+    }
+    size_t seen = 0;
+    for (const auto& [k, v] : map) {
+        ++seen;
+        EXPECT_EQ(want.at(k), v);
+    }
+    EXPECT_EQ(seen, want.size());
+    const NodeMap<int> copy = map;
+    EXPECT_EQ(copy.size(), map.size());
 }

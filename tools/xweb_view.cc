@@ -1153,6 +1153,7 @@ public:
             relayout(width, height);
             last_layout_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         }
+        if (frames_dirty_) spliceAgain();
         return c.clamp({width, layout_.height});
     }
 
@@ -1161,7 +1162,7 @@ public:
     struct PerfLog {
         bool on = std::getenv("XWEB_DEBUG_PERF") != nullptr;
         std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
-        int paints = 0, layouts = 0, repaints = 0, script_restyles = 0, script_layouts = 0, script_chains = 0, script_kept = 0, script_same = 0, styled_parts = 0;
+        int paints = 0, layouts = 0, repaints = 0, script_restyles = 0, script_layouts = 0, script_chains = 0, script_kept = 0, script_same = 0, styled_parts = 0, hidden_only = 0, frames_only = 0;
         double paint_ms = 0, layout_ms = 0, layout_style_ms = 0, script_restyle_ms = 0, script_layout_ms = 0;
         mutable int prints = 0;   // contentPrint: how often, and what it took
         mutable double print_ms = 0;
@@ -1169,10 +1170,10 @@ public:
         void report() {
             const auto now = std::chrono::steady_clock::now();
             if (!on || now - since < std::chrono::seconds(5)) return;
-            std::fprintf(stderr, "[perf] 5s: %d paints (%.0f ms), %d layouts (%.0f ms, styling %.0f; %d painted again); for scripts %d restyles (%.0f ms), %d layouts (%.0f ms; %d kept, %d same), %d chains; %d styled in part; %d prints (%.0f ms)\n",
-                         paints, paint_ms, layouts, layout_ms, layout_style_ms, repaints, script_restyles, script_restyle_ms, script_layouts, script_layout_ms, script_kept, script_same, script_chains, styled_parts, prints, print_ms);
+            std::fprintf(stderr, "[perf] 5s: %d paints (%.0f ms), %d layouts (%.0f ms, styling %.0f; %d painted again, %d hidden only, %d frames only); for scripts %d restyles (%.0f ms), %d layouts (%.0f ms; %d kept, %d same), %d chains; %d styled in part; %d prints (%.0f ms)\n",
+                         paints, paint_ms, layouts, layout_ms, layout_style_ms, repaints, hidden_only, frames_only, script_restyles, script_restyle_ms, script_layouts, script_layout_ms, script_kept, script_same, script_chains, styled_parts, prints, print_ms);
             since = now;
-            paints = layouts = repaints = script_restyles = script_layouts = script_chains = script_kept = script_same = styled_parts = prints = 0;
+            paints = layouts = repaints = script_restyles = script_layouts = script_chains = script_kept = script_same = styled_parts = hidden_only = frames_only = prints = 0;
             paint_ms = layout_ms = layout_style_ms = script_restyle_ms = script_layout_ms = print_ms = 0;
         }
     } perf_;
@@ -1191,7 +1192,47 @@ public:
         return std::max(0.0, std::clamp(2 * last_layout_ms_, 16.0, 250.0) - since);
     }
     [[nodiscard]] bool mayDraw() const { return drawIn() <= 0.5; }
-    [[nodiscard]] bool changedSinceDrawn() const { return dirty_ || canvas_drawn_; }
+    // A frame's page changed, and nothing else: laid out and drawn again, its owner not.
+    void frameChanged() { frames_dirty_ = true; }
+    [[nodiscard]] bool changedSinceDrawn() const { return dirty_ || canvas_drawn_ || frames_dirty_; }
+
+    // All that's changed since the last layout is in elements inside a display: none one,
+    // by the styles it was laid out with (a hidden player's clock, ticking): nothing shown
+    // can have, so nothing to lay out or draw. The changes stay the script's, for the next
+    // styling. (Nor with a :has() anchored above one, by which a style can come of what's in it.)
+    bool onlyHiddenChanged() {
+        static const bool off = std::getenv("XWEB_NO_HIDDEN_SKIP") != nullptr;
+        if (off || styles_other_ || !styles_ || !styles_unbroken_ || fonts_changed_ || page_changed_ || canvas_drawn_ ||
+            !page_ || !page_->script || !keepsLayouts() || laid_out_width_ != laid_out_for_w_ || laid_out_height_ != laid_out_for_h_)
+            return false;
+        const std::vector<const web::Node*>* changed = page_->script->onlyChangedIn();
+        if (shown_changed_ || !changed) return false;
+        if (hidden_checked_ > changed->size()) hidden_checked_ = 0;
+        if (!allHidden(*changed, hidden_checked_, *styles_)) return false;
+        hidden_checked_ = changed->size();
+        return true;
+    }
+    // Each of `changed` from `from` on is in a display: none element (by `styles`), and no
+    // :has() is anchored above it.
+    static bool allHidden(const std::vector<const web::Node*>& changed, size_t from, const web::StyledDocument& styles) {
+        for (size_t i = from; i < changed.size(); ++i) {
+            bool hidden = false;
+            for (const web::Node* a = changed[i]->parent; a && !hidden; a = a->parent) {
+                if (!a->isElement() || a->ns != web::Namespace::Html) continue;
+                const web::ComputedStyle* st = styles.styleOf(a);
+                hidden = st && st->display == web::Display::None;
+            }
+            if (!hidden || styles.hasAnchorAbove(changed[i])) return false;
+        }
+        return true;
+    }
+    // The same, from a frame with only the page's timers to it: not drawn.
+    bool changedOnlyHidden() {
+        if (!dirty_ || states_only_ || animate_only_ || paint_only_ || !onlyHiddenChanged()) return false;
+        ++perf_.hidden_only;
+        dirty_ = false;
+        return true;
+    }
     // Something drawn has new pixels (a video's frame): drawn again, not laid out.
     void repaint() { canvas_drawn_ = true; }
 
@@ -2053,6 +2094,9 @@ private:
         std::vector<const web::Node*> style_attributes, attributes;
         bool other = std::exchange(styles_other_, false) || !page_->script;
         if (page_->script && page_->script->takeChanges(style_attributes, attributes)) other = true;
+        hidden_checked_ = 0;
+        // (Styled for a script's question in between: whether what was taken could show.)
+        if (other || !style_attributes.empty() || !before || !allHidden(attributes, 0, *before)) shown_changed_ = true;
         std::unique_ptr<web::StyledDocument> made;
         styles_paint_only_ = false;
         if (!other && before) {
@@ -2194,6 +2238,11 @@ private:
             return;
         }
         const Page& page = *page_;
+        if (!states_only_ && !animate_only_ && width == laid_out_for_w_ && height == laid_out_for_h_ && onlyHiddenChanged()) {
+            ++perf_.hidden_only;
+            paint_only_ = false;
+            return;
+        }
         std::vector<std::string> missing_sheets;
         bool paint_only = animate_only_ && paint_only_ && styles_ && !restyled_ && width == laid_out_for_w_ && height == laid_out_for_h_;
         const bool same_size = width == laid_out_for_w_ && height == laid_out_for_h_;
@@ -2258,6 +2307,7 @@ private:
         laid_out_for_w_ = width;
         laid_out_for_h_ = height;
         std::tie(laid_out_print_, laid_out_full_print_) = contentPrints(true);
+        shown_changed_ = false;
         content_as_laid_out_ = true;
         spliceFrames();
         ++layout_gen_;
@@ -2305,14 +2355,36 @@ private:
             for (const std::string& url : missing_sheets) page_->sheets_requested.insert(url);
             on_sheets_(page_, std::move(missing_sheets));
         }
-        // The engine puts a run's baseline 0.8em below where it's told: answer in those
-        // terms, for the baseline the font's own ascent put it on.
+        textBaselines();
+    }
+
+    // The engine puts a run's baseline 0.8em below where it's told: answer in those
+    // terms, for the baseline the font's own ascent put it on.
+    void textBaselines() {
         text_y_.assign(layout_.ops.size(), 0);
         for (size_t i = 0; i < layout_.ops.size(); ++i)
             if (layout_.ops[i].kind == web::PaintKind::Text) {
                 const web::PaintOp& op = layout_.ops[i];
                 text_y_[i] = op.y + measurer_.ascent(op.font) - 0.8f * op.font.size;
             }
+    }
+
+    // The page's own ops as last laid out, with its frames' put in again (a frame's page
+    // lays out nothing of its owner's).
+    void spliceAgain() {
+        frames_dirty_ = false;
+        if (!own_ops_) return;
+        layout_.ops = *own_ops_;
+        layout_.images_wanted.resize(own_images_);
+        size_t frames_drawn = 0;
+        layout_.ops = spliceInto(std::move(layout_.ops), page_, 0, 0, 0, frames_drawn);
+        ++layout_gen_;
+        ++perf_.frames_only;
+        std::vector<std::string> wanted;
+        for (size_t i = own_images_; i < layout_.images_wanted.size() && wanted.size() < kImagesAtOnce; ++i)
+            if (!page_->requested.count(layout_.images_wanted[i])) wanted.push_back(layout_.images_wanted[i]);
+        if (!wanted.empty() && on_images_) on_images_(page_, std::move(wanted));
+        textBaselines();
     }
 
     static void fill(fbx::xrender::DisplayList& dl, float x, float y, float w, float h, web::Color c, float radius = 0) {
@@ -3188,6 +3260,8 @@ private:
     // (a frame's own scripts don't run: static frames show, a logo banner, a widget's
     // markup). A frame not asked for yet is asked for.
     void spliceFrames() {
+        frames_dirty_ = false;
+        own_ops_.reset();
         if (!page_ || !page_->doc) return;
         static const bool off = std::getenv("XWEB_NO_FRAMES") != nullptr;   // for telling what a frame did
         if (off) return;
@@ -3195,6 +3269,11 @@ private:
         for (const web::PaintOp& op : layout_.ops)
             if (op.kind == web::PaintKind::Image && op.text == web::kFrameSource) { any = true; break; }
         if (!any) return;
+        static const bool resplice = std::getenv("XWEB_NO_FRAME_SPLICE") == nullptr;
+        if (resplice) {
+            own_ops_ = layout_.ops;
+            own_images_ = layout_.images_wanted.size();
+        }
         size_t frames_drawn = 0;
         layout_.ops = spliceInto(std::move(layout_.ops), page_, 0, 0, 0, frames_drawn);
     }
@@ -3229,7 +3308,7 @@ private:
                     std::shared_ptr<Page> child = weak.lock();
                     if (!child || !child->script || !frameOf(child.get())) return;
                     child->script->resized(w, h);
-                    if (dirtied(child)) invalidate();
+                    if (dirtied(child)) frameChanged();
                 });
             }
             if (!f.page || !f.page->doc || ++frames_drawn > 16) continue;
@@ -3333,6 +3412,11 @@ private:
     float laid_out_for_w_ = 0, laid_out_for_h_ = 0;
     bool styles_unbroken_ = false;       // each restyle since the last layout kept every style
     uint64_t laid_out_print_ = 0, laid_out_full_print_ = 0;   // contentPrint() at the last layout
+    size_t hidden_checked_ = 0;
+    bool frames_dirty_ = false;                          // a frame's page changed since
+    std::optional<std::vector<web::PaintOp>> own_ops_;   // the page's ops before its frames' went in
+    size_t own_images_ = 0;                              // and how many images it wanted
+    bool shown_changed_ = true;   // since the last layout, a change taken that could show   // of the script's changes, those onlyHiddenChanged() has looked at
     bool fonts_changed_ = false;   // fonts have come since the layout
     bool page_changed_ = false;    // the styles are another page's
     uint64_t fresh_gen_ = UINT64_MAX;   // the change a script's forced layout was made after
@@ -3661,9 +3745,11 @@ public:
     // A frame with nothing but the page's timers to it: whether to lay out and draw.
     bool drawNeeded() {
         if (!node_->changedSinceDrawn()) return false;
-        if (node_->mayDraw()) return true;
-        XApplication::wakeIn(node_->drawIn());
-        return false;
+        if (!node_->mayDraw()) {
+            XApplication::wakeIn(node_->drawIn());
+            return false;
+        }
+        return !node_->changedOnlyHidden();
     }
 
     void onFrame() {
@@ -3693,7 +3779,7 @@ public:
             } else if (child->script->busy()) {
                 child->script->tick(child->script->framesDue() && node_->mayDraw());
             }
-            if (dirtied(child)) node_->invalidate();
+            if (dirtied(child)) node_->frameChanged();
             if (const auto due = child->script->dueIn()) XApplication::wakeIn(*due);
         }
         std::erase_if(frame_scripts_running_, [](const std::weak_ptr<Page>& w) { return w.expired(); });
@@ -4306,7 +4392,7 @@ private:
                     std::shared_ptr<Page> c = weak.lock();
                     if (!c || !c->script) return;
                     c->script->receiveMessage(m, from, nullptr);
-                    if (dirtied(c)) node_->invalidate();
+                    if (dirtied(c)) node_->frameChanged();
                 });
             };
         }
@@ -5130,7 +5216,7 @@ private:
             if (child->script) {
                 (void)child->script->pointerPressed(target, false, hit ? hit->x : 0, hit ? hit->y : 0);
                 if (target) go_on = child->script->click(target, hit->x, hit->y);
-                if (dirtied(child)) node_->invalidate();
+                if (dirtied(child)) node_->frameChanged();
             }
             if (go_on && press.control && target && web::isOrHolds(press.control, target) && !web::isTypedInto(web::controlKind(press.control)) &&
                 !web::isDisabled(press.control) && inputPage() == child.get()) {
@@ -5161,7 +5247,7 @@ private:
                 // Gone out of the frame: what it was over hears it's left.
                 if (std::shared_ptr<Page> was = frame_over_.lock(); was && was->script) {
                     was->script->pointerMoved(nullptr, frame_over_node_, 0, 0);
-                    if (dirtied(was)) node_->invalidate();
+                    if (dirtied(was)) node_->frameChanged();
                 }
                 frame_over_.reset();
                 frame_over_node_ = nullptr;
@@ -5178,7 +5264,7 @@ private:
             web::Node* from = frame_over_.lock() == hit->page ? frame_over_node_ : nullptr;
             if (child.script) {
                 child.script->pointerMoved(hit->node, from, hit->x, hit->y);
-                if (dirtied(&child)) node_->invalidate();
+                if (dirtied(&child)) node_->frameChanged();
             }
             frame_over_ = hit->page;
             frame_over_node_ = hit->node;
@@ -5190,7 +5276,7 @@ private:
         bool go_on = true;
         if (child.script) {
             go_on = child.script->pointerPressed(hit->node, true, hit->x, hit->y);
-            if (dirtied(&child)) node_->invalidate();
+            if (dirtied(&child)) node_->frameChanged();
         }
         keysTo(hit->page);
         if (go_on) {

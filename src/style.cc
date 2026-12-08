@@ -2265,6 +2265,7 @@ struct Notes {
 };
 
 class StyleResolver : Notes {
+    friend class ::fbx::xweb::StyledDocument;   // (hasAnchorAbove: the index's notes)
     static constexpr size_t kMaxKeptGenerations = 32;
     // Which sheets apply, collected before their rules are indexed.
     struct SheetUse {
@@ -2306,6 +2307,7 @@ public:
         // keyed by all that's under its parent. Any change restyles all of it anyway, the
         // keys costing a fifth more. So nothing kept for such a page.)
         out_.reusable_ = !has_any_anchor_;
+        out_.uses_has_ = uses_has_;
         // XWEB_NO_STYLE_REUSE=1: everything styled afresh, for telling whether a wrong
         // style came from keeping one.
         static const bool no_reuse = std::getenv("XWEB_NO_STYLE_REUSE") != nullptr;
@@ -2421,6 +2423,7 @@ public:
         out_.index_id_ = previous.index_id_;
         out_.index_kept_ = previous.index_kept_;
         out_.reusable_ = true;
+        out_.uses_has_ = uses_has_ || previous.uses_has_;
         out_.font_faces_ = previous.font_faces_;
         out_.states_matter_ = previous.states_matter_;
         out_.asks_style_ = false;
@@ -6233,7 +6236,7 @@ private:
     }
 
     void resolvePseudo(const Node* el, const ComputedStyle& s, const Buckets& ua, const Buckets& buckets, const Node* host,
-                       std::unordered_map<const Node*, const ComputedStyle*>& into, bool needs_content = true) {
+                       NodeMap<const ComputedStyle*>& into, bool needs_content = true) {
         if (ua.empty() && buckets.empty()) return;
         std::vector<MatchedDecl> matched;
         host_context_ = nullptr;
@@ -7228,6 +7231,27 @@ void evaluateTransform(const std::vector<TransformFn>& list, Length shift[2], fl
     shift[0] = x;
     shift[1] = y;
     std::copy(std::begin(m), std::end(m), linear);
+}
+
+bool StyledDocument::hasAnchorAbove(const Node* n) const {
+    if (!uses_has_) return false;
+    const auto* index = static_cast<const StyleResolver::Cached*>(index_kept_.get());
+    if (!index || has_hosts_) return true;   // (a shadow tree's sheets have :has()s of their own)
+    const Notes& notes = index->notes;
+    if (notes.has_any_anchor_ || !notes.has_args_.empty() || !notes.has_host_anchors_.empty()) return true;
+    // (As the restyle of what's changed finds them: up from it, and before each on the way.)
+    const auto anchor = [&](const Node* e) {
+        return e->isElement() && (StyleResolver::anchorIn(e, notes.has_anchors_) || StyleResolver::anchorIn(e, notes.has_context_anchors_));
+    };
+    for (const Node* x = n; x && x->isElement(); x = x->parent) {
+        if (anchor(x)) return true;
+        if (x->parent)
+            for (const Node* sib : x->parent->children) {
+                if (sib == x) break;
+                if (anchor(sib)) return true;
+            }
+    }
+    return false;
 }
 
 const ComputedStyle* StyledDocument::styleOf(const Node* element) const {

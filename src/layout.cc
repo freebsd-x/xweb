@@ -6109,7 +6109,7 @@ void Layouter::keepFor(std::unique_ptr<Box> root) {
         if (k.node && k.node->isElement() && !k.synthetic) in = k.node;
         k.style_kind = 0;
         k.style_of = nullptr;
-        if (in && k.style && !k.synthetic) {
+        if (in && k.style && !k.synthetic && !k.style->anonymous) {
             if (k.style == styles_.styleOf(in)) k.style_kind = 1;
             else if (k.style == styles_.beforeOf(in)) k.style_kind = 2;
             else if (k.style == styles_.afterOf(in)) k.style_kind = 3;

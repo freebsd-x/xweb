@@ -18,6 +18,7 @@
 #include "xweb/animation.h"
 #include "xweb/css.h"
 #include "xweb/dom.h"
+#include "xweb/node_map.h"
 
 namespace fbx::xweb {
 
@@ -479,6 +480,12 @@ public:
     // A modal <dialog>'s ::backdrop.
     [[nodiscard]] const ComputedStyle* backdropOf(const Node* element) const;
     [[nodiscard]] bool usesCounters() const { return uses_counters_; }
+    // A rule with :has(): an element's style can depend on what's under it.
+    [[nodiscard]] bool usesHas() const { return uses_has_; }
+    // Whether a :has() could match otherwise for a change in `n` (its attributes, what's in
+    // it): an anchor of one is among its ancestors or their earlier siblings, or one has
+    // nothing to tell its anchors by.
+    [[nodiscard]] bool hasAnchorAbove(const Node* n) const;
     // The elements that have (or may take up) something moving, and their styles as the
     // cascade has them; and an Animator's values laid over those.
     struct Moving {
@@ -522,8 +529,8 @@ private:
     css::MediaContext media_;
     ChMeasure measure_ch_;
     const class FormState* forms_ = nullptr;
-    std::unordered_map<const Node*, const ComputedStyle*> styles_;
-    std::unordered_map<const Node*, const ComputedStyle*> before_, after_, placeholder_, backdrop_;
+    NodeMap<const ComputedStyle*> styles_;
+    NodeMap<const ComputedStyle*> before_, after_, placeholder_, backdrop_;
     std::shared_ptr<std::deque<ComputedStyle>> storage_ = std::make_shared<std::deque<ComputedStyle>>();
     // Earlier documents' storage that styles here were kept from.
     std::vector<std::shared_ptr<const std::deque<ComputedStyle>>> kept_;
@@ -545,6 +552,7 @@ private:
     const void* index_id_ = nullptr;
     std::shared_ptr<const void> index_kept_;
     bool reusable_ = false;
+    bool uses_has_ = true;   // (till known not to)
     bool uses_counters_ = false;   // a counter-reset, -set, -increment or counter() somewhere
     std::vector<WebFontFace> font_faces_;
     friend class StyleResolver;

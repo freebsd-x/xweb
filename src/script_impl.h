@@ -343,7 +343,11 @@ struct PageScript::Impl {
         // elements taken out (their styles dropped). Not a style sheet's.
         std::vector<const Node*> attributes;
         void attribute(const Node* n) {
-            if (debug()) std::fprintf(stderr, "[dirty] in <%s>\n", n ? n->name.c_str() : "?");
+            if (debug()) {
+                const std::string* id = n ? n->attr("id") : nullptr;
+                const std::string* cls = n ? n->attr("class") : nullptr;
+                std::fprintf(stderr, "[dirty] in <%s id=%.40s class=%.60s>\n", n ? n->name.c_str() : "?", id ? id->c_str() : "", cls ? cls->c_str() : "");
+            }
             ++changes;
             set = true;
             if (!n || !n->isElement() || attributes.size() >= 4096 || sheetLike(n)) other = true;
