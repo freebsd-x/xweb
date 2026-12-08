@@ -278,6 +278,7 @@ struct PageScript::Impl {
         for (auto& [id, fn] : frames) roots.push_back(fn);
         for (auto& [id, fn] : running_frames) roots.push_back(fn);
         for (Object* p : pending_fetches) roots.push_back(Value::object(p));
+        roots.push_back(blob_lookup);
         for (Object* p : {proto_target, proto_node, proto_element, proto_document, proto_nodelist, proto_text, proto_event, proto_style, proto_classlist, proto_attrmap, proto_attr,
                           proto_html_element, proto_svg_element, proto_unknown, proto_fragment, proto_shadow_root})
             if (p) roots.push_back(Value::object(p));
@@ -1292,6 +1293,7 @@ struct PageScript::Impl {
     };
     std::unordered_map<const Node*, std::unique_ptr<CanvasSurface>> canvases;
     bool canvas_drawn = false;   // a canvas has new pixels (takeCanvasDrawn())
+    Value blob_lookup;   // the prelude's: a blob: URL's [bytes, type], or null
     // A canvas's pixels as they'd be shown, whichever its context.
     std::shared_ptr<const Raster> canvasPixels(Node* canvas);
     // WebGL contexts (script_webgl.cc), by the prelude's number for each.

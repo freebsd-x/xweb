@@ -4154,6 +4154,22 @@ private:
             }
             return r;
         };
+        host.decode_image = [](const std::string& bytes, const std::string& type) -> std::shared_ptr<const web::Raster> {
+            const std::string ext = type.find("jpeg") != std::string::npos ? "jpg" : type.find("webp") != std::string::npos ? "webp"
+                                  : type.find("gif") != std::string::npos ? "gif" : type.find("avif") != std::string::npos ? "avif" : "png";
+            auto image = decodeImage("file:///picture." + ext, bytes, type);
+            if (!image) return nullptr;
+            auto r = std::make_shared<web::Raster>();
+            if (image->svg) {
+                const web::SvgSize& z = image->svg->size();
+                *r = image->svg->render(static_cast<uint32_t>(z.width.value_or(300)), static_cast<uint32_t>(z.height.value_or(150)));
+            } else {
+                r->width = image->width;
+                r->height = image->height;
+                r->rgba = std::move(image->pixels);
+            }
+            return r;
+        };
         host.element_at = [this](float x, float y) -> web::Node* {
             web::Node* n = node_->nodeAt(x, y);
             while (n && !n->isElement()) n = n->parent;
@@ -4829,8 +4845,18 @@ private:
         struct Work {
             std::mutex mutex;
             std::deque<std::string> queue;
+            std::unordered_map<std::string, Resource> blobs;   // blob: URLs, read from the page here
         };
         auto work = std::make_shared<Work>();
+        for (const std::string& url : sources) {
+            Resource r;
+            if (url.starts_with("blob:") && page->script && page->script->blobBytes(url, r.body, r.content_type)) {
+                r.ok = true;
+                r.http_status = 200;
+                r.final_url = url;
+                work->blobs.emplace(url, std::move(r));
+            }
+        }
         work->queue.assign(std::make_move_iterator(sources.begin()), std::make_move_iterator(sources.end()));
         for (size_t i = 0; i < kImageWorkers; ++i) {
             std::thread([this, page, work, mine] {
@@ -4854,10 +4880,18 @@ private:
                     static const bool debug = std::getenv("XWEB_DEBUG_IMAGES") != nullptr;
                     if (debug) std::fprintf(stderr, "[image] fetching %s\n", url.c_str());
                     const auto asked = std::chrono::steady_clock::now();
-                    if (!NetGate::get().enterImage([&] { return generation_.load() == mine; }, [&] { return page->shown(url); })) return;
-                    const auto entered = std::chrono::steady_clock::now();
-                    Resource got = load(url, web::sameSite(page->url, url), referrerFor(page->url, url));
-                    NetGate::get().leaveImage();
+                    auto entered = asked;
+                    Resource got;
+                    if (const auto blob = work->blobs.find(url); blob != work->blobs.end()) {
+                        got = blob->second;   // (the map's not changed once the workers start)
+                    } else if (url.starts_with("blob:")) {
+                        got.error = "no such blob";
+                    } else {
+                        if (!NetGate::get().enterImage([&] { return generation_.load() == mine; }, [&] { return page->shown(url); })) return;
+                        entered = std::chrono::steady_clock::now();
+                        got = load(url, web::sameSite(page->url, url), referrerFor(page->url, url));
+                        NetGate::get().leaveImage();
+                    }
                     if (debug) {
                         using ms = std::chrono::milliseconds;
                         std::fprintf(stderr, "[image] %s: waited %lld ms for its turn, fetched in %lld ms\n", url.c_str(),

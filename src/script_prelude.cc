@@ -255,7 +255,16 @@ const char* const kScriptPrelude = R"JS(
     static parse(url, base) { try { return new URL(url, base); } catch (e) { return null; } }
     get href() { return hrefOf(this[state]); }
     set href(v) { const r = parse(String(v), null); if (!r) throw new TypeError('Invalid URL: ' + v); this[state] = r; if (this[params]) this[params]._parse(r.search); }
-    get origin() { const r = this[state]; return (r.protocol in special) && r.protocol !== 'file:' ? r.protocol + '//' + hostOf(r) : 'null'; }
+    // (A blob: URL's is the one it was made in, whose URL it carries: a worker made of one
+    // has its maker's origin, which MapLibre's worker checks every message against.)
+    get origin() {
+      const r = this[state];
+      if (r.protocol === 'blob:') {
+        const inner = parse(r.pathname, null);
+        return inner && (inner.protocol === 'http:' || inner.protocol === 'https:') ? inner.protocol + '//' + hostOf(inner) : 'null';
+      }
+      return (r.protocol in special) && r.protocol !== 'file:' ? r.protocol + '//' + hostOf(r) : 'null';
+    }
     get protocol() { return this[state].protocol; }
     set protocol(v) { v = String(v).replace(/:.*$/, '').toLowerCase(); if (/^[a-z][a-z0-9+.\-]*$/.test(v)) this[state].protocol = v + ':'; }
     get username() { return this[state].username; }
@@ -3628,6 +3637,10 @@ const char* const kScriptPrelude = R"JS(
   if (global.__xwebCanvas2d && typeof HTMLCanvasElement === 'function') {
     const N = global.__xwebCanvas2d;
     delete global.__xwebCanvas2d;
+    N.blobLookup(url => {
+      const b = blobUrls.get(String(url));
+      return b ? [b[bytes], b.type] : null;
+    });
     const mul = (m, n) => [m[0] * n[0] + m[2] * n[1], m[1] * n[0] + m[3] * n[1], m[0] * n[2] + m[2] * n[3],
                            m[1] * n[2] + m[3] * n[3], m[0] * n[4] + m[2] * n[5] + m[4], m[1] * n[4] + m[3] * n[5] + m[5]];
     const scaleOf = (m) => Math.sqrt(Math.abs(m[0] * m[3] - m[1] * m[2])) || 1;
@@ -4131,6 +4144,75 @@ const char* const kScriptPrelude = R"JS(
       setTimeout(() => cb(new Blob([bytes], { type: 'image/png' })), 0);
     };
     P.captureStream = function () { throw new DOMException('canvas streams are not supported', 'NotSupportedError'); };
+
+    // ImageBitmap: a canvas of its own, out of the document, which drawImage and
+    // texImage2D take as they would the canvas.
+    const bitmapKey = {};
+    class ImageBitmap {
+      constructor(key, canvas) {
+        if (key !== bitmapKey) throw new TypeError('Illegal constructor');
+        this._xwebBitmapOf = canvas;
+      }
+      get width() { return this._xwebBitmapOf ? this._xwebBitmapOf.width : 0; }
+      get height() { return this._xwebBitmapOf ? this._xwebBitmapOf.height : 0; }
+      close() { this._xwebBitmapOf = null; }
+      get [Symbol.toStringTag]() { return 'ImageBitmap'; }
+    }
+    const bitmapOf = (canvas, sx, sy, sw, sh, opts) => {
+      const w0 = canvas.width, h0 = canvas.height;
+      const crop = sx !== undefined;
+      if (crop && (!sw || !sh)) throw new RangeError('createImageBitmap: the source rectangle is empty');
+      const rx = crop ? sx : 0, ry = crop ? sy : 0, rw = crop ? Math.abs(sw) : w0, rh = crop ? Math.abs(sh) : h0;
+      const w = opts.resizeWidth > 0 ? opts.resizeWidth >>> 0 : opts.resizeHeight > 0 ? Math.round(rw * opts.resizeHeight / rh) : rw;
+      const h = opts.resizeHeight > 0 ? opts.resizeHeight >>> 0 : opts.resizeWidth > 0 ? Math.round(rh * opts.resizeWidth / rw) : rh;
+      const flip = opts.imageOrientation === 'flipY';
+      if (!crop && w === w0 && h === h0 && !flip) return new ImageBitmap(bitmapKey, canvas);
+      const out = document.createElement('canvas');
+      out.width = w; out.height = h;
+      const x = out.getContext('2d');
+      if (flip) { x.translate(0, h); x.scale(1, -1); }
+      x.drawImage(canvas, rx, ry, rw, rh, 0, 0, w, h);
+      return new ImageBitmap(bitmapKey, out);
+    };
+    const createImageBitmap = function createImageBitmap(src, ...a) {
+      const opts = a.length === 1 || a.length === 5 ? (a.pop() || {}) : {};
+      const [sx, sy, sw, sh] = a;
+      return new Promise((resolve, reject) => {
+        const canvas = document.createElement('canvas');
+        const done = () => { try { resolve(bitmapOf(canvas, sx, sy, sw, sh, opts)); } catch (e) { reject(e); } };
+        if (src instanceof Blob) {
+          src.arrayBuffer().then(buf => {
+            const got = N.decode(new Uint8Array(buf), src.type || '');
+            if (!got) return reject(new DOMException('The source image could not be decoded.', 'InvalidStateError'));
+            canvas.width = got[0]; canvas.height = got[1];
+            N.write(canvas, new Uint8Array(got[2]), got[0], got[1], 0, 0);
+            done();
+          }, reject);
+          return;
+        }
+        if (src instanceof ImageData) {
+          canvas.width = src.width; canvas.height = src.height;
+          N.write(canvas, src.data, src.width, src.height, 0, 0);
+          return done();
+        }
+        if (src instanceof ImageBitmap) {
+          if (!src._xwebBitmapOf) return reject(new DOMException('The image bitmap is closed.', 'InvalidStateError'));
+          src = src._xwebBitmapOf;
+        }
+        const isVideo = typeof HTMLVideoElement === 'function' && src instanceof HTMLVideoElement;
+        const isImage = typeof HTMLImageElement === 'function' && src instanceof HTMLImageElement;
+        if (!isVideo && !isImage && !(src instanceof HTMLCanvasElement))
+          return reject(new TypeError('createImageBitmap: not an image, video, canvas, Blob or ImageData'));
+        const w = isVideo ? src.videoWidth : isImage ? src.naturalWidth : src.width;
+        const h = isVideo ? src.videoHeight : isImage ? src.naturalHeight : src.height;
+        if (!w || !h) return reject(new DOMException('The source image has no size (not loaded).', 'InvalidStateError'));
+        canvas.width = w; canvas.height = h;
+        canvas.getContext('2d').drawImage(src, 0, 0);
+        done();
+      });
+    };
+    Object.defineProperty(global, 'ImageBitmap', { value: ImageBitmap, writable: true, configurable: true, enumerable: false });
+    Object.defineProperty(global, 'createImageBitmap', { value: createImageBitmap, writable: true, configurable: true, enumerable: true });
     for (const [name, value] of [['CanvasRenderingContext2D', CanvasRenderingContext2D], ['Path2D', Path2D], ['CanvasGradient', CanvasGradient],
                                  ['CanvasPattern', CanvasPattern], ['ImageData', ImageData]])
       Object.defineProperty(global, name, { value, writable: true, configurable: true, enumerable: false });

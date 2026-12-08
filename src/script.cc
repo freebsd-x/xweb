@@ -1544,7 +1544,12 @@ void PageScript::Impl::installWindow() {
     accessor(loc, u"pathname", part([](const Url& u) { return u.path.empty() ? std::string("/") : u.path; }));
     accessor(loc, u"search", part([](const Url& u) { return u.has_query && !u.query.empty() ? "?" + u.query : std::string{}; }));
     accessor(loc, u"hash", part([](const Url& u) { return u.has_fragment && !u.fragment.empty() ? "#" + u.fragment : std::string{}; }));
-    accessor(loc, u"origin", part([](const Url& u) { return u.scheme + "://" + u.authority; }));
+    // (A worker made of a blob: URL is at that URL, and has the origin it was made in.)
+    accessor(loc, u"origin", part([](const Url& u) -> std::string {
+        if (u.scheme != "blob") return u.scheme + "://" + u.authority;
+        const Url inner = parseUrl(u.path);
+        return inner.scheme == "http" || inner.scheme == "https" ? inner.scheme + "://" + inner.authority : "null";
+    }));
     const auto go = [self](Runtime& rt, const Value&, Args a) {
         if (self->host.navigate) self->host.navigate(resolveUrl(self->host.base, js::utf8(rt.toStringValue(arg(a, 0)))));
         return Value::undefined();
@@ -2511,6 +2516,17 @@ bool PageScript::dirty() const { return impl_->dirty; }
 
 const std::vector<const Node*>* PageScript::onlyStyleAttributes() const {
     return impl_->dirty.other || !impl_->dirty.attributes.empty() ? nullptr : &impl_->dirty.style_attributes;
+}
+
+bool PageScript::blobBytes(const std::string& url, std::string& bytes, std::string& type) {
+    Impl& s = *impl_;
+    if (!s.rt.isCallable(s.blob_lookup)) return false;
+    const Value url_value = Value::string(js::utf16(url));
+    const Value got = s.rt.call(s.blob_lookup, Value::undefined(), std::span<const Value>(&url_value, 1));
+    if (!got.isObject()) return false;
+    const Value data = s.rt.get(got, PropertyKey(u"0"));
+    type = js::utf8(s.rt.toStringValue(s.rt.get(got, PropertyKey(u"1"))));
+    return s.rt.bufferBytes(data, bytes);
 }
 
 bool PageScript::takeCanvasDrawn() { return std::exchange(impl_->canvas_drawn, false); }

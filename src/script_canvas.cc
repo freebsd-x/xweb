@@ -415,10 +415,25 @@ void PageScript::Impl::installCanvas() {
     });
     // The name a <video>'s current frame goes by among the page's pictures (for drawImage
     // and texImage2D, as an image's URL would).
+    // blobLookup(fn): how a blob: URL's bytes are found (for an <img> of one).
+    rt.method(n, u"blobLookup", 1, [self](Runtime&, const Value&, Args a) {
+        self->blob_lookup = arg(a, 0);
+        return Value::undefined();
+    });
     rt.method(n, u"videoKey", 1, [self](Runtime& r, const Value&, Args a) {
         Node* v = self->node(arg(a, 0));
         if (!v || !v->isHtml("video")) return Value::string(std::u16string());
         return Value::string(js::utf16(videoSource(v)));
+    });
+    // decode(bytes, type): an image's bytes (a Blob's, for createImageBitmap) as
+    // [width, height, ArrayBuffer of RGBA], or null.
+    rt.method(n, u"decode", 2, [self](Runtime& r, const Value&, Args a) {
+        std::string bytes;
+        if (!self->host.decode_image || !r.bufferBytes(arg(a, 0), bytes)) return Value::null();
+        const std::shared_ptr<const Raster> image = self->host.decode_image(bytes, js::utf8(r.toStringValue(arg(a, 1))));
+        if (!image || image->empty()) return Value::null();
+        const std::string_view rgba(reinterpret_cast<const char*>(image->rgba.data()), image->rgba.size());
+        return Value::object(r.newArray({Value::number(image->width), Value::number(image->height), Value::object(r.newArrayBuffer(rgba))}));
     });
     // The size a loaded image's pixels are (0, 0 if it isn't).
     rt.method(n, u"imageSize", 1, [self](Runtime& r, const Value&, Args a) {

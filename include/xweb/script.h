@@ -60,6 +60,8 @@ public:
         std::function<void(const std::string& url)> load_image;
         // A loaded image's pixels, by its URL (null if it isn't loaded).
         std::function<std::shared_ptr<const Raster>(const std::string& url)> image_pixels;
+        // Image bytes (a PNG, JPEG, ... of this MIME type) decoded: null if they aren't one.
+        std::function<std::shared_ptr<const Raster>(const std::string& bytes, const std::string& type)> decode_image;
         // An image's state by its absolute URL: still coming, or here (with its size), or failed.
         struct ImageState {
             bool done = false, ok = false;
@@ -208,6 +210,9 @@ public:
     // right in them, which elements are in them), when that's all that has changed.
     // Whether a canvas has been drawn on since this was last asked (not a change in any
     // element, but one that shows).
+    // A blob: URL's bytes and MIME type, if the page made one of a Blob it hasn't revoked
+    // (for an <img> of one: its bytes only the page has).
+    bool blobBytes(const std::string& url, std::string& bytes, std::string& type);
     bool takeCanvasDrawn();
     [[nodiscard]] const std::vector<const Node*>* onlyChangedIn() const;
     // The same, without forgetting it (a script asking where something is now).

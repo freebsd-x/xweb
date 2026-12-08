@@ -1025,6 +1025,26 @@ TEST(Script, WebGLDrawsAndChecks) {
     EXPECT_EQ(p.console, "log:[object WebGLRenderingContext] 1282 1282 255,0,0,255 0,0,255,255 1282 9,8,7,6 0 16 null null true\n") << p.console;
 }
 
+TEST(Script, ImageBitmapsAndBlobOrigins) {
+    Page p(R"(<body><canvas id=c width=4 height=4></canvas><script>
+        const out = [new URL('blob:https://a.example/1-2').origin, new URL('blob:file:///x').origin, new URL('blob:nothing').origin];
+        const d = new ImageData(2, 2); d.data.set([10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 1, 2, 3, 255]);
+        createImageBitmap(d).then(async b => {
+          out.push(String(b), b.width, b.height);
+          const x = document.getElementById('c').getContext('2d');
+          x.drawImage(b, 0, 0); out.push(Array.from(x.getImageData(1, 0, 1, 1).data).join('-'));
+          const f = await createImageBitmap(b, { imageOrientation: 'flipY' });
+          x.drawImage(f, 0, 0); out.push(Array.from(x.getImageData(0, 0, 1, 1).data).join('-'));
+          const c = await createImageBitmap(b, 1, 1, 1, 1); out.push(c.width + 'x' + c.height);
+          b.close(); out.push(b.width);
+          await createImageBitmap(b).catch(e => out.push(e.name));
+          await createImageBitmap({}).catch(e => out.push(e.name));
+          console.log(out.join(' '));
+        });
+        </script>)");
+    EXPECT_EQ(p.console, "log:https://a.example null null [object ImageBitmap] 2 2 40-50-60-255 70-80-90-255 1x1 0 InvalidStateError TypeError\n") << p.console;
+}
+
 TEST(Script, WebGL2TransfersAreChecked) {
     Page p(R"(<body><canvas id=c width=8 height=8></canvas><script>
         const gl = document.getElementById('c').getContext('webgl2', { antialias: false });
