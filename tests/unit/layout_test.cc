@@ -31,6 +31,9 @@ class TestImages : public ImageSizes {
 public:
     std::optional<std::pair<float, float>> imageSize(const std::string& src) override {
         if (src == "wide.png") return std::make_pair(200.0f, 100.0f);
+        if (src == "column.png") return std::make_pair(1.0f, 30.0f);
+        if (src == "row.png") return std::make_pair(30.0f, 1.0f);
+        if (src == "tile.png") return std::make_pair(10.0f, 10.0f);
         return std::nullopt;
     }
 };
@@ -66,6 +69,36 @@ Result layout(const std::string& html, float width = 400) {
 }
 
 }  // namespace
+
+// A picture a pixel across repeated across is drawn stretched, once; one a pixel high repeated
+// down, likewise. Others still tile.
+TEST(Background, OnePixelRepeatsAreOneStretch) {
+    const auto count = [](const PageLayout& page, const std::string& src, float* w = nullptr, float* h = nullptr) {
+        int n = 0;
+        for (const PaintOp& op : page.ops)
+            if (op.kind == PaintKind::Image && op.text == src) {
+                ++n;
+                if (w) *w = op.w;
+                if (h) *h = op.h;
+            }
+        return n;
+    };
+    float w = 0, h = 0;
+    auto r = layout("<div style='height:30px;background:url(column.png) repeat-x'></div>");
+    EXPECT_EQ(count(r.page, "column.png", &w, &h), 1);
+    EXPECT_GE(w, 400);
+    EXPECT_FLOAT_EQ(h, 30);
+    r = layout("<div style='width:30px;height:200px;background:url(row.png) repeat-y'></div>");
+    EXPECT_EQ(count(r.page, "row.png", &w, &h), 1);
+    EXPECT_GE(h, 200);
+    EXPECT_FLOAT_EQ(w, 30);
+    r = layout("<div style='height:10px;background:url(tile.png) repeat-x'></div>");
+    EXPECT_EQ(count(r.page, "tile.png"), 40);
+    // Not repeated that way: as it was.
+    r = layout("<div style='height:30px;background:url(column.png) no-repeat'></div>");
+    EXPECT_EQ(count(r.page, "column.png", &w), 1);
+    EXPECT_FLOAT_EQ(w, 1);
+}
 
 TEST(Block, StacksAndFillsWidth) {
     const auto r = layout("<div id=a style=height:10px></div><div id=b style=height:20px;padding:5px;border:1px;border-style:solid></div><div id=c>x</div>");
@@ -1339,7 +1372,8 @@ TEST(Keep, PaintOnlyChangesPaintAsAfresh) {
         "display:inline-block;width:60px", "float:left;width:40%", "position:absolute;left:5px;right:9px;top:50%", "position:relative;top:3px", "margin:10px 5%",
         "padding:4%", "width:50%", "display:none", "overflow:hidden", "border:2px solid red", "position:fixed;top:4px;width:30px;height:20px",
         "overflow:hidden;border-radius:9px", "display:table", "display:table-cell;height:40px", "display:inline", "position:absolute;width:50%;height:50%;z-index:-1",
-        "position:sticky;top:0", "opacity:.5;z-index:0;position:relative", "transform:translateX(5px)", "display:list-item"};
+        "position:sticky;top:0", "opacity:.5;z-index:0;position:relative", "transform:translateX(5px)", "display:list-item",
+        "display:contents", "display:contents;color:red", "display:inline-block;padding:3px"};
     static const char* const kTags[] = {"div", "span", "p", "button", "li", "b", "table", "td", "section", "img"};
     size_t repainted = 0;
     for (int round = 0; round < rounds; ++round) {

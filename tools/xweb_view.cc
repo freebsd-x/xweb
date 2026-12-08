@@ -390,6 +390,9 @@ struct VideoPlayer {
 
 struct Page {
     std::unique_ptr<web::Document> doc;
+    // How many times it's been changed (by its scripts, or typed into): a frame's layout is
+    // kept while this, and what else it's laid out from, stay the same.
+    mutable uint64_t changes = 0;
     std::string url;       // where it really came from
     std::string base;      // what its relative links are relative to
     std::map<std::string, std::string> sheets;   // by absolute URL
@@ -415,6 +418,14 @@ struct Page {
     std::set<std::string> sheets_requested;   // stylesheets asked for after it was shown; UI thread only
     std::unique_ptr<web::PageScript> script;      // its scripts' world; UI thread only. Last: it refers to doc
 };
+
+// Whether its scripts have changed it since asked (and counted, if they have).
+template <class P>
+static bool dirtied(const P& page) {
+    if (!page->script->takeDirty()) return false;
+    ++page->changes;
+    return true;
+}
 
 // scheme://host[:port], as a page's origin is said.
 std::string webOrigin(const std::string& url) {
@@ -3146,6 +3157,16 @@ private:
     std::function<void(const std::shared_ptr<Page>&, std::vector<std::string>)> on_sheets_;
     std::function<void(const std::shared_ptr<Page>&, const web::Node*, std::string)> on_frame_;
     struct Frame {
+        // Its page as last laid out, and what from: laid out again only when one of those changes.
+        struct LaidFor {
+            const Page* page = nullptr;
+            uint64_t changes = 0, fonts = 0;
+            float w = 0, h = 0;
+            size_t sheets = 0, images = 0, failed = 0;
+            bool operator==(const LaidFor&) const = default;
+        };
+        LaidFor laid_for;
+        std::optional<web::PageLayout> laid;
         std::string src;                 // its src, resolved
         std::string url;                 // what was asked for (src, or where a link took it)
         std::shared_ptr<Page> page;      // once it's here
@@ -3208,7 +3229,7 @@ private:
                     std::shared_ptr<Page> child = weak.lock();
                     if (!child || !child->script || !frameOf(child.get())) return;
                     child->script->resized(w, h);
-                    if (child->script->takeDirty()) invalidate();
+                    if (dirtied(child)) invalidate();
                 });
             }
             if (!f.page || !f.page->doc || ++frames_drawn > 16) continue;
@@ -3218,10 +3239,22 @@ private:
                 const auto it = child.sheets.find(web::resolveUrl(child.base, href));
                 return it == child.sheets.end() ? std::string{} : it->second;
             };
-            auto styles = std::make_shared<web::StyledDocument>(*child.doc, web::css::MediaContext{op.w, op.h}, loader,
-                                                                [this](const web::ComputedStyle& st) { return web::chWidth(measurer_, st); }, &child.forms);
-            web::PageLayout inner = web::layoutPage(*child.doc, *styles, measurer_, &images_, op.w, op.h, &child.forms);
-            f.styles = styles;
+            // (Unchanged since it was laid out, and nothing it's laid out from either: as it was.)
+            const Frame::LaidFor laid_for{&child, child.changes, fonts_epoch_, op.w, op.h, child.sheets.size(),
+                                          page_ ? page_->images.size() : 0, page_ ? page_->failed_images.size() : 0};
+            static const bool keep_frames = std::getenv("XWEB_NO_FRAME_KEEP") == nullptr;
+            web::PageLayout inner;
+            if (keep_frames && f.laid && f.laid_for == laid_for && f.styles) {
+                inner = *f.laid;
+            } else {
+                auto styles = std::make_shared<web::StyledDocument>(*child.doc, web::css::MediaContext{op.w, op.h}, loader,
+                                                                    [this](const web::ComputedStyle& st) { return web::chWidth(measurer_, st); }, &child.forms,
+                                                                    f.styles && f.laid_for.page == &child ? f.styles.get() : nullptr);
+                inner = web::layoutPage(*child.doc, *styles, measurer_, &images_, op.w, op.h, &child.forms);
+                f.styles = styles;
+                f.laid = inner;
+                f.laid_for = laid_for;
+            }
             f.texts.clear();
             for (const web::PaintOp& k : inner.ops)
                 if (k.kind == web::PaintKind::Text && k.node && f.texts.size() < 20000) f.texts.emplace_back(k.node, web::ElementRect{k.x, k.y, k.w, k.h});
@@ -3421,7 +3454,7 @@ public:
                         if (!page->sheets.count(url)) page->sheets[url] = ok ? css : std::string{};
                         if (page->script) page->script->sheetLoaded(url, ok);
                     }
-                    if (page->script) (void)page->script->takeDirty();
+                    if (page->script) (void)dirtied(page);
                     for (const auto& [url, css] : got_sheets)
                         if (css.find("@font-face") != std::string::npos) page->fonts_known = false;   // its fonts too
                     relayout_wanted_ = true;
@@ -3509,7 +3542,7 @@ public:
             return;
         }
         const bool done = page->script->runSome(50);
-        if (page->script->takeDirty()) node_->invalidate(true);
+        if (dirtied(page)) node_->invalidate(true);
         if (!done) {
             XApplication::wakeIn(0);
             return;
@@ -3523,7 +3556,7 @@ public:
             // and error events weren't anyone's to have yet.
             for (const auto& [url, image] : page->images) page->script->imageLoaded(url, true);
             for (const std::string& url : page->failed_images) page->script->imageLoaded(url, false);
-            if (page->script->takeDirty()) node_->refresh();
+            if (dirtied(page)) node_->refresh();
         }
         noteRefresh(*page);
         handOffIfChallenged(*page);
@@ -3648,7 +3681,7 @@ public:
             if (Page* page = node_->page(); page && page->script) {
                 for (const web::Animator::Event& e : events)
                     page->script->animationEvent(const_cast<web::Node*>(e.node), e.type, e.name, e.elapsed, e.pseudo);
-                if (page->script->takeDirty()) node_->invalidate(true);
+                if (dirtied(page)) node_->invalidate(true);
             }
         // Frames' scripts: some more of those starting, and the timers of the rest.
         for (const auto& [iframe, child] : node_->framePages()) {
@@ -3660,7 +3693,7 @@ public:
             } else if (child->script->busy()) {
                 child->script->tick(child->script->framesDue() && node_->mayDraw());
             }
-            if (child->script->takeDirty()) node_->invalidate();
+            if (dirtied(child)) node_->invalidate();
             if (const auto due = child->script->dueIn()) XApplication::wakeIn(*due);
         }
         std::erase_if(frame_scripts_running_, [](const std::weak_ptr<Page>& w) { return w.expired(); });
@@ -3668,7 +3701,7 @@ public:
         if (Page* page = node_->page(); page && page->script) {
             // Its animation frames when there may be a draw after them.
             if (page->script->busy()) page->script->tick(page->script->framesDue() && node_->mayDraw());
-            if (page->script->takeDirty()) node_->invalidate(true);
+            if (dirtied(page)) node_->invalidate(true);
             if (const auto due = page->script->dueIn()) XApplication::wakeIn(std::max(*due, page->script->framesDue() ? node_->drawIn() : 0.0));
         }
         if (!relayout_wanted_) return;
@@ -3970,7 +4003,7 @@ private:
         host.rect = [this, raw = page.get()](const web::Node* n) -> std::optional<web::ElementRect> {
             // Laid out again once per change, not per question: a script asking for many
             // boxes or styles in one turn mustn't redo the whole page each time.
-            if (raw->script && raw->script->takeDirty()) node_->invalidate(true);
+            if (raw->script && dirtied(raw)) node_->invalidate(true);
             const bool changed = node_->takeUnasked();
             if (changed || node_->layoutStale() || node_->stale()) node_->refreshForScript();
             if (const web::ElementBox* b = node_->boxOf(n)) {
@@ -3980,20 +4013,20 @@ private:
             return std::nullopt;
         };
         host.text_rects = [this, raw = page.get()](const web::Node* n) {
-            if (raw->script && raw->script->takeDirty()) node_->invalidate(true);
+            if (raw->script && dirtied(raw)) node_->invalidate(true);
             const bool changed = node_->takeUnasked();
             if (changed || node_->layoutStale() || node_->stale()) node_->refreshForScript();
             return node_->textRectsOf(n);
         };
         host.computed_style = [this, raw = page.get()](const web::Node* n) {
             // Styled again, not laid out: styles are all it asks about.
-            if (raw->script && raw->script->takeDirty()) node_->invalidate(true);
+            if (raw->script && dirtied(raw)) node_->invalidate(true);
             const bool changed = node_->takeUnasked();
             if (changed || node_->stale()) node_->restyleForScript();
             return node_->computedStyleShared(n);
         };
         host.computed_value = [this, raw = page.get()](const web::Node* n, const std::string& name) {
-            if (raw->script && raw->script->takeDirty()) node_->invalidate(true);
+            if (raw->script && dirtied(raw)) node_->invalidate(true);
             const bool changed = node_->takeUnasked();
             return node_->computedValueForScript(n, name, changed);
         };
@@ -4006,7 +4039,7 @@ private:
                 // Here or given up on already: say so now (the loader won't again).
                 if (p->images.count(url) || p->failed_images.count(url)) {
                     p->script->imageLoaded(url, p->images.count(url) > 0);
-                    if (p->script->takeDirty()) node_->invalidate(true);
+                    if (dirtied(p)) node_->invalidate(true);
                     return;
                 }
                 loadImages(p, {url}, generation_.load());
@@ -4101,7 +4134,7 @@ private:
                     if (!p || !p->script) return;   // the page is gone
                     if (body) p->scripts[url] = *body;
                     done(body);
-                    if (p->script->takeDirty()) node_->invalidate(true);
+                    if (dirtied(p)) node_->invalidate(true);
                 });
             }).detach();
         };
@@ -4256,7 +4289,7 @@ private:
                     std::shared_ptr<Page> p = weak.lock();
                     if (!p || !p->script) return;
                     done(r);
-                    if (p->script->takeDirty()) node_->invalidate(true);
+                    if (dirtied(p)) node_->invalidate(true);
                 });
             }).detach();
         };
@@ -4273,7 +4306,7 @@ private:
                     std::shared_ptr<Page> c = weak.lock();
                     if (!c || !c->script) return;
                     c->script->receiveMessage(m, from, nullptr);
-                    if (c->script->takeDirty()) node_->invalidate();
+                    if (dirtied(c)) node_->invalidate();
                 });
             };
         }
@@ -4284,7 +4317,7 @@ private:
                     Page* top = node_->page();
                     if (!top || !top->script || !originAllows(target, top->url)) return;
                     top->script->receiveMessage(m, from, nullptr);
-                    if (top->script->takeDirty()) node_->invalidate(true);
+                    if (dirtied(top)) node_->invalidate(true);
                 });
             };
             host.post_to_parent = [this, weak = std::weak_ptr<Page>(page), from = webOrigin(page->url)](std::shared_ptr<const web::CrossMessage> m, const std::string& target) {
@@ -4298,7 +4331,7 @@ private:
                                      iframe && top && top->script && originAllows(target, top->url) ? "" : ", not delivered");
                     if (!iframe || !top || !top->script || !originAllows(target, top->url)) return;
                     top->script->receiveMessage(m, from, iframe);
-                    if (top->script->takeDirty()) node_->invalidate(true);
+                    if (dirtied(top)) node_->invalidate(true);
                 });
             };
             // Not the page's: where things are on it, its scrolling, its links. (Its media
@@ -4308,7 +4341,7 @@ private:
             // Where things are and their styles: as the frame was last laid out (what its
             // script has changed since is laid out with the page's next layout).
             host.rect = [this, raw = page.get()](const web::Node* n) {
-                if (raw->script && raw->script->takeDirty()) node_->invalidate(true);
+                if (raw->script && dirtied(raw)) node_->invalidate(true);
                 return node_->frameRectOf(raw, n);
             };
             host.text_rects = [this, raw = page.get()](const web::Node* n) { return node_->frameTextRectsOf(raw, n); };
@@ -4327,7 +4360,7 @@ private:
             if (it == raw->scripts.end()) return std::nullopt;
             return it->second;
         });
-        if (page->script->takeDirty()) node_->invalidate(true);
+        if (dirtied(page)) node_->invalidate(true);
     }
 
     // What a <video> plays: its src, or the first <source> of a kind we play.
@@ -4566,7 +4599,7 @@ private:
                 if (asked) p->script->mediaEvent(const_cast<web::Node*>(n), "playing");
                 else if (n->attr("autoplay")) p->script->mediaEvent(const_cast<web::Node*>(n), "autoplay");
             }
-            if (p->script && p->script->takeDirty()) node_->invalidate(true);
+            if (p->script && dirtied(p)) node_->invalidate(true);
         });
     }
 
@@ -4631,13 +4664,13 @@ private:
         }
         if (resized && p->script) {
             p->script->mediaEvent(const_cast<web::Node*>(n), "resize");
-            if (p->script->takeDirty()) node_->invalidate(true);
+            if (dirtied(p)) node_->invalidate(true);
         }
         const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
         if (p->script && v->decoder->playing() && now - v->time_said >= 0.25) {
             v->time_said = now;
             p->script->mediaEvent(const_cast<web::Node*>(n), "timeupdate");
-            if (p->script->takeDirty()) node_->invalidate(true);
+            if (dirtied(p)) node_->invalidate(true);
         }
     }
 
@@ -4650,7 +4683,7 @@ private:
         if (!details) return false;
         if (page->script) {
             page->script->toggle(details);
-            (void)page->script->takeDirty();
+            (void)dirtied(page);
         } else if (details->attr("open")) {
             std::erase_if(details->attrs, [](const web::Attribute& a) { return a.name == "open"; });
         } else {
@@ -4741,7 +4774,7 @@ private:
                             relayout_wanted_ = true;   // now its alt text shows
                             if (page->script) {
                                 page->script->imageLoaded(url, false);
-                                (void)page->script->takeDirty();
+                                (void)dirtied(page);
                             }
                         });
                     };
@@ -4776,7 +4809,7 @@ private:
                         // "load" at its <img>s: pages hide placeholders, start fades, measure.
                         if (page->script) {
                             page->script->imageLoaded(url, true);
-                            (void)page->script->takeDirty();
+                            (void)dirtied(page);
                         }
                     });
                 }
@@ -4873,7 +4906,7 @@ public:
                 }
                 if (page->script) {
                     page->script->pointerMoved(over, from, x, y);
-                    if (page->script->takeDirty()) changed();
+                    if (dirtied(page)) changed();
                 }
             }
             return false;
@@ -4908,7 +4941,7 @@ public:
             if (down && page && page->script) {
                 // A press a script cancels moves no focus.
                 const bool go_on = page->script->pointerPressed(node_->nodeAt(x, y), true, x, y);
-                if (page->script->takeDirty()) changed();
+                if (dirtied(page)) changed();
                 if (!go_on) {
                     pressed_control_ = control;
                     if (!control) return handleLinkClick(down, x, y);
@@ -4922,7 +4955,7 @@ public:
                 (void)page->script->pointerPressed(target, false, x, y);
                 while (pressed_on && target && !web::isOrHolds(target, pressed_on)) target = target->parent ? target->parent : target->shadow_host;
                 const bool go_on = page->script->click(target, x, y);
-                if (page->script->takeDirty()) changed();
+                if (dirtied(page)) changed();
                 if (!go_on) {
                     pressed_control_ = nullptr;
                     pressed_.clear();
@@ -5002,7 +5035,7 @@ public:
             else if (key.starts_with("Arrow")) code = key == "ArrowLeft" ? 37 : key == "ArrowUp" ? 38 : key == "ArrowRight" ? 39 : 40;
             if (down) g_last_activation = std::chrono::steady_clock::now();
             const bool go_on = page->script->key(const_cast<web::Node*>(field), down, key, code, event.modifiers_);
-            if (page->script->takeDirty()) changed();
+            if (dirtied(page)) changed();
             if (!go_on && field) return true;
         }
         if (!field) return false;
@@ -5097,7 +5130,7 @@ private:
             if (child->script) {
                 (void)child->script->pointerPressed(target, false, hit ? hit->x : 0, hit ? hit->y : 0);
                 if (target) go_on = child->script->click(target, hit->x, hit->y);
-                if (child->script->takeDirty()) node_->invalidate();
+                if (dirtied(child)) node_->invalidate();
             }
             if (go_on && press.control && target && web::isOrHolds(press.control, target) && !web::isTypedInto(web::controlKind(press.control)) &&
                 !web::isDisabled(press.control) && inputPage() == child.get()) {
@@ -5128,7 +5161,7 @@ private:
                 // Gone out of the frame: what it was over hears it's left.
                 if (std::shared_ptr<Page> was = frame_over_.lock(); was && was->script) {
                     was->script->pointerMoved(nullptr, frame_over_node_, 0, 0);
-                    if (was->script->takeDirty()) node_->invalidate();
+                    if (dirtied(was)) node_->invalidate();
                 }
                 frame_over_.reset();
                 frame_over_node_ = nullptr;
@@ -5145,7 +5178,7 @@ private:
             web::Node* from = frame_over_.lock() == hit->page ? frame_over_node_ : nullptr;
             if (child.script) {
                 child.script->pointerMoved(hit->node, from, hit->x, hit->y);
-                if (child.script->takeDirty()) node_->invalidate();
+                if (dirtied(&child)) node_->invalidate();
             }
             frame_over_ = hit->page;
             frame_over_node_ = hit->node;
@@ -5157,7 +5190,7 @@ private:
         bool go_on = true;
         if (child.script) {
             go_on = child.script->pointerPressed(hit->node, true, hit->x, hit->y);
-            if (child.script->takeDirty()) node_->invalidate();
+            if (dirtied(&child)) node_->invalidate();
         }
         keysTo(hit->page);
         if (go_on) {
@@ -5200,7 +5233,10 @@ private:
         return false;
     }
 
-    void changed() { node_->invalidate(); }
+    void changed() {
+        if (Page* p = inputPage()) ++p->changes;
+        node_->invalidate();
+    }
 
     // Keyboard focus to a field, and the input method with it (but not for a password).
     // The page typed into: the frame last pressed in (while it's still shown), or the page.
@@ -5321,7 +5357,7 @@ private:
         Page* page = inputPage();
         if (!page || !form) return;
         if (page->script && !page->script->submit(const_cast<web::Node*>(form), const_cast<web::Node*>(submitter))) {
-            if (page->script->takeDirty()) changed();
+            if (dirtied(page)) changed();
             return;
         }
         if (page != node_->page()) {

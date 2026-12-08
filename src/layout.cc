@@ -11,6 +11,7 @@
 #include <deque>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <string>
 
@@ -485,6 +486,7 @@ private:
         auto& anon = anonStyles();
         anon.emplace_back();
         ComputedStyle& s = anon.back();
+        s.anonymous = true;
         s.color = parent.color;
         s.font_size = parent.font_size;
         s.font_weight = parent.font_weight;
@@ -4346,6 +4348,14 @@ private:
             if (ry) y0 = py - std::ceil((py - clip.y) / th) * th;
             const float x_end = rx ? clip.x + clip.w : px + tw * 0.5f;
             const float y_end = ry ? clip.y + clip.h : py + th * 0.5f;
+            // A picture one pixel across, repeated across, is that picture stretched across: one
+            // op, not one a tile (kbs.co.kr's 1px bg-black.png was 12000 of its 14000). So for
+            // one a pixel high, repeated down.
+            if (!image.gradient && images_ && !use_canvas)
+                if (const auto natural = images_->imageSize(image.url)) {
+                    if (rx && natural->first == 1 && x_end > x0) tw = x_end - x0;
+                    if (ry && natural->second == 1 && y_end > y0) th = y_end - y0;
+                }
             const double tiles = (rx ? std::ceil((x_end - x0) / tw) : 1.0) * (ry ? std::ceil((y_end - y0) / th) : 1.0);
             if (!(tiles <= static_cast<double>(kMaxTiles))) continue;
             PaintOp begin;
@@ -5986,6 +5996,7 @@ std::optional<PageLayout> Layouter::repaint(const Document& doc) {
     // Each box takes its element's style now (a box of another's, made from a style
     // that's changed, can't: laid out again).
     std::unordered_map<const ComputedStyle*, const ComputedStyle*> now;
+    std::unordered_set<const ComputedStyle*> standing;   // the document's styles that are still its
     std::unordered_set<const Node*> restyled;
     std::vector<Box*> others;
     std::vector<Box*> todo{st.root.get()};
@@ -5993,6 +6004,7 @@ std::optional<PageLayout> Layouter::repaint(const Document& doc) {
         Box* b = todo.back();
         todo.pop_back();
         for (const auto& k : b->kids) todo.push_back(k.get());
+        if (b->style_kind == 4) return std::nullopt;   // (a style whose it is isn't known)
         if (!b->style_kind || !b->style_of) {
             others.push_back(b);
             continue;
@@ -6000,7 +6012,10 @@ std::optional<PageLayout> Layouter::repaint(const Document& doc) {
         const Node* el = b->style_of;
         const ComputedStyle* s = b->style_kind == 1 ? styles_.styleOf(el) : b->style_kind == 2 ? styles_.beforeOf(el) : styles_.afterOf(el);
         if (!s) return std::nullopt;
-        if (s == b->style) continue;
+        if (s == b->style) {
+            standing.insert(s);
+            continue;
+        }
         // (Laid out as it was: only how it's painted may differ. Its old style is alive,
         // held by the state, till the next layout.)
         if (!laysOutAs(*b->style, *s)) return std::nullopt;
@@ -6011,16 +6026,24 @@ std::optional<PageLayout> Layouter::repaint(const Document& doc) {
     // (Another's style, made from one that's changed: an anonymous box's, from its parent's.)
     for (const Box* b : others)
         if (b->style && now.count(b->style)) return std::nullopt;
-    if (!now.empty()) {
-        todo.push_back(st.root.get());
-        while (!todo.empty()) {
-            Box* b = todo.back();
-            todo.pop_back();
-            for (const auto& k : b->kids) todo.push_back(k.get());
-            for (Box::Fragment& f : b->fragments)
-                if (const auto it = now.find(f.style); it != now.end()) f.style = it->second;
+    // Text runs: to their element's style now. One with a style that's neither that nor one
+    // that stands (nor layout's own) would be left with the last document's: laid out instead.
+    std::unordered_set<const ComputedStyle*> moved_to;
+    for (const auto& [was, is] : now) moved_to.insert(is);
+    std::vector<std::pair<Box::Fragment*, const ComputedStyle*>> moves;
+    todo.push_back(st.root.get());
+    while (!todo.empty()) {
+        Box* b = todo.back();
+        todo.pop_back();
+        for (const auto& k : b->kids) todo.push_back(k.get());
+        for (Box::Fragment& f : b->fragments) {
+            if (!f.style || f.style->anonymous || standing.count(f.style) || moved_to.count(f.style)) continue;
+            const auto it = now.find(f.style);
+            if (it == now.end()) return std::nullopt;
+            moves.emplace_back(&f, it->second);
         }
     }
+    for (auto& [f, style] : moves) f->style = style;
     PageLayout page;
     page.width = vw_;
     page.title = titleOf(doc);
@@ -6091,6 +6114,20 @@ void Layouter::keepFor(std::unique_ptr<Box> root) {
             else if (k.style == styles_.beforeOf(in)) k.style_kind = 2;
             else if (k.style == styles_.afterOf(in)) k.style_kind = 3;
             if (k.style_kind) k.style_of = in;
+        }
+        // A document's style that isn't that element's: whose it is, further out (text in a
+        // display: contents element, whose box is its parent's); none found, it can't be painted
+        // again (its style would be the last document's, gone with it).
+        if (!k.style_kind && k.style && !k.style->anonymous && !k.synthetic) {
+            int up = 0;
+            for (const Node* p = k.node ? k.node : in; p && up < 8 && !k.style_kind; p = p->parent, ++up) {
+                if (!p->isElement()) continue;
+                if (k.style == styles_.styleOf(p)) k.style_kind = 1;
+                else if (k.style == styles_.beforeOf(p)) k.style_kind = 2;
+                else if (k.style == styles_.afterOf(p)) k.style_kind = 3;
+                if (k.style_kind) k.style_of = p;
+            }
+            if (!k.style_kind) k.style_kind = 4;
         }
         for (auto it = (*b)->kids.rbegin(); it != (*b)->kids.rend(); ++it) todo.push_back({&*it, in});
     }

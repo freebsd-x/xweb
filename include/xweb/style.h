@@ -414,6 +414,7 @@ struct ComputedStyle {
     std::string content;
     std::string content_image;   // content: url(...): the image a ::before or ::after shows
     bool underline = false, line_through = false;   // includes those of ancestors
+    bool anonymous = false;   // made by layout for a box of its own, not the document's
 
     [[nodiscard]] float usedLineHeight() const noexcept {
         if (line_height_factor > 0) return line_height_factor * font_size;
