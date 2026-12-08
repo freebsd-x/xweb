@@ -1014,6 +1014,10 @@ public:
     void navigateFrame(const web::Node* iframe, const std::string& url) {
         const auto it = frames_.find(iframe);
         if (it == frames_.end() || !page_) return;
+        if (popup_page_ && popup_page_ == it->second.page.get()) {   // (its list goes with it)
+            popup_ = nullptr;
+            popup_page_ = nullptr;
+        }
         it->second.url = url;
         it->second.page.reset();
         if (on_frame_) on_frame_(page_, iframe, url);
@@ -1871,13 +1875,16 @@ public:
     }
 
     // The list a <select> opens, drawn over the page.
-    void openSelect(const web::Node* select) {
+    void openSelect(const web::Node* select, Page* owner = nullptr) {
         popup_ = select;
-        popup_highlight_ = page_ ? page_->forms.selected(select) : -1;
+        popup_page_ = owner ? owner : page_.get();
+        popup_highlight_ = popup_page_ ? popup_page_->forms.selected(select) : -1;
         popup_first_ = std::max(0, popup_highlight_ - kPopupRows + 1);
         dirty_paint_ = true;
     }
     void closeSelect() { popup_ = nullptr; }
+    // The page whose <select> the open list is (a frame's, or the page).
+    [[nodiscard]] Page* popupPage() const { return popup_page_ ? popup_page_ : page_.get(); }
     [[nodiscard]] const web::Node* openPopup() const { return popup_; }
     // Which option a point is on, or -1; -2 if it's not on the list at all.
     [[nodiscard]] int popupRowAt(float page_x, float page_y) const {
@@ -1945,17 +1952,27 @@ private:
         PopupGeometry g;
         if (!popup_) return g;
         const web::ElementBox* b = nullptr;
-        for (const web::ElementBox& e : layout_.boxes)
-            if (e.node == popup_) b = &e;
-        const web::ComputedStyle* st = styles_ ? styles_->styleOf(popup_) : nullptr;
+        const web::ComputedStyle* st = nullptr;
+        float fx = 0, fy = 0;   // (a frame's: where the frame is)
+        if (const Frame* f = popup_page_ && popup_page_ != page_.get() ? frameFor(popup_page_) : nullptr) {
+            for (const web::ElementBox& e : f->boxes)
+                if (e.node == popup_) b = &e;
+            st = f->styles ? f->styles->styleOf(popup_) : nullptr;
+            fx = f->x;
+            fy = f->y;
+        } else {
+            for (const web::ElementBox& e : layout_.boxes)
+                if (e.node == popup_) b = &e;
+            st = styles_ ? styles_->styleOf(popup_) : nullptr;
+        }
         if (!b || !st) return g;
         g.font = fontFor(*st);
         g.row_h = std::ceil(st->font_size * 1.4f);
         const int count = static_cast<int>(web::optionsOf(popup_).size());
         g.rows = std::min(count - popup_first_, kPopupRows);
         if (g.rows <= 0) return g;
-        g.x = b->x;
-        g.y = b->y + b->h;
+        g.x = fx + b->x;
+        g.y = fy + b->y + b->h;
         g.w = b->w;
         g.h = g.row_h * static_cast<float>(g.rows) + 2;
         return g;
@@ -3263,6 +3280,7 @@ private:
     uint64_t asked_gen_ = 0;            // the change a script's questions (or a layout) last took in
     std::map<std::string, CachedRaster> rasters_;
     const web::Node* popup_ = nullptr;   // a <select> whose list is open
+    Page* popup_page_ = nullptr;         // whose it is
     int popup_highlight_ = -1, popup_first_ = 0;
     bool dirty_paint_ = false;
     uint64_t raster_pixels_ = 0, use_clock_ = 0, paint_frame_ = 0;
@@ -3287,12 +3305,18 @@ public:
             XApplication::post([this, page, urls = std::move(urls)]() mutable { loadImages(page, std::move(urls), generation_.load()); });
         });
         node_->onFrameWanted([this](const std::shared_ptr<Page>& page, const web::Node* iframe, std::string url) {
+            // (A form posted in it: sent with its body.)
+            std::optional<web::FormSubmission> post;
+            if (const auto it = frame_posts_.find(iframe); it != frame_posts_.end()) {
+                if (it->second.url == url) post = it->second;
+                frame_posts_.erase(it);
+            }
             const uint64_t mine = generation_.load();
             // <iframe sandbox> without allow-scripts: its scripts don't run.
             bool scripted = true;
             if (const std::string* sb = iframe->attr("sandbox")) scripted = (" " + *sb + " ").find(" allow-scripts ") != std::string::npos;
-            std::thread([this, page, iframe, url = std::move(url), mine, scripted] {
-                Resource got = load(url, web::sameSite(page->url, url), referrerFor(page->url, url));
+            std::thread([this, page, iframe, url = std::move(url), mine, scripted, post = std::move(post)] {
+                Resource got = post ? loadPost(*post, web::sameSite(page->url, url)) : load(url, web::sameSite(page->url, url), referrerFor(page->url, url));
                 if (!got.ok || got.http_status >= 400 || generation_.load() != mine) return;
                 if (!got.content_type.empty() && got.content_type.find("html") == std::string::npos) return;
                 auto child = std::make_shared<Page>();
@@ -3425,6 +3449,13 @@ public:
         if (sub.post) navigate(sub.url, Mode::New, sub);
         else navigate(sub.url, Mode::New);
     }
+    // A frame's form sent: the frame loads what it answers (a POST's body kept for its loader).
+    void submitFrame(const web::Node* iframe, const web::FormSubmission& sub) {
+        if (sub.post) frame_posts_[iframe] = sub;
+        else frame_posts_.erase(iframe);
+        node_->navigateFrame(iframe, sub.url);
+    }
+    std::map<const web::Node*, web::FormSubmission> frame_posts_;   // frames' forms posted, for their loaders
 
     void back() { travel(-1); }
     void forward() { travel(1); }
@@ -4827,9 +4858,13 @@ public:
             if (const web::Node* select = node_->openPopup(); select && page) {
                 if (!down) return true;
                 const int row = node_->popupRowAt(x, y);
-                if (row >= 0 && !web::optionsOf(select)[static_cast<size_t>(row)]->attr("disabled")) {
-                    page->forms.select(select, row);
-                    if (page->script) page->script->change(const_cast<web::Node*>(select));
+                Page* owner = node_->popupPage();
+                if (owner && row >= 0 && !web::optionsOf(select)[static_cast<size_t>(row)]->attr("disabled")) {
+                    owner->forms.select(select, row);
+                    if (owner->script) {
+                        owner->script->input(const_cast<web::Node*>(select));
+                        owner->script->change(const_cast<web::Node*>(select));
+                    }
                 }
                 node_->closeSelect();
                 changed();
@@ -4894,7 +4929,14 @@ public:
             constexpr int kUp = 103, kDown = 108, kEnter = 28, kEsc = 1;
             if (event.value_a_ == kUp || event.value_a_ == kDown) node_->movePopupHighlight(event.value_a_ == kUp ? -1 : 1);
             else if (event.value_a_ == kEnter) {
-                if (node_->popupHighlight() >= 0) page->forms.select(select, node_->popupHighlight());
+                Page* owner = node_->popupPage();
+                if (owner && node_->popupHighlight() >= 0) {
+                    owner->forms.select(select, node_->popupHighlight());
+                    if (owner->script) {
+                        owner->script->input(const_cast<web::Node*>(select));
+                        owner->script->change(const_cast<web::Node*>(select));
+                    }
+                }
                 node_->closeSelect();
             } else if (event.value_a_ == kEsc) node_->closeSelect();
             changed();
@@ -4999,7 +5041,7 @@ public:
 
     // Tab stays in the page while a field has the keyboard.
     [[nodiscard]] bool wantsTabKey() const noexcept override {
-        const Page* page = node_->page();
+        const Page* page = const_cast<WebPageElement*>(this)->inputPage();   // (a frame's field too)
         return page && page->forms.focused;
     }
 
@@ -5208,7 +5250,7 @@ private:
     void activate(const web::Node* control) {
         Page* page = inputPage();
         if (!page) return;
-        const bool framed = page != node_->page();
+
         switch (web::controlKind(control)) {
             case web::ControlKind::Checkbox:
             case web::ControlKind::Radio:
@@ -5220,8 +5262,7 @@ private:
                 changed();
                 break;
             case web::ControlKind::Select:
-                if (framed) break;   // (its list is drawn over the page's layout: not a frame's yet)
-                node_->openSelect(control);
+                node_->openSelect(control, page);
                 XApplication::requestFocus(shared_from_this());
                 changed();
                 break;
@@ -5257,7 +5298,21 @@ private:
             if (page->script->takeDirty()) changed();
             return;
         }
-        if (page != node_->page()) return;   // (a frame's form, sent: not yet, only its script hears it)
+        if (page != node_->page()) {
+            // A frame's: the frame goes to what it answers (or the window, by its target).
+            auto sent = web::submitForm(form, submitter, page->forms, page->base, page->charset);
+            const web::Node* iframe = node_->frameOf(page);
+            if (!sent || !iframe) return;
+            std::string target;
+            if (submitter && submitter->attr("formtarget")) target = *submitter->attr("formtarget");
+            else if (const std::string* t = form->attr("target")) target = *t;
+            Browser* browser = browser_;
+            if (target == "_top" || target == "_parent" || target == "_blank")
+                XApplication::post([browser, sent = std::move(*sent)] { browser->submit(sent); });
+            else
+                XApplication::post([browser, iframe, sent = std::move(*sent)] { browser->submitFrame(iframe, sent); });
+            return;
+        }
         auto sub = web::submitForm(form, submitter, page->forms, page->base, page->charset);
         if (!sub) return;
         Browser* browser = browser_;
@@ -5266,14 +5321,15 @@ private:
 
     // Tab and Shift+Tab: the next field that takes typing, in document order.
     void focusNext(int direction) {
-        Page* page = node_->page();
-        if (!page || !page->doc || inputPage() != page) return;   // (a frame's fields: not by Tab yet)
+        Page* page = inputPage();
+        if (!page || !page->doc) return;
+        const bool framed = page != node_->page();
         std::vector<const web::Node*> fields;
         std::vector<const web::Node*> todo{page->doc->root()};
         while (!todo.empty()) {
             const web::Node* n = todo.back();
             todo.pop_back();
-            if (web::isTypedInto(web::controlKind(n)) && !web::isDisabled(n) && node_->boxOf(n)) fields.push_back(n);
+            if (web::isTypedInto(web::controlKind(n)) && !web::isDisabled(n) && (framed ? node_->frameRectOf(page, n).has_value() : node_->boxOf(n) != nullptr)) fields.push_back(n);
             todo.insert(todo.end(), n->children.rbegin(), n->children.rend());
         }
         if (fields.empty()) return;
