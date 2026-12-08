@@ -41,6 +41,9 @@ enum MovingBits : uint32_t {
 [[nodiscard]] uint32_t movingBits(const std::string& property);
 // Which of them differ; those that can't be gone between (auto to a length) aren't said to.
 [[nodiscard]] uint32_t movingDiff(const ComputedStyle& a, const ComputedStyle& b);
+// Whether what moves differs between them only in how it's painted (opacity, a transform,
+// background and border colours, corners, filters), not where anything is or what's inherited.
+[[nodiscard]] bool onlyPaintDiffers(const ComputedStyle& a, const ComputedStyle& b);
 // `out`'s made what's `t` of the way from a's to b's.
 void moveBetween(ComputedStyle& out, const ComputedStyle& a, const ComputedStyle& b, float t, uint32_t bits);
 
@@ -84,6 +87,9 @@ public:
     // Time has passed: what's moving laid over the document's styles again. True if any
     // value came out different.
     bool tick(StyledDocument& doc, double seconds);
+    // Whether all the last tick changed only changes how things are painted (see
+    // onlyPaintDiffers): the boxes laid out stand.
+    [[nodiscard]] bool lastTickPaintOnly() const noexcept { return paint_only_; }
     // Laid over another document of the same page, as they are now.
     void cover(StyledDocument& doc) const;
     // Something is moving (or about to): `finite` if it isn't only what goes on for ever.
@@ -124,6 +130,7 @@ private:
     std::map<Key, Entry> entries_;
     std::vector<Event> events_;
     bool running_ = false, finite_running_ = false;
+    bool paint_only_ = true;
 };
 
 }  // namespace fbx::xweb

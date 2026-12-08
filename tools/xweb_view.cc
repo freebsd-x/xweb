@@ -1037,7 +1037,7 @@ public:
         animator_.clear();
         container_sizes_.clear();
         styles_unbroken_ = false;
-        animate_only_ = states_only_ = false;
+        animate_only_ = states_only_ = paint_only_ = false;
         images_.setPage(page_.get());
         rasters_.clear();
         canvas_images_.clear();   // another page's nodes
@@ -1055,6 +1055,7 @@ public:
         ++change_gen_;
         states_only_ = false;
         animate_only_ = false;
+        paint_only_ = false;
     }
 
     // ── Transitions and animations ──
@@ -1092,7 +1093,13 @@ public:
         if (changed) {
             computed_cache_.clear();
             computed_values_.clear();
-            if (!dirty_) animate_only_ = true;
+            // (Only how things are painted, since the last layout: painted again on its boxes.)
+            if (!dirty_) {
+                animate_only_ = true;
+                paint_only_ = animator_.lastTickPaintOnly();
+            } else if (animate_only_) {
+                paint_only_ = paint_only_ && animator_.lastTickPaintOnly();
+            }
             dirty_ = true;
             fresh_gen_ = ~0ull;
         }
@@ -1143,7 +1150,7 @@ public:
     struct PerfLog {
         bool on = std::getenv("XWEB_DEBUG_PERF") != nullptr;
         std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
-        int paints = 0, layouts = 0, script_restyles = 0, script_layouts = 0, script_chains = 0, script_kept = 0, script_same = 0, styled_parts = 0;
+        int paints = 0, layouts = 0, repaints = 0, script_restyles = 0, script_layouts = 0, script_chains = 0, script_kept = 0, script_same = 0, styled_parts = 0;
         double paint_ms = 0, layout_ms = 0, layout_style_ms = 0, script_restyle_ms = 0, script_layout_ms = 0;
         mutable int prints = 0;   // contentPrint: how often, and what it took
         mutable double print_ms = 0;
@@ -1151,10 +1158,10 @@ public:
         void report() {
             const auto now = std::chrono::steady_clock::now();
             if (!on || now - since < std::chrono::seconds(5)) return;
-            std::fprintf(stderr, "[perf] 5s: %d paints (%.0f ms), %d layouts (%.0f ms, styling %.0f); for scripts %d restyles (%.0f ms), %d layouts (%.0f ms; %d kept, %d same), %d chains; %d styled in part; %d prints (%.0f ms)\n",
-                         paints, paint_ms, layouts, layout_ms, layout_style_ms, script_restyles, script_restyle_ms, script_layouts, script_layout_ms, script_kept, script_same, script_chains, styled_parts, prints, print_ms);
+            std::fprintf(stderr, "[perf] 5s: %d paints (%.0f ms), %d layouts (%.0f ms, styling %.0f; %d painted again); for scripts %d restyles (%.0f ms), %d layouts (%.0f ms; %d kept, %d same), %d chains; %d styled in part; %d prints (%.0f ms)\n",
+                         paints, paint_ms, layouts, layout_ms, layout_style_ms, repaints, script_restyles, script_restyle_ms, script_layouts, script_layout_ms, script_kept, script_same, script_chains, styled_parts, prints, print_ms);
             since = now;
-            paints = layouts = script_restyles = script_layouts = script_chains = script_kept = script_same = styled_parts = prints = 0;
+            paints = layouts = repaints = script_restyles = script_layouts = script_chains = script_kept = script_same = styled_parts = prints = 0;
             paint_ms = layout_ms = layout_style_ms = script_restyle_ms = script_layout_ms = print_ms = 0;
         }
     } perf_;
@@ -2172,6 +2179,8 @@ private:
         }
         const Page& page = *page_;
         std::vector<std::string> missing_sheets;
+        const bool paint_only = animate_only_ && paint_only_ && styles_ && !restyled_ && width == laid_out_for_w_ && height == laid_out_for_h_;
+        paint_only_ = false;
         if (animate_only_ && styles_ && !restyled_ && width == laid_out_for_w_ && height == laid_out_for_h_) {
             // Only time has passed: the styles stand, with what's moving laid over them.
         } else
@@ -2209,7 +2218,15 @@ private:
             if (on_fonts_) on_fonts_(page_, web::wantedWebFonts(*page.doc, styles));
         }
         if (fonts_changed_before) layout_state_.reset();
-        layout_ = web::layoutPage(*page.doc, styles, measurer_, &images_, width, height, &page_->forms, &layout_state_);
+        std::optional<web::PageLayout> again;
+        if (paint_only && !fonts_changed_before && keepsLayouts())
+            again = web::repaintPage(*page.doc, styles, measurer_, &images_, width, height, &page_->forms, layout_state_);
+        if (again) {
+            layout_ = std::move(*again);
+            ++perf_.repaints;
+        } else {
+            layout_ = web::layoutPage(*page.doc, styles, measurer_, &images_, width, height, &page_->forms, &layout_state_);
+        }
         styles_unbroken_ = true;
         // Containers laid out otherwise than they were styled by: again, by their sizes now
         // (and by those that come of it, but not for ever).
@@ -3266,6 +3283,7 @@ private:
     int container_rounds_ = 0;
     web::Animator animator_;
     bool animate_only_ = false;          // all that's changed since is where what's moving has got to
+    bool paint_only_ = false;            // and that only changes how things are painted
     double animated_at_ = 0;
     std::chrono::steady_clock::time_point drawn_at_{};
     double last_layout_ms_ = 0;          // the last whole layout, styling and all

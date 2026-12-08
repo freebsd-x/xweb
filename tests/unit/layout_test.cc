@@ -1325,6 +1325,124 @@ TEST(Text, LettersToSpace) {
     EXPECT_EQ(spacedLetters("\xFF\xC3").size(), 2u);     // not UTF-8: no reading past it
 }
 
+// Paint-only changes (as animations make them: transforms, opacity, colours of backgrounds and
+// borders, corners, filters) painted again on the last layout's boxes: every box and op as a
+// layout afresh gives. Changes of other kinds between them are laid out, kept.
+TEST(Keep, PaintOnlyChangesPaintAsAfresh) {
+    uint32_t seed = std::getenv("FUZZ_SEED") ? static_cast<uint32_t>(std::atoi(std::getenv("FUZZ_SEED"))) : 777;
+    const int rounds = std::getenv("FUZZ_ROUNDS") ? std::atoi(std::getenv("FUZZ_ROUNDS")) : 60;
+    const auto rnd = [&seed](uint32_t n) {
+        seed = seed * 1664525 + 1013904223;
+        return (seed >> 8) % n;
+    };
+    static const char* const kStyles[] = {"", "display:flex", "display:flex;flex-direction:column;height:80px", "display:grid;grid-template-columns:1fr 2fr",
+        "display:inline-block;width:60px", "float:left;width:40%", "position:absolute;left:5px;right:9px;top:50%", "position:relative;top:3px", "margin:10px 5%",
+        "padding:4%", "width:50%", "display:none", "overflow:hidden", "border:2px solid red", "position:fixed;top:4px;width:30px;height:20px",
+        "overflow:hidden;border-radius:9px", "display:table", "display:table-cell;height:40px", "display:inline", "position:absolute;width:50%;height:50%;z-index:-1",
+        "position:sticky;top:0", "opacity:.5;z-index:0;position:relative", "transform:translateX(5px)", "display:list-item"};
+    static const char* const kTags[] = {"div", "span", "p", "button", "li", "b", "table", "td", "section", "img"};
+    size_t repainted = 0;
+    for (int round = 0; round < rounds; ++round) {
+        auto doc = parseHtml("<!doctype html><style>b::before{content:'q'} [data-m='1']{transform:translate(7px,3px)} [data-m='2']{transform:rotate(15deg) scale(1.2)}"
+                             " [data-m='3']{opacity:.5} [data-m='4']{background:#0a0} [data-m='5']{translate:10% 5px} [data-m='6']{filter:blur(1px)}"
+                             " [data-m='7']{border-color:blue} [data-m='8']{border-radius:6px} [data-m='9']{rotate:30deg} [data-m='9'] b::before{transform:scale(2)}"
+                             " [data-m='10']{background:linear-gradient(red,blue);opacity:.8;transform:translateY(-4px)}</style><body><div id=top></div></body>");
+        std::vector<Node*> all;
+        for (Node* c : doc->body()->children)
+            if (c->isElement()) all.push_back(c);
+        const auto setAttribute = [](Node* n, const char* name, const std::string& value) {
+            for (Attribute& a : n->attrs)
+                if (a.name == name) {
+                    a.value = value;
+                    return;
+                }
+            n->attrs.push_back({name, value});
+        };
+        for (int i = 0; i < 25; ++i) {
+            Node* parent = all[rnd(static_cast<uint32_t>(all.size()))];
+            Node* n = doc->make(NodeType::Element);
+            n->name = kTags[rnd(std::size(kTags))];
+            n->ns = Namespace::Html;
+            if (rnd(2)) n->attrs.push_back(Attribute{"style", kStyles[rnd(std::size(kStyles))]});
+            parent->insertBefore(n, nullptr);
+            all.push_back(n);
+            if (rnd(3)) {
+                Node* t = doc->make(NodeType::Text);
+                t->data = rnd(2) ? "some words to wrap " : "word";
+                n->insertBefore(t, nullptr);
+            }
+        }
+        LayoutState state;
+        std::unique_ptr<StyledDocument> styles;
+        FixedText text;
+        for (int step = 0; step < 25; ++step) {
+            Node* n = all[rnd(static_cast<uint32_t>(all.size()))];
+            const bool paint_only = styles && rnd(4) != 0;
+            if (paint_only) setAttribute(n, "data-m", std::to_string(rnd(11)));
+            else setAttribute(n, "style", kStyles[rnd(std::size(kStyles))]);
+            auto next = std::make_unique<StyledDocument>(*doc, css::MediaContext{400, 300}, StyledDocument::SheetLoader{}, StyledDocument::ChMeasure{}, nullptr, styles.get());
+            std::optional<PageLayout> a;
+            if (paint_only) a = repaintPage(*doc, *next, text, nullptr, 400, 300, nullptr, state);
+            if (a) ++repainted;
+            else a = layoutPage(*doc, *next, text, nullptr, 400, 300, nullptr, &state);
+            styles = std::move(next);
+            const PageLayout b = layoutPage(*doc, *styles, text, nullptr, 400, 300);
+            ASSERT_EQ(a->boxes.size(), b.boxes.size()) << round << " " << step;
+            ASSERT_EQ(a->ops.size(), b.ops.size()) << round << " " << step;
+            for (size_t i = 0; i < b.boxes.size(); ++i) {
+                ASSERT_EQ(a->boxes[i].node, b.boxes[i].node) << round << " " << step;
+                ASSERT_NEAR(a->boxes[i].x, b.boxes[i].x, 0.01) << round << " " << step;
+                ASSERT_NEAR(a->boxes[i].y, b.boxes[i].y, 0.01) << round << " " << step;
+                ASSERT_NEAR(a->boxes[i].w, b.boxes[i].w, 0.01) << round << " " << step;
+                ASSERT_NEAR(a->boxes[i].h, b.boxes[i].h, 0.01) << round << " " << step;
+            }
+            for (size_t i = 0; i < b.ops.size(); ++i) {
+                const PaintOp &p = a->ops[i], &q = b.ops[i];
+                ASSERT_EQ(static_cast<int>(p.kind), static_cast<int>(q.kind)) << round << " " << step << " op " << i;
+                ASSERT_NEAR(p.x, q.x, 0.01) << round << " " << step << " op " << i;
+                ASSERT_NEAR(p.y, q.y, 0.01) << round << " " << step << " op " << i;
+                ASSERT_NEAR(p.w, q.w, 0.01) << round << " " << step << " op " << i;
+                ASSERT_NEAR(p.h, q.h, 0.01) << round << " " << step << " op " << i;
+                ASSERT_TRUE(p.color == q.color) << round << " " << step << " op " << i;
+                ASSERT_EQ(p.text, q.text) << round << " " << step << " op " << i;
+                ASSERT_NEAR(p.opacity, q.opacity, 1e-4) << round << " " << step << " op " << i;
+                ASSERT_NEAR(p.blur, q.blur, 1e-4) << round << " " << step << " op " << i;
+                for (float Matrix::* f : {&Matrix::a, &Matrix::b, &Matrix::c, &Matrix::d, &Matrix::e, &Matrix::f})
+                    ASSERT_NEAR(p.transform.*f, q.transform.*f, 1e-3) << round << " " << step << " op " << i;
+            }
+            ASSERT_NEAR(a->height, b.height, 0.01) << round << " " << step;
+        }
+    }
+    EXPECT_GT(repainted, static_cast<size_t>(rounds * 5));   // (most paint-only changes were painted again)
+}
+
+// Nothing laid out yet, or a style change a box can't take: nothing painted again.
+TEST(Keep, RepaintOnlyWhatItCan) {
+    auto doc = parseHtml("<!doctype html><body><div id=a style='transform:translateX(5px)'>x</div></body>");
+    FixedText text;
+    LayoutState state;
+    StyledDocument s1(*doc, css::MediaContext{400, 300});
+    EXPECT_FALSE(repaintPage(*doc, s1, text, nullptr, 400, 300, nullptr, state).has_value());
+    (void)layoutPage(*doc, s1, text, nullptr, 400, 300, nullptr, &state);
+    Node* a = doc->body()->children[0];
+    ASSERT_TRUE(a->isElement() && a->attrs.size() == 2);
+    a->attrs[1].value = "transform:translateX(50px)";
+    StyledDocument s2(*doc, css::MediaContext{400, 300}, StyledDocument::SheetLoader{}, StyledDocument::ChMeasure{}, nullptr, &s1);
+    auto again = repaintPage(*doc, s2, text, nullptr, 400, 300, nullptr, state);
+    ASSERT_TRUE(again.has_value());
+    float x = -1;
+    for (const ElementBox& e : again->boxes)
+        if (e.node == a) x = e.x;
+    EXPECT_NEAR(x, 58, 0.01);   // body's 8px margin, moved 50
+    // Laid out by something else now (display): not painted again.
+    a->attrs[1].value = "display:inline;transform:translateX(50px)";
+    StyledDocument s3(*doc, css::MediaContext{400, 300}, StyledDocument::SheetLoader{}, StyledDocument::ChMeasure{}, nullptr, &s2);
+    EXPECT_FALSE(repaintPage(*doc, s3, text, nullptr, 400, 300, nullptr, state).has_value());
+    // Another viewport: neither.
+    StyledDocument s4(*doc, css::MediaContext{500, 300});
+    EXPECT_FALSE(repaintPage(*doc, s4, text, nullptr, 500, 300, nullptr, state).has_value());
+}
+
 // Pages changed at random, laid out with what's unchanged kept: every box and everything
 // painted as laying them out afresh gives.
 TEST(Keep, RandomChangesLayOutAsAfresh) {

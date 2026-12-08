@@ -99,6 +99,10 @@ struct Box {
         bool out_through = false;
     } laid;
     uint64_t print = 0;   // of what it was made from (see LayoutState)
+    // Its style is its element's own (1), its ::before's (2) or ::after's (3), or another
+    // (0: an anonymous box's, made from its parent's): to be painted again with what it is now.
+    uint8_t style_kind = 0;
+    const Node* style_of = nullptr;   // the element whose (or whose pseudo-element's) it is
 
     struct Fragment {
         float x = 0, y = 0, w = 0, h = 0;
@@ -341,14 +345,7 @@ public:
         // time: growing there (moving every op each time) took a tenth of painting.
         thread_local size_t last_ops = 4096;
         page.ops.reserve(last_ops + last_ops / 4);
-        if (const Node* head = doc.head()) {
-            for (const Node* c : head->children) {
-                if (c->isHtml("title")) {
-                    page.title = c->textContent();
-                    break;
-                }
-            }
-        }
+        page.title = titleOf(doc);
         const Node* root_el = doc.documentElement();
         const ComputedStyle* root_style = root_el ? styles_.styleOf(root_el) : nullptr;
         if (!root_el || !root_style || root_style->display == Display::None) {
@@ -372,6 +369,30 @@ public:
         Bfc none;
         layoutBlock(*root, vw_, vh_, Flow{&none, 0, 0}, 0);
         const auto t2 = Clock::now();
+        paintAll(doc, page, std::move(root), *root_style);
+        last_ops = std::max<size_t>(1024, page.ops.size());
+        if (dbg) {
+            const auto ms = [](Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+            if (state_) std::fprintf(stderr, "[layout] boxes %zu made %zu kept; contents %zu laid out %zu not\n", state_->made, state_->kept, state_->laid, state_->skipped);
+            std::fprintf(stderr, "[layout] tree %.1f ms, sizes %.1f ms, painting %.1f ms; %zu ops, %zu boxes\n", ms(t0, t1), ms(t1, t2), ms(t2, Clock::now()), page.ops.size(), page.boxes.size());
+        }
+        return page;
+    }
+
+    // The last layout's boxes painted again with the styles now, if they're those it was laid
+    // out by in all but how they're painted (the caller knows: see repaintPage).
+    std::optional<PageLayout> repaint(const Document& doc);
+
+    static std::string titleOf(const Document& doc) {
+        if (const Node* head = doc.head())
+            for (const Node* c : head->children)
+                if (c->isHtml("title")) return c->textContent();
+        return {};
+    }
+
+    // The boxes laid out, painted; then kept for the next layout.
+    void paintAll(const Document& doc, PageLayout& page, std::unique_ptr<Box> root, const ComputedStyle& root_style_ref) {
+        const ComputedStyle* root_style = &root_style_ref;
 
         // The canvas takes the root's background, or else the body's.
         page.canvas = {255, 255, 255, 255};
@@ -416,12 +437,6 @@ public:
         placeBelowContent();
         roundClippedCorners(page.ops);
         page.height = std::max({vh_, max_bottom_, root_y + root->outerHeight() + root->margin_bottom_outer});
-        last_ops = std::max<size_t>(1024, page.ops.size());
-        if (dbg) {
-            const auto ms = [](Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
-            if (state_) std::fprintf(stderr, "[layout] boxes %zu made %zu kept; contents %zu laid out %zu not\n", state_->made, state_->kept, state_->laid, state_->skipped);
-            std::fprintf(stderr, "[layout] tree %.1f ms, sizes %.1f ms, painting %.1f ms; %zu ops, %zu boxes\n", ms(t0, t1), ms(t1, t2), ms(t2, Clock::now()), page.ops.size(), page.boxes.size());
-        }
         // The canvas's images, under everything: placed for their element, drawn everywhere.
         if (skip_bg && skip_bg->style->background_layers) {
             std::vector<PaintOp> painted = std::move(page.ops);
@@ -435,7 +450,6 @@ public:
             page.ops.insert(page.ops.end(), std::make_move_iterator(painted.begin()), std::make_move_iterator(painted.end()));
         }
         keepFor(std::move(root));
-        return page;
     }
 
 private:
@@ -5958,6 +5972,72 @@ uint64_t Layouter::printOf(const Node* el) {
     return result;
 }
 
+std::optional<PageLayout> Layouter::repaint(const Document& doc) {
+    if (!state_) return std::nullopt;
+    LayoutState::Impl& st = *state_->impl;
+    const Node* root_el = doc.documentElement();
+    const ComputedStyle* root_style = root_el ? styles_.styleOf(root_el) : nullptr;
+    if (!st.root || !root_style || root_style->display == Display::None || st.root->node != root_el || st.vw != vw_ || st.vh != vh_ ||
+        st.quirks != doc.quirks)
+        return std::nullopt;
+    static const bool dbg = std::getenv("XWEB_DEBUG_LAYOUT") != nullptr;
+    using Clock = std::chrono::steady_clock;
+    const auto t0 = Clock::now();
+    // Each box takes its element's style now (a box of another's, made from a style
+    // that's changed, can't: laid out again).
+    std::unordered_map<const ComputedStyle*, const ComputedStyle*> now;
+    std::unordered_set<const Node*> restyled;
+    std::vector<Box*> others;
+    std::vector<Box*> todo{st.root.get()};
+    while (!todo.empty()) {
+        Box* b = todo.back();
+        todo.pop_back();
+        for (const auto& k : b->kids) todo.push_back(k.get());
+        if (!b->style_kind || !b->style_of) {
+            others.push_back(b);
+            continue;
+        }
+        const Node* el = b->style_of;
+        const ComputedStyle* s = b->style_kind == 1 ? styles_.styleOf(el) : b->style_kind == 2 ? styles_.beforeOf(el) : styles_.afterOf(el);
+        if (!s) return std::nullopt;
+        if (s == b->style) continue;
+        const ComputedStyle& o = *b->style;
+        // (What it's laid out by, the same: a caller's mistake costs a layout, not a wrong one.)
+        if (s->display != o.display || s->position != o.position || s->float_side != o.float_side || s->font_size != o.font_size || s->hidden != o.hidden ||
+            !(s->color == o.color))
+            return std::nullopt;
+        now.emplace(b->style, s);
+        restyled.insert(el);
+        b->style = s;
+    }
+    // (Another's style, made from one that's changed: an anonymous box's, from its parent's.)
+    for (const Box* b : others)
+        if (b->style && now.count(b->style)) return std::nullopt;
+    if (!now.empty()) {
+        todo.push_back(st.root.get());
+        while (!todo.empty()) {
+            Box* b = todo.back();
+            todo.pop_back();
+            for (const auto& k : b->kids) todo.push_back(k.get());
+            for (Box::Fragment& f : b->fragments)
+                if (const auto it = now.find(f.style); it != now.end()) f.style = it->second;
+        }
+    }
+    PageLayout page;
+    page.width = vw_;
+    page.title = titleOf(doc);
+    thread_local size_t last_ops = 4096;
+    page.ops.reserve(last_ops + last_ops / 4);
+    quirks_ = doc.quirks;
+    std::unique_ptr<Box> root = std::move(st.root);
+    root_ = root.get();
+    paintAll(doc, page, std::move(root), *root_style);
+    last_ops = std::max<size_t>(1024, page.ops.size());
+    if (dbg) std::fprintf(stderr, "[layout] painted again (%zu restyled): %.1f ms; %zu ops, %zu boxes\n", restyled.size(),
+                          std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), page.ops.size(), page.boxes.size());
+    return page;
+}
+
 void Layouter::startKeeping(const Node* root_el) {
     if (!state_) return;
     LayoutState::Impl& st = *state_->impl;
@@ -5996,13 +6076,25 @@ void Layouter::keepFor(std::unique_ptr<Box> root) {
     LayoutState::Impl& st = *state_->impl;
     st.boxes.clear();
     st.root = std::move(root);   // (the last one's go, those not kept)
-    std::vector<std::unique_ptr<Box>*> todo{&st.root};
+    // (Each with the element it's in: a pseudo-element's box, and text's, have no element of
+    // their own.)
+    std::vector<std::pair<std::unique_ptr<Box>*, const Node*>> todo{{&st.root, nullptr}};
     while (!todo.empty()) {
-        std::unique_ptr<Box>* b = todo.back();
+        auto [b, in] = todo.back();
         todo.pop_back();
         // (An element's own box is the outermost of those that are its.)
         if ((*b)->print && (*b)->node) st.boxes.emplace((*b)->node, b);
-        for (auto it = (*b)->kids.rbegin(); it != (*b)->kids.rend(); ++it) todo.push_back(&*it);
+        Box& k = **b;
+        if (k.node && k.node->isElement() && !k.synthetic) in = k.node;
+        k.style_kind = 0;
+        k.style_of = nullptr;
+        if (in && k.style && !k.synthetic) {
+            if (k.style == styles_.styleOf(in)) k.style_kind = 1;
+            else if (k.style == styles_.beforeOf(in)) k.style_kind = 2;
+            else if (k.style == styles_.afterOf(in)) k.style_kind = 3;
+            if (k.style_kind) k.style_of = in;
+        }
+        for (auto it = (*b)->kids.rbegin(); it != (*b)->kids.rend(); ++it) todo.push_back({&*it, in});
     }
     st.alive = styles_.keepAlive();
 }
@@ -6045,6 +6137,17 @@ PageLayout layoutPage(const Document& doc, const StyledDocument& styles, TextMea
     if (off) state = nullptr;
     PageLayout page = Layouter(styles, text, images, viewport_width, viewport_height, forms, state).run(doc);
     if (check && state) checkLayout(page, Layouter(styles, text, images, viewport_width, viewport_height, forms).run(doc));
+    return page;
+}
+
+std::optional<PageLayout> repaintPage(const Document& doc, const StyledDocument& styles, TextMeasurer& text, ImageSizes* images,
+                                      float viewport_width, float viewport_height, const FormState* forms, LayoutState& state) {
+    // XWEB_NO_REPAINT=1: laid out again for every change.
+    static const bool off = std::getenv("XWEB_NO_REPAINT") != nullptr || std::getenv("XWEB_NO_LAYOUT_STATE") != nullptr;
+    static const bool check = std::getenv("XWEB_CHECK_LAYOUT") != nullptr;
+    if (off) return std::nullopt;
+    auto page = Layouter(styles, text, images, viewport_width, viewport_height, forms, &state).repaint(doc);
+    if (check && page) checkLayout(*page, Layouter(styles, text, images, viewport_width, viewport_height, forms).run(doc));
     return page;
 }
 

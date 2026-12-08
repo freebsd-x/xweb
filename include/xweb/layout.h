@@ -178,6 +178,13 @@ public:
     std::unique_ptr<Impl> impl;
 };
 
+// The last layout `state` keeps, painted again with `styles`: for when all that's changed
+// since changes only how things are painted (an animation's transform, opacity, background,
+// border colour, corners or filter; see Animator::lastTickPaintOnly), not where. Nothing if
+// there's no such layout, or a box can't take its element's style now: lay out instead.
+[[nodiscard]] std::optional<PageLayout> repaintPage(const Document& doc, const StyledDocument& styles, TextMeasurer& text, ImageSizes* images,
+                                                    float viewport_width, float viewport_height, const FormState* forms, LayoutState& state);
+
 [[nodiscard]] PageLayout layoutPage(const Document& doc, const StyledDocument& styles, TextMeasurer& text,
                                     ImageSizes* images, float viewport_width, float viewport_height,
                                     const class FormState* forms = nullptr, LayoutState* state = nullptr);

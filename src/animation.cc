@@ -205,6 +205,17 @@ uint32_t movingDiff(const ComputedStyle& a, const ComputedStyle& b) {
     return d;
 }
 
+bool onlyPaintDiffers(const ComputedStyle& a, const ComputedStyle& b) {
+    // (Exactly: movingDiff leaves out what can't be gone between, auto to a length.)
+    if (!(a.color == b.color) || a.hidden != b.hidden || a.font_size != b.font_size) return false;
+    if (!same(a.width, b.width) || !same(a.height, b.height) || !same(a.min_width, b.min_width) || !same(a.min_height, b.min_height) ||
+        !same(a.max_width, b.max_width) || !same(a.max_height, b.max_height))
+        return false;
+    for (int i = 0; i < 4; ++i)
+        if (!same(a.margin[i], b.margin[i]) || !same(a.padding[i], b.padding[i]) || !same(a.offset[i], b.offset[i])) return false;
+    return true;
+}
+
 void moveBetween(ComputedStyle& out, const ComputedStyle& a, const ComputedStyle& b, float t, uint32_t bits) {
     if (bits & kMoveOpacity) out.opacity = std::clamp(mixed(a.opacity, b.opacity, t), 0.0f, 1.0f);
     if (bits & kMoveTransform) {
@@ -458,6 +469,7 @@ bool Animator::advance(const Key& key, Entry& e, double seconds) {
     }
     const std::shared_ptr<const ComputedStyle> was = e.shown;
     if (!over) {
+        if (was && (e.shown_from != e.base.get() || !onlyPaintDiffers(*was, *e.base))) paint_only_ = false;
         e.shown.reset();
         return was != nullptr;
     }
@@ -467,6 +479,7 @@ bool Animator::advance(const Key& key, Entry& e, double seconds) {
     // all, after the page showed it: daum.net's trend ticker stayed empty.)
     const bool changed = !was || e.shown_from != e.base.get() || movingDiff(seen, s) != 0;
     if (changed) {
+        if ((was && e.shown_from != e.base.get()) || !onlyPaintDiffers(seen, s)) paint_only_ = false;
         e.shown = std::make_shared<const ComputedStyle>(std::move(s));
         e.shown_from = e.base.get();
     }
@@ -475,6 +488,7 @@ bool Animator::advance(const Key& key, Entry& e, double seconds) {
 
 bool Animator::tick(StyledDocument& doc, double seconds) {
     running_ = finite_running_ = false;
+    paint_only_ = true;
     bool changed = false;
     for (auto& [key, e] : entries_) changed = advance(key, e, seconds) || changed;
     cover(doc);
