@@ -6001,11 +6001,9 @@ std::optional<PageLayout> Layouter::repaint(const Document& doc) {
         const ComputedStyle* s = b->style_kind == 1 ? styles_.styleOf(el) : b->style_kind == 2 ? styles_.beforeOf(el) : styles_.afterOf(el);
         if (!s) return std::nullopt;
         if (s == b->style) continue;
-        const ComputedStyle& o = *b->style;
-        // (What it's laid out by, the same: a caller's mistake costs a layout, not a wrong one.)
-        if (s->display != o.display || s->position != o.position || s->float_side != o.float_side || s->font_size != o.font_size || s->hidden != o.hidden ||
-            !(s->color == o.color))
-            return std::nullopt;
+        // (Laid out as it was: only how it's painted may differ. Its old style is alive,
+        // held by the state, till the next layout.)
+        if (!laysOutAs(*b->style, *s)) return std::nullopt;
         now.emplace(b->style, s);
         restyled.insert(el);
         b->style = s;

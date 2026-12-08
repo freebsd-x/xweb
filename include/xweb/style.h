@@ -35,6 +35,8 @@ struct Length;
 [[nodiscard]] float resolveLengthExpr(uint16_t expr, float base) noexcept;
 
 struct Length {
+
+    bool operator==(const Length&) const = default;
     bool is_auto = false;
     uint16_t expr = 0;   // a min()/max()/clamp() over the base (0: none): px/percent are then its first argument
     float px = 0;
@@ -106,6 +108,7 @@ struct GridAreas {
 
 // One end of a placement: `auto`, a line by number and/or name, or a span.
 struct GridLine {
+    bool operator==(const GridLine&) const = default;
     int line = 0;       // 0 is none; negative counts from the end
     int span = 0;       // nonzero for "span n"
     std::string name;
@@ -176,6 +179,7 @@ struct BackgroundLayers {
 
 // SVG's paint: fill and stroke.
 struct SvgPaint {
+    bool operator==(const SvgPaint&) const = default;
     enum class Kind { None, Color, CurrentColor, Url } kind = Kind::None;
     Color color;
     std::string url;          // a fragment, "#id"
@@ -231,6 +235,17 @@ struct ContentPart {
     std::string style;   // its list-style-type (decimal unless said)
 };
 using CounterList = std::vector<std::pair<std::string, int>>;
+
+struct ComputedStyle;
+// Whether `now` would be laid out as `laid` is, differing only in how it's painted (opacity,
+// transforms, backgrounds, borders' colours, corners, shadows, filters, outlines, z-index) or in
+// what's already had its effect (custom properties, transitions and animations as written).
+[[nodiscard]] bool laysOutAs(const ComputedStyle& laid, const ComputedStyle& now);
+class StyledDocument;
+// Whether each element in `roots` (and in them), styled `now`, is shown as in `before`:
+// displayed, positioned and floated alike, with the same pseudo-elements (so nothing there
+// gains or loses a box). False past 5000 elements.
+[[nodiscard]] bool showsAsBefore(const std::vector<const Node*>& roots, const StyledDocument& before, const StyledDocument& now);
 
 struct ComputedStyle {
     Display display = Display::Inline;
@@ -404,6 +419,8 @@ struct ComputedStyle {
         if (line_height_factor > 0) return line_height_factor * font_size;
         return line_height > 0 ? line_height : font_size * 1.2f;
     }
+    // Member by member (what's shared, by which it is).
+    bool operator==(const ComputedStyle&) const = default;
 };
 
 // An @font-face, in the terms choosing a font needs.

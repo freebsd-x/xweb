@@ -6983,6 +6983,62 @@ void StyledDocument::checkReuse(const Document& doc, const SheetLoader& loader) 
     if (++checks % 20 == 0 || differ) std::fprintf(stderr, "[reuse] check %zu: %zu of %zu differ\n", checks, differ, fresh.styles_.size());
 }
 
+bool laysOutAs(const ComputedStyle& laid, const ComputedStyle& now) {
+    if (&laid == &now) return true;
+    ComputedStyle t = now;
+    t.opacity = laid.opacity;
+    t.custom = laid.custom;
+    t.background = laid.background;
+    t.background_layers = laid.background_layers;
+    t.masked = laid.masked;
+    for (int i = 0; i < 4; ++i) {
+        t.border_color[i] = laid.border_color[i];
+        t.radius[i][0] = laid.radius[i][0];
+        t.radius[i][1] = laid.radius[i][1];
+    }
+    t.outline = laid.outline;
+    t.outline_width = laid.outline_width;
+    t.outline_offset = laid.outline_offset;
+    t.outline_color_set = laid.outline_color_set;
+    t.outline_color = laid.outline_color;
+    t.z_index = laid.z_index;
+    t.z_set = laid.z_set;
+    for (int i = 0; i < 2; ++i) {
+        t.transform_shift[i] = laid.transform_shift[i];
+        t.translate_shift[i] = laid.translate_shift[i];
+        t.scale_prop[i] = laid.scale_prop[i];
+        t.transform_origin[i] = laid.transform_origin[i];
+    }
+    for (int i = 0; i < 4; ++i) t.transform_linear[i] = laid.transform_linear[i];
+    t.transform_list = laid.transform_list;
+    t.rotate_deg = laid.rotate_deg;
+    t.makes_stacking_context = laid.makes_stacking_context;
+    t.transitions = laid.transitions;
+    t.animations = laid.animations;
+    t.motion = laid.motion;
+    t.box_shadow = laid.box_shadow;
+    t.filter = laid.filter;
+    return t == laid;
+}
+
+bool showsAsBefore(const std::vector<const Node*>& roots, const StyledDocument& before, const StyledDocument& now) {
+    size_t seen = 0;
+    std::vector<const Node*> todo(roots.begin(), roots.end());
+    while (!todo.empty()) {
+        const Node* n = todo.back();
+        todo.pop_back();
+        if (!n->isElement()) continue;
+        if (++seen > 5000) return false;
+        const ComputedStyle *a = before.styleOf(n), *b = now.styleOf(n);
+        if (!a != !b) return false;
+        if (a && a != b && (a->display != b->display || a->position != b->position || a->float_side != b->float_side)) return false;
+        if (!before.beforeOf(n) != !now.beforeOf(n) || !before.afterOf(n) != !now.afterOf(n)) return false;
+        if (!a) continue;   // (not shown: nor anything in it)
+        todo.insert(todo.end(), n->children.begin(), n->children.end());
+    }
+    return true;
+}
+
 std::unique_ptr<StyledDocument> StyledDocument::withStyleAttributes(const std::vector<const Node*>& changed, const std::vector<const Node*>& attributes,
                                                                     const Document& doc, css::MediaContext media,
                                                                     const SheetLoader& loader, const ChMeasure& measure_ch, const FormState* forms,

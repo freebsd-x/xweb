@@ -1382,7 +1382,9 @@ TEST(Keep, PaintOnlyChangesPaintAsAfresh) {
             else setAttribute(n, "style", kStyles[rnd(std::size(kStyles))]);
             auto next = std::make_unique<StyledDocument>(*doc, css::MediaContext{400, 300}, StyledDocument::SheetLoader{}, StyledDocument::ChMeasure{}, nullptr, styles.get());
             std::optional<PageLayout> a;
-            if (paint_only) a = repaintPage(*doc, *next, text, nullptr, 400, 300, nullptr, state);
+            // (Any change, as long as nothing gains or loses a box: what repaintPage takes
+            // must be what laying out gives; what it can't, it refuses.)
+            if (paint_only || (styles && showsAsBefore({n}, *styles, *next))) a = repaintPage(*doc, *next, text, nullptr, 400, 300, nullptr, state);
             if (a) ++repainted;
             else a = layoutPage(*doc, *next, text, nullptr, 400, 300, nullptr, &state);
             styles = std::move(next);

@@ -2043,6 +2043,7 @@ private:
         bool other = std::exchange(styles_other_, false) || !page_->script;
         if (page_->script && page_->script->takeChanges(style_attributes, attributes)) other = true;
         std::unique_ptr<web::StyledDocument> made;
+        styles_paint_only_ = false;
         if (!other && before) {
             made = web::StyledDocument::withStyleAttributes(style_attributes, attributes, *page.doc, media, sheetLoader(missing), ch, &page_->forms, *before);
             if (made) ++perf_.styled_parts;
@@ -2051,9 +2052,13 @@ private:
         if (!made) made = std::make_unique<web::StyledDocument>(*page.doc, media, sheetLoader(missing), ch, &page_->forms, before);
         // What changed starts moving; what's moving is laid over them.
         if (animates()) animator_.styled(*made, before, seconds());
+        // Only style attributes, and everything still shown as it was (nothing gains or loses a
+        // box): maybe only how it's painted has changed (repaintPage checks each box).
+        if (made && before && before == styles_.get() && !other && attributes.empty() && !style_attributes.empty())
+            styles_paint_only_ = web::showsAsBefore(style_attributes, *before, *made);
         return made;
     }
-
+    bool styles_paint_only_ = false;   // the styles last made may differ only in how things are painted
     // A script's question about one element's style, the page having changed since it was
     // styled: just that element and its ancestors styled (the rest stays to do, stale_).
     // False when that can't be: then the whole page is.
@@ -2179,7 +2184,8 @@ private:
         }
         const Page& page = *page_;
         std::vector<std::string> missing_sheets;
-        const bool paint_only = animate_only_ && paint_only_ && styles_ && !restyled_ && width == laid_out_for_w_ && height == laid_out_for_h_;
+        bool paint_only = animate_only_ && paint_only_ && styles_ && !restyled_ && width == laid_out_for_w_ && height == laid_out_for_h_;
+        const bool same_size = width == laid_out_for_w_ && height == laid_out_for_h_;
         paint_only_ = false;
         if (animate_only_ && styles_ && !restyled_ && width == laid_out_for_w_ && height == laid_out_for_h_) {
             // Only time has passed: the styles stand, with what's moving laid over them.
@@ -2191,6 +2197,8 @@ private:
         } else {
             Timed styled{perf_.on, perf_.layout_style_ms};
             styles_ = makeStyles(width, height, missing_sheets);
+            paint_only = paint_only || (styles_paint_only_ && same_size && missing_sheets.empty());
+            styles_paint_only_ = false;
         }
         const bool same = states_only_ && !fonts_changed_ && keepsLayouts() && styles_unbroken_ && styles_->allKept() && missing_sheets.empty() &&
                           width == laid_out_for_w_ && height == laid_out_for_h_ && contentPrint(false) == laid_out_print_;
