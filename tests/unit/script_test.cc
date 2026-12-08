@@ -2295,6 +2295,27 @@ TEST(Script, FrameReferrerAncestorsAndResize) {
     EXPECT_EQ(console, "https://page.example/,1,https://page.example,https://page.example,,true,300 -> 700x394\n");
 }
 
+// A frame in a frame: parent and top are other windows; postMessage to each goes its way.
+TEST(Script, NestedFrameTop) {
+    auto doc = parseHtml(R"(<body><script>
+        console.log([parent === top, top.top === top, parent.top === top, parent.parent === top].join(','));
+        parent.postMessage('p', '*');
+        top.postMessage('t', '*');
+        </script>)");
+    std::string got;
+    PageScript::Host host;
+    host.url = "https://inner.example/";
+    host.base = host.url;
+    host.framed = true;
+    host.ancestor_origins = {"https://mid.example", "https://top.example"};
+    host.console = [&got](std::string_view, const std::string& text) { got += text + ";"; };
+    host.post_to_parent = [&got](std::shared_ptr<const CrossMessage>, const std::string& target) { got += "parent " + target + ";"; };
+    host.post_to_top = [&got](std::shared_ptr<const CrossMessage>, const std::string& target) { got += "top " + target + ";"; };
+    PageScript script(*doc, host);
+    script.run([](const std::string&) { return std::nullopt; });
+    EXPECT_EQ(got, "false,true,true,true;parent *;top *;");
+}
+
 TEST(Script, FrameMessages) {
     auto outer_doc = parseHtml(R"(<body><iframe id=f src="https://frame.example/w.html"></iframe><script>
         const f = document.getElementById('f'), out = [];

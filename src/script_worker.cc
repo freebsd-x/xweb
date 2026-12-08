@@ -276,14 +276,17 @@ void PageScript::Impl::installWorkers() {
         self->host.post_to_frame(frame, std::move(m), js::utf8(rt.toStringValue(arg(a, 2))));
         return Value::undefined();
     });
-    // __xwebParentPost(wire, targetOrigin): from this frame to its page.
-    method(rt.global(), u"__xwebParentPost", 2, [self](Runtime& rt, const Value&, Args a) {
-        if (!self->host.post_to_parent) return Value::undefined();
+    // __xwebParentPost(wire, targetOrigin, toTop): from this frame to its page (or, toTop,
+    // to the page at the top, when that's another).
+    method(rt.global(), u"__xwebParentPost", 3, [self](Runtime& rt, const Value&, Args a) {
+        const bool to_top = rt.toBoolean(arg(a, 2));
+        const auto& post = to_top ? self->host.post_to_top : self->host.post_to_parent;
+        if (!post) return Value::undefined();
         std::optional<Wire> w = wireFrom(rt, arg(a, 0));
         if (!w) rt.throwError("TypeError", "a message that couldn't be sent");
         auto m = std::make_shared<CrossMessage>();
         m->items = std::move(*w);
-        self->host.post_to_parent(std::move(m), js::utf8(rt.toStringValue(arg(a, 1))));
+        post(std::move(m), js::utf8(rt.toStringValue(arg(a, 1))));
         return Value::undefined();
     });
     // __xwebWorkerStart(id, url, source, name)

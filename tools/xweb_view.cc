@@ -934,6 +934,13 @@ public:
             if (f.page && f.page->doc && f.page->doc->root() == n) return f.page;
         return nullptr;
     }
+    // The page a frame's page is in: the page, or another frame's.
+    [[nodiscard]] std::shared_ptr<Page> parentOf(const Page* p) const {
+        const web::Node* iframe = frameOf(p);
+        if (!iframe) return nullptr;
+        if (std::shared_ptr<Page> owner = frameOwning(iframe)) return owner;
+        return page_;
+    }
     // Where a page's pictures are kept: a frame's with the page it's shown in.
     [[nodiscard]] Page* picturesOf(Page* p) const { return p && page_ && p != page_.get() && frameOf(p) ? page_.get() : p; }
     // What of a frame is at this point of the page, if a frame's page is shown there: the
@@ -963,6 +970,46 @@ public:
             }
         return hit;
     }
+    // For a frame's script: where its elements are and how they're styled, in the frame, as
+    // it was last laid out.
+    [[nodiscard]] std::optional<web::ElementRect> frameRectOf(const Page* p, const web::Node* n) const {
+        if (const Frame* f = frameFor(p))
+            for (const web::ElementBox& b : f->boxes)
+                if (b.node == n) return web::ElementRect{b.x, b.y, b.w, b.h, b.lx, b.ly, b.lw, b.lh};
+        return std::nullopt;
+    }
+    [[nodiscard]] std::vector<web::ElementRect> frameTextRectsOf(const Page* p, const web::Node* n) const {
+        std::vector<web::ElementRect> out;
+        if (const Frame* f = frameFor(p))
+            for (const auto& [node, r] : f->texts)
+                if (node == n && out.size() < 1000) out.push_back(r);
+        return out;
+    }
+    [[nodiscard]] web::Node* frameElementAt(const Page* p, float x, float y) const {
+        const Frame* f = frameFor(p);
+        if (!f) return nullptr;
+        for (auto b = f->boxes.rbegin(); b != f->boxes.rend(); ++b)
+            if (x >= b->x && x < b->x + b->w && y >= b->y && y < b->y + b->h) {
+                if (f->styles)
+                    if (const web::ComputedStyle* st = f->styles->styleOf(b->node); st && (st->hidden || st->pointer_events_none)) continue;
+                return const_cast<web::Node*>(b->node);
+            }
+        return nullptr;
+    }
+    [[nodiscard]] std::shared_ptr<const std::unordered_map<std::string, std::string>> frameComputedStyle(const Page* p, const web::Node* n) const {
+        const Frame* f = frameFor(p);
+        if (!f || !f->styles) return nullptr;
+        return std::make_shared<const std::unordered_map<std::string, std::string>>(computedStyleOf(n, {}, f->styles.get()));
+    }
+    [[nodiscard]] std::optional<std::string> frameComputedValue(const Page* p, const web::Node* n, const std::string& name) const {
+        const Frame* f = frameFor(p);
+        if (!f || !f->styles) return std::nullopt;
+        auto all = computedStyleOf(n, name, f->styles.get());
+        const auto it = all.find(name);
+        if (it == all.end()) return std::nullopt;
+        return it->second;
+    }
+
     // A frame's page gone on to another (a link in it followed there).
     void navigateFrame(const web::Node* iframe, const std::string& url) {
         const auto it = frames_.find(iframe);
@@ -1742,11 +1789,11 @@ public:
         if (want("flex-basis")) out["flex-basis"] = len(s->flex_basis);
         // In px, as browsers give it: its percentages are of the border box.
         if (want("transform-origin")) {
-            const web::ElementBox* b = boxOf(n);
+            const web::ElementBox* b = boxStyledBy(n, current);
             const float bw = b ? b->w : 0, bh = b ? b->h : 0;
             out["transform-origin"] = px(s->transform_origin[0].resolve(bw)) + " " + px(s->transform_origin[1].resolve(bh));
         }
-        if (const web::ElementBox* b = want("width") || want("height") ? boxOf(n) : nullptr) {
+        if (const web::ElementBox* b = want("width") || want("height") ? boxStyledBy(n, current) : nullptr) {
             // The used size: its content box, unless it sizes its border box (as laid out,
             // the transforms it's in aside).
             float w = b->lw >= 0 ? b->lw : b->w, h = b->lh >= 0 ? b->lh : b->h;
@@ -1782,6 +1829,17 @@ public:
         return out;
     }
 
+    // An element's box in the layout these styles were for: a frame's, or the page's.
+    [[nodiscard]] const web::ElementBox* boxStyledBy(const web::Node* n, const web::StyledDocument* styles) const {
+        if (styles && styles != styles_.get() && styles != restyled_.get())
+            for (const auto& [iframe, f] : frames_)
+                if (f.styles.get() == styles) {
+                    for (const web::ElementBox& b : f.boxes)
+                        if (b.node == n) return &b;
+                    return nullptr;
+                }
+        return boxOf(n);
+    }
     [[nodiscard]] const web::ElementBox* boxOf(const web::Node* n) const {
         for (const web::ElementBox& b : layout_.boxes)
             if (b.node == n) return &b;
@@ -3053,7 +3111,14 @@ private:
         float x = 0, y = 0;              // (on the page)
         std::vector<web::ElementBox> boxes;   // its page's, in the frame's own coordinates
         std::vector<web::LinkArea> links;
+        std::vector<std::pair<const web::Node*, web::ElementRect>> texts;   // its runs of text
+        std::shared_ptr<const web::StyledDocument> styles;   // what it was laid out with
     };
+    const Frame* frameFor(const Page* p) const {
+        for (const auto& [iframe, f] : frames_)
+            if (f.page.get() == p) return &f;
+        return nullptr;
+    }
     std::map<const web::Node*, Frame> frames_;
 
     // Each <iframe>'s area: its page laid out at that size and drawn there, clipped to it
@@ -3067,22 +3132,28 @@ private:
         for (const web::PaintOp& op : layout_.ops)
             if (op.kind == web::PaintKind::Image && op.text == web::kFrameSource) { any = true; break; }
         if (!any) return;
-        std::vector<web::PaintOp> out;
-        out.reserve(layout_.ops.size());
         size_t frames_drawn = 0;
-        for (web::PaintOp& op : layout_.ops) {
+        layout_.ops = spliceInto(std::move(layout_.ops), page_, 0, 0, 0, frames_drawn);
+    }
+    // Ops with each frame's page's put in where its <iframe> is (`owner`: whose ops they
+    // are; dx, dy: where its frame is on the page; depth: frames it's in).
+    std::vector<web::PaintOp> spliceInto(std::vector<web::PaintOp> ops, const std::shared_ptr<Page>& owner, float ox, float oy, int depth, size_t& frames_drawn) {
+        std::vector<web::PaintOp> out;
+        out.reserve(ops.size());
+        for (web::PaintOp& op : ops) {
             if (!(op.kind == web::PaintKind::Image && op.text == web::kFrameSource && op.node)) {
                 out.push_back(std::move(op));
                 continue;
             }
+            if (depth >= 3) continue;
             const std::string* src = op.node->attr("src");
-            const std::string url = src && !src->empty() ? web::resolveUrl(page_->base, *src) : std::string{};
-            if (url.empty() || !(url.starts_with("http://") || url.starts_with("https://") || (url.starts_with("file:") && page_->url.starts_with("file:")))) continue;
+            const std::string url = src && !src->empty() ? web::resolveUrl(owner->base, *src) : std::string{};
+            if (url.empty() || !(url.starts_with("http://") || url.starts_with("https://") || (url.starts_with("file:") && owner->url.starts_with("file:")))) continue;
             Frame& f = frames_[op.node];
             if (f.src != url) {
                 f.src = f.url = url;
                 f.page.reset();
-                if (on_frame_ && frames_.size() <= 32) on_frame_(page_, op.node, url);
+                if (on_frame_ && frames_.size() <= 32) on_frame_(owner, op.node, url);
                 continue;
             }
             const bool resized = f.page && f.page->script && f.w > 0 && (std::abs(f.w - op.w) > 0.5f || std::abs(f.h - op.h) > 0.5f);
@@ -3099,53 +3170,62 @@ private:
                 });
             }
             if (!f.page || !f.page->doc || ++frames_drawn > 16) continue;
-            Page& child = *f.page;
-            std::vector<std::string> missing;
+            std::shared_ptr<Page> child_page = f.page;
+            Page& child = *child_page;
             const auto loader = [&child](const std::string& href) {
                 const auto it = child.sheets.find(web::resolveUrl(child.base, href));
                 return it == child.sheets.end() ? std::string{} : it->second;
             };
-            web::StyledDocument styles(*child.doc, web::css::MediaContext{op.w, op.h}, loader,
-                                       [this](const web::ComputedStyle& st) { return web::chWidth(measurer_, st); }, &child.forms);
-            web::PageLayout inner = web::layoutPage(*child.doc, styles, measurer_, &images_, op.w, op.h, &child.forms);
+            auto styles = std::make_shared<web::StyledDocument>(*child.doc, web::css::MediaContext{op.w, op.h}, loader,
+                                                                [this](const web::ComputedStyle& st) { return web::chWidth(measurer_, st); }, &child.forms);
+            web::PageLayout inner = web::layoutPage(*child.doc, *styles, measurer_, &images_, op.w, op.h, &child.forms);
+            f.styles = styles;
+            f.texts.clear();
+            for (const web::PaintOp& k : inner.ops)
+                if (k.kind == web::PaintKind::Text && k.node && f.texts.size() < 20000) f.texts.emplace_back(k.node, web::ElementRect{k.x, k.y, k.w, k.h});
             for (const std::string& want : inner.images_wanted) layout_.images_wanted.push_back(web::resolveUrl(child.base, want));
-            const float dx = op.x, dy = op.y;
+            // (Where it is on the page: its frame's place in its owner, and its owner's.)
+            const float dx = ox + op.x, dy = oy + op.y;
             f.x = dx;
             f.y = dy;
             f.boxes = std::move(inner.boxes);
             f.links = std::move(inner.links);
+            const bool canvas_given = inner.canvas_given;
+            const web::Color canvas = inner.canvas;
+            // Its own frames first, in its coordinates (then all of it moved together).
+            std::vector<web::PaintOp> inner_ops = spliceInto(std::move(inner.ops), child_page, dx, dy, depth + 1, frames_drawn);
             web::PaintOp clip;
             clip.kind = web::PaintKind::ClipBegin;
-            clip.x = dx;
-            clip.y = dy;
+            clip.x = op.x;   // (in its owner's coordinates, as its ops are)
+            clip.y = op.y;
             clip.w = op.w;
             clip.h = op.h;
             out.push_back(clip);
-            if (inner.canvas_given) {
+            if (canvas_given) {
                 // Its page's background: the canvas, which no op paints.
                 web::PaintOp bg;
                 bg.kind = web::PaintKind::Rect;
-                bg.x = dx;
-                bg.y = dy;
+                bg.x = clip.x;
+                bg.y = clip.y;
                 bg.w = op.w;
                 bg.h = op.h;
-                bg.color = inner.canvas;
+                bg.color = canvas;
                 out.push_back(bg);
             }
-            for (web::PaintOp& k : inner.ops) {
+            for (web::PaintOp& k : inner_ops) {
                 // (A frame doesn't scroll here: what's fixed in it stays where it was laid out.)
                 if (k.kind == web::PaintKind::PinBegin || k.kind == web::PaintKind::PinEnd) continue;
-                k.x += dx;
-                k.y += dy;
+                k.x += op.x;
+                k.y += op.y;
                 if (k.kind == web::PaintKind::TransformBegin)
-                    k.transform = web::Matrix::translate(dx, dy).after(k.transform.after(web::Matrix::translate(-dx, -dy)));
+                    k.transform = web::Matrix::translate(op.x, op.y).after(k.transform.after(web::Matrix::translate(-op.x, -op.y)));
                 out.push_back(std::move(k));
             }
             web::PaintOp end;
             end.kind = web::PaintKind::ClipEnd;
             out.push_back(end);
         }
-        layout_.ops = std::move(out);
+        return out;
     }
     std::unique_ptr<web::StyledDocument> styles_;   // the last layout's, which inline SVG is drawn with
     // Styles made for a script since that layout (getComputedStyle), and what they found
@@ -3256,7 +3336,7 @@ public:
                 if (std::getenv("XWEB_DEBUG_FRAMES"))
                     std::fprintf(stderr, "[frame] %s: %zu scripts%s\n", child->url.c_str(), child->scripts.size(), scripted ? "" : " (sandboxed: not run)");
                 XApplication::post([this, page, iframe, child, mine, scripted, url] {
-                    if (generation_.load() != mine || node_->page() != page.get()) return;
+                    if (generation_.load() != mine || (node_->page() != page.get() && !node_->frameOf(page.get()))) return;
                     if (node_->frameUrl(iframe) != url) return;   // (gone on to another since)
                     node_->setFrame(iframe, child);
                     relayout_wanted_ = true;
@@ -3819,9 +3899,10 @@ private:
             host.viewport_w = fw > 0 ? fw : 300;
             host.viewport_h = fh > 0 ? fh : 150;
             // Loaded from the page it's in (the Referer its request was sent with).
-            if (const Page* top = node_->page()) {
-                host.referrer = referrerFor(top->url, page->url);
-                host.ancestor_origins = {webOrigin(top->url)};
+            if (std::shared_ptr<Page> parent = node_->parentOf(page.get())) {
+                host.referrer = referrerFor(parent->url, page->url);
+                for (std::shared_ptr<Page> up = parent; up && host.ancestor_origins.size() < 8; up = node_->parentOf(up.get()))
+                    host.ancestor_origins.push_back(webOrigin(up->url));
             }
         }
         host.forms = &page->forms;
@@ -4124,7 +4205,7 @@ private:
         };
         // postMessage: a page's to its frames, a frame's to its page; each where its
         // target origin allows, as a task of the other's.
-        if (!frame) {
+        {
             host.post_to_frame = [this, from = webOrigin(page->url)](const web::Node* iframe, std::shared_ptr<const web::CrossMessage> m, const std::string& target) {
                 std::shared_ptr<Page> child = node_->framePage(iframe);
                 if (std::getenv("XWEB_DEBUG_FRAMES"))
@@ -4138,12 +4219,22 @@ private:
                     if (c->script->takeDirty()) node_->invalidate();
                 });
             };
-        } else {
+        }
+        if (frame) {
             host.framed = true;
+            host.post_to_top = [this, from = webOrigin(page->url)](std::shared_ptr<const web::CrossMessage> m, const std::string& target) {
+                XApplication::post([this, m, from, target] {
+                    Page* top = node_->page();
+                    if (!top || !top->script || !originAllows(target, top->url)) return;
+                    top->script->receiveMessage(m, from, nullptr);
+                    if (top->script->takeDirty()) node_->invalidate(true);
+                });
+            };
             host.post_to_parent = [this, weak = std::weak_ptr<Page>(page), from = webOrigin(page->url)](std::shared_ptr<const web::CrossMessage> m, const std::string& target) {
                 XApplication::post([this, weak, m, from, target] {
                     std::shared_ptr<Page> child = weak.lock();
-                    Page* top = node_->page();
+                    std::shared_ptr<Page> parent = child ? node_->parentOf(child.get()) : nullptr;
+                    Page* top = parent.get();
                     const web::Node* iframe = child ? node_->frameOf(child.get()) : nullptr;
                     if (std::getenv("XWEB_DEBUG_FRAMES"))
                         std::fprintf(stderr, "[frame] %s -> page (for %s)%s\n", child ? child->url.substr(0, 80).c_str() : "(gone)", target.c_str(),
@@ -4157,11 +4248,16 @@ private:
             // are its own: played as the page's are.)
             host.console = [](std::string_view level, const std::string& text) { std::cerr << "[frame " << level << "] " << text << "\n"; };
             host.navigate = nullptr;
-            host.rect = [](const web::Node*) -> std::optional<web::ElementRect> { return std::nullopt; };
-            host.text_rects = [](const web::Node*) { return std::vector<web::ElementRect>{}; };
-            host.element_at = [](float, float) -> web::Node* { return nullptr; };
-            host.computed_style = [](const web::Node*) -> std::shared_ptr<const std::unordered_map<std::string, std::string>> { return nullptr; };
-            host.computed_value = [](const web::Node*, const std::string&) -> std::optional<std::string> { return std::nullopt; };
+            // Where things are and their styles: as the frame was last laid out (what its
+            // script has changed since is laid out with the page's next layout).
+            host.rect = [this, raw = page.get()](const web::Node* n) {
+                if (raw->script && raw->script->takeDirty()) node_->invalidate(true);
+                return node_->frameRectOf(raw, n);
+            };
+            host.text_rects = [this, raw = page.get()](const web::Node* n) { return node_->frameTextRectsOf(raw, n); };
+            host.element_at = [this, raw = page.get()](float x, float y) { return node_->frameElementAt(raw, x, y); };
+            host.computed_style = [this, raw = page.get()](const web::Node* n) { return node_->frameComputedStyle(raw, n); };
+            host.computed_value = [this, raw = page.get()](const web::Node* n, const std::string& name) { return node_->frameComputedValue(raw, n, name); };
             host.activate = nullptr;
             host.submit = nullptr;
             host.focus = nullptr;
@@ -4917,6 +5013,11 @@ private:
         // (Pressed in a frame: its letting go is the frame's too, wherever it is.)
         std::optional<RenderWebPage::FrameHit> hit;
         if (over && over->isHtml("iframe")) hit = node_->frameAt(over, x, y);
+        for (int depth = 0; hit && hit->node && hit->node->isHtml("iframe") && depth < 3; ++depth) {
+            std::optional<RenderWebPage::FrameHit> deeper = node_->frameAt(hit->node, x, y);
+            if (!deeper) break;
+            hit = std::move(deeper);
+        }
         const bool up = event.type_ == InputEventType::MouseButton && event.char_value_ == 0;
         if (up && frame_press_.page.lock()) {
             std::shared_ptr<Page> child = frame_press_.page.lock();

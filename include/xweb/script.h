@@ -97,6 +97,7 @@ public:
         // the browser hands it to that one's receiveMessage if target_origin allows.
         std::function<void(const Node* iframe, std::shared_ptr<const struct CrossMessage> message, const std::string& target_origin)> post_to_frame;
         std::function<void(std::shared_ptr<const struct CrossMessage> message, const std::string& target_origin)> post_to_parent;
+        std::function<void(std::shared_ptr<const struct CrossMessage> message, const std::string& target_origin)> post_to_top;   // (a frame in a frame's)
         std::function<void(const std::string& url, const std::string& charset, bool module, std::function<void(std::optional<std::string>)> done)> fetch_script;
         // fetch() and XMLHttpRequest: the request, and later on this thread its response.
         // The browser decides what a page may reach (see the viewer's policy).

@@ -4308,24 +4308,30 @@ const char* const kScriptPrelude = R"JS(
 
   // A framed page's window.parent and top: its page's window, as one of another origin
   // looks (postMessage, and little else to reach).
-  let parentWindow = null;
+  let parentWindow = null, topWindow = null;
   if (global.__xwebFramed) {
     delete global.__xwebFramed;
-    parentWindow = {
+    const outer = (toTop) => ({
       postMessage(data, targetOrigin, transfer) {
         let target = targetOrigin && typeof targetOrigin === 'object' ? targetOrigin.targetOrigin : targetOrigin;
         target = target === undefined ? '/' : String(target);
-        if (typeof parentPost === 'function') parentPost(wire.encode(data), target === '/' ? location.origin : target);
+        if (typeof parentPost === 'function') parentPost(wire.encode(data), target === '/' ? location.origin : target, toTop);
       },
       focus() {}, blur() {}, close() {},
       get closed() { return false; }, get length() { return 1; }, get opener() { return null; },
       get location() { throw domException("Blocked a frame from accessing a cross-origin frame.", 'SecurityError'); },
       get document() { throw domException("Blocked a frame from accessing a cross-origin frame.", 'SecurityError'); },
-    };
-    for (const k of ['self', 'window', 'parent', 'top', 'frames'])
-      Object.defineProperty(parentWindow, k, { get() { return parentWindow; }, configurable: true });
-    for (const k of ['parent', 'top'])
-      Object.defineProperty(global, k, { get() { return parentWindow; }, set(v) {}, configurable: true, enumerable: true });
+    });
+    parentWindow = outer(false);
+    // (In a frame itself framed: the page at the top is another window.)
+    topWindow = location.ancestorOrigins && location.ancestorOrigins.length > 1 ? outer(true) : parentWindow;
+    for (const w of new Set([parentWindow, topWindow])) {
+      for (const k of ['self', 'window', 'frames']) Object.defineProperty(w, k, { get() { return w; }, configurable: true });
+      Object.defineProperty(w, 'parent', { get() { return topWindow; }, configurable: true });   // (frames go 3 deep at most: near enough)
+      Object.defineProperty(w, 'top', { get() { return topWindow; }, configurable: true });
+    }
+    Object.defineProperty(global, 'parent', { get() { return parentWindow; }, set(v) {}, configurable: true, enumerable: true });
+    Object.defineProperty(global, 'top', { get() { return topWindow; }, set(v) {}, configurable: true, enumerable: true });
     Object.defineProperty(global, 'frameElement', { value: null, writable: true, configurable: true, enumerable: true });
   }
   // A message from the page this one's framed in, or from a frame of this one: a task.
