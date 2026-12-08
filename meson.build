@@ -28,6 +28,7 @@ libxweb = static_library('xweb',
   'src/script_dom.cc',
   'src/script_fetch.cc',
   'src/script_canvas.cc',
+  'src/script_webgl.cc',
   'src/js/lexer.cc',
   'src/js/parser.cc',
   'src/js/runtime.cc',
@@ -46,6 +47,8 @@ libxweb = static_library('xweb',
   'src/js/bigint.cc',
   'src/js/bigint_builtins.cc',
   include_directories : xweb_inc,
+  # WebGL's headers only: libEGL is opened at run time (script_webgl.cc).
+  dependencies : [egl_dep.partial_dependency(compile_args : true), glesv2_dep.partial_dependency(compile_args : true)],
 )
 
 xweb_dep = declare_dependency(link_with : libxweb, include_directories : xweb_inc, dependencies : [libcrypto_dep])

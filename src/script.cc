@@ -2080,6 +2080,7 @@ void PageScript::Impl::install() {
     installWindow();
     installDom();
     installCanvas();
+    installWebGL();
     installWorkers();
     inbox->wake = host.wake;
     // What's written in JavaScript itself (URL, URLSearchParams).

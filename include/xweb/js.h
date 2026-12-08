@@ -717,6 +717,9 @@ public:
     // An ArrayBuffer holding these bytes; and the bytes an ArrayBuffer or a view on one holds.
     Object* newArrayBuffer(std::string_view bytes);
     bool bufferBytes(const Value& source, std::string& out);
+    // The same bytes in place (writable, valid until the script runs again): false, and
+    // nothing, if it isn't one of those or its window is out of its buffer's bounds.
+    bool bufferSpan(const Value& source, std::span<uint8_t>& out);
     // IsRegExp: an object with a truthy Symbol.match, or else a RegExp.
     bool isRegExp(const Value& v);
     void put(Object* o, const PropertyKey& key, Value v, uint8_t flags = kWritable | kConfigurable);

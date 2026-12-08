@@ -28,6 +28,10 @@ struct ElementRect {
 // out of the one, made again in the other. Opaque outside the script code.
 struct CrossMessage;
 
+// Opens the graphics driver WebGL contexts are made with (false if there's none): before
+// a sandbox closes, as it needs files. Done when the first context is wanted otherwise.
+bool prepareWebGL();
+
 class PageScript {
 public:
     // What the page's scripts can ask of the browser around them.

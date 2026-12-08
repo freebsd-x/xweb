@@ -33,6 +33,18 @@ std::pair<uint32_t, uint32_t> sizeOf(const Node* canvas) {
     return {w, h};
 }
 
+}  // namespace
+
+std::pair<uint32_t, uint32_t> canvasSize(const Node* canvas) { return sizeOf(canvas); }
+
+std::shared_ptr<const Raster> PageScript::Impl::canvasPixels(Node* canvas) {
+    CanvasSurface& s = surfaceOf(canvas);
+    if (s.gl) return glFrame(*s.gl);
+    return std::make_shared<const Raster>(s.pixels->toRaster());
+}
+
+namespace {
+
 // Numbers a typed array holds (Float32Array or Int32Array), as floats.
 std::vector<float> floatsOf(Runtime& rt, const Value& v, bool ints) {
     std::string bytes;
@@ -241,6 +253,10 @@ void PageScript::Impl::installCanvas() {
         auto it = self->canvases.find(c);
         if (it == self->canvases.end()) return Value::undefined();
         const auto [w, h] = sizeOf(c);
+        if (it->second->gl) {
+            self->glResize(*it->second->gl, w, h);
+            return Value::undefined();
+        }
         it->second->pixels = std::make_unique<Canvas>(std::max(1u, w), std::max(1u, h));
         it->second->clip.reset();
         changed(*it->second);
@@ -334,10 +350,11 @@ void PageScript::Impl::installCanvas() {
         CanvasSurface& s = self->surfaceOf(canvasArg(r, a));
         Node* src = self->node(arg(a, 1));
         if (!src || !src->isHtml("canvas")) return Value::undefined();
-        const Raster image = self->surfaceOf(src).pixels->toRaster();
+        const std::shared_ptr<const Raster> image = self->canvasPixels(src);
         const Matrix m = matrixOf(r, arg(a, 2));
         const float alpha = static_cast<float>(std::clamp(r.toNumber(arg(a, 3)), 0.0, 1.0));
-        clipped(s, [&](Canvas& c) { c.drawRaster(image, m, alpha); });
+        if (!image || image->empty()) return Value::undefined();
+        clipped(s, [&](Canvas& c) { c.drawRaster(*image, m, alpha); });
         changed(s);
         return Value::undefined();
     });
@@ -401,11 +418,11 @@ void PageScript::Impl::installCanvas() {
         return Value::object(r.newArray({Value::number(image ? image->width : 0), Value::number(image ? image->height : 0)}));
     });
     rt.method(n, u"png", 1, [self, canvasArg](Runtime& r, const Value&, Args a) {
-        const std::string png = encodePng(self->surfaceOf(canvasArg(r, a)).pixels->toRaster());
+        const std::string png = encodePng(*self->canvasPixels(canvasArg(r, a)));
         return Value::object(r.newArrayBuffer(png));
     });
     rt.method(n, u"dataUrl", 1, [self, canvasArg](Runtime& r, const Value&, Args a) {
-        const std::string png = encodePng(self->surfaceOf(canvasArg(r, a)).pixels->toRaster());
+        const std::string png = encodePng(*self->canvasPixels(canvasArg(r, a)));
         return Value::string(js::utf16("data:image/png;base64," + base64(png)));
     });
     rt.put(rt.global(), u"__xwebCanvas2d", Value::object(n), js::kWritable | js::kConfigurable);
@@ -425,6 +442,10 @@ std::shared_ptr<const Raster> PageScript::canvasImage(const Node* canvas, uint64
     const auto it = impl_->canvases.find(canvas);
     if (it == impl_->canvases.end()) return nullptr;
     const Impl::CanvasSurface& s = *it->second;
+    if (s.gl) {
+        version = s.version;
+        return impl_->glFrame(*s.gl);
+    }
     if (!s.shown || s.shown_version != s.version) {
         s.shown = std::make_shared<const Raster>(s.pixels->toRaster());
         s.shown_version = s.version;

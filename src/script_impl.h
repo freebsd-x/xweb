@@ -31,6 +31,11 @@
 
 namespace fbx::xweb {
 
+struct GlCanvas;   // script_webgl.cc
+// A canvas's size from its attributes (script_canvas.cc).
+std::pair<uint32_t, uint32_t> canvasSize(const Node* canvas);
+
+
 using js::Object;
 using js::PropertyKey;
 using js::Runtime;
@@ -1279,12 +1284,22 @@ struct PageScript::Impl {
     // 2D canvases (script_canvas.cc): each <canvas> a script drew on, its pixels and clip.
     struct CanvasSurface {
         std::unique_ptr<Canvas> pixels;
+        GlCanvas* gl = nullptr;   // its WebGL context's, when it has one (pixels unused then)
         std::unique_ptr<Canvas> clip;   // coverage in its alpha; none: no clip
         uint64_t version = 1;
         mutable std::shared_ptr<const Raster> shown;   // pixels as a Raster, made when asked
         mutable uint64_t shown_version = 0;
     };
     std::unordered_map<const Node*, std::unique_ptr<CanvasSurface>> canvases;
+    // A canvas's pixels as they'd be shown, whichever its context.
+    std::shared_ptr<const Raster> canvasPixels(Node* canvas);
+    // WebGL contexts (script_webgl.cc), by the prelude's number for each.
+    std::unordered_map<int, std::shared_ptr<GlCanvas>> gl_contexts;
+    int gl_next_id = 1;
+    GlCanvas* glUse(double id);   // made current; null if there's none (or it's lost)
+    void glDrew(GlCanvas& c);
+    std::shared_ptr<const Raster> glFrame(GlCanvas& c);
+    void glResize(GlCanvas& c, uint32_t width, uint32_t height);
     std::vector<Node*> script_images;   // <img>s a script gave a src, waiting for their load event
     // The source each <img> has had its load or error event for: each gets one per source,
     // not one more every time that picture comes again (another new Image() of it, from
@@ -1338,6 +1353,7 @@ struct PageScript::Impl {
     uint64_t dom_version = 0;           // bumped by every change to the tree or an attribute: live lists recount
     CanvasSurface& surfaceOf(Node* canvas);
     void installCanvas();
+    void installWebGL();
 
     void install();
     void installNode();

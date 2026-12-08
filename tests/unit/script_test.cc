@@ -987,6 +987,44 @@ TEST(Script, Canvas2dDrawsPixels) {
     EXPECT_EQ(p.console, "log:255,0,0,255 0,0,255,255 0,0,0,0 1,2,3,255 data:image/png;base64, true false true null true 20 10\n") << p.console;
 }
 
+TEST(Script, WebGLDrawsAndChecks) {
+    Page p(R"(<body><canvas id=c width=16 height=8></canvas><script>
+        const c = document.getElementById('c'), gl = c.getContext('webgl', { antialias: false });
+        if (!gl) console.log('none');
+        else {
+          const sh = (t, s) => { const x = gl.createShader(t); gl.shaderSource(x, s); gl.compileShader(x); return x; };
+          const p = gl.createProgram();
+          gl.attachShader(p, sh(gl.VERTEX_SHADER, 'attribute vec2 a; void main() { gl_Position = vec4(a, 0, 1); }'));
+          gl.attachShader(p, sh(gl.FRAGMENT_SHADER, 'precision mediump float; uniform vec4 k; void main() { gl_FragColor = k; }'));
+          gl.linkProgram(p); gl.useProgram(p);
+          gl.clearColor(0, 0, 1, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+          gl.enableVertexAttribArray(0);
+          gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 64);
+          const refused = gl.getError();   // no buffer bound, an offset: refused
+          gl.drawArrays(gl.TRIANGLES, 0, 3);
+          const unbacked = gl.getError();   // an attribute without a buffer: nothing drawn
+          const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b);
+          gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 0, -1, -1, 1, 0, -1, 0, 1, -1, 1]), gl.STATIC_DRAW);
+          gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+          gl.uniform4fv(gl.getUniformLocation(p, 'k'), [1, 0, 0, 1]);
+          gl.drawArrays(gl.TRIANGLES, 0, 6);   // the left half red
+          const px = new Uint8Array(4), at = (x, y) => (gl.readPixels(x, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px), px.join(','));
+          gl.readPixels(0, 0, 16, 8, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(16));
+          const short = gl.getError();
+          const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([9, 8, 7, 6]));
+          const fb = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+          const fromTexture = at(0, 0);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+          console.log(String(gl), refused, unbacked, at(2, 4), at(12, 4), short, fromTexture, gl.getError(), gl.drawingBufferWidth,
+                      c.getContext('2d'), gl.getParameter(gl.FRAMEBUFFER_BINDING), gl.isBuffer(b));
+        }
+        </script>)");
+    if (p.console == "log:none\n") GTEST_SKIP() << "no WebGL here (no EGL driver)";
+    EXPECT_EQ(p.console, "log:[object WebGLRenderingContext] 1282 1282 255,0,0,255 0,0,255,255 1282 9,8,7,6 0 16 null null true\n") << p.console;
+}
+
 TEST(Script, CanvasTextIsPlacedByAlignAndBaseline) {
     Page p(R"(<body><canvas id=c width=40 height=30></canvas><script>
         const x = document.getElementById('c').getContext('2d');

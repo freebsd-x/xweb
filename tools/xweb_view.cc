@@ -5529,7 +5529,8 @@ std::string startingAddress(const std::string& arg) {
             g_local_root = ::open(absolute.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
             g_local_root_path = absolute.parent_path().string();
             if (!g_local_root_path.ends_with('/')) g_local_root_path += '/';
-            return "file://" + absolute.string();
+            // (Its query and fragment kept: a test page told what to do by them.)
+            return "file://" + absolute.string() + (parsed.has_query ? "?" + parsed.query : "") + (parsed.has_fragment ? "#" + parsed.fragment : "");
         }
     }
     return arg;
@@ -5643,8 +5644,11 @@ int webViewMain(int argc, char** argv) {
     // A page's pictures, scripts and requests go and come apart from its window's traffic,
     // not waiting on the UI thread while its scripts run.
     fbx::xkit::useFetchChannel();
-    const int status = XApplication::Run(root, "/tmp/freebsdx.sock", false, false, [start, address_field = address](XBusClient& xbus) {
+    // The graphics driver for WebGL, opened meanwhile (it reads files: before the sandbox).
+    std::thread webgl_driver([] { (void)web::prepareWebGL(); });
+    const int status = XApplication::Run(root, "/tmp/freebsdx.sock", false, false, [start, address_field = address, &webgl_driver](XBusClient& xbus) {
         g_xbus = &xbus;
+        if (webgl_driver.joinable()) webgl_driver.join();
         // The field takes the rest of the row, which only now has a known width.
         int window_w = 0, window_h = 0;
         XApplication::windowSize(window_w, window_h);

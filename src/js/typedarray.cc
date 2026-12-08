@@ -415,6 +415,23 @@ bool Runtime::bufferBytes(const Value& source, std::string& out) {
     return true;
 }
 
+bool Runtime::bufferSpan(const Value& source, std::span<uint8_t>& out) {
+    out = {};
+    if (!source.isObject()) return false;
+    Object* o = source.asObject();
+    if (o->cls == ObjectClass::ArrayBuffer && o->buffer) {
+        if (!o->buffer->detached) out = {o->buffer->bytes.data(), o->buffer->bytes.size()};
+        return true;
+    }
+    if (o->cls != ObjectClass::TypedArray && o->cls != ObjectClass::DataView) return false;
+    bool oob = false;
+    const size_t n = viewBytes(o, oob);
+    BufferData* b = bufferOf(o);
+    if (oob || !b) return false;
+    out = {b->bytes.data() + o->view_offset, n};
+    return true;
+}
+
 // ── Installing ──
 
 void Runtime::installTypedArrays() {
