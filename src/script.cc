@@ -2513,6 +2513,8 @@ const std::vector<const Node*>* PageScript::onlyStyleAttributes() const {
     return impl_->dirty.other || !impl_->dirty.attributes.empty() ? nullptr : &impl_->dirty.style_attributes;
 }
 
+bool PageScript::takeCanvasDrawn() { return std::exchange(impl_->canvas_drawn, false); }
+
 const std::vector<const Node*>* PageScript::onlyChangedIn() const {
     return impl_->dirty.other || !impl_->dirty.style_attributes.empty() ? nullptr : &impl_->dirty.attributes;
 }

@@ -206,6 +206,9 @@ public:
     [[nodiscard]] const std::vector<const Node*>* onlyStyleAttributes() const;
     // The elements changed in since the changes were last taken (their attributes, the text
     // right in them, which elements are in them), when that's all that has changed.
+    // Whether a canvas has been drawn on since this was last asked (not a change in any
+    // element, but one that shows).
+    bool takeCanvasDrawn();
     [[nodiscard]] const std::vector<const Node*>* onlyChangedIn() const;
     // The same, without forgetting it (a script asking where something is now).
     [[nodiscard]] bool dirty() const;

@@ -1025,6 +1025,47 @@ TEST(Script, WebGLDrawsAndChecks) {
     EXPECT_EQ(p.console, "log:[object WebGLRenderingContext] 1282 1282 255,0,0,255 0,0,255,255 1282 9,8,7,6 0 16 null null true\n") << p.console;
 }
 
+TEST(Script, WebGL2TransfersAreChecked) {
+    Page p(R"(<body><canvas id=c width=8 height=8></canvas><script>
+        const gl = document.getElementById('c').getContext('webgl2', { antialias: false });
+        if (!gl) console.log('none');
+        else {
+          const out = [String(gl), gl instanceof WebGLRenderingContext];
+          // A buffer read back.
+          const b = gl.createBuffer(); gl.bindBuffer(gl.COPY_READ_BUFFER, b);
+          gl.bufferData(gl.COPY_READ_BUFFER, new Uint8Array([1, 2, 3, 4, 5]), gl.STATIC_DRAW);
+          const got = new Uint8Array(3); gl.getBufferSubData(gl.COPY_READ_BUFFER, 1, got); out.push(got.join('-'));
+          // An immutable texture written and read through a framebuffer.
+          const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t); gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, 2, 2);
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 2, 2, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(16).fill(7));
+          const fb = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+          const px = new Uint8Array(16); gl.readPixels(0, 0, 2, 2, gl.RGBA, gl.UNSIGNED_BYTE, px); out.push(px[15]);
+          // Row length counts: two rows of 4 pixels, not 2.
+          gl.pixelStorei(gl.PACK_ROW_LENGTH, 4); gl.readPixels(0, 0, 2, 2, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(16)); out.push(gl.getError());
+          gl.readPixels(0, 0, 2, 2, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(24)); out.push(gl.getError());
+          gl.pixelStorei(gl.PACK_ROW_LENGTH, 0);
+          // A pixel pack buffer bound: arrays refused, offsets taken.
+          const pb = gl.createBuffer(); gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pb); gl.bufferData(gl.PIXEL_PACK_BUFFER, 64, gl.STREAM_READ);
+          gl.readPixels(0, 0, 2, 2, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(16)); out.push(gl.getError());
+          gl.readPixels(0, 0, 2, 2, gl.RGBA, gl.UNSIGNED_BYTE, 0); out.push(gl.getError());
+          gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+          // A uniform block, an unsigned uniform.
+          const sh = (k, s) => { const x = gl.createShader(k); gl.shaderSource(x, s); gl.compileShader(x); return x; };
+          const p = gl.createProgram();
+          gl.attachShader(p, sh(gl.VERTEX_SHADER, '#version 300 es\nuniform B { vec4 k; }; uniform uint n; void main() { gl_Position = k * float(n); }'));
+          gl.attachShader(p, sh(gl.FRAGMENT_SHADER, '#version 300 es\nprecision mediump float; out vec4 o; void main() { o = vec4(1); }'));
+          gl.linkProgram(p); gl.useProgram(p);
+          const n = gl.getUniformLocation(p, 'n'); gl.uniform1ui(n, 3);
+          out.push(gl.getProgramParameter(p, gl.LINK_STATUS), gl.getUniformBlockIndex(p, 'B'), gl.getActiveUniformBlockName(p, 0),
+                   gl.getUniform(p, n), gl.getError(), gl.getParameter(gl.PIXEL_PACK_BUFFER_BINDING));
+          console.log(out.join(' '));
+        }
+        </script>)");
+    if (p.console == "log:none\n") GTEST_SKIP() << "no WebGL here (no EGL driver)";
+    EXPECT_EQ(p.console, "log:[object WebGL2RenderingContext] false 2-3-4 7 1282 0 1282 0 true 0 B 3 0 \n") << p.console;
+}
+
 TEST(Script, CanvasTextIsPlacedByAlignAndBaseline) {
     Page p(R"(<body><canvas id=c width=40 height=30></canvas><script>
         const x = document.getElementById('c').getContext('2d');

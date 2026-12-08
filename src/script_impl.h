@@ -1291,6 +1291,7 @@ struct PageScript::Impl {
         mutable uint64_t shown_version = 0;
     };
     std::unordered_map<const Node*, std::unique_ptr<CanvasSurface>> canvases;
+    bool canvas_drawn = false;   // a canvas has new pixels (takeCanvasDrawn())
     // A canvas's pixels as they'd be shown, whichever its context.
     std::shared_ptr<const Raster> canvasPixels(Node* canvas);
     // WebGL contexts (script_webgl.cc), by the prelude's number for each.

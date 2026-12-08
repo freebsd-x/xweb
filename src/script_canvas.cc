@@ -6,6 +6,7 @@
 
 #include "script_impl.h"
 #include "xweb/css.h"
+#include "xweb/layout.h"
 #include "xweb/style.h"
 
 namespace fbx::xweb {
@@ -232,6 +233,7 @@ void PageScript::Impl::installCanvas() {
     const auto changed = [self](CanvasSurface& s) {
         ++s.version;
         self->dirty.set = true;   // (painted again: nothing restyled for it)
+        self->canvas_drawn = true;
     };
     // Draws `draw` onto the canvas, through its clip if it has one.
     const auto clipped = [](CanvasSurface& s, const std::function<void(Canvas&)>& draw) {
@@ -410,6 +412,13 @@ void PageScript::Impl::installCanvas() {
         clipped(s, [&](Canvas& c) { c.drawRaster(*image, m, alpha); });
         changed(s);
         return Value::boolean(true);
+    });
+    // The name a <video>'s current frame goes by among the page's pictures (for drawImage
+    // and texImage2D, as an image's URL would).
+    rt.method(n, u"videoKey", 1, [self](Runtime& r, const Value&, Args a) {
+        Node* v = self->node(arg(a, 0));
+        if (!v || !v->isHtml("video")) return Value::string(std::u16string());
+        return Value::string(js::utf16(videoSource(v)));
     });
     // The size a loaded image's pixels are (0, 0 if it isn't).
     rt.method(n, u"imageSize", 1, [self](Runtime& r, const Value&, Args a) {

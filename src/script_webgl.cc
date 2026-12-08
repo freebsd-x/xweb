@@ -21,7 +21,9 @@
 #include <GLES3/gl3.h>
 #include <GLES2/gl2ext.h>
 
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -63,7 +65,22 @@ namespace {
     X(glUniform4iv) X(glUniformMatrix2fv) X(glUniformMatrix3fv) X(glUniformMatrix4fv) X(glUseProgram)               \
     X(glValidateProgram) X(glVertexAttrib4f) X(glVertexAttribPointer) X(glViewport) X(glGenVertexArrays)            \
     X(glDeleteVertexArrays) X(glBindVertexArray) X(glDrawArraysInstanced) X(glDrawElementsInstanced)                \
-    X(glVertexAttribDivisor) X(glBlitFramebuffer) X(glDrawBuffers) X(glReadBuffer)
+    X(glVertexAttribDivisor) X(glBlitFramebuffer) X(glDrawBuffers) X(glReadBuffer) X(glCopyBufferSubData)           \
+    X(glMapBufferRange) X(glUnmapBuffer) X(glFramebufferTextureLayer) X(glGetInternalformativ) X(glTexStorage2D)    \
+    X(glTexStorage3D) X(glTexImage3D) X(glTexSubImage3D) X(glCopyTexSubImage3D) X(glCompressedTexImage3D)           \
+    X(glCompressedTexSubImage3D) X(glGetFragDataLocation) X(glUniform1ui) X(glUniform2ui) X(glUniform3ui)           \
+    X(glUniform4ui) X(glUniform1uiv) X(glUniform2uiv) X(glUniform3uiv) X(glUniform4uiv) X(glUniformMatrix2x3fv)     \
+    X(glUniformMatrix3x2fv) X(glUniformMatrix2x4fv) X(glUniformMatrix4x2fv) X(glUniformMatrix3x4fv)                 \
+    X(glUniformMatrix4x3fv) X(glVertexAttribI4i) X(glVertexAttribI4ui) X(glVertexAttribIPointer)                    \
+    X(glDrawRangeElements) X(glClearBufferfv) X(glClearBufferiv) X(glClearBufferuiv) X(glClearBufferfi)             \
+    X(glGenQueries) X(glDeleteQueries) X(glBeginQuery) X(glEndQuery) X(glGetQueryiv) X(glGetQueryObjectuiv)         \
+    X(glGenSamplers) X(glDeleteSamplers) X(glBindSampler) X(glSamplerParameteri) X(glSamplerParameterf)             \
+    X(glGetSamplerParameteriv) X(glGetSamplerParameterfv) X(glFenceSync) X(glDeleteSync) X(glClientWaitSync)        \
+    X(glGetSynciv) X(glGenTransformFeedbacks) X(glDeleteTransformFeedbacks) X(glBindTransformFeedback)              \
+    X(glBeginTransformFeedback) X(glEndTransformFeedback) X(glTransformFeedbackVaryings)                            \
+    X(glGetTransformFeedbackVarying) X(glPauseTransformFeedback) X(glResumeTransformFeedback) X(glBindBufferBase)   \
+    X(glBindBufferRange) X(glGetIntegeri_v) X(glGetUniformIndices) X(glGetActiveUniformsiv)                         \
+    X(glGetUniformBlockIndex) X(glGetActiveUniformBlockiv) X(glGetActiveUniformBlockName) X(glUniformBlockBinding)
 
 struct Gl {
 #define XWEB_GL_MEMBER(name) decltype(&::name) name = nullptr;
@@ -149,6 +166,23 @@ void prepare() {
     egl.destroyContext(egl.display, probe);
 }
 
+// XWEB_DEBUG_WEBGL: every 5 s, the frames read back and what that took, and the draws.
+struct GlStats {
+    bool on = std::getenv("XWEB_DEBUG_WEBGL") != nullptr;
+    std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
+    int frames = 0, draws = 0;
+    double readback_ms = 0, convert_ms = 0;
+    void report() {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - since < std::chrono::seconds(5)) return;
+        std::fprintf(stderr, "[webgl] 5 s: %d frames read back (%.1f ms, %.1f ms converting), %d draws\n", frames, readback_ms, convert_ms, draws);
+        since = now;
+        frames = draws = 0;
+        readback_ms = convert_ms = 0;
+    }
+};
+GlStats g_stats;
+
 bool hasGl(const char* name) { return egl.extensions.find(std::string(" ") + name + " ") != std::string::npos; }
 
 }  // namespace
@@ -164,6 +198,7 @@ struct GlCanvas {
     const Node* canvas = nullptr;
     EGLContext ctx = EGL_NO_CONTEXT;
     bool lost = false;
+    bool webgl2 = false;
     bool alpha = true, depth = true, stencil = false, antialias = true, premultiplied = true;
     int samples = 0;
     uint32_t width = 0, height = 0;
@@ -174,6 +209,8 @@ struct GlCanvas {
     bool flip_y = false, premultiply = false;
     GLint max_attribs = 16;
     bool drawn = true;                              // drawn on since it was last shown
+    std::unordered_map<int, GLsync> syncs;          // WebGL 2's, by our numbers for them
+    int next_sync = 1;
     std::shared_ptr<const Raster> frame;
 
     ~GlCanvas() {
@@ -199,6 +236,47 @@ bool makeCurrent(GlCanvas& c) {
     return true;
 }
 
+// Errors the page's calls left, kept for its getError() before ours make more (which it
+// mustn't see: dropped by settle()).
+void keepErrors(GlCanvas& c) {
+    for (GLenum e; (e = gl.glGetError()) != GL_NO_ERROR;) c.fail(e);
+}
+void settle() {
+    while (gl.glGetError() != GL_NO_ERROR) {}
+}
+
+// The page's pixel store and pixel buffer for packing or unpacking set aside while we move
+// pixels of our own (tightly packed, in client memory), and put back after.
+class OwnTransfer {
+public:
+    explicit OwnTransfer(bool pack) : pack_(pack) {
+        const GLenum* names = pack ? kPack : kUnpack;
+        for (int i = 0; i < 6; ++i)
+            if (names[i]) {
+                gl.glGetIntegerv(names[i], &saved_[i]);
+                gl.glPixelStorei(names[i], i == 0 ? (pack ? 4 : 1) : 0);
+            }
+        gl.glGetIntegerv(pack ? GL_PIXEL_PACK_BUFFER_BINDING : GL_PIXEL_UNPACK_BUFFER_BINDING, &buffer_);
+        if (buffer_) gl.glBindBuffer(pack ? GL_PIXEL_PACK_BUFFER : GL_PIXEL_UNPACK_BUFFER, 0);
+    }
+    ~OwnTransfer() {
+        const GLenum* names = pack_ ? kPack : kUnpack;
+        for (int i = 0; i < 6; ++i)
+            if (names[i]) gl.glPixelStorei(names[i], saved_[i]);
+        if (buffer_) gl.glBindBuffer(pack_ ? GL_PIXEL_PACK_BUFFER : GL_PIXEL_UNPACK_BUFFER, static_cast<GLuint>(buffer_));
+    }
+    OwnTransfer(const OwnTransfer&) = delete;
+    OwnTransfer& operator=(const OwnTransfer&) = delete;
+
+private:
+    static constexpr GLenum kPack[6] = {GL_PACK_ALIGNMENT, GL_PACK_ROW_LENGTH, GL_PACK_SKIP_PIXELS, GL_PACK_SKIP_ROWS, 0, 0};
+    static constexpr GLenum kUnpack[6] = {GL_UNPACK_ALIGNMENT, GL_UNPACK_ROW_LENGTH, GL_UNPACK_SKIP_PIXELS, GL_UNPACK_SKIP_ROWS,
+                                          GL_UNPACK_IMAGE_HEIGHT, GL_UNPACK_SKIP_IMAGES};
+    bool pack_;
+    GLint saved_[6] = {};
+    GLint buffer_ = 0;
+};
+
 // The drawing buffer's framebuffers as the page sees them bound again (0 is ours).
 void rebind(const GlCanvas& c) {
     gl.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, c.draw_fbo ? c.draw_fbo : c.fbo);
@@ -209,12 +287,15 @@ void rebind(const GlCanvas& c) {
 void resolve(GlCanvas& c) {
     if (!c.samples) return;
     const GLboolean scissor = gl.glIsEnabled(GL_SCISSOR_TEST);
+    const GLboolean discard = gl.glIsEnabled(GL_RASTERIZER_DISCARD);
     if (scissor) gl.glDisable(GL_SCISSOR_TEST);
+    if (discard) gl.glDisable(GL_RASTERIZER_DISCARD);
     gl.glBindFramebuffer(GL_READ_FRAMEBUFFER, c.fbo);
     gl.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, c.resolve_fbo);
     const auto w = static_cast<GLint>(c.width), h = static_cast<GLint>(c.height);
     gl.glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
     if (scissor) gl.glEnable(GL_SCISSOR_TEST);
+    if (discard) gl.glEnable(GL_RASTERIZER_DISCARD);
     rebind(c);
 }
 
@@ -234,6 +315,7 @@ void readingDefault(GlCanvas& c, F&& read) {
 
 // The drawing buffer made (again) at this size, cleared.
 bool allocate(GlCanvas& c, uint32_t w, uint32_t h) {
+    keepErrors(c);
     GLint max_size = 4096;
     gl.glGetIntegerv(GL_MAX_RENDERBUFFER_SIZE, &max_size);
     const auto limit = static_cast<uint32_t>(std::clamp<GLint>(max_size, 1, static_cast<GLint>(kMaxRasterSide)));
@@ -315,6 +397,7 @@ bool allocate(GlCanvas& c, uint32_t w, uint32_t h) {
     if (scissor) gl.glEnable(GL_SCISSOR_TEST);
     gl.glBindRenderbuffer(GL_RENDERBUFFER, static_cast<GLuint>(bound_rb));
     rebind(c);
+    settle();
     c.drawn = true;
     return complete;
 }
@@ -328,15 +411,22 @@ std::shared_ptr<const Raster> present(GlCanvas& c) {
     out->width = c.width;
     out->height = c.height;
     out->rgba.resize(w * h * 4);
+    const auto t0 = std::chrono::steady_clock::now();
     std::vector<uint8_t> px(w * h * 4);
+    keepErrors(c);
     resolve(c);
     gl.glBindFramebuffer(GL_READ_FRAMEBUFFER, c.samples ? c.resolve_fbo : c.fbo);
-    GLint pack = 4;
-    gl.glGetIntegerv(GL_PACK_ALIGNMENT, &pack);
-    gl.glPixelStorei(GL_PACK_ALIGNMENT, 4);
-    gl.glReadPixels(0, 0, static_cast<GLsizei>(w), static_cast<GLsizei>(h), GL_RGBA, GL_UNSIGNED_BYTE, px.data());
-    gl.glPixelStorei(GL_PACK_ALIGNMENT, pack);
+    GLint read_buffer = GL_COLOR_ATTACHMENT0;
+    gl.glGetIntegerv(GL_READ_BUFFER, &read_buffer);
+    gl.glReadBuffer(GL_COLOR_ATTACHMENT0);   // (whatever the page made it)
+    {
+        const OwnTransfer own(true);
+        gl.glReadPixels(0, 0, static_cast<GLsizei>(w), static_cast<GLsizei>(h), GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+    }
+    gl.glReadBuffer(static_cast<GLenum>(read_buffer));
     rebind(c);
+    settle();
+    const auto t1 = std::chrono::steady_clock::now();
     // Bottom row first there; and its colours premultiplied, when the page said they are.
     const bool unpremultiply = c.alpha && c.premultiplied;
     for (size_t y = 0; y < h; ++y) {
@@ -361,6 +451,13 @@ std::shared_ptr<const Raster> present(GlCanvas& c) {
         }
     }
     c.frame = std::move(out);
+    if (g_stats.on) {
+        const auto t2 = std::chrono::steady_clock::now();
+        ++g_stats.frames;
+        g_stats.readback_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        g_stats.convert_ms += std::chrono::duration<double, std::milli>(t2 - t1).count();
+        g_stats.report();
+    }
     return c.frame;
 }
 
@@ -392,15 +489,48 @@ size_t pixelBytes(GLenum format, GLenum type) {
     }
 }
 
-// Bytes w×h pixels take with rows aligned so: 0 if unknown or too many.
-size_t imageBytes(GLsizei w, GLsizei h, GLenum format, GLenum type, GLint alignment, size_t* row_out = nullptr) {
+// How pixels are laid out in client memory (the pack or unpack settings now).
+struct Store {
+    GLint alignment = 4, row_length = 0, image_height = 0, skip_pixels = 0, skip_rows = 0, skip_images = 0;
+};
+Store storeOf(bool pack) {
+    Store s;
+    if (pack) {
+        gl.glGetIntegerv(GL_PACK_ALIGNMENT, &s.alignment);
+        gl.glGetIntegerv(GL_PACK_ROW_LENGTH, &s.row_length);
+        gl.glGetIntegerv(GL_PACK_SKIP_PIXELS, &s.skip_pixels);
+        gl.glGetIntegerv(GL_PACK_SKIP_ROWS, &s.skip_rows);
+    } else {
+        gl.glGetIntegerv(GL_UNPACK_ALIGNMENT, &s.alignment);
+        gl.glGetIntegerv(GL_UNPACK_ROW_LENGTH, &s.row_length);
+        gl.glGetIntegerv(GL_UNPACK_IMAGE_HEIGHT, &s.image_height);
+        gl.glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &s.skip_pixels);
+        gl.glGetIntegerv(GL_UNPACK_SKIP_ROWS, &s.skip_rows);
+        gl.glGetIntegerv(GL_UNPACK_SKIP_IMAGES, &s.skip_images);
+    }
+    return s;
+}
+// A pixel buffer bound for packing or unpacking: client memory isn't what's moved then.
+bool pixelBuffer(bool pack) {
+    GLint n = 0;
+    gl.glGetIntegerv(pack ? GL_PIXEL_PACK_BUFFER_BINDING : GL_PIXEL_UNPACK_BUFFER_BINDING, &n);
+    return n != 0;
+}
+
+// The bytes of client memory a w×h(×d) transfer reaches, laid out so: 0 if the format
+// is unknown or it's too many. (`row_out`: the bytes from a row to the next.)
+size_t imageBytes(GLsizei w, GLsizei h, GLsizei d, GLenum format, GLenum type, const Store& s, bool three_d, size_t* row_out = nullptr) {
     const size_t bpp = pixelBytes(format, type);
-    if (!bpp || w < 0 || h < 0) return 0;
-    if (w == 0 || h == 0) return 1;   // (nothing read; any array will do)
-    const auto a = static_cast<size_t>(std::max(1, alignment));
-    const size_t row = (static_cast<size_t>(w) * bpp + a - 1) / a * a;
-    if (row_out) *row_out = row;
-    const uint64_t total = static_cast<uint64_t>(row) * static_cast<uint64_t>(h - 1) + static_cast<uint64_t>(w) * bpp;
+    if (!bpp || w < 0 || h < 0 || d < 0) return 0;
+    if (w == 0 || h == 0 || d == 0) return 1;   // (nothing moved; any array will do)
+    const auto a = static_cast<uint64_t>(std::max(1, s.alignment));
+    const uint64_t row_pixels = s.row_length > 0 ? static_cast<uint64_t>(s.row_length) : static_cast<uint64_t>(w);
+    const uint64_t row = (row_pixels * bpp + a - 1) / a * a;
+    if (row_out) *row_out = static_cast<size_t>(row);
+    const uint64_t rows = s.image_height > 0 && three_d ? static_cast<uint64_t>(s.image_height) : static_cast<uint64_t>(h);
+    const uint64_t images = three_d ? static_cast<uint64_t>(std::max(0, s.skip_images)) + static_cast<uint64_t>(d - 1) : 0;
+    const uint64_t total = images * rows * row + (static_cast<uint64_t>(std::max(0, s.skip_rows)) + static_cast<uint64_t>(h - 1)) * row +
+                           (static_cast<uint64_t>(std::max(0, s.skip_pixels)) + static_cast<uint64_t>(w)) * bpp;
     return total > (1ull << 31) ? 0 : static_cast<size_t>(total);
 }
 
@@ -547,6 +677,78 @@ constexpr const char* kConstants1 =
     "CK_PREMULTIPLY_ALPHA_WEBGL=9241,CONTEXT_LOST_WEBGL=9242,UNPACK_COLORSPACE_CONVERSION_WEBGL=9243,BROWSER_DEFAUL"
     "T_WEBGL=9244"
     ;
+// WebGL 2's besides (OpenGL ES 3's).
+constexpr const char* kConstants2 =
+    "READ_BUFFER=c02,UNPACK_ROW_LENGTH=cf2,UNPACK_SKIP_ROWS=cf3,UNPACK_SKIP_PIXELS=cf4,PACK_ROW_LENGTH=d02,PACK_SKI"
+    "P_ROWS=d03,PACK_SKIP_PIXELS=d04,COLOR=1800,DEPTH=1801,STENCIL=1802,RED=1903,RGB8=8051,RGBA8=8058,RGB10_A2=8059"
+    ",TEXTURE_BINDING_3D=806a,UNPACK_SKIP_IMAGES=806d,UNPACK_IMAGE_HEIGHT=806e,TEXTURE_3D=806f,TEXTURE_WRAP_R=8072,"
+    "MAX_3D_TEXTURE_SIZE=8073,UNSIGNED_INT_2_10_10_10_REV=8368,MAX_ELEMENTS_VERTICES=80e8,MAX_ELEMENTS_INDICES=80e9"
+    ",TEXTURE_MIN_LOD=813a,TEXTURE_MAX_LOD=813b,TEXTURE_BASE_LEVEL=813c,TEXTURE_MAX_LEVEL=813d,MIN=8007,MAX=8008,DE"
+    "PTH_COMPONENT24=81a6,MAX_TEXTURE_LOD_BIAS=84fd,TEXTURE_COMPARE_MODE=884c,TEXTURE_COMPARE_FUNC=884d,CURRENT_QUE"
+    "RY=8865,QUERY_RESULT=8866,QUERY_RESULT_AVAILABLE=8867,BUFFER_MAPPED=88bc,BUFFER_MAP_POINTER=88bd,STREAM_READ=8"
+    "8e1,STREAM_COPY=88e2,STATIC_READ=88e5,STATIC_COPY=88e6,DYNAMIC_READ=88e9,DYNAMIC_COPY=88ea,MAX_DRAW_BUFFERS=88"
+    "24,DRAW_BUFFER0=8825,DRAW_BUFFER1=8826,DRAW_BUFFER2=8827,DRAW_BUFFER3=8828,DRAW_BUFFER4=8829,DRAW_BUFFER5=882a"
+    ",DRAW_BUFFER6=882b,DRAW_BUFFER7=882c,DRAW_BUFFER8=882d,DRAW_BUFFER9=882e,DRAW_BUFFER10=882f,DRAW_BUFFER11=8830"
+    ",DRAW_BUFFER12=8831,DRAW_BUFFER13=8832,DRAW_BUFFER14=8833,DRAW_BUFFER15=8834,MAX_FRAGMENT_UNIFORM_COMPONENTS=8"
+    "b49,MAX_VERTEX_UNIFORM_COMPONENTS=8b4a,SAMPLER_3D=8b5f,SAMPLER_2D_SHADOW=8b62,FRAGMENT_SHADER_DERIVATIVE_HINT="
+    "8b8b,PIXEL_PACK_BUFFER=88eb,PIXEL_UNPACK_BUFFER=88ec,PIXEL_PACK_BUFFER_BINDING=88ed,PIXEL_UNPACK_BUFFER_BINDIN"
+    "G=88ef,SRGB=8c40,SRGB8=8c41,SRGB8_ALPHA8=8c43,COMPARE_REF_TO_TEXTURE=884e,MAJOR_VERSION=821b,MINOR_VERSION=821"
+    "c,NUM_EXTENSIONS=821d,RGBA32F=8814,RGB32F=8815,RGBA16F=881a,RGB16F=881b,VERTEX_ATTRIB_ARRAY_INTEGER=88fd,MAX_A"
+    "RRAY_TEXTURE_LAYERS=88ff,MIN_PROGRAM_TEXEL_OFFSET=8904,MAX_PROGRAM_TEXEL_OFFSET=8905,MAX_VARYING_COMPONENTS=8b"
+    "4b,TEXTURE_2D_ARRAY=8c1a,TEXTURE_BINDING_2D_ARRAY=8c1d,R11F_G11F_B10F=8c3a,UNSIGNED_INT_10F_11F_11F_REV=8c3b,R"
+    "GB9_E5=8c3d,UNSIGNED_INT_5_9_9_9_REV=8c3e,TRANSFORM_FEEDBACK_VARYING_MAX_LENGTH=8c76,TRANSFORM_FEEDBACK_BUFFER"
+    "_MODE=8c7f,MAX_TRANSFORM_FEEDBACK_SEPARATE_COMPONENTS=8c80,TRANSFORM_FEEDBACK_VARYINGS=8c83,TRANSFORM_FEEDBACK"
+    "_BUFFER_START=8c84,TRANSFORM_FEEDBACK_BUFFER_SIZE=8c85,TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN=8c88,RASTERIZER_D"
+    "ISCARD=8c89,MAX_TRANSFORM_FEEDBACK_INTERLEAVED_COMPONENTS=8c8a,MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS=8c8b,IN"
+    "TERLEAVED_ATTRIBS=8c8c,SEPARATE_ATTRIBS=8c8d,TRANSFORM_FEEDBACK_BUFFER=8c8e,TRANSFORM_FEEDBACK_BUFFER_BINDING="
+    "8c8f,RGBA32UI=8d70,RGB32UI=8d71,RGBA16UI=8d76,RGB16UI=8d77,RGBA8UI=8d7c,RGB8UI=8d7d,RGBA32I=8d82,RGB32I=8d83,R"
+    "GBA16I=8d88,RGB16I=8d89,RGBA8I=8d8e,RGB8I=8d8f,RED_INTEGER=8d94,RGB_INTEGER=8d98,RGBA_INTEGER=8d99,SAMPLER_2D_"
+    "ARRAY=8dc1,SAMPLER_2D_ARRAY_SHADOW=8dc4,SAMPLER_CUBE_SHADOW=8dc5,UNSIGNED_INT_VEC2=8dc6,UNSIGNED_INT_VEC3=8dc7"
+    ",UNSIGNED_INT_VEC4=8dc8,INT_SAMPLER_2D=8dca,INT_SAMPLER_3D=8dcb,INT_SAMPLER_CUBE=8dcc,INT_SAMPLER_2D_ARRAY=8dc"
+    "f,UNSIGNED_INT_SAMPLER_2D=8dd2,UNSIGNED_INT_SAMPLER_3D=8dd3,UNSIGNED_INT_SAMPLER_CUBE=8dd4,UNSIGNED_INT_SAMPLE"
+    "R_2D_ARRAY=8dd7,BUFFER_ACCESS_FLAGS=911f,BUFFER_MAP_LENGTH=9120,BUFFER_MAP_OFFSET=9121,DEPTH_COMPONENT32F=8cac"
+    ",DEPTH32F_STENCIL8=8cad,FLOAT_32_UNSIGNED_INT_24_8_REV=8dad,FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING=8210,FRAMEBU"
+    "FFER_ATTACHMENT_COMPONENT_TYPE=8211,FRAMEBUFFER_ATTACHMENT_RED_SIZE=8212,FRAMEBUFFER_ATTACHMENT_GREEN_SIZE=821"
+    "3,FRAMEBUFFER_ATTACHMENT_BLUE_SIZE=8214,FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE=8215,FRAMEBUFFER_ATTACHMENT_DEPTH_SI"
+    "ZE=8216,FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE=8217,FRAMEBUFFER_DEFAULT=8218,FRAMEBUFFER_UNDEFINED=8219,DEPTH_STE"
+    "NCIL_ATTACHMENT=821a,DEPTH_STENCIL=84f9,UNSIGNED_INT_24_8=84fa,DEPTH24_STENCIL8=88f0,UNSIGNED_NORMALIZED=8c17,"
+    "DRAW_FRAMEBUFFER_BINDING=8ca6,READ_FRAMEBUFFER=8ca8,DRAW_FRAMEBUFFER=8ca9,READ_FRAMEBUFFER_BINDING=8caa,RENDER"
+    "BUFFER_SAMPLES=8cab,FRAMEBUFFER_ATTACHMENT_TEXTURE_LAYER=8cd4,MAX_COLOR_ATTACHMENTS=8cdf,COLOR_ATTACHMENT1=8ce"
+    "1,COLOR_ATTACHMENT2=8ce2,COLOR_ATTACHMENT3=8ce3,COLOR_ATTACHMENT4=8ce4,COLOR_ATTACHMENT5=8ce5,COLOR_ATTACHMENT"
+    "6=8ce6,COLOR_ATTACHMENT7=8ce7,COLOR_ATTACHMENT8=8ce8,COLOR_ATTACHMENT9=8ce9,COLOR_ATTACHMENT10=8cea,COLOR_ATTA"
+    "CHMENT11=8ceb,COLOR_ATTACHMENT12=8cec,COLOR_ATTACHMENT13=8ced,COLOR_ATTACHMENT14=8cee,COLOR_ATTACHMENT15=8cef,"
+    "COLOR_ATTACHMENT16=8cf0,COLOR_ATTACHMENT17=8cf1,COLOR_ATTACHMENT18=8cf2,COLOR_ATTACHMENT19=8cf3,COLOR_ATTACHME"
+    "NT20=8cf4,COLOR_ATTACHMENT21=8cf5,COLOR_ATTACHMENT22=8cf6,COLOR_ATTACHMENT23=8cf7,COLOR_ATTACHMENT24=8cf8,COLO"
+    "R_ATTACHMENT25=8cf9,COLOR_ATTACHMENT26=8cfa,COLOR_ATTACHMENT27=8cfb,COLOR_ATTACHMENT28=8cfc,COLOR_ATTACHMENT29"
+    "=8cfd,COLOR_ATTACHMENT30=8cfe,COLOR_ATTACHMENT31=8cff,FRAMEBUFFER_INCOMPLETE_MULTISAMPLE=8d56,MAX_SAMPLES=8d57"
+    ",HALF_FLOAT=140b,MAP_READ_BIT=1,MAP_WRITE_BIT=2,MAP_INVALIDATE_RANGE_BIT=4,MAP_INVALIDATE_BUFFER_BIT=8,MAP_FLU"
+    "SH_EXPLICIT_BIT=10,MAP_UNSYNCHRONIZED_BIT=20,RG=8227,RG_INTEGER=8228,R8=8229,RG8=822b,R16F=822d,R32F=822e,RG16"
+    "F=822f,RG32F=8230,R8I=8231,R8UI=8232,R16I=8233,R16UI=8234,R32I=8235,R32UI=8236,RG8I=8237,RG8UI=8238,RG16I=8239"
+    ",RG16UI=823a,RG32I=823b,RG32UI=823c,VERTEX_ARRAY_BINDING=85b5,R8_SNORM=8f94,RG8_SNORM=8f95,RGB8_SNORM=8f96,RGB"
+    "A8_SNORM=8f97,SIGNED_NORMALIZED=8f9c,PRIMITIVE_RESTART_FIXED_INDEX=8d69,COPY_READ_BUFFER=8f36,COPY_WRITE_BUFFE"
+    "R=8f37,COPY_READ_BUFFER_BINDING=8f36,COPY_WRITE_BUFFER_BINDING=8f37,UNIFORM_BUFFER=8a11,UNIFORM_BUFFER_BINDING"
+    "=8a28,UNIFORM_BUFFER_START=8a29,UNIFORM_BUFFER_SIZE=8a2a,MAX_VERTEX_UNIFORM_BLOCKS=8a2b,MAX_FRAGMENT_UNIFORM_B"
+    "LOCKS=8a2d,MAX_COMBINED_UNIFORM_BLOCKS=8a2e,MAX_UNIFORM_BUFFER_BINDINGS=8a2f,MAX_UNIFORM_BLOCK_SIZE=8a30,MAX_C"
+    "OMBINED_VERTEX_UNIFORM_COMPONENTS=8a31,MAX_COMBINED_FRAGMENT_UNIFORM_COMPONENTS=8a33,UNIFORM_BUFFER_OFFSET_ALI"
+    "GNMENT=8a34,ACTIVE_UNIFORM_BLOCK_MAX_NAME_LENGTH=8a35,ACTIVE_UNIFORM_BLOCKS=8a36,UNIFORM_TYPE=8a37,UNIFORM_SIZ"
+    "E=8a38,UNIFORM_NAME_LENGTH=8a39,UNIFORM_BLOCK_INDEX=8a3a,UNIFORM_OFFSET=8a3b,UNIFORM_ARRAY_STRIDE=8a3c,UNIFORM"
+    "_MATRIX_STRIDE=8a3d,UNIFORM_IS_ROW_MAJOR=8a3e,UNIFORM_BLOCK_BINDING=8a3f,UNIFORM_BLOCK_DATA_SIZE=8a40,UNIFORM_"
+    "BLOCK_NAME_LENGTH=8a41,UNIFORM_BLOCK_ACTIVE_UNIFORMS=8a42,UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES=8a43,UNIFORM_BL"
+    "OCK_REFERENCED_BY_VERTEX_SHADER=8a44,UNIFORM_BLOCK_REFERENCED_BY_FRAGMENT_SHADER=8a46,INVALID_INDEX=ffffffff,M"
+    "AX_VERTEX_OUTPUT_COMPONENTS=9122,MAX_FRAGMENT_INPUT_COMPONENTS=9125,MAX_SERVER_WAIT_TIMEOUT=9111,OBJECT_TYPE=9"
+    "112,SYNC_CONDITION=9113,SYNC_STATUS=9114,SYNC_FLAGS=9115,SYNC_FENCE=9116,SYNC_GPU_COMMANDS_COMPLETE=9117,UNSIG"
+    "NALED=9118,SIGNALED=9119,ALREADY_SIGNALED=911a,TIMEOUT_EXPIRED=911b,CONDITION_SATISFIED=911c,WAIT_FAILED=911d,"
+    "SYNC_FLUSH_COMMANDS_BIT=1,VERTEX_ATTRIB_ARRAY_DIVISOR=88fe,ANY_SAMPLES_PASSED=8c2f,ANY_SAMPLES_PASSED_CONSERVA"
+    "TIVE=8d6a,SAMPLER_BINDING=8919,RGB10_A2UI=906f,TEXTURE_SWIZZLE_R=8e42,TEXTURE_SWIZZLE_G=8e43,TEXTURE_SWIZZLE_B"
+    "=8e44,TEXTURE_SWIZZLE_A=8e45,GREEN=1904,BLUE=1905,INT_2_10_10_10_REV=8d9f,TRANSFORM_FEEDBACK=8e22,TRANSFORM_FE"
+    "EDBACK_PAUSED=8e23,TRANSFORM_FEEDBACK_ACTIVE=8e24,TRANSFORM_FEEDBACK_BINDING=8e25,PROGRAM_BINARY_RETRIEVABLE_H"
+    "INT=8257,PROGRAM_BINARY_LENGTH=8741,NUM_PROGRAM_BINARY_FORMATS=87fe,PROGRAM_BINARY_FORMATS=87ff,COMPRESSED_R11"
+    "_EAC=9270,COMPRESSED_SIGNED_R11_EAC=9271,COMPRESSED_RG11_EAC=9272,COMPRESSED_SIGNED_RG11_EAC=9273,COMPRESSED_R"
+    "GB8_ETC2=9274,COMPRESSED_SRGB8_ETC2=9275,COMPRESSED_RGB8_PUNCHTHROUGH_ALPHA1_ETC2=9276,COMPRESSED_SRGB8_PUNCHT"
+    "HROUGH_ALPHA1_ETC2=9277,COMPRESSED_RGBA8_ETC2_EAC=9278,COMPRESSED_SRGB8_ALPHA8_ETC2_EAC=9279,TEXTURE_IMMUTABLE"
+    "_FORMAT=912f,MAX_ELEMENT_INDEX=8d6b,NUM_SAMPLE_COUNTS=9380,TEXTURE_IMMUTABLE_LEVELS=82df,MAX_CLIENT_WAIT_TIMEO"
+    "UT_WEBGL=9247"
+    ;
 
 void defineConstants(Runtime& rt, Object* target, const char* table) {
     std::string_view s(table);
@@ -583,10 +785,12 @@ GlCanvas* PageScript::Impl::glUse(double id) {
 
 // Something was drawn into the drawing buffer: the page is painted again.
 void PageScript::Impl::glDrew(GlCanvas& c) {
+    if (g_stats.on) ++g_stats.draws;
     if (c.draw_fbo || c.drawn) return;
     c.drawn = true;
     if (const auto it = canvases.find(c.canvas); it != canvases.end()) ++it->second->version;
     dirty.set = true;
+    canvas_drawn = true;
 }
 
 std::shared_ptr<const Raster> PageScript::Impl::glFrame(GlCanvas& c) { return present(c); }
@@ -596,6 +800,7 @@ void PageScript::Impl::glResize(GlCanvas& c, uint32_t w, uint32_t h) {
     (void)allocate(c, w, h);
     if (const auto it = canvases.find(c.canvas); it != canvases.end()) ++it->second->version;
     dirty.set = true;
+    canvas_drawn = true;
 }
 
 void PageScript::Impl::installWebGL() {
@@ -635,6 +840,7 @@ void PageScript::Impl::installWebGL() {
         c->stencil = r.toBoolean(arg(a, 3));
         c->antialias = r.toBoolean(arg(a, 4));
         c->premultiplied = r.toBoolean(arg(a, 5));
+        c->webgl2 = r.toBoolean(arg(a, 6));
         if (!makeCurrent(*c)) return Value::number(0);
         if (c->antialias) {
             GLint max_samples = 0;
@@ -654,6 +860,7 @@ void PageScript::Impl::installWebGL() {
         slot->gl = c.get();
         self->gl_contexts[c->id] = c;
         self->dirty.set = true;
+        self->canvas_drawn = true;
         return Value::number(c->id);
     });
     // lose(id): the context gone, as WEBGL_lose_context's loseContext() asks.
@@ -683,8 +890,10 @@ void PageScript::Impl::installWebGL() {
     rt.method(g, u"hasGl", 1, [](Runtime& r, const Value&, Args a) {
         return Value::boolean(hasGl(js::utf8(r.toStringValue(arg(a, 0))).c_str()));
     });
-    rt.method(g, u"constants", 1, [](Runtime& r, const Value&, Args a) {
-        if (arg(a, 0).isObject()) defineConstants(r, arg(a, 0).asObject(), kConstants1);
+    rt.method(g, u"constants", 2, [](Runtime& r, const Value&, Args a) {
+        if (!arg(a, 0).isObject()) return Value::undefined();
+        defineConstants(r, arg(a, 0).asObject(), kConstants1);
+        if (r.toBoolean(arg(a, 1))) defineConstants(r, arg(a, 0).asObject(), kConstants2);
         return Value::undefined();
     });
     rt.method(g, u"error", 2, [self](Runtime& r, const Value&, Args a) {
@@ -818,6 +1027,12 @@ void PageScript::Impl::installWebGL() {
         case 0x9243: break;                                 // UNPACK_COLORSPACE_CONVERSION_WEBGL
         case GL_PACK_ALIGNMENT: case GL_UNPACK_ALIGNMENT:
             if (value != 1 && value != 2 && value != 4 && value != 8) c->fail(GL_INVALID_VALUE);
+            else gl.glPixelStorei(pname, value);
+            break;
+        case GL_PACK_ROW_LENGTH: case GL_PACK_SKIP_PIXELS: case GL_PACK_SKIP_ROWS: case GL_UNPACK_ROW_LENGTH:
+        case GL_UNPACK_IMAGE_HEIGHT: case GL_UNPACK_SKIP_PIXELS: case GL_UNPACK_SKIP_ROWS: case GL_UNPACK_SKIP_IMAGES:
+            if (!c->webgl2) c->fail(GL_INVALID_ENUM);
+            else if (value < 0) c->fail(GL_INVALID_VALUE);
             else gl.glPixelStorei(pname, value);
             break;
         default: c->fail(GL_INVALID_ENUM); break;
@@ -1122,13 +1337,16 @@ void PageScript::Impl::installWebGL() {
         std::span<uint8_t> bytes;
         GlCanvas* c = self->glUse(v[0]);
         if (!c || !r.bufferSpan(arg(a, 3), bytes)) return Value::undefined();
-        const int kind = toInt(v[2]);
+        const int kind = toInt(v[2]);   // (21-24: unsigned)
         const int n = kind % 10;
         const size_t each = 4 * static_cast<size_t>(n);
         if (n < 1 || n > 4 || bytes.size() < each || bytes.size() % each) return c->fail(GL_INVALID_VALUE), Value::undefined();
         const GLint loc = toInt(v[1]);
         const auto count = static_cast<GLsizei>(bytes.size() / each);
-        if (kind > 10) {
+        if (kind > 20) {
+            const auto* p = reinterpret_cast<const GLuint*>(bytes.data());
+            (n == 1 ? gl.glUniform1uiv : n == 2 ? gl.glUniform2uiv : n == 3 ? gl.glUniform3uiv : gl.glUniform4uiv)(loc, count, p);
+        } else if (kind > 10) {
             const auto* p = reinterpret_cast<const GLint*>(bytes.data());
             (n == 1 ? gl.glUniform1iv : n == 2 ? gl.glUniform2iv : n == 3 ? gl.glUniform3iv : gl.glUniform4iv)(loc, count, p);
         } else {
@@ -1137,20 +1355,33 @@ void PageScript::Impl::installWebGL() {
         }
         return Value::undefined();
     });
-    // uniformMatrix(id, location, n (2-4), transpose, Float32Array)
+    // uniformMatrix(id, location, columns×10 + rows (22-44), transpose, Float32Array)
     rt.method(g, u"uniformMatrix", 5, [self](Runtime& r, const Value&, Args a) {
         double v[4];
         numbers(r, a, v);
         std::span<uint8_t> bytes;
         GlCanvas* c = self->glUse(v[0]);
         if (!c || !r.bufferSpan(arg(a, 4), bytes)) return Value::undefined();
-        const int n = toInt(v[2]);
-        const size_t each = 4 * static_cast<size_t>(n) * static_cast<size_t>(n);
-        if (n < 2 || n > 4 || bytes.size() < each || bytes.size() % each) return c->fail(GL_INVALID_VALUE), Value::undefined();
+        const int code = toInt(v[2]), cols = code / 10, rows = code % 10;
+        if (cols < 2 || cols > 4 || rows < 2 || rows > 4) return c->fail(GL_INVALID_VALUE), Value::undefined();
+        const size_t each = 4 * static_cast<size_t>(cols) * static_cast<size_t>(rows);
+        if (bytes.size() < each || bytes.size() % each) return c->fail(GL_INVALID_VALUE), Value::undefined();
         const auto* p = reinterpret_cast<const GLfloat*>(bytes.data());
         const auto count = static_cast<GLsizei>(bytes.size() / each);
         const GLboolean transpose = v[3] != 0;
-        (n == 2 ? gl.glUniformMatrix2fv : n == 3 ? gl.glUniformMatrix3fv : gl.glUniformMatrix4fv)(toInt(v[1]), count, transpose, p);
+        decltype(gl.glUniformMatrix2fv) set = nullptr;
+        switch (code) {
+        case 22: set = gl.glUniformMatrix2fv; break;
+        case 33: set = gl.glUniformMatrix3fv; break;
+        case 44: set = gl.glUniformMatrix4fv; break;
+        case 23: set = gl.glUniformMatrix2x3fv; break;
+        case 32: set = gl.glUniformMatrix3x2fv; break;
+        case 24: set = gl.glUniformMatrix2x4fv; break;
+        case 42: set = gl.glUniformMatrix4x2fv; break;
+        case 34: set = gl.glUniformMatrix3x4fv; break;
+        default: set = gl.glUniformMatrix4x3fv; break;
+        }
+        set(toInt(v[1]), count, transpose, p);
         return Value::undefined();
     });
     // vertexAttribv(id, index, n, Float32Array): its first n (1-4) numbers (the rest 0, 0, 1).
@@ -1201,56 +1432,90 @@ void PageScript::Impl::installWebGL() {
         return Value::undefined();
     });
 
-    // Pixels from an array: texImage2D(id, target, level, internalformat, width, height,
-    // border, format, type, view | null) and texSubImage2D(id, target, level, x, y, width,
-    // height, format, type, view).
-    const auto texFromArray = [self](Runtime& r, Args a, bool sub) {
-        double v[9];
-        numbers(r, a, v);
+    // Pixels from an array (or zeros, for none):
+    //   texImage2D(id, target, level, internalformat, width, height, border, format, type, view | null)
+    //   texSubImage2D(id, target, level, x, y, width, height, format, type, view)
+    //   texImage3D(id, sub, target, level, internalformat, x, y, z, width, height, depth, border, format, type, view | null)
+    const auto texFromArray = [self](GlCanvas& c, Runtime& r, const Value& data, bool sub, bool three_d, GLenum target, GLint level,
+                                     GLint internalformat, GLint x, GLint y, GLint z, GLsizei w, GLsizei h, GLsizei d, GLint border,
+                                     GLenum format, GLenum type) {
+        (void)self;
         std::span<uint8_t> bytes;
-        GlCanvas* c = self->glUse(v[0]);
-        if (!c) return;
-        const Value data = arg(a, 9);
         const bool has_data = data.isObject();
-        if (has_data && !r.bufferSpan(data, bytes)) return c->fail(GL_INVALID_VALUE);
-        const GLenum target = U(0), format = U(6), type = U(7);
-        const GLint level = I(1);
-        const GLsizei w = I(sub ? 4 : 3), h = I(sub ? 5 : 4);
-        GLint alignment = 4;
-        gl.glGetIntegerv(GL_UNPACK_ALIGNMENT, &alignment);
+        if (has_data && !r.bufferSpan(data, bytes)) return c.fail(GL_INVALID_VALUE);
+        if (pixelBuffer(false)) return c.fail(GL_INVALID_OPERATION);   // (an offset into it is wanted then)
+        if (sub && !has_data) return c.fail(GL_INVALID_VALUE);
+        const Store store = storeOf(false);
         size_t row = 0;
-        const size_t need = imageBytes(w, h, format, type, alignment, &row);
-        if (!need) return c->fail(w < 0 || h < 0 ? GL_INVALID_VALUE : GL_INVALID_ENUM);
-        if (sub && !has_data) return c->fail(GL_INVALID_VALUE);
-        if (has_data && bytes.size() < need) return c->fail(GL_INVALID_OPERATION);
+        const size_t need = imageBytes(w, h, d, format, type, store, three_d, &row);
+        if (!need) return c.fail(w < 0 || h < 0 || d < 0 ? GL_INVALID_VALUE : GL_INVALID_ENUM);
+        if (has_data && bytes.size() < need) return c.fail(GL_INVALID_OPERATION);
         std::vector<uint8_t> copy;
         const uint8_t* pixels = has_data ? bytes.data() : nullptr;
         if (!has_data) {
             copy.assign(need, 0);   // zeros, not what the driver had there
             pixels = copy.data();
-        } else if (c->flip_y && h > 1) {
+        } else if (c.flip_y && !three_d && h > 1) {
+            // Rows bottom up (as they're laid out, skips and all).
             copy.assign(bytes.begin(), bytes.begin() + static_cast<ptrdiff_t>(need));
+            const size_t first = static_cast<size_t>(std::max(0, store.skip_rows)) * row +
+                                 static_cast<size_t>(std::max(0, store.skip_pixels)) * pixelBytes(format, type);
             const size_t used = static_cast<size_t>(w) * pixelBytes(format, type);
             std::vector<uint8_t> tmp(used);
-            for (GLsizei y = 0; y < h / 2; ++y) {
-                uint8_t* top = copy.data() + static_cast<size_t>(y) * row;
-                uint8_t* bottom = copy.data() + static_cast<size_t>(h - 1 - y) * row;
+            for (GLsizei k = 0; k < h / 2; ++k) {
+                uint8_t* top = copy.data() + first + static_cast<size_t>(k) * row;
+                uint8_t* bottom = copy.data() + first + static_cast<size_t>(h - 1 - k) * row;
                 std::memcpy(tmp.data(), top, used);
                 std::memcpy(top, bottom, used);
                 std::memcpy(bottom, tmp.data(), used);
             }
             pixels = copy.data();
         }
-        if (sub) gl.glTexSubImage2D(target, level, I(2), I(3), w, h, format, type, pixels);
-        else gl.glTexImage2D(target, level, I(2), w, h, I(5), format, type, pixels);
+        if (three_d) {
+            if (sub) gl.glTexSubImage3D(target, level, x, y, z, w, h, d, format, type, pixels);
+            else gl.glTexImage3D(target, level, internalformat, w, h, d, border, format, type, pixels);
+        } else {
+            if (sub) gl.glTexSubImage2D(target, level, x, y, w, h, format, type, pixels);
+            else gl.glTexImage2D(target, level, internalformat, w, h, border, format, type, pixels);
+        }
     };
-    rt.method(g, u"texImage2D", 10, [texFromArray](Runtime& r, const Value&, Args a) {
-        texFromArray(r, a, false);
+    rt.method(g, u"texImage2D", 10, [self, texFromArray](Runtime& r, const Value&, Args a) {
+        double v[9];
+        numbers(r, a, v);
+        if (GlCanvas* c = self->glUse(v[0]))
+            texFromArray(*c, r, arg(a, 9), false, false, U(0), I(1), I(2), 0, 0, 0, I(3), I(4), 1, I(5), U(6), U(7));
         return Value::undefined();
     });
-    rt.method(g, u"texSubImage2D", 10, [texFromArray](Runtime& r, const Value&, Args a) {
-        texFromArray(r, a, true);
+    rt.method(g, u"texSubImage2D", 10, [self, texFromArray](Runtime& r, const Value&, Args a) {
+        double v[9];
+        numbers(r, a, v);
+        if (GlCanvas* c = self->glUse(v[0]))
+            texFromArray(*c, r, arg(a, 9), true, false, U(0), I(1), 0, I(2), I(3), 0, I(4), I(5), 1, 0, U(6), U(7));
         return Value::undefined();
+    });
+    rt.method(g, u"texImage3D", 15, [self, texFromArray](Runtime& r, const Value&, Args a) {
+        double v[14];
+        numbers(r, a, v);
+        if (GlCanvas* c = self->glUse(v[0]))
+            texFromArray(*c, r, arg(a, 14), v[1] != 0, true, U(1), I(2), I(3), I(4), I(5), I(6), I(7), I(8), I(9), I(10), U(11), U(12));
+        return Value::undefined();
+    });
+    // From a pixel unpack buffer, at an offset into it: texImageOffset(id, sub, target, level,
+    // internalformat, width, height, depth, border, format, type, offset, x, y, z).
+    GL_FN("texImageOffset", 14, {
+        if (!pixelBuffer(false)) return c->fail(GL_INVALID_OPERATION), Value::undefined();
+        const int64_t offset = toInt64(v[11]);
+        if (offset < 0) return c->fail(GL_INVALID_VALUE), Value::undefined();
+        const auto* at = reinterpret_cast<const void*>(static_cast<uintptr_t>(offset));
+        const GLenum target = U(1);
+        const bool three_d = target == GL_TEXTURE_3D || target == GL_TEXTURE_2D_ARRAY;
+        if (v[1] != 0) {
+            if (three_d) gl.glTexSubImage3D(target, I(2), I(11), I(12), I(13), I(4), I(5), I(6), U(8), U(9), at);
+            else gl.glTexSubImage2D(target, I(2), I(11), I(12), I(4), I(5), U(8), U(9), at);
+        } else {
+            if (three_d) gl.glTexImage3D(target, I(2), I(3), I(4), I(5), I(6), I(7), U(8), U(9), at);
+            else gl.glTexImage2D(target, I(2), I(3), I(4), I(5), I(7), U(8), U(9), at);
+        }
     });
     // From a picture: texSource(id, sub, target, level, internalformat, x, y, format, type,
     // kind (0 an image's URL, 1 a canvas, 2 pixels), source, width, height).
@@ -1280,13 +1545,11 @@ void PageScript::Impl::installWebGL() {
         const GLenum format = toUint(v[7]), type = toUint(v[8]);
         const std::vector<uint8_t> pixels = converted(*image, format, type, c->premultiply, c->flip_y);
         if (pixels.empty()) return c->fail(GL_INVALID_ENUM), Value::undefined();
-        GLint alignment = 4;
-        gl.glGetIntegerv(GL_UNPACK_ALIGNMENT, &alignment);
-        gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        if (pixelBuffer(false)) return c->fail(GL_INVALID_OPERATION), Value::undefined();
+        const OwnTransfer own(false);
         const auto w = static_cast<GLsizei>(image->width), h = static_cast<GLsizei>(image->height);
         if (v[1] != 0) gl.glTexSubImage2D(toUint(v[2]), toInt(v[3]), toInt(v[5]), toInt(v[6]), w, h, format, type, pixels.data());
         else gl.glTexImage2D(toUint(v[2]), toInt(v[3]), toInt(v[4]), w, h, 0, format, type, pixels.data());
-        gl.glPixelStorei(GL_UNPACK_ALIGNMENT, alignment);
         return Value::undefined();
     });
     // compressedTexImage2D(id, target, level, internalformat, width, height, border, view) and
@@ -1297,7 +1560,7 @@ void PageScript::Impl::installWebGL() {
         std::span<uint8_t> bytes;
         GlCanvas* c = self->glUse(v[0]);
         if (!c) return Value::undefined();
-        if (!r.bufferSpan(arg(a, 7), bytes)) return c->fail(GL_INVALID_VALUE), Value::undefined();
+        if (!r.bufferSpan(arg(a, 7), bytes) || pixelBuffer(false)) return c->fail(GL_INVALID_OPERATION), Value::undefined();
         gl.glCompressedTexImage2D(U(0), I(1), U(2), I(3), I(4), I(5), static_cast<GLsizei>(bytes.size()), bytes.data());
         return Value::undefined();
     });
@@ -1307,7 +1570,7 @@ void PageScript::Impl::installWebGL() {
         std::span<uint8_t> bytes;
         GlCanvas* c = self->glUse(v[0]);
         if (!c) return Value::undefined();
-        if (!r.bufferSpan(arg(a, 8), bytes)) return c->fail(GL_INVALID_VALUE), Value::undefined();
+        if (!r.bufferSpan(arg(a, 8), bytes) || pixelBuffer(false)) return c->fail(GL_INVALID_OPERATION), Value::undefined();
         gl.glCompressedTexSubImage2D(U(0), I(1), I(2), I(3), I(4), I(5), U(6), static_cast<GLsizei>(bytes.size()), bytes.data());
         return Value::undefined();
     });
@@ -1322,13 +1585,328 @@ void PageScript::Impl::installWebGL() {
         const GLsizei w = I(2), h = I(3);
         const GLenum format = U(4), type = U(5);
         if (w < 0 || h < 0) return c->fail(GL_INVALID_VALUE), Value::undefined();
-        GLint alignment = 4;
-        gl.glGetIntegerv(GL_PACK_ALIGNMENT, &alignment);
-        const size_t need = imageBytes(w, h, format, type, alignment);
+        if (pixelBuffer(true)) return c->fail(GL_INVALID_OPERATION), Value::undefined();
+        const size_t need = imageBytes(w, h, 1, format, type, storeOf(true), false);
         if (!need) return c->fail(GL_INVALID_ENUM), Value::undefined();
         if (bytes.size() < need) return c->fail(GL_INVALID_OPERATION), Value::undefined();
         readingDefault(*c, [&] { gl.glReadPixels(I(0), I(1), w, h, format, type, bytes.data()); });
         return Value::undefined();
+    });
+    // Into a pixel pack buffer: readPixelsOffset(id, x, y, width, height, format, type, offset)
+    GL_FN("readPixelsOffset", 7, {
+        const int64_t offset = toInt64(v[7]);
+        if (!pixelBuffer(true)) return c->fail(GL_INVALID_OPERATION), Value::undefined();
+        if (offset < 0) return c->fail(GL_INVALID_VALUE), Value::undefined();
+        readingDefault(*c, [&] { gl.glReadPixels(I(0), I(1), I(2), I(3), U(4), U(5), reinterpret_cast<void*>(static_cast<uintptr_t>(offset))); });
+    });
+    // compressedTexImage3D(id, target, level, format, w, h, d, border, view) and
+    // compressedTexSubImage3D(id, target, level, x, y, z, w, h, d, format, view).
+    rt.method(g, u"compressedTexImage3D", 9, [self](Runtime& r, const Value&, Args a) {
+        double v[8];
+        numbers(r, a, v);
+        std::span<uint8_t> bytes;
+        GlCanvas* c = self->glUse(v[0]);
+        if (!c) return Value::undefined();
+        if (!r.bufferSpan(arg(a, 8), bytes) || pixelBuffer(false)) return c->fail(GL_INVALID_OPERATION), Value::undefined();
+        gl.glCompressedTexImage3D(U(0), I(1), U(2), I(3), I(4), I(5), I(6), static_cast<GLsizei>(bytes.size()), bytes.data());
+        return Value::undefined();
+    });
+    rt.method(g, u"compressedTexSubImage3D", 11, [self](Runtime& r, const Value&, Args a) {
+        double v[10];
+        numbers(r, a, v);
+        std::span<uint8_t> bytes;
+        GlCanvas* c = self->glUse(v[0]);
+        if (!c) return Value::undefined();
+        if (!r.bufferSpan(arg(a, 10), bytes) || pixelBuffer(false)) return c->fail(GL_INVALID_OPERATION), Value::undefined();
+        gl.glCompressedTexSubImage3D(U(0), I(1), I(2), I(3), I(4), I(5), I(6), I(7), U(8), static_cast<GLsizei>(bytes.size()), bytes.data());
+        return Value::undefined();
+    });
+
+    // ── WebGL 2 ──
+
+    // Buffers.
+    GL_FN("copyBufferSubData", 5, {
+        if (toInt64(v[3]) < 0 || toInt64(v[4]) < 0 || toInt64(v[5]) < 0) return c->fail(GL_INVALID_VALUE), Value::undefined();
+        gl.glCopyBufferSubData(U(0), U(1), static_cast<GLintptr>(toInt64(v[3])), static_cast<GLintptr>(toInt64(v[4])), static_cast<GLsizeiptr>(toInt64(v[5])));
+    });
+    // getBufferSubData(id, target, offset, view): the buffer's bytes from offset into all of view.
+    rt.method(g, u"getBufferSubData", 4, [self](Runtime& r, const Value&, Args a) {
+        double v[3];
+        numbers(r, a, v);
+        std::span<uint8_t> bytes;
+        GlCanvas* c = self->glUse(v[0]);
+        if (!c) return Value::undefined();
+        const int64_t offset = toInt64(v[2]);
+        if (!r.bufferSpan(arg(a, 3), bytes) || offset < 0) return c->fail(GL_INVALID_VALUE), Value::undefined();
+        if (bytes.empty()) return Value::undefined();
+        void* mapped = gl.glMapBufferRange(toUint(v[1]), static_cast<GLintptr>(offset), static_cast<GLsizeiptr>(bytes.size()), GL_MAP_READ_BIT);
+        if (!mapped) return Value::undefined();   // (out of its range: the driver said INVALID_VALUE)
+        std::memcpy(bytes.data(), mapped, bytes.size());
+        gl.glUnmapBuffer(toUint(v[1]));
+        return Value::undefined();
+    });
+    GL_FN("bindBufferBase", 3, gl.glBindBufferBase(U(0), U(1), U(2)));
+    GL_FN("bindBufferRange", 5, {
+        if (toInt64(v[4]) < 0 || toInt64(v[5]) < 0) return c->fail(GL_INVALID_VALUE), Value::undefined();
+        gl.glBindBufferRange(U(0), U(1), U(2), static_cast<GLintptr>(toInt64(v[4])), static_cast<GLsizeiptr>(toInt64(v[5])));
+    });
+    GL_FN("getIndexedParameter", 2, { GLint n = 0; gl.glGetIntegeri_v(U(0), U(1), &n); return Value::number(n); });
+
+    // Framebuffers.
+    GL_FN("blitFramebuffer", 10, {
+        gl.glBlitFramebuffer(I(0), I(1), I(2), I(3), I(4), I(5), I(6), I(7), U(8), U(9));
+        self->glDrew(*c);
+    });
+    GL_FN("framebufferTextureLayer", 5, gl.glFramebufferTextureLayer(U(0), U(1), U(2), I(3), I(4)));
+    GL_FN("readBuffer", 1, {
+        // The drawing buffer's one colour buffer is BACK to the page.
+        const GLenum src = U(0) == GL_BACK && !c->read_fbo ? GL_COLOR_ATTACHMENT0 : U(0);
+        gl.glReadBuffer(src);
+    });
+    GL_FN("renderbufferStorageMultisample", 5, {
+        const GLenum format = U(2) == GL_DEPTH_STENCIL ? GL_DEPTH24_STENCIL8 : U(2);
+        gl.glRenderbufferStorageMultisample(U(0), I(1), format, I(3), I(4));
+    });
+    GL_FN("getInternalformatSamples", 2, {
+        GLint n = 0;
+        gl.glGetInternalformativ(U(0), U(1), GL_NUM_SAMPLE_COUNTS, 1, &n);
+        std::vector<GLint> counts(static_cast<size_t>(std::clamp(n, 0, 32)));
+        if (!counts.empty()) gl.glGetInternalformativ(U(0), U(1), GL_SAMPLES, static_cast<GLsizei>(counts.size()), counts.data());
+        std::vector<Value> out;
+        for (GLint k : counts) out.push_back(Value::number(k));
+        return Value::object(r.newArray(std::move(out)));
+    });
+    // drawBuffers(id, Uint32Array): BACK, to the drawing buffer, is its colour attachment.
+    rt.method(g, u"drawBuffers", 2, [self](Runtime& r, const Value&, Args a) {
+        double v[1];
+        numbers(r, a, v);
+        std::span<uint8_t> bytes;
+        GlCanvas* c = self->glUse(v[0]);
+        if (!c || !r.bufferSpan(arg(a, 1), bytes)) return Value::undefined();
+        std::vector<GLenum> list(bytes.size() / 4);
+        std::memcpy(list.data(), bytes.data(), list.size() * 4);
+        if (list.size() > 16) return c->fail(GL_INVALID_VALUE), Value::undefined();
+        if (!c->draw_fbo)
+            for (GLenum& e : list)
+                if (e == GL_BACK) e = GL_COLOR_ATTACHMENT0;
+        gl.glDrawBuffers(static_cast<GLsizei>(list.size()), list.data());
+        return Value::undefined();
+    });
+    // clearBuffer(id, kind (0 f, 1 i, 2 ui), buffer, drawbuffer, view) and clearBufferfi.
+    rt.method(g, u"clearBuffer", 5, [self](Runtime& r, const Value&, Args a) {
+        double v[4];
+        numbers(r, a, v);
+        std::span<uint8_t> bytes;
+        GlCanvas* c = self->glUse(v[0]);
+        if (!c || !r.bufferSpan(arg(a, 4), bytes)) return Value::undefined();
+        const GLenum buffer = toUint(v[2]);
+        const size_t need = buffer == GL_COLOR ? 16 : 4;
+        if (bytes.size() < need) return c->fail(GL_INVALID_VALUE), Value::undefined();
+        const int kind = toInt(v[1]);
+        if (kind == 0) gl.glClearBufferfv(buffer, toInt(v[3]), reinterpret_cast<const GLfloat*>(bytes.data()));
+        else if (kind == 1) gl.glClearBufferiv(buffer, toInt(v[3]), reinterpret_cast<const GLint*>(bytes.data()));
+        else gl.glClearBufferuiv(buffer, toInt(v[3]), reinterpret_cast<const GLuint*>(bytes.data()));
+        self->glDrew(*c);
+        return Value::undefined();
+    });
+    GL_FN("clearBufferfi", 4, {
+        gl.glClearBufferfi(U(0), I(1), F(2), I(3));
+        self->glDrew(*c);
+    });
+
+    // Textures.
+    GL_FN("texStorage2D", 5, gl.glTexStorage2D(U(0), I(1), U(2), I(3), I(4)));
+    GL_FN("texStorage3D", 6, gl.glTexStorage3D(U(0), I(1), U(2), I(3), I(4), I(5)));
+    GL_FN("copyTexSubImage3D", 9, readingDefault(*c, [&] { gl.glCopyTexSubImage3D(U(0), I(1), I(2), I(3), I(4), I(5), I(6), I(7), I(8)); }));
+
+    // Programs.
+    rt.method(g, u"getFragDataLocation", 3, [self](Runtime& r, const Value&, Args a) {
+        double v[2];
+        numbers(r, a, v);
+        const std::string name = js::utf8(r.toStringValue(arg(a, 2)));
+        if (!self->glUse(v[0])) return Value::number(-1);
+        return Value::number(gl.glGetFragDataLocation(toUint(v[1]), name.c_str()));
+    });
+    GL_FN("uniform1ui", 2, gl.glUniform1ui(I(0), U(1)));
+    GL_FN("uniform2ui", 3, gl.glUniform2ui(I(0), U(1), U(2)));
+    GL_FN("uniform3ui", 4, gl.glUniform3ui(I(0), U(1), U(2), U(3)));
+    GL_FN("uniform4ui", 5, gl.glUniform4ui(I(0), U(1), U(2), U(3), U(4)));
+    GL_FN("vertexAttribI4i", 5, gl.glVertexAttribI4i(U(0), I(1), I(2), I(3), I(4)));
+    GL_FN("vertexAttribI4ui", 5, gl.glVertexAttribI4ui(U(0), U(1), U(2), U(3), U(4)));
+    rt.method(g, u"vertexAttribIPointer", 6, [self](Runtime& r, const Value&, Args a) {
+        double v[6];
+        numbers(r, a, v);
+        GlCanvas* c = self->glUse(v[0]);
+        if (!c) return Value::undefined();
+        const int64_t offset = toInt64(v[5]);
+        GLint buffer = 0;
+        gl.glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &buffer);
+        if (offset < 0 || I(3) < 0 || I(3) > 255) return c->fail(GL_INVALID_VALUE), Value::undefined();
+        if (!buffer && offset != 0) return c->fail(GL_INVALID_OPERATION), Value::undefined();
+        gl.glVertexAttribIPointer(U(0), I(1), U(2), I(3), reinterpret_cast<const void*>(static_cast<uintptr_t>(offset)));
+        return Value::undefined();
+    });
+    rt.method(g, u"drawRangeElements", 7, [self, attribsBacked, elementsBacked](Runtime& r, const Value&, Args a) {
+        double v[7];
+        numbers(r, a, v);
+        GlCanvas* c = self->glUse(v[0]);
+        const int64_t offset = toInt64(v[6]);
+        if (!c || !attribsBacked(*c) || !elementsBacked(*c, offset)) return Value::undefined();
+        gl.glDrawRangeElements(U(0), U(1), U(2), I(3), U(4), reinterpret_cast<const void*>(static_cast<uintptr_t>(offset)));
+        self->glDrew(*c);
+        return Value::undefined();
+    });
+
+    // Uniform blocks.
+    rt.method(g, u"getUniformBlockIndex", 3, [self](Runtime& r, const Value&, Args a) {
+        double v[2];
+        numbers(r, a, v);
+        const std::string name = js::utf8(r.toStringValue(arg(a, 2)));
+        if (!self->glUse(v[0])) return Value::number(GL_INVALID_INDEX);
+        return Value::number(gl.glGetUniformBlockIndex(toUint(v[1]), name.c_str()));
+    });
+    GL_FN("uniformBlockBinding", 3, gl.glUniformBlockBinding(U(0), U(1), U(2)));
+    // getActiveUniformBlockParameter(id, program, index, pname): a number, or the indices.
+    GL_FN("getActiveUniformBlockParameter", 3, {
+        if (U(2) == GL_UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES) {
+            GLint n = 0;
+            gl.glGetActiveUniformBlockiv(U(0), U(1), GL_UNIFORM_BLOCK_ACTIVE_UNIFORMS, &n);
+            std::vector<GLint> list(static_cast<size_t>(std::clamp(n, 0, 4096)));
+            if (!list.empty()) gl.glGetActiveUniformBlockiv(U(0), U(1), U(2), list.data());
+            std::vector<Value> out;
+            for (GLint k : list) out.push_back(Value::number(k));
+            return Value::object(r.newArray(std::move(out)));
+        }
+        GLint n = 0;
+        gl.glGetActiveUniformBlockiv(U(0), U(1), U(2), &n);
+        return Value::number(n);
+    });
+    GL_FN("getActiveUniformBlockName", 2, {
+        GLint n = 0;
+        gl.glGetActiveUniformBlockiv(U(0), U(1), GL_UNIFORM_BLOCK_NAME_LENGTH, &n);
+        std::string name(static_cast<size_t>(std::clamp(n, 1, 4096)), '\0');
+        GLsizei got = 0;
+        gl.glGetActiveUniformBlockName(U(0), U(1), static_cast<GLsizei>(name.size()), &got, name.data());
+        name.resize(static_cast<size_t>(std::max(got, 0)));
+        return Value::string(js::utf16(name));
+    });
+    // getUniformIndices(id, program, [names]) and getActiveUniforms(id, program, Uint32Array, pname).
+    rt.method(g, u"getUniformIndices", 3, [self](Runtime& r, const Value&, Args a) {
+        double v[2];
+        numbers(r, a, v);
+        std::vector<std::string> names;
+        if (arg(a, 2).isObject()) {
+            const auto n = static_cast<size_t>(std::clamp(r.toNumber(r.get(arg(a, 2), u"length")), 0.0, 4096.0));
+            for (size_t i = 0; i < n; ++i) names.push_back(js::utf8(r.toStringValue(r.get(arg(a, 2), PropertyKey(js::utf16(std::to_string(i)))))));
+        }
+        if (!self->glUse(v[0])) return Value::null();
+        std::vector<const GLchar*> ptrs;
+        for (const std::string& s : names) ptrs.push_back(s.c_str());
+        std::vector<GLuint> out(names.size());
+        if (!names.empty()) gl.glGetUniformIndices(toUint(v[1]), static_cast<GLsizei>(names.size()), ptrs.data(), out.data());
+        std::vector<Value> list;
+        for (GLuint k : out) list.push_back(Value::number(k));
+        return Value::object(r.newArray(std::move(list)));
+    });
+    rt.method(g, u"getActiveUniforms", 4, [self](Runtime& r, const Value&, Args a) {
+        double v[2];
+        numbers(r, a, v);
+        const GLenum pname = toUint(r.toNumber(arg(a, 3)));
+        std::span<uint8_t> bytes;
+        GlCanvas* c = self->glUse(v[0]);
+        if (!c || !r.bufferSpan(arg(a, 2), bytes)) return Value::null();
+        std::vector<GLuint> indices(bytes.size() / 4);
+        std::memcpy(indices.data(), bytes.data(), indices.size() * 4);
+        std::vector<GLint> out(indices.size());
+        if (!indices.empty()) gl.glGetActiveUniformsiv(toUint(v[1]), static_cast<GLsizei>(indices.size()), indices.data(), pname, out.data());
+        std::vector<Value> list;
+        for (GLint k : out) list.push_back(Value::number(k));
+        return Value::object(r.newArray(std::move(list)));
+    });
+
+    // Queries, samplers, transform feedback: names, as the other objects.
+    create(u"createQuery", [] { GLuint n = 0; gl.glGenQueries(1, &n); return n; });
+    create(u"createSampler", [] { GLuint n = 0; gl.glGenSamplers(1, &n); return n; });
+    create(u"createTransformFeedback", [] { GLuint n = 0; gl.glGenTransformFeedbacks(1, &n); return n; });
+    GL_FN("deleteQuery", 1, { const GLuint n = U(0); gl.glDeleteQueries(1, &n); });
+    GL_FN("deleteSampler", 1, { const GLuint n = U(0); gl.glDeleteSamplers(1, &n); });
+    GL_FN("deleteTransformFeedback", 1, { const GLuint n = U(0); gl.glDeleteTransformFeedbacks(1, &n); });
+    GL_FN("beginQuery", 2, gl.glBeginQuery(U(0), U(1)));
+    GL_FN("endQuery", 1, gl.glEndQuery(U(0)));
+    GL_FN("getQuery", 2, { GLint n = 0; gl.glGetQueryiv(U(0), U(1), &n); return Value::number(n); });
+    GL_FN("getQueryParameter", 2, { GLuint n = 0; gl.glGetQueryObjectuiv(U(0), U(1), &n); return Value::number(n); });
+    GL_FN("bindSampler", 2, gl.glBindSampler(U(0), U(1)));
+    GL_FN("samplerParameteri", 3, gl.glSamplerParameteri(U(0), U(1), I(2)));
+    GL_FN("samplerParameterf", 3, gl.glSamplerParameterf(U(0), U(1), F(2)));
+    GL_FN("getSamplerParameter", 2, {
+        if (U(1) == GL_TEXTURE_MIN_LOD || U(1) == GL_TEXTURE_MAX_LOD) {
+            GLfloat f = 0;
+            gl.glGetSamplerParameterfv(U(0), U(1), &f);
+            return Value::number(f);
+        }
+        GLint n = 0;
+        gl.glGetSamplerParameteriv(U(0), U(1), &n);
+        return Value::number(n);
+    });
+    GL_FN("bindTransformFeedback", 2, gl.glBindTransformFeedback(U(0), U(1)));
+    GL_FN("beginTransformFeedback", 1, gl.glBeginTransformFeedback(U(0)));
+    GL_FN("endTransformFeedback", 0, gl.glEndTransformFeedback());
+    GL_FN("pauseTransformFeedback", 0, gl.glPauseTransformFeedback());
+    GL_FN("resumeTransformFeedback", 0, gl.glResumeTransformFeedback());
+    // transformFeedbackVaryings(id, program, [names], mode)
+    rt.method(g, u"transformFeedbackVaryings", 4, [self](Runtime& r, const Value&, Args a) {
+        double v[2];
+        numbers(r, a, v);
+        const GLenum mode = toUint(r.toNumber(arg(a, 3)));
+        std::vector<std::string> names;
+        if (arg(a, 2).isObject()) {
+            const auto n = static_cast<size_t>(std::clamp(r.toNumber(r.get(arg(a, 2), u"length")), 0.0, 1024.0));
+            for (size_t i = 0; i < n; ++i) names.push_back(js::utf8(r.toStringValue(r.get(arg(a, 2), PropertyKey(js::utf16(std::to_string(i)))))));
+        }
+        if (!self->glUse(v[0])) return Value::undefined();
+        std::vector<const GLchar*> ptrs;
+        for (const std::string& s : names) ptrs.push_back(s.c_str());
+        gl.glTransformFeedbackVaryings(toUint(v[1]), static_cast<GLsizei>(ptrs.size()), ptrs.data(), mode);
+        return Value::undefined();
+    });
+    GL_FN("getTransformFeedbackVarying", 2, {
+        GLint longest = 0;
+        gl.glGetProgramiv(U(0), GL_TRANSFORM_FEEDBACK_VARYING_MAX_LENGTH, &longest);
+        std::string name(static_cast<size_t>(std::clamp(longest, 1, 4096)), '\0');
+        GLsizei got = 0, size = 0;
+        GLenum type = 0;
+        gl.glGetTransformFeedbackVarying(U(0), U(1), static_cast<GLsizei>(name.size()), &got, &size, &type, name.data());
+        if (!type) return Value::null();
+        name.resize(static_cast<size_t>(std::max(got, 0)));
+        return Value::object(r.newArray({Value::string(js::utf16(name)), Value::number(size), Value::number(type)}));
+    });
+
+    // Syncs: numbers of ours for the driver's pointers.
+    GL_FN("fenceSync", 0, {
+        GLsync s = gl.glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        if (!s) return Value::number(0);
+        const int n = c->next_sync++;
+        c->syncs[n] = s;
+        return Value::number(n);
+    });
+    GL_FN("deleteSync", 1, {
+        if (const auto it = c->syncs.find(I(0)); it != c->syncs.end()) {
+            gl.glDeleteSync(it->second);
+            c->syncs.erase(it);
+        }
+    });
+    // clientWaitSync(id, sync, flags): never waits (MAX_CLIENT_WAIT_TIMEOUT_WEBGL is 0).
+    GL_FN("clientWaitSync", 2, {
+        const auto it = c->syncs.find(I(0));
+        if (it == c->syncs.end()) return Value::number(GL_WAIT_FAILED);
+        return Value::number(gl.glClientWaitSync(it->second, U(1) & GL_SYNC_FLUSH_COMMANDS_BIT, 0));
+    });
+    GL_FN("getSyncParameter", 2, {
+        const auto it = c->syncs.find(I(0));
+        if (it == c->syncs.end()) return Value::null();
+        GLint n = 0;
+        gl.glGetSynciv(it->second, U(1), 1, nullptr, &n);
+        return Value::number(n);
     });
 
 #undef GL_FN

@@ -1205,6 +1205,9 @@ public:
         if (off || styles_other_ || !styles_ || !styles_unbroken_ || fonts_changed_ || page_changed_ || canvas_drawn_ ||
             !page_ || !page_->script || !keepsLayouts() || laid_out_width_ != laid_out_for_w_ || laid_out_height_ != laid_out_for_h_)
             return false;
+        // (A canvas drawn on: a change that shows, though in no element's list. Its frames
+        // were held to ~10 a second, drawn only when the clock's other changes came.)
+        if (page_->script->takeCanvasDrawn()) shown_changed_ = true;
         const std::vector<const web::Node*>* changed = page_->script->onlyChangedIn();
         if (shown_changed_ || !changed) return false;
         if (hidden_checked_ > changed->size()) hidden_checked_ = 0;
