@@ -927,6 +927,15 @@ public:
             if (f.page.get() == page) return n;
         return nullptr;
     }
+    // The frame's page an element is in (none: not a frame's).
+    [[nodiscard]] std::shared_ptr<Page> frameOwning(const web::Node* n) const {
+        while (n && (n->parent || n->shadow_host)) n = n->parent ? n->parent : n->shadow_host;
+        for (const auto& [iframe, f] : frames_)
+            if (f.page && f.page->doc && f.page->doc->root() == n) return f.page;
+        return nullptr;
+    }
+    // Where a page's pictures are kept: a frame's with the page it's shown in.
+    [[nodiscard]] Page* picturesOf(Page* p) const { return p && page_ && p != page_.get() && frameOf(p) ? page_.get() : p; }
     // What of a frame is at this point of the page, if a frame's page is shown there: the
     // frame, its page, the point in it, the element there and the link (resolved).
     struct FrameHit {
@@ -3076,8 +3085,19 @@ private:
                 if (on_frame_ && frames_.size() <= 32) on_frame_(page_, op.node, url);
                 continue;
             }
+            const bool resized = f.page && f.page->script && f.w > 0 && (std::abs(f.w - op.w) > 0.5f || std::abs(f.h - op.h) > 0.5f);
             f.w = op.w;
             f.h = op.h;
+            if (resized) {
+                // (Not from inside a layout: its handlers may change the page.)
+                std::weak_ptr<Page> weak = f.page;
+                XApplication::post([this, weak, w = op.w, h = op.h] {
+                    std::shared_ptr<Page> child = weak.lock();
+                    if (!child || !child->script || !frameOf(child.get())) return;
+                    child->script->resized(w, h);
+                    if (child->script->takeDirty()) invalidate();
+                });
+            }
             if (!f.page || !f.page->doc || ++frames_drawn > 16) continue;
             Page& child = *f.page;
             std::vector<std::string> missing;
@@ -3197,7 +3217,7 @@ public:
                 if (!got.content_type.empty() && got.content_type.find("html") == std::string::npos) return;
                 auto child = std::make_shared<Page>();
                 child->url = got.final_url.empty() ? url : got.final_url;
-                child->doc = web::parseHtml(htmlFor(got, child->url));
+                child->doc = web::parseHtml(htmlFor(got, child->url), web::ParseOptions{.scripting = scripted && !std::getenv("XWEB_NO_FRAME_SCRIPTS")});
                 child->base = findBase(*child->doc, child->url);
                 // Its pictures by absolute URL: they're looked up as the outer page's are.
                 std::vector<web::Node*> todo{child->doc->root()};
@@ -3798,6 +3818,11 @@ private:
             const auto [fw, fh] = node_->frameSize(frame);
             host.viewport_w = fw > 0 ? fw : 300;
             host.viewport_h = fh > 0 ? fh : 150;
+            // Loaded from the page it's in (the Referer its request was sent with).
+            if (const Page* top = node_->page()) {
+                host.referrer = referrerFor(top->url, page->url);
+                host.ancestor_origins = {webOrigin(top->url)};
+            }
         }
         host.forms = &page->forms;
         host.breathe = [] { XApplication::breathe(); };
@@ -3953,7 +3978,7 @@ private:
             if (!p || !n->isHtml("video")) return;
             if (op == "load") {
                 p->videos.erase(n);
-                p->images.erase(web::videoSource(n));
+                node_->picturesOf(p.get())->images.erase(web::videoSource(n));
                 node_->invalidate(true);
                 return;
             }
@@ -3998,7 +4023,13 @@ private:
         };
         page->video_laid_out = [this, weak](const web::Node* n) {
             std::shared_ptr<Page> p = weak.lock();
-            if (!p || !n->attr("autoplay") || p->videos.count(n)) return;
+            if (!p || !n->attr("autoplay")) return;
+            if (p.get() == node_->page())
+                if (std::shared_ptr<Page> frame = node_->frameOwning(n)) {
+                    if (frame->video_laid_out) frame->video_laid_out(n);
+                    return;
+                }
+            if (p->videos.count(n)) return;
             p->videos[n] = std::make_shared<VideoPlayer>();
             p->videos[n]->muted = n->attr("muted") != nullptr;
             XApplication::post([this, weak, n] {
@@ -4122,7 +4153,8 @@ private:
                     if (top->script->takeDirty()) node_->invalidate(true);
                 });
             };
-            // Not the page's: where things are on it, its scrolling, its media, its links.
+            // Not the page's: where things are on it, its scrolling, its links. (Its media
+            // are its own: played as the page's are.)
             host.console = [](std::string_view level, const std::string& text) { std::cerr << "[frame " << level << "] " << text << "\n"; };
             host.navigate = nullptr;
             host.rect = [](const web::Node*) -> std::optional<web::ElementRect> { return std::nullopt; };
@@ -4130,8 +4162,6 @@ private:
             host.element_at = [](float, float) -> web::Node* { return nullptr; };
             host.computed_style = [](const web::Node*) -> std::shared_ptr<const std::unordered_map<std::string, std::string>> { return nullptr; };
             host.computed_value = [](const web::Node*, const std::string&) -> std::optional<std::string> { return std::nullopt; };
-            host.media_control = [](const web::Node*, const std::string&, double) {};
-            host.media_state = [](const web::Node*) -> std::optional<web::PageScript::Host::MediaState> { return std::nullopt; };
             host.activate = nullptr;
             host.submit = nullptr;
             host.focus = nullptr;
@@ -4193,6 +4223,9 @@ private:
                               bool live = false;
                               if (Page* p = node_->page())
                                   for (auto& [node, pl] : p->videos)
+                                      if (pl.get() == raw) live = true;
+                              for (const auto& [iframe, child] : node_->framePages())
+                                  for (auto& [node, pl] : child->videos)
                                       if (pl.get() == raw) live = true;
                               if (live) raw->stream_id = id;
                               else if (id) {
@@ -4437,8 +4470,9 @@ private:
         v->shown_w = image->width;
         v->shown_h = image->height;
         image->id = nextImageId();
-        p->images[web::videoSource(n)] = std::move(image);
-        if (p.get() == node_->page()) {
+        Page* shown = node_->picturesOf(p.get());
+        shown->images[web::videoSource(n)] = std::move(image);
+        if (shown == node_->page()) {
             node_->repaint();
             XApplication::post([] {});   // (the loop comes round to draw it)
         }

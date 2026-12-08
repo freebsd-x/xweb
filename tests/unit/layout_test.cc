@@ -546,6 +546,24 @@ TEST(Clip, OverflowHiddenWrapsItsContent) {
     EXPECT_EQ(ends, 1);
 }
 
+// The root's overflow is the viewport's (and the body's, the root's being visible): no
+// clip at their own boxes (support.google.com: <html> absolute, 0 tall, overflow hidden).
+TEST(Clip, RootAndBodyOverflowAreTheViewports) {
+    for (const char* page : {"<html style='overflow:hidden;position:absolute;height:0'><body><div style='position:absolute;top:50px'>x</div>",
+                             "<body style='overflow:hidden;height:0'><div>x</div>"}) {
+        const auto r = layout(page);
+        int begins = 0;
+        for (const auto& op : r.page.ops) begins += op.kind == PaintKind::ClipBegin;
+        EXPECT_EQ(begins, 0) << page;
+        EXPECT_EQ(r.texts(), (std::vector<std::string>{"x"})) << page;
+    }
+    // (With the root's own overflow not visible, the body's is the body's.)
+    const auto r = layout("<html style='overflow:hidden'><body style='overflow:hidden;height:0'><div>x</div>");
+    int begins = 0;
+    for (const auto& op : r.page.ops) begins += op.kind == PaintKind::ClipBegin;
+    EXPECT_EQ(begins, 1);
+}
+
 TEST(Intrinsic, PercentWidthsDontExplodeMeasuring) {
     const auto r = layout("<div style=display:flex><nav id=n><img src=wide.png style=width:50%></nav><div id=m style=flex:1>x</div></div>");
     EXPECT_LE(r.box("n").w, 200);

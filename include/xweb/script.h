@@ -91,6 +91,8 @@ public:
         // A frame's: its window.parent and top are its page's (posted to, not reached into).
         bool framed = false;
         std::string window_name;   // window.name to begin with (a frame's: its <iframe name>)
+        std::string referrer;      // document.referrer: the page this one was loaded from
+        std::vector<std::string> ancestor_origins;   // a frame's: the origins of the pages it's in, nearest first
         // postMessage to a frame of this page (the <iframe>), or from a frame to its page:
         // the browser hands it to that one's receiveMessage if target_origin allows.
         std::function<void(const Node* iframe, std::shared_ptr<const struct CrossMessage> message, const std::string& target_origin)> post_to_frame;

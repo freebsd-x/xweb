@@ -1316,7 +1316,7 @@ void PageScript::Impl::installDocument() {
     accessor(p, u"URL", [self](Runtime&, const Value&, Args) { return str(self->host.url); });
     accessor(p, u"documentURI", [self](Runtime&, const Value&, Args) { return str(self->host.url); });
     accessor(p, u"baseURI", [self](Runtime&, const Value&, Args) { return str(self->host.base); });
-    accessor(p, u"referrer", [](Runtime&, const Value&, Args) { return str(""); });
+    accessor(p, u"referrer", [self](Runtime&, const Value&, Args) { return str(self->host.referrer); });
     accessor(p, u"domain", [self](Runtime&, const Value&, Args) {
         const Url u = parseUrl(self->host.url);
         return str(u.authority.substr(0, u.authority.find(':')));
@@ -1556,6 +1556,23 @@ void PageScript::Impl::installWindow() {
         return Value::undefined();
     });
     method(loc, u"toString", 0, part([](const Url& u) { return u.toString(); }));
+    {
+        // ancestorOrigins: a DOMStringList (here an array with its item() and contains()).
+        std::vector<Value> origins;
+        for (const std::string& o : host.ancestor_origins) origins.push_back(str(o));
+        Object* list = rt.newArray(std::move(origins));
+        method(list, u"item", 1, [](Runtime& rt, const Value& t, Args a) {
+            const Value v = rt.get(t, PropertyKey(rt.toStringValue(arg(a, 0))));
+            return v.isUndefined() ? Value::null() : v;
+        });
+        method(list, u"contains", 1, [self](Runtime& rt, const Value&, Args a) {
+            const std::string want = js::utf8(rt.toStringValue(arg(a, 0)));
+            for (const std::string& o : self->host.ancestor_origins)
+                if (o == want) return Value::boolean(true);
+            return Value::boolean(false);
+        });
+        rt.put(loc, u"ancestorOrigins", Value::object(list));
+    }
     accessor(g, u"location", [loc](Runtime&, const Value&, Args) { return Value::object(loc); }, [self](Runtime& rt, const Value&, Args a) {
         if (self->host.navigate) self->host.navigate(resolveUrl(self->host.base, js::utf8(rt.toStringValue(arg(a, 0)))));
         return Value::undefined();
@@ -2069,7 +2086,8 @@ void PageScript::Impl::install() {
     const Runtime::Result prelude = rt.evaluate(kScriptPrelude, "prelude");
     if (!prelude.ok) report("the script prelude failed: " + prelude.error);
     // XWEB_EARLY=<script>: for finding what a page does, run before any of its own.
-    if (const char* early = host.worker || host.framed ? nullptr : std::getenv("XWEB_EARLY")) {   // (the page's, not its frames')
+    // (XWEB_FRAME_EARLY: the same in its frames.)
+    if (const char* early = host.worker ? nullptr : std::getenv(host.framed ? "XWEB_FRAME_EARLY" : "XWEB_EARLY")) {
         const Runtime::Result r = rt.evaluate(early, "early");
         if (!r.ok) report("XWEB_EARLY failed: " + r.error);
     }
@@ -2270,9 +2288,12 @@ bool PageScript::key(Node* target, bool down, const std::string& key, int key_co
 }
 
 void PageScript::resized(float w, float h) {
-    impl_->host.viewport_w = w;
-    impl_->host.viewport_h = h;
-    impl_->fire(nullptr, u"resize", false, false);
+    Impl& s = *impl_;
+    if (s.host.viewport_w == w && s.host.viewport_h == h) return;
+    s.host.viewport_w = w;
+    s.host.viewport_h = h;
+    s.task([&] { s.fire(nullptr, u"resize", false, false); });
+    s.drainMicrotasks();
 }
 
 void PageScript::imageLoaded(const std::string& url, bool ok) {

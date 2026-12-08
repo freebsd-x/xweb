@@ -452,6 +452,7 @@ private:
     void startKeeping(const Node* root_el);
     void keepFor(std::unique_ptr<Box> root);
     uint64_t printOf(const Node* el);
+    bool overflowIsViewports(const Node* n) const;
     std::unique_ptr<Box> kept(const Node* el, const ComputedStyle& parent);
     uint64_t printFor(const Node* el, const ComputedStyle& parent) {
         const auto it = prints_.find(el);
@@ -5278,7 +5279,8 @@ private:
                                    b.height + b.padding[Top] + b.padding[Bottom]}
                             : cb_in;
         const size_t outer_cb_clip_depth = cb_clip_depth_;
-        if (s.overflow_clip) {
+        const bool clips = s.overflow_clip && !overflowIsViewports(b.node);
+        if (clips) {
             PaintOp op;
             op.kind = PaintKind::ClipBegin;
             op.x = x + b.border[Left];
@@ -5390,7 +5392,7 @@ private:
             }
             pending_floats_.swap(outer_floats);
         }
-        if (s.overflow_clip) {
+        if (clips) {
             PaintOp op;
             op.kind = PaintKind::ClipEnd;
             out_->ops.push_back(std::move(op));
@@ -5859,6 +5861,23 @@ std::deque<Node>& Layouter::syntheticNodes() { return state_ ? state_->impl->syn
 
 // All that what's in an element lays out by, besides where it is: itself, its styles, its
 // text, and what's known of its pictures.
+// Whether an element's overflow is the viewport's, not its own: the root's, or the body's
+// when the root's is visible.
+bool Layouter::overflowIsViewports(const Node* n) const {
+    if (!n || !n->isElement() || !n->parent) return false;
+    if (n->parent->type == NodeType::Document) return true;
+    if (!n->isHtml("body")) return false;
+    const Node* root = n->parent;
+    if (!root->parent || root->parent->type != NodeType::Document || !root->isHtml("html")) return false;
+    for (const Node* k : root->children)
+        if (k->isHtml("body")) {
+            if (k != n) return false;   // (the first <body> only)
+            break;
+        }
+    const ComputedStyle* rs = styles_.styleOf(root);
+    return rs && !rs->overflow_clip;
+}
+
 uint64_t Layouter::printOf(const Node* el) {
     const auto mix = [](uint64_t h, uint64_t v) {
         h = (h ^ v) * 0x9E3779B97F4A7C15ull;

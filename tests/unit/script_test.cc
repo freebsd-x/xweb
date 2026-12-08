@@ -2271,6 +2271,30 @@ TEST(Script, Workers) {
 // A page and a frame in it, each its own engine: postMessage both ways (the browser's
 // part, which checks the target origin, played here). The frame's parent is its page's
 // window, not its own; a message's source is the window it came from.
+// A frame's script: the page it was loaded from, the origins it's in, and its size changed.
+TEST(Script, FrameReferrerAncestorsAndResize) {
+    auto doc = parseHtml(R"(<body><script>
+        const seen = [document.referrer, location.ancestorOrigins.length, location.ancestorOrigins[0], location.ancestorOrigins.item(0),
+                      location.ancestorOrigins.item(1), location.ancestorOrigins.contains('https://page.example'), innerWidth];
+        addEventListener('resize', () => { console.log(seen.join(',') + ' -> ' + innerWidth + 'x' + innerHeight); });
+        </script>)");
+    std::string console;
+    PageScript::Host host;
+    host.url = "https://frame.example/embed";
+    host.base = host.url;
+    host.framed = true;
+    host.viewport_w = 300;
+    host.viewport_h = 150;
+    host.referrer = "https://page.example/";
+    host.ancestor_origins = {"https://page.example"};
+    host.console = [&console](std::string_view, const std::string& text) { console += text + "\n"; };
+    PageScript script(*doc, host);
+    script.run([](const std::string&) { return std::nullopt; });
+    script.resized(300, 150);   // (the same: nothing)
+    script.resized(700, 394);
+    EXPECT_EQ(console, "https://page.example/,1,https://page.example,https://page.example,,true,300 -> 700x394\n");
+}
+
 TEST(Script, FrameMessages) {
     auto outer_doc = parseHtml(R"(<body><iframe id=f src="https://frame.example/w.html"></iframe><script>
         const f = document.getElementById('f'), out = [];
