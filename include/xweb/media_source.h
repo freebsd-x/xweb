@@ -32,7 +32,12 @@ public:
 
     // More of it. False if what came isn't fragmented MP4 as far as it was read (the
     // page's SourceBuffer then has an error).
-    bool append(std::string_view bytes);
+    // `offset` (seconds, SourceBuffer.timestampOffset): added to each fragment's times as
+    // it's parsed (its tfdt rewritten, so the decoder has them too). `sequence` (its mode):
+    // each fragment put where the last ended instead, the offset changed to say so.
+    bool append(std::string_view bytes, double offset = 0, bool sequence = false);
+    // The offset as it is now (moved by fragments appended in sequence mode).
+    [[nodiscard]] double offset() const;
     // No more will come (endOfStream()): a reader at the end has it all.
     void end();
     // What's in it, as time ranges (seconds), merged where they meet.
@@ -69,6 +74,9 @@ private:
     int64_t parsed_ = 0;     // (an offset) where the next top-level box starts
     int64_t read_to_ = 0;    // the furthest a reader has read
     bool ended_ = false, broken_ = false;
+    double offset_ = 0;          // timestampOffset, as of the last append
+    bool sequence_ = false;
+    double group_end_ = -1;      // (sequence mode) where the last fragment ended; -1: none yet
     // From the initialization segment: each track's timescale and default sample duration.
     struct Track {
         uint32_t timescale = 0;

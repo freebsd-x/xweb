@@ -1,5 +1,9 @@
 #include "xweb/media_source.h"
 
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -49,10 +53,20 @@ void eachBox(std::string_view content, F&& f) {
 
 }  // namespace
 
-bool MediaStream::append(std::string_view bytes) {
+double MediaStream::offset() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return offset_;
+}
+
+bool MediaStream::append(std::string_view bytes, double offset, bool sequence) {
     {
         std::lock_guard<std::mutex> lock(mu_);
         if (ended_) ended_ = false;   // (appending after endOfStream() opens it again)
+        // (XWEB_NO_MSE_OFFSET=1: appended as they are, for telling what the offset did.)
+        static const bool no_offset = std::getenv("XWEB_NO_MSE_OFFSET") != nullptr;
+        offset_ = std::isfinite(offset) && !no_offset ? offset : 0;
+        sequence_ = sequence && !no_offset;
+        if (std::getenv("XWEB_DEBUG_MSE") && offset_ != 0) std::fprintf(stderr, "[mse] %s offset %.4f%s\n", mime_.c_str(), offset_, sequence_ ? " (sequence)" : "");
         bytes_.append(bytes);
         parse();
     }
@@ -181,10 +195,11 @@ void MediaStream::parse() {
             // Each track fragment's times: where it starts (tfdt) and its samples' durations.
             bool first = true;
             eachBox(content, [this, &first](std::string_view t, std::string_view c) {
-                if (t != "traf" || !first) return;
+                if (t != "traf") return;
                 uint32_t id = 0, default_duration = 0;
                 uint64_t start = 0, duration = 0;
-                bool have_start = false, have_id = false;
+                bool have_start = false, have_id = false, start_wide = false;
+                size_t start_at = 0;   // where in bytes_ its tfdt's time is
                 eachBox(c, [&](std::string_view t2, std::string_view c2) {
                     Reader b{reinterpret_cast<const uint8_t*>(c2.data()), c2.size()};
                     if (t2 == "tfhd") {
@@ -198,7 +213,9 @@ void MediaStream::parse() {
                     } else if (t2 == "tfdt") {
                         const uint64_t version = b.take(1);
                         b.skip(3);
-                        start = b.take(version == 1 ? 8 : 4);
+                        start_at = static_cast<size_t>(c2.data() - bytes_.data()) + 4;
+                        start_wide = version == 1;
+                        start = b.take(start_wide ? 8 : 4);
                         have_start = b.ok;
                     } else if (t2 == "trun") {
                         b.skip(1);
@@ -222,13 +239,32 @@ void MediaStream::parse() {
                 if (!have_id || !have_start) return;
                 const auto track = tracks_.find(id);
                 if (track == tracks_.end() || track->second.timescale == 0) return;
-                first = false;
                 const double scale = track->second.timescale;
+                // Sequence mode: this fragment (its first track's) where the last one ended.
+                if (sequence_ && first && group_end_ >= 0) offset_ = group_end_ - static_cast<double>(start) / scale;
+                // Moved by the offset: the time rewritten where it is (as far as it fits).
+                if (offset_ != 0) {
+                    const int64_t moved = std::max<int64_t>(0, static_cast<int64_t>(start) + std::llround(offset_ * scale));
+                    if (start_wide || moved <= 0xFFFFFFFFll) {
+                        const int width = start_wide ? 8 : 4;
+                        for (int i = 0; i < width; ++i)
+                            bytes_[start_at + static_cast<size_t>(i)] = static_cast<char>(static_cast<uint64_t>(moved) >> (8 * (width - 1 - i)) & 0xFF);
+                        start = static_cast<uint64_t>(moved);
+                    }
+                }
+                if (!first) return;   // (the times of the first track's are the fragment's)
+                first = false;
+                if (sequence_) group_end_ = static_cast<double>(start + duration) / scale;
                 addRange(static_cast<double>(start) / scale, static_cast<double>(start + duration) / scale);
                 if (!inits_.empty())
                     fragments_.push_back({parsed_, static_cast<double>(start) / scale, static_cast<double>(start + duration) / scale, inits_.size() - 1});
             });
         }
+        static const bool dbg = std::getenv("XWEB_DEBUG_MSE") != nullptr;
+        if (dbg && type != "mdat") std::fprintf(stderr, "[mse] %s: %s at %lld (%llu bytes)%s\n", mime_.c_str(), type.c_str(), static_cast<long long>(parsed_),
+                                                static_cast<unsigned long long>(size),
+                                                type == "moof" && !fragments_.empty() && fragments_.back().offset == parsed_
+                                                    ? (" " + std::to_string(fragments_.back().start) + "-" + std::to_string(fragments_.back().end)).c_str() : "");
         parsed_ += static_cast<int64_t>(size);
     }
 }
@@ -258,6 +294,9 @@ MediaStream::StreamReader MediaStream::readerFrom(double seconds, std::shared_pt
             for (;;) {
                 if (cancel->load()) return -1;
                 if (const Fragment* f = fragmentFor(seconds)) {
+                    if (std::getenv("XWEB_DEBUG_MSE"))
+                        std::fprintf(stderr, "[mse] %s: from %.3f: the fragment %.3f-%.3f at %lld after init %zu (of %zu)\n", mime_.c_str(), seconds, f->start, f->end,
+                                     static_cast<long long>(f->offset), f->init, inits_.size());
                     state->init = inits_[f->init];
                     state->from = f->offset;
                     break;

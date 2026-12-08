@@ -56,6 +56,38 @@ TEST(MediaSource, RangesFromFragments) {
     EXPECT_EQ(s.buffered(), (Ranges{{0, 1}, {2, 2.5}, {3.5, 4}, {6, 7}}));
 }
 
+// timestampOffset moves what's appended after it, in what's buffered and in the bytes the
+// decoder reads (each tfdt rewritten); sequence mode puts each fragment after the last.
+TEST(MediaSource, TimestampOffset) {
+    MediaStream s("video/mp4");
+    ASSERT_TRUE(s.append(init(1000, 100)));
+    ASSERT_TRUE(s.append(fragment(0, 10), 5.0));
+    EXPECT_EQ(s.buffered(), (Ranges{{5, 6}}));
+    ASSERT_TRUE(s.append(fragment(0, 10), -1.0));   // (before 0: at 0)
+    EXPECT_EQ(s.buffered(), (Ranges{{0, 1}, {5, 6}}));
+    // The bytes: the second fragment's tfdt now says 5000.
+    std::string got(static_cast<size_t>(s.appended()), '\0');
+    std::atomic<bool> cancel{false};
+    s.end();
+    int64_t at = 0;
+    while (at < s.appended()) {
+        const int64_t n = s.read(at, reinterpret_cast<uint8_t*>(got.data()) + at, s.appended() - at, cancel);
+        if (n <= 0) break;
+        at += n;
+    }
+    const size_t tfdt = got.find("tfdt");
+    ASSERT_NE(tfdt, std::string::npos);
+    EXPECT_EQ(got.substr(tfdt + 8, 8), be(5000, 8));
+
+    MediaStream q("audio/mp4");
+    ASSERT_TRUE(q.append(init(1000, 100)));
+    ASSERT_TRUE(q.append(fragment(40000, 10), 0, true));   // the first: where it says
+    ASSERT_TRUE(q.append(fragment(90000, 10), 0, true));   // then right after it
+    ASSERT_TRUE(q.append(fragment(7000, 5), 0, true));
+    EXPECT_EQ(q.buffered(), (Ranges{{40, 42.5}}));
+    EXPECT_DOUBLE_EQ(q.offset(), 35.0);   // (the last put at 42: 42 - 7)
+}
+
 // What comes a few bytes at a time is read as it would whole.
 TEST(MediaSource, BoxesAcrossAppends) {
     MediaStream s("video/mp4");

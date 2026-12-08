@@ -2377,6 +2377,11 @@ void PageScript::mediaEvent(Node* media, const std::string& type) {
 
 void PageScript::scrolled() { impl_->fire(nullptr, u"scroll", false, false); }
 
+std::shared_ptr<MediaSourceStreams> PageScript::mediaSourceOf(const Node* element) const {
+    const auto it = impl_->media_source_elements.find(element);
+    return it == impl_->media_source_elements.end() ? nullptr : it->second;
+}
+
 std::shared_ptr<MediaSourceStreams> PageScript::mediaSource(const std::string& url) const {
     const auto it = impl_->media_source_urls.find(url);
     return it == impl_->media_source_urls.end() ? nullptr : it->second;

@@ -4514,13 +4514,18 @@ private:
 
     void loadVideo(const std::shared_ptr<Page>& page, const web::Node* n) {
         std::shared_ptr<VideoPlayer>& slot = page->videos[n];
+        // Another source since its player was made (a script's src, after one with none had
+        // failed: dash.js plays before it sets it): a player for that instead.
+        const std::string url = videoUrl(*page, n);
+        if (slot && !slot->loading && (slot->failed || slot->decoder) && !slot->url.empty() && slot->url != url) slot.reset();
+        if (slot && slot->failed && slot->url.empty() && !url.empty()) slot.reset();
         if (!slot) {
             slot = std::make_shared<VideoPlayer>();
             slot->muted = n->attr("muted") != nullptr;
         }
         std::shared_ptr<VideoPlayer> v = slot;
         if (v->loading || v->decoder || v->failed) return;
-        v->url = videoUrl(*page, n);
+        v->url = url;
         v->loop = n->attr("loop") != nullptr;
         std::weak_ptr<Page> weak = page;
         const auto failed = [weak, n, v] {
@@ -4528,11 +4533,14 @@ private:
             if (auto p = weak.lock(); p && p->script) p->script->mediaEvent(const_cast<web::Node*>(n), "error");
         };
         const web::Url u = web::parseUrl(v->url);
-        if (u.scheme == "blob") {
+        if (u.scheme == "blob" || (page->script && page->script->mediaSourceOf(n))) {
             loadStreamVideo(page, n, v, failed);
             return;
         }
-        if (v->url.empty() || (u.scheme != "http" && u.scheme != "https")) {
+        // (No source yet: nothing to fail, as a browser waits for one; what's been asked of
+        // it, play(), stays for when one comes.)
+        if (v->url.empty()) return;
+        if (u.scheme != "http" && u.scheme != "https") {
             XApplication::post(failed);
             return;
         }
@@ -4696,7 +4704,8 @@ private:
         std::shared_ptr<web::MediaSourceStreams> source;
         if (page->script) {
             const std::string* src = n->attr("src");
-            source = page->script->mediaSource(src ? *src : v->url);
+            source = page->script->mediaSourceOf(n);
+            if (!source) source = page->script->mediaSource(src ? *src : v->url);
             if (!source) source = page->script->mediaSource(v->url);
         }
         if (!source) {

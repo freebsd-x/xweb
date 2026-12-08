@@ -766,7 +766,9 @@ void PageScript::Impl::installDom() {
     //   "supports", type -> bool              "create" -> a MediaSource's number
     //   "add", source, type -> a SourceBuffer's number
     //   "url", source, url                     "revoke", url
-    //   "append", buffer, bytes -> false if they aren't fragmented MP4
+    //   "bind", source, element                "unbind", source, element
+    //   "append", buffer, bytes, offset, sequence -> false if they aren't fragmented MP4
+    //   "offset", buffer -> its timestampOffset now
     //   "buffered", buffer -> [start, end, start, end...]
     //   "remove", buffer, start, end           "end", source
     method(rt.global(), u"__xwebMse", 4, [self](Runtime& rt, const Value&, Args a) -> Value {
@@ -799,6 +801,14 @@ void PageScript::Impl::installDom() {
                 if (self->media_source_urls.size() < 1000) self->media_source_urls[js::utf8(rt.toStringValue(arg(a, 2)))] = it->second;
             return Value::undefined();
         }
+        if (op == "bind" || op == "unbind") {
+            const Node* el = arg(a, 2).isObject() ? self->thisElement(arg(a, 2)) : nullptr;
+            if (!el) return Value::undefined();
+            if (op == "unbind") self->media_source_elements.erase(el);
+            else if (const auto it = self->media_sources.find(id); it != self->media_sources.end() && self->media_source_elements.size() < 1000)
+                self->media_source_elements[el] = it->second;
+            return Value::undefined();
+        }
         if (op == "revoke") {
             self->media_source_urls.erase(js::utf8(rt.toStringValue(arg(a, 1))));
             return Value::undefined();
@@ -807,7 +817,11 @@ void PageScript::Impl::installDom() {
             std::string bytes;
             const auto b = buffer();
             if (!b || !rt.bufferBytes(arg(a, 2), bytes)) return Value::boolean(false);
-            return Value::boolean(b->append(bytes));
+            return Value::boolean(b->append(bytes, a.size() > 3 ? rt.toNumber(arg(a, 3)) : 0, a.size() > 4 && rt.toBoolean(arg(a, 4))));
+        }
+        if (op == "offset") {
+            const auto b = buffer();
+            return Value::number(b ? b->offset() : 0);
         }
         if (op == "buffered") {
             std::vector<Value> out;

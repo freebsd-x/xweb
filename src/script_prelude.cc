@@ -3292,10 +3292,22 @@ const char* const kScriptPrelude = R"JS(
           super();
           if (k !== key) throw new TypeError('Illegal constructor');
           this._source = source; this._id = id; this._type = type; this._updating = false; this._work = 0;
-          this.mode = 'segments'; this.timestampOffset = 0; this.appendWindowStart = 0; this.appendWindowEnd = Infinity;
+          this._mode = 'segments'; this._offset = 0; this.appendWindowStart = 0; this.appendWindowEnd = Infinity;
           this.audioTracks = []; this.videoTracks = []; this.textTracks = [];
         }
         get updating() { return this._updating; }
+        get mode() { return this._mode; }
+        set mode(v) {
+          v = String(v);
+          if (v !== 'segments' && v !== 'sequence') return;
+          this._usable();
+          this._mode = v;
+        }
+        get timestampOffset() { return this._offset; }
+        set timestampOffset(v) {
+          this._usable();
+          this._offset = Number(v) || 0;
+        }
         get buffered() {
           if (!this._source) throw domException('This SourceBuffer has been removed from the parent media source.', 'InvalidStateError');
           return timeRanges(mse('buffered', this._id));
@@ -3317,7 +3329,8 @@ const char* const kScriptPrelude = R"JS(
           task(() => {
             if (work !== this._work) return;   // (aborted)
             fire(this, 'updatestart');
-            const ok = mse('append', this._id, bytes);
+            const ok = mse('append', this._id, bytes, this._offset, this._mode === 'sequence');
+            if (this._mode === 'sequence') this._offset = mse('offset', this._id);
             this._updating = false;
             if (!ok) {
               fire(this, 'error');
@@ -3409,9 +3422,10 @@ const char* const kScriptPrelude = R"JS(
         }
         setLiveSeekableRange() {}
         clearLiveSeekableRange() {}
-        _attach(el) { this._el = el; this._readyState = 'open'; fire(this, 'sourceopen'); }
+        _attach(el) { this._el = el; this._readyState = 'open'; mse('bind', this._id, el); fire(this, 'sourceopen'); }
         _detach() {
           if (this._readyState === 'closed') return;
+          if (this._el) mse('unbind', this._id, this._el);
           this._readyState = 'closed'; this._el = null; this._duration = NaN;
           for (const b of this._buffers._list.slice()) { this._buffers._remove(b); this._active._remove(b); b._source = null; }
           later(this, 'sourceclose');
@@ -3466,6 +3480,8 @@ const char* const kScriptPrelude = R"JS(
       };
       const attach = (el) => {
         const s = S(el), url = el.getAttribute('src');
+        // (Another source, or loaded again: the last one's error is gone with it.)
+        if (url !== s.attachedSrc) { s.error = null; s.attachedSrc = url; }
         const ms = url ? sources.get(url) || null : null;
         if (s.ms && s.ms !== ms) { s.ms._detach(); s.ms = null; s.mseMeta = s.mseData = false; }
         if (ms && !s.ms && ms._readyState === 'closed') {
