@@ -204,6 +204,7 @@ struct GlCanvas {
     uint32_t width = 0, height = 0;
     GLuint fbo = 0, color = 0, depth_stencil = 0;   // the drawing buffer
     GLuint resolve_fbo = 0, resolve_color = 0;      // its single-sampled copy, when antialiased
+    GLuint shown_fbo = 0, shown_color = 0;          // what's read back: RGBA, top row first
     GLuint draw_fbo = 0, read_fbo = 0;              // the page's bound framebuffers; 0: the drawing buffer
     GLenum error = GL_NO_ERROR;                     // one of ours, given before the driver's
     bool flip_y = false, premultiply = false;
@@ -212,6 +213,7 @@ struct GlCanvas {
     std::unordered_map<int, GLsync> syncs;          // WebGL 2's, by our numbers for them
     int next_sync = 1;
     std::shared_ptr<const Raster> frame;
+    std::shared_ptr<Raster> spare;                  // the frame before, its pixels reused once nothing holds it
 
     ~GlCanvas() {
         if (ctx == EGL_NO_CONTEXT) return;
@@ -328,11 +330,11 @@ bool allocate(GlCanvas& c, uint32_t w, uint32_t h) {
     GLint bound_rb = 0;
     gl.glGetIntegerv(GL_RENDERBUFFER_BINDING, &bound_rb);
     if (c.fbo) {
-        const GLuint fbos[] = {c.fbo, c.resolve_fbo};
-        const GLuint rbs[] = {c.color, c.depth_stencil, c.resolve_color};
-        gl.glDeleteFramebuffers(2, fbos);
-        gl.glDeleteRenderbuffers(3, rbs);
-        c.fbo = c.resolve_fbo = c.color = c.depth_stencil = c.resolve_color = 0;
+        const GLuint fbos[] = {c.fbo, c.resolve_fbo, c.shown_fbo};
+        const GLuint rbs[] = {c.color, c.depth_stencil, c.resolve_color, c.shown_color};
+        gl.glDeleteFramebuffers(3, fbos);
+        gl.glDeleteRenderbuffers(4, rbs);
+        c.fbo = c.resolve_fbo = c.shown_fbo = c.color = c.depth_stencil = c.resolve_color = c.shown_color = 0;
     }
     const GLenum color_format = c.alpha ? GL_RGBA8 : GL_RGB8;
     const auto storage = [&](GLenum format, int samples) {
@@ -363,6 +365,16 @@ bool allocate(GlCanvas& c, uint32_t w, uint32_t h) {
         gl.glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, c.resolve_color);
         complete = complete && gl.glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
     }
+    // (Turned the right way up and made RGBA by the GPU, the frame is read back as it's
+    // painted, with no pass over it here but for unpremultiplying.)
+    gl.glGenFramebuffers(1, &c.shown_fbo);
+    gl.glBindFramebuffer(GL_FRAMEBUFFER, c.shown_fbo);
+    gl.glGenRenderbuffers(1, &c.shown_color);
+    gl.glBindRenderbuffer(GL_RENDERBUFFER, c.shown_color);
+    storage(GL_RGBA8, 0);
+    gl.glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, c.shown_color);
+    complete = complete && gl.glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    c.spare.reset();
     c.width = w;
     c.height = h;
     // Cleared, whatever the page has set its clearing to.
@@ -407,49 +419,50 @@ std::shared_ptr<const Raster> present(GlCanvas& c) {
     if (!c.drawn || !makeCurrent(c)) return c.frame;
     c.drawn = false;
     const size_t w = c.width, h = c.height;
-    auto out = std::make_shared<Raster>();
-    out->width = c.width;
-    out->height = c.height;
-    out->rgba.resize(w * h * 4);
+    std::shared_ptr<Raster> out;
+    if (c.spare && c.spare.use_count() == 1 && c.spare->width == w && c.spare->height == h) {
+        out = std::move(c.spare);
+    } else {
+        out = std::make_shared<Raster>();
+        out->width = c.width;
+        out->height = c.height;
+        out->rgba.resize(w * h * 4);
+    }
     const auto t0 = std::chrono::steady_clock::now();
-    std::vector<uint8_t> px(w * h * 4);
     keepErrors(c);
     resolve(c);
-    gl.glBindFramebuffer(GL_READ_FRAMEBUFFER, c.samples ? c.resolve_fbo : c.fbo);
+    const GLboolean scissor = gl.glIsEnabled(GL_SCISSOR_TEST);
+    const GLboolean discard = gl.glIsEnabled(GL_RASTERIZER_DISCARD);
+    if (scissor) gl.glDisable(GL_SCISSOR_TEST);
+    if (discard) gl.glDisable(GL_RASTERIZER_DISCARD);
     GLint read_buffer = GL_COLOR_ATTACHMENT0;
+    gl.glBindFramebuffer(GL_READ_FRAMEBUFFER, c.samples ? c.resolve_fbo : c.fbo);
     gl.glGetIntegerv(GL_READ_BUFFER, &read_buffer);
     gl.glReadBuffer(GL_COLOR_ATTACHMENT0);   // (whatever the page made it)
+    gl.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, c.shown_fbo);
+    const auto gw = static_cast<GLint>(w), gh = static_cast<GLint>(h);
+    gl.glBlitFramebuffer(0, 0, gw, gh, 0, gh, gw, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);   // (upside down)
+    gl.glReadBuffer(static_cast<GLenum>(read_buffer));
+    gl.glBindFramebuffer(GL_READ_FRAMEBUFFER, c.shown_fbo);
     {
         const OwnTransfer own(true);
-        gl.glReadPixels(0, 0, static_cast<GLsizei>(w), static_cast<GLsizei>(h), GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+        gl.glReadPixels(0, 0, gw, gh, GL_RGBA, GL_UNSIGNED_BYTE, out->rgba.data());
     }
-    gl.glReadBuffer(static_cast<GLenum>(read_buffer));
+    if (scissor) gl.glEnable(GL_SCISSOR_TEST);
+    if (discard) gl.glEnable(GL_RASTERIZER_DISCARD);
     rebind(c);
     settle();
     const auto t1 = std::chrono::steady_clock::now();
-    // Bottom row first there; and its colours premultiplied, when the page said they are.
-    const bool unpremultiply = c.alpha && c.premultiplied;
-    for (size_t y = 0; y < h; ++y) {
-        const uint8_t* src = px.data() + (h - 1 - y) * w * 4;
-        uint8_t* dst = out->rgba.data() + y * w * 4;
-        if (!c.alpha) {
-            for (size_t x = 0; x < w * 4; x += 4) {
-                dst[x] = src[x], dst[x + 1] = src[x + 1], dst[x + 2] = src[x + 2], dst[x + 3] = 255;
-            }
-        } else if (!unpremultiply) {
-            std::memcpy(dst, src, w * 4);
-        } else {
-            for (size_t x = 0; x < w * 4; x += 4) {
-                const unsigned a = src[x + 3];
-                if (a == 255 || a == 0) {
-                    std::memcpy(dst + x, src + x, 4);
-                    continue;
-                }
-                for (int k = 0; k < 3; ++k) dst[x + k] = static_cast<uint8_t>(std::min(255u, (src[x + k] * 255u + a / 2) / a));
-                dst[x + 3] = static_cast<uint8_t>(a);
-            }
+    // Its colours premultiplied, when the page said they are. (Without alpha, read as 1.)
+    if (c.alpha && c.premultiplied) {
+        uint8_t* px = out->rgba.data();
+        for (size_t i = 0, n = w * h * 4; i < n; i += 4) {
+            const unsigned a = px[i + 3];
+            if (a == 255 || a == 0) continue;
+            for (int k = 0; k < 3; ++k) px[i + k] = static_cast<uint8_t>(std::min(255u, (px[i + k] * 255u + a / 2) / a));
         }
     }
+    if (c.frame) c.spare = std::const_pointer_cast<Raster>(std::exchange(c.frame, nullptr));
     c.frame = std::move(out);
     if (g_stats.on) {
         const auto t2 = std::chrono::steady_clock::now();
