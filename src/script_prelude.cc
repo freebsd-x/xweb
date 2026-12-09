@@ -3236,6 +3236,7 @@ const char* const kScriptPrelude = R"JS(
       const s = S(this);
       s.error = null;
       if (!s.paused) { s.paused = true; later(this, 'pause'); }
+      s.started = false;   // (its autoplaying flag set again: one with autoplay plays what's loaded now)
       for (const [, reject] of s.waiting.splice(0)) reject(domException('The play() request was interrupted by a new load request.', 'AbortError'));
       media(this, 'load', 0);
       later(this, 'emptied'); later(this, 'loadstart');
@@ -3444,6 +3445,7 @@ const char* const kScriptPrelude = R"JS(
           this._buffers._remove(b);
           if (this._active._remove(b)) later(this._active, 'removesourcebuffer');
           later(this._buffers, 'removesourcebuffer');
+          mse('drop', this._id, b._id);
           b._source = null;
         }
         endOfStream(error) {
@@ -3459,12 +3461,18 @@ const char* const kScriptPrelude = R"JS(
         }
         setLiveSeekableRange() {}
         clearLiveSeekableRange() {}
-        _attach(el) { this._el = el; this._readyState = 'open'; mse('bind', this._id, el); fire(this, 'sourceopen'); }
+        // (Attached again, under a new URL, while open: closed first, as being detached
+        // does, its SourceBuffers gone. dash.js does so between periods; a player kept
+        // reading the old ones, which nothing more was appended to.)
+        _attach(el) {
+          if (this._readyState !== 'closed') this._detach();
+          this._el = el; this._readyState = 'open'; mse('bind', this._id, el); fire(this, 'sourceopen');
+        }
         _detach() {
           if (this._readyState === 'closed') return;
           if (this._el) mse('unbind', this._id, this._el);
           this._readyState = 'closed'; this._el = null; this._duration = NaN;
-          for (const b of this._buffers._list.slice()) { this._buffers._remove(b); this._active._remove(b); b._source = null; }
+          for (const b of this._buffers._list.slice()) { this._buffers._remove(b); this._active._remove(b); mse('drop', this._id, b._id); b._source = null; }
           later(this, 'sourceclose');
         }
         // What's been appended: the element's loading, as it goes.

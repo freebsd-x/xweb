@@ -771,6 +771,7 @@ void PageScript::Impl::installDom() {
     //   "offset", buffer -> its timestampOffset now
     //   "buffered", buffer -> [start, end, start, end...]
     //   "remove", buffer, start, end           "end", source
+    //   "drop", source, buffer (removeSourceBuffer: a player reading it has its end)
     method(rt.global(), u"__xwebMse", 4, [self](Runtime& rt, const Value&, Args a) -> Value {
         const std::string op = js::utf8(rt.toStringValue(arg(a, 0)));
         const int id = static_cast<int>(rt.toNumber(arg(a, 1)));
@@ -795,6 +796,17 @@ void PageScript::Impl::installDom() {
             const int n = ++self->media_next;
             self->media_buffers[n] = std::move(stream);
             return Value::number(n);
+        }
+        if (op == "drop") {
+            const auto b = self->media_buffers.find(static_cast<int>(rt.toNumber(arg(a, 2))));
+            if (b == self->media_buffers.end()) return Value::undefined();
+            if (const auto it = self->media_sources.find(id); it != self->media_sources.end()) {
+                std::lock_guard<std::mutex> lock(it->second->mu);
+                std::erase(it->second->buffers, b->second);
+            }
+            b->second->end();
+            self->media_buffers.erase(b);
+            return Value::undefined();
         }
         if (op == "url") {
             if (const auto it = self->media_sources.find(id); it != self->media_sources.end())

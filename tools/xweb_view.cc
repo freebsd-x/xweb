@@ -4314,6 +4314,11 @@ private:
         host.media_control = [this, weak](const web::Node* n, const std::string& op, double value) {
             std::shared_ptr<Page> p = weak.lock();
             if (!p || !n->isHtml("video")) return;
+            if (std::getenv("XWEB_DEBUG_IMAGES")) {
+                const auto it = p->videos.find(n);
+                std::fprintf(stderr, "[video] %s %.3f (%s)\n", op.c_str(), value,
+                             it == p->videos.end() ? "no player" : it->second->decoder ? "playing" : it->second->loading ? "opening" : "not opened");
+            }
             if (op == "load") {
                 p->videos.erase(n);
                 node_->picturesOf(p.get())->images.erase(web::videoSource(n));

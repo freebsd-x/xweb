@@ -2136,6 +2136,27 @@ TEST(Script, VideoPlaysThroughTheBrowser) {
     EXPECT_EQ(p.media_ops, "muted(0) volume(1) play(1) pause(0) seek(4) ");   // (its sound settings told before it plays)
 }
 
+// A new source for a playing <video autoplay> (dash.js between periods) plays once it's
+// loaded: load() sets its autoplaying flag again.
+TEST(Script, VideoAutoplaysAgainAfterLoad) {
+    Page p(R"(<body><video id=v src=a.mp4 autoplay muted></video><button id=b></button><script>
+        const v = document.getElementById('v');
+        document.getElementById('b').onclick = () => { v.src = 'b.mp4'; v.load(); console.log(v.paused); };
+        </script>)");
+    Node* v = p.byId("v");
+    p.script->mediaEvent(v, "autoplay");
+    p.script->tick();
+    p.script->mediaEvent(v, "playing");
+    p.script->tick();
+    p.media_ops.clear();
+    p.script->click(p.byId("b"), 1, 1);
+    p.script->mediaEvent(v, "autoplay");   // (the new one loaded)
+    p.script->tick();
+    EXPECT_EQ(p.console, "log:true\n") << p.console;
+    EXPECT_NE(p.media_ops.find("load(0)"), std::string::npos) << p.media_ops;
+    EXPECT_NE(p.media_ops.find("play(1)", p.media_ops.find("load(0)")), std::string::npos) << p.media_ops;
+}
+
 // A synchronous XMLHttpRequest has its answer when send() returns (jQuery's async: false);
 // a cross-origin one the server doesn't allow throws NetworkError.
 TEST(Script, SynchronousXhrWaitsForItsAnswer) {
