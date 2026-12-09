@@ -22,174 +22,20 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <unordered_map>
 #include <unordered_set>
 
 #include "bigint.h"
 #include "interpreter.h"
+#include "jit.h"
+#include "vm_ops.h"
 
 namespace fbx::xweb::js {
 
 namespace {
 
-enum Opc : uint32_t {
-    OpSite,          // n                   : where errors are reported; a statement's step
-    OpUndef,         // d
-    OpNull,          // d
-    OpTrue,          // d
-    OpFalse,         // d
-    OpEmpty,         // d                   : a let in its dead zone
-    OpInt,           // d imm               : a small whole number
-    OpConst,         // d k
-    OpMov,           // d s
-    OpLoadLex,       // d s n               : s, unless in its dead zone (n names it)
-    OpCheckLex,      // s n                 : throws if s is in its dead zone
-    OpThrowConst,    // n
-    OpLoadFree,      // d n                 : a name from the closure's scopes, or a global
-    OpLoadCallee,    // d this n            : the same, as a call's callee (a with's object as this)
-    OpStoreFree,     // n s
-    OpTypeofFree,    // d n
-    OpDeleteFree,    // d n
-    OpLoadThis,      // d
-    OpGetNamed,      // d o n               : o.name (n a Member)
-    OpGetElem,       // d o k
-    OpSetNamed,      // o n v
-    OpSetElem,       // o k v
-    OpDeleteNamed,   // d o n
-    OpDeleteElem,    // d o k
-    OpBin,           // d a b op
-    OpNot,           // d s
-    OpNeg,           // d s
-    OpPlus,          // d s
-    OpBitNot,        // d s
-    OpTypeof,        // d s
-    OpToNumeric,     // d s
-    OpInc,           // d s
-    OpDec,           // d s
-    OpAddInPlace,    // d s                 : d += s, a string appended where it is when it can be
-    OpAppendFree,    // d n old r           : name += r for a closure's or global name, old read before r
-    OpJump,          // t
-    OpJumpIfTrue,    // s t
-    OpJumpIfFalse,   // s t
-    OpJumpIfNullish, // s t
-    OpCall,          // d fn this start argc n
-    OpCallArray,     // d fn this arr n     : arguments from an array (a spread)
-    OpNew,           // d fn start argc n
-    OpNewArray,      // arr start count  -> d is first
-    OpArrayNew,      // d
-    OpArrayPush,     // a s
-    OpArraySpread,   // a s
-    OpArrayHole,     // a
-    OpNewObject,     // d
-    OpDefineNamed,   // o n v               : n a Property
-    OpDefineComputed,// o k v
-    OpSetProto,      // o v
-    OpObjSpread,     // o s
-    OpTemplate,      // d n start
-    OpRegex,         // d n
-    OpThrow,         // s
-    OpReturn,        // s
-    OpEndFinally,    // kind val outer_kind outer_val outer_start
-    OpForInPrep,     // d s
-    OpForInNext,     // it d t
-    OpLoop,          // (a loop's back edge)
-    OpLoadCap,       // d slot n            : a variable kept in the function's scope
-    OpStoreCap,      // slot s n
-    OpInitCap,       // slot s              : its declaration (out of its dead zone)
-    OpAppendCap,     // d slot old r        : slot += r, appended where it is when it can be
-    OpClosure,       // d n                 : a function or arrow expression, or a declaration
-    OpClass,         // d n
-    OpDefineMethod,  // o n k               : a method, getter or setter (k a computed key, or none)
-    OpArguments,     // d
-    OpNeedArguments, // d                   : made there, unless they have been (put off)
-    OpArgLen,        // d a                 : arguments.length, not making them for it
-    OpArgElem,       // d a k               : arguments[k]
-    OpRestArgs,      // d from              : the arguments from `from` on, as an array
-    OpJumpIfNotUndef,// s t
-    OpCheckObjectCoercible, // s           : destructuring null or undefined is a TypeError
-    OpIterGet,       // d s                 : an iterator record for s (as for-of and [a, b] = s)
-    OpIterValue,     // d it                : its next value, or undefined when it's done
-    OpIterNext,      // it d t              : its next value, or to t when it's done
-    OpIterRest,      // d it                : what's left of it, as an array
-    OpIterClose,     // it                  : closed, if it isn't done
-    OpIterCloseFin,  // it kind             : at a finally: closed, its errors dropped if one is on its way
-    OpObjRest,       // d s used            : s's own enumerable properties but the keys in the array `used`
-    OpPushEnv,       // i                   : a block's scope (block_envs[i]'s names), for what closures see of it
-    OpPopEnv,        //                     : back out of it
-    OpCopyEnv,       //                     : a for (let ...) loop's next turn: a copy of this turn's
-    OpSuperGet,      // d n k               : super.name (k none) or super[k], with this as receiver
-    OpSuperSet,      // n k v
-    OpSuperCall,     // d start argc arr    : super(...) in a derived constructor (arr: a spread's array, or none)
-    OpNewTarget,     // d
-    // d a b op: as OpBin, two numbers worked out here (anything else as OpBin does).
-    OpBAdd,
-    OpBSub,
-    OpBMul,
-    OpBBitAnd,
-    OpBBitOr,
-    OpBBitXor,
-    OpBShl,
-    OpBShr,
-    OpBUShr,
-    OpBLt,
-    OpBGt,
-    OpBLe,
-    OpBGe,
-    OpBStrictEq,
-    OpBStrictNe,
-    OpBDiv,
-    OpBMod,
-    OpBEq,           // == and != of two numbers (anything else as OpBin)
-    OpBNe,
-    // d a imm op: the same with a whole number for b (imm its int32 bits): `x >>> 7`, `i < 16`,
-    // `h | 0` without loading the number into a register first.
-    OpIAdd,
-    OpISub,
-    OpIBitAnd,
-    OpIBitOr,
-    OpIBitXor,
-    OpIShl,
-    OpIShr,
-    OpIUShr,
-    OpILt,
-    OpIGt,
-    OpILe,
-    OpIGe,
-    OpIStrictEq,
-    OpIStrictNe,
-    OpIMod,
-    // a b t (b a register) or a imm t (imm a whole number's int32 bits): to t when a OP b
-    // is true (…T) or false (…F). A condition tested where it's worked out: no boolean
-    // made to be tested by the next instruction.
-    OpJRStrictEqT,
-    OpJRStrictEqF,
-    OpJRLtT,
-    OpJRLtF,
-    OpJRLeT,
-    OpJRLeF,
-    OpJRGtT,
-    OpJRGtF,
-    OpJRGeT,
-    OpJRGeF,
-    OpJIStrictEqT,
-    OpJIStrictEqF,
-    OpJILtT,
-    OpJILtF,
-    OpJILeT,
-    OpJILeF,
-    OpJIGtT,
-    OpJIGtF,
-    OpJIGeT,
-    OpJIGeF,
-    OpJumpIfNotNullish, // s t
-    OpJumpIfNull,    // s t                 : s === null
-    OpJumpIfNotNull, // s t
-    OpReturnUndef,   //                     : return undefined
-    OpYield,         // d s                 : a generator's yield: d is what next() sends
-    OpYieldStar,     // d s                 : yield* s
-    OpAwait,         // d s
-    OpCount,
-};
+// (The instructions: vm_ops.h.)
 
 constexpr uint32_t kNone = 0xFFFFFFFFu;
 // A finally's kinds of leaving: normally, by return, by a throw; then each jump out.
@@ -199,6 +45,11 @@ constexpr int kFinNormal = 0, kFinReturn = 1, kFinThrow = 2, kFinJumps = 3;
 
 struct VmCode {
     std::vector<uint32_t> ops;
+    std::vector<uint32_t> starts;   // where each instruction begins (the JIT's walk)
+    // Machine code (jit.h), once it's been run enough: calls and loop turns counted.
+    std::unique_ptr<jit::Code> jit;
+    uint32_t heat = 0;
+    bool jit_tried = false;
     std::vector<Value> consts;
     std::vector<Node*> nodes;
     struct Handler {
@@ -503,6 +354,7 @@ private:
     // ── Code ──
 
     void emit(Opc op, std::initializer_list<uint32_t> args) {
+        code_->starts.push_back(static_cast<uint32_t>(code_->ops.size()));
         code_->ops.push_back(op);
         code_->ops.insert(code_->ops.end(), args.begin(), args.end());
     }
@@ -2120,6 +1972,27 @@ inline double numberMod(double x, double y) {
     return std::fmod(x, y);
 }
 inline int32_t toI32(double d) { return static_cast<int32_t>(static_cast<uint32_t>(static_cast<int64_t>(d))); }
+// The JIT's: how hot a function gets before it's compiled (a call counts so many loop
+// turns), and how many loop turns it runs before one goes by the interpreter's safe point.
+constexpr uint32_t kJitHeat = 2000, kJitCallHeat = 20;
+constexpr int32_t kJitFuel = 1000;
+
+bool vmProfiling();
+
+// Warmer by so much; compiled to machine code once hot enough (the code, if any).
+[[gnu::noinline]] const jit::Code* warm(VmCode& code, uint32_t by) {
+    if (code.jit_tried) return nullptr;
+    if ((code.heat += by) < kJitHeat && !jit::eager()) return nullptr;
+    code.jit_tried = true;
+    if (jit::enabled() && !vmProfiling()) {
+        std::vector<uint64_t> bits(code.consts.size());
+        static_assert(sizeof(Value) == sizeof(uint64_t));
+        if (!bits.empty()) std::memcpy(bits.data(), static_cast<const void*>(code.consts.data()), bits.size() * sizeof(uint64_t));
+        code.jit = jit::compile(code.ops, code.starts, bits);
+    }
+    return code.jit.get();
+}
+
 bool vmProfiling() {
     static const bool on = std::getenv("XWEB_JS_PROFILE") != nullptr;
     return on;
@@ -2381,6 +2254,24 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
     uint32_t pc = 0;
     uint32_t at = 0;   // where the instruction running now starts (for its handler)
     ThrowSite& site = throwSite();   // (this thread's: looked up once)
+    const auto siteAt = [&](uint32_t p) {
+        const Node* n = nodes[ops[p + 1]];
+        site.url = &prog_->url;
+        site.line_starts = &prog_->line_starts;
+        site.line = n->line;
+        site.offset = n->offset;
+    };
+
+    // Machine code: made once the function's been hot enough; then each instruction it
+    // has runs there, and the rest here (jit.h). jit_out: where it last stopped, which runs
+    // here once before it's gone back to.
+    const jit::Code* machine = code.jit_tried ? code.jit.get() : warm(code, kJitCallHeat);
+    jit::Frame jf;
+    jf.r = r;
+    jf.steps = rt_.stepCounter();
+    jf.budget = rt_.stepBudget();
+    jf.fuel = kJitFuel;
+    uint32_t jit_out = kNone;
 
     const auto nameError = [&](Node* nm) {
         rt_.throwError("ReferenceError", "can't use '" + utf8(nm->str) + "' before it's declared");
@@ -2419,16 +2310,19 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
         Value exception;
         try {
             for (;;) {
+                if (machine && pc != jit_out && machine->has(pc)) [[unlikely]] {
+                    jf.site = kNone;
+                    if (jit::stats()) jit::noteExit(256 + ops[pc]);
+                    pc = jit_out = machine->run(jf, pc);
+                    if (jf.site != kNone) siteAt(jf.site);
+                    if (jit::stats()) jit::noteExit(ops[pc]);
+                }
                 at = pc;
                 const uint32_t* o = ops + pc;
                 switch (static_cast<Opc>(o[0])) {
                     case OpSite: {
                         rt_.step();
-                        const Node* n = nodes[o[1]];
-                        site.url = &prog_->url;
-                        site.line_starts = &prog_->line_starts;
-                        site.line = n->line;
-                        site.offset = n->offset;
+                        siteAt(pc);
                         pc += 2;
                         break;
                     }
@@ -3330,7 +3224,12 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                         pc += 4;
                         break;
                     }
-                    case OpLoop: rt_.safePoint(); pc += 1; break;
+                    case OpLoop:
+                        rt_.safePoint();
+                        jf.fuel = kJitFuel;
+                        if (!code.jit_tried) [[unlikely]] machine = warm(code, 1);
+                        pc += 1;
+                        break;
                     case OpLoadCap: {
                         const Binding& b = cap(o[2]);
                         if (!b.initialized) nameError(nodes[o[3]]);

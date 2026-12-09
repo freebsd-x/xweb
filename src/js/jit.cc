@@ -1,0 +1,658 @@
+// The baseline JIT (jit.h): x86-64 machine code for the VM's fast paths.
+
+#include "jit.h"
+
+#include <sys/mman.h>
+
+#include <algorithm>
+#include <unordered_map>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#include "vm_ops.h"
+#include "xweb/js.h"
+
+namespace fbx::xweb::js::jit {
+
+bool enabled() {
+#if defined(__x86_64__)
+    static const bool on = std::getenv("XWEB_NO_JIT") == nullptr;
+    return on;
+#else
+    return false;
+#endif
+}
+
+bool eager() {
+    static const bool on = std::getenv("XWEB_JIT_EAGER") != nullptr;
+    return on;
+}
+
+namespace {
+struct ExitCounts {
+    uint64_t n[512] = {};
+    ~ExitCounts() {
+        std::vector<std::pair<uint64_t, uint32_t>> v;
+        for (uint32_t i = 0; i < 512; ++i)
+            if (n[i]) v.emplace_back(n[i], i);
+        std::sort(v.rbegin(), v.rend());
+        for (size_t i = 0; i < v.size() && i < 20; ++i) std::fprintf(stderr, "[jit] %s op %u: %llu\n", v[i].second >= 256 ? "came in at" : "stopped at", v[i].second & 255, static_cast<unsigned long long>(v[i].first));
+    }
+};
+ExitCounts& exitCounts() {
+    static ExitCounts c;
+    return c;
+}
+}  // namespace
+
+bool stats() {
+    static const bool on = std::getenv("XWEB_JIT_STATS") != nullptr;
+    return on;
+}
+
+void noteExit(uint32_t op) { ++exitCounts().n[op & 511]; }
+
+Code::~Code() {
+    if (mem_) munmap(mem_, size_);
+}
+
+uint32_t Code::run(Frame& f, uint32_t pc) const {
+    using Fn = uint32_t (*)(Frame*, const void*);
+    const Fn fn = reinterpret_cast<Fn>(mem_);
+    return fn(&f, static_cast<const char*>(mem_) + entry_[pc]);
+}
+
+#if defined(__x86_64__)
+
+namespace {
+
+// Values' bits (js.h): numbers are doubles below kTagBase; strings and BigInts (counted,
+// a reference held) from kCounted up.
+constexpr uint64_t kTagBase = 0xFFF8ull << 48;
+constexpr uint64_t kCounted = 0xFFFEull << 48;
+constexpr uint64_t kUndefined = 0xFFF8ull << 48, kNull = 0xFFF9ull << 48, kFalse = 0xFFFAull << 48, kTrue = kFalse | 1,
+                   kEmpty = 0xFFFBull << 48;
+constexpr uint64_t kNaN = 0x7FF8000000000000ull;
+
+// A register about to be written that holds a string: let go of it (undefined there
+// now). Called from the machine code; it can't throw.
+void releaseRegister(Value* v) noexcept { *v = Value::undefined(); }
+
+uint64_t doubleBits(double d) {
+    uint64_t b;
+    std::memcpy(&b, &d, sizeof b);
+    return b;
+}
+
+enum Reg : int { RAX = 0, RCX = 1, RDX = 2, RBX = 3, RSP = 4, RBP = 5, RSI = 6, RDI = 7, R8 = 8, R11 = 11, R12 = 12, R13 = 13, R14 = 14 };
+enum Cc : int { O = 0, B = 2, AE = 3, E = 4, NE = 5, BE = 6, A = 7, P = 0xA, NP = 0xB, LE = 0xE };
+constexpr int XMM0 = 0, XMM1 = 1;
+
+// Frame's fields (jit.h).
+constexpr int32_t kFrameR = 0, kFrameSteps = 8, kFrameBudget = 16, kFrameSite = 24, kFrameFuel = 28;
+
+struct Asm {
+    std::vector<uint8_t> b;
+
+    size_t pos() const { return b.size(); }
+    void u8(uint8_t x) { b.push_back(x); }
+    void u32(uint32_t x) {
+        for (int i = 0; i < 4; ++i) u8(static_cast<uint8_t>(x >> (8 * i)));
+    }
+    void u64(uint64_t x) {
+        for (int i = 0; i < 8; ++i) u8(static_cast<uint8_t>(x >> (8 * i)));
+    }
+    void patch32(size_t at, uint32_t x) {
+        for (int i = 0; i < 4; ++i) b[at + i] = static_cast<uint8_t>(x >> (8 * i));
+    }
+    void rex(bool w, int reg, int rm) {
+        const uint8_t r = static_cast<uint8_t>(0x40 | (w ? 8 : 0) | ((reg >> 3) << 2) | (rm >> 3));
+        if (r != 0x40) u8(r);
+    }
+    void modrr(int reg, int rm) { u8(static_cast<uint8_t>(0xC0 | ((reg & 7) << 3) | (rm & 7))); }
+    // [base + disp32]
+    void mem(int reg, int base, int32_t disp) {
+        u8(static_cast<uint8_t>(0x80 | ((reg & 7) << 3) | (base & 7)));
+        if ((base & 7) == RSP) u8(0x24);
+        u32(static_cast<uint32_t>(disp));
+    }
+
+    void load(int dst, int base, int32_t disp) { rex(true, dst, base); u8(0x8B); mem(dst, base, disp); }
+    void store(int base, int32_t disp, int src) { rex(true, src, base); u8(0x89); mem(src, base, disp); }
+    void storeImm32(int base, int32_t disp, uint32_t imm) { rex(false, 0, base); u8(0xC7); mem(0, base, disp); u32(imm); }
+    void movImm(int dst, uint64_t imm) {
+        u8(static_cast<uint8_t>(0x48 | (dst >> 3)));
+        u8(static_cast<uint8_t>(0xB8 + (dst & 7)));
+        u64(imm);
+    }
+    void mov(int dst, int src) { rex(true, src, dst); u8(0x89); modrr(src, dst); }
+    void mov32(int dst, int src) { rex(false, src, dst); u8(0x89); modrr(src, dst); }
+    void xor64(int dst, int src) { rex(true, src, dst); u8(0x31); modrr(src, dst); }
+    void cmp(int a, int b2) { rex(true, b2, a); u8(0x39); modrr(b2, a); }   // flags of a - b
+    void cmpMem(int a, int base, int32_t disp) { rex(true, a, base); u8(0x3B); mem(a, base, disp); }
+    void addImm8(int r, int8_t imm) { rex(true, 0, r); u8(0x83); modrr(0, r); u8(static_cast<uint8_t>(imm)); }
+    void testImm32(int r, uint32_t imm) { rex(false, 0, r); u8(0xF7); modrr(0, r); u32(imm); }
+    void subMem32Imm8(int base, int32_t disp, int8_t imm) { rex(false, 0, base); u8(0x83); mem(5, base, disp); u8(static_cast<uint8_t>(imm)); }
+    // 32-bit and/or/xor dst, src
+    void alu32(uint8_t op, int dst, int src) { rex(false, src, dst); u8(op); modrr(src, dst); }
+    // and 4, or 1, xor 6: dst op= imm
+    void alu32Imm(int ext, int dst, uint32_t imm) { rex(false, 0, dst); u8(0x81); modrr(ext, dst); u32(imm); }
+    // shl 4, shr 5, sar 7: by cl, or by an immediate
+    void shiftCl(int ext, int r) { rex(false, 0, r); u8(0xD3); modrr(ext, r); }
+    void shiftImm(int ext, int r, uint8_t n) { rex(false, 0, r); u8(0xC1); modrr(ext, r); u8(n); }
+    void setcc(int cc, int r8) { rex(false, 0, r8); u8(0x0F); u8(static_cast<uint8_t>(0x90 + cc)); modrr(0, r8); }
+    void andByte(int dst, int src) { u8(0x20); modrr(src, dst); }   // al, cl only
+    void orByte(int dst, int src) { u8(0x08); modrr(src, dst); }
+    void push(int r) { if (r >= 8) u8(0x41); u8(static_cast<uint8_t>(0x50 + (r & 7))); }
+    void pop(int r) { if (r >= 8) u8(0x41); u8(static_cast<uint8_t>(0x58 + (r & 7))); }
+    void callReg(int r) { rex(false, 0, r); u8(0xFF); modrr(2, r); }
+    void lea(int dst, int base, int32_t disp) { rex(true, dst, base); u8(0x8D); mem(dst, base, disp); }
+    void jmpReg(int r) { rex(false, 0, r); u8(0xFF); modrr(4, r); }
+    void ret() { u8(0xC3); }
+    void movImm32(int r, uint32_t imm) { if (r >= 8) u8(0x41); u8(static_cast<uint8_t>(0xB8 + (r & 7))); u32(imm); }
+
+    // xmm <-> general registers, scalar double arithmetic
+    void movqToX(int x, int r) { u8(0x66); rex(true, x, r); u8(0x0F); u8(0x6E); modrr(x, r); }
+    void movqFromX(int r, int x) { u8(0x66); rex(true, x, r); u8(0x0F); u8(0x7E); modrr(x, r); }
+    void sd(uint8_t op, int dst, int src) { u8(0xF2); u8(0x0F); u8(op); modrr(dst, src); }   // add 58, mul 59, sub 5C, div 5E
+    void ucomisd(int a, int b2) { u8(0x66); u8(0x0F); u8(0x2E); modrr(a, b2); }
+    void xorpd(int a, int b2) { u8(0x66); u8(0x0F); u8(0x57); modrr(a, b2); }
+    void cvttsd2si64(int r, int x) { u8(0xF2); rex(true, r, x); u8(0x0F); u8(0x2C); modrr(r, x); }
+    void cvtsi2sd32(int x, int r) { u8(0xF2); rex(false, x, r); u8(0x0F); u8(0x2A); modrr(x, r); }
+    void cvtsi2sd64(int x, int r) { u8(0xF2); rex(true, x, r); u8(0x0F); u8(0x2A); modrr(x, r); }
+
+    // Jumps, their rel32 patched later: where the operand is.
+    size_t jcc(int cc) { u8(0x0F); u8(static_cast<uint8_t>(0x80 + cc)); u32(0); return pos() - 4; }
+    size_t jmp() { u8(0xE9); u32(0); return pos() - 4; }
+    void bind(size_t operand, size_t to) { patch32(operand, static_cast<uint32_t>(static_cast<int64_t>(to) - static_cast<int64_t>(operand + 4))); }
+};
+
+class Compiler {
+public:
+    Compiler(const std::vector<uint32_t>& ops, const std::vector<uint32_t>& starts, const std::vector<uint64_t>& consts)
+        : ops_(ops), starts_(starts), consts_(consts) {}
+
+    bool run(std::vector<uint8_t>& out, std::vector<int32_t>& entry) {
+        entry.assign(ops_.size(), -1);
+        std::vector<int32_t> at(ops_.size(), -1);   // every instruction's code (an exit at least)
+        // Entry: (Frame* rdi, code rsi). rbx the registers, r12 the frame, r13 and r14 the
+        // number and counted boundaries.
+        a_.push(RBX);
+        a_.push(R12);
+        a_.push(R13);
+        a_.push(R14);
+        a_.load(RBX, RDI, kFrameR);
+        a_.mov(R12, RDI);
+        a_.movImm(R13, kTagBase);
+        a_.movImm(R14, kCounted);
+        a_.jmpReg(RSI);
+        epilogue_ = a_.pos();
+        a_.pop(R14);
+        a_.pop(R13);
+        a_.pop(R12);
+        a_.pop(RBX);
+        a_.ret();
+
+        size_t fast = 0;
+        std::vector<uint32_t> fast_at;
+        for (size_t i = 0; i < starts_.size(); ++i) {
+            const uint32_t pc = starts_[i];
+            at[pc] = static_cast<int32_t>(a_.pos());
+            pc_ = pc;
+            exits_here_.clear();
+            releases_here_.clear();
+            const size_t jumps_before = jumps_.size();
+            if (op(pc)) {
+                fast_at.push_back(pc);
+                // Where it goes on: where it jumps, and the next instruction unless it
+                // only jumps.
+                std::vector<uint32_t>& next = succ_[pc];
+                for (size_t j = jumps_before; j < jumps_.size(); ++j) next.push_back(jumps_[j].second);
+                const Opc k = static_cast<Opc>(ops_[pc]);
+                if (k != OpJump && k != OpJumpIfTrue && k != OpJumpIfFalse && i + 1 < starts_.size()) next.push_back(starts_[i + 1]);
+                ++fast;
+                // Its guards' way out (the interpreter runs it), and its register let go of.
+                if (!exits_here_.empty() || !releases_here_.empty()) {
+                    const size_t skip = a_.jmp();
+                    if (!exits_here_.empty()) {
+                        const size_t stub = a_.pos();
+                        for (size_t j : exits_here_) a_.bind(j, stub);
+                        exitTo(pc);
+                    }
+                    for (const auto& [j, d] : releases_here_) {
+                        a_.bind(j, a_.pos());
+                        a_.lea(RDI, RBX, reg(d));
+                        a_.movImm(RAX, reinterpret_cast<uint64_t>(&releaseRegister));
+                        a_.addImm8(RSP, -8);   // (the stack 16-aligned at the call)
+                        a_.callReg(RAX);
+                        a_.addImm8(RSP, 8);
+                        const size_t again = a_.jmp();
+                        a_.bind(again, static_cast<size_t>(at[pc]));
+                    }
+                    a_.bind(skip, a_.pos());
+                }
+            } else {
+                exitTo(pc);
+            }
+        }
+        // Falling off the end (never, as compiled: a return ends each function).
+        exitTo(static_cast<uint32_t>(ops_.size()));
+        if (fast == 0) return false;
+        // Coming in and going out cost about as much as several instructions here save:
+        // only where at least so many follow (the longer way at a branch, as round a loop:
+        // a loop of nothing else counts as no end of them) is it worth it. So a loop that
+        // calls out each turn stays the interpreter's.
+        {
+            std::unordered_map<uint32_t, uint32_t> run;   // how many follow, to kWorthIt
+            for (uint32_t pc : fast_at) run[pc] = kWorthIt;
+            for (bool changed = true; changed;) {
+                changed = false;
+                for (uint32_t pc : fast_at) {
+                    uint32_t most = 0;
+                    for (uint32_t s : succ_[pc]) {
+                        const auto it = run.find(s);
+                        most = std::max(most, it == run.end() ? 0 : it->second);
+                    }
+                    const uint32_t v = std::min<uint32_t>(most + 1, kWorthIt);
+                    if (v < run[pc]) {
+                        run[pc] = v;
+                        changed = true;
+                    }
+                }
+            }
+            for (uint32_t pc : fast_at)
+                if (run[pc] >= kWorthIt) entry[pc] = at[pc];
+        }
+        for (const auto& [operand, target] : jumps_) {
+            if (target >= at.size() || at[target] < 0) return false;
+            a_.bind(operand, static_cast<size_t>(at[target]));
+        }
+        out = std::move(a_.b);
+        return true;
+    }
+
+private:
+    const std::vector<uint32_t>& ops_;
+    const std::vector<uint32_t>& starts_;
+    const std::vector<uint64_t>& consts_;
+    Asm a_;
+    size_t epilogue_ = 0;
+    uint32_t pc_ = 0;
+    std::vector<size_t> exits_here_;
+    std::vector<std::pair<size_t, uint32_t>> releases_here_;
+    std::vector<std::pair<size_t, uint32_t>> jumps_;
+    std::unordered_map<uint32_t, std::vector<uint32_t>> succ_;
+    static constexpr uint32_t kWorthIt = 12;
+
+    static int32_t reg(uint32_t i) { return static_cast<int32_t>(i * 8); }
+    void exitTo(uint32_t pc) {
+        a_.movImm32(RAX, pc);
+        const size_t j = a_.jmp();
+        a_.bind(j, epilogue_);
+    }
+    void guard(int cc) { exits_here_.push_back(a_.jcc(cc)); }
+    void jumpTo(int cc, uint32_t target) { jumps_.emplace_back(a_.jcc(cc), target); }
+    void jumpTo(uint32_t target) { jumps_.emplace_back(a_.jmp(), target); }
+
+    // Register i as a number into xmm x (through gpr g), or out.
+    void number(int x, int g, uint32_t i) {
+        a_.load(g, RBX, reg(i));
+        a_.cmp(g, R13);
+        guard(AE);
+        a_.movqToX(x, g);
+    }
+    void immediate(int x, int32_t v) {
+        a_.movImm(RCX, doubleBits(static_cast<double>(v)));
+        a_.movqToX(x, RCX);
+    }
+    // The register written mustn't hold a reference (a string's) to let go of.
+    // (It does: let go of it, then the instruction again from its start.)
+    void plainDest(uint32_t d) {
+        a_.load(RDX, RBX, reg(d));
+        a_.cmp(RDX, R14);
+        releases_here_.emplace_back(a_.jcc(AE), d);
+    }
+    void storeDouble(uint32_t d, int x) {
+        a_.ucomisd(x, x);
+        a_.movqFromX(RAX, x);
+        const size_t ok = a_.jcc(NP);
+        a_.movImm(RAX, kNaN);
+        a_.bind(ok, a_.pos());
+        a_.store(RBX, reg(d), RAX);
+    }
+    void storeInt32(uint32_t d, int g, bool is_unsigned) {
+        if (is_unsigned) {
+            a_.mov32(g, g);
+            a_.cvtsi2sd64(XMM0, g);
+        } else {
+            a_.cvtsi2sd32(XMM0, g);
+        }
+        a_.movqFromX(RAX, XMM0);
+        a_.store(RBX, reg(d), RAX);
+    }
+    // The flags' condition (and for == and !=, the parity a NaN sets) as a boolean in d.
+    void storeFlag(uint32_t d, int cc) {
+        a_.movImm(RAX, kFalse);   // (leaves the flags)
+        if (cc == E) {
+            a_.setcc(E, RAX);
+            a_.setcc(NP, RCX);
+            a_.andByte(RAX, RCX);
+        } else if (cc == NE) {
+            a_.setcc(NE, RAX);
+            a_.setcc(P, RCX);
+            a_.orByte(RAX, RCX);
+        } else {
+            a_.setcc(cc, RAX);
+        }
+        a_.store(RBX, reg(d), RAX);
+    }
+    // xmm0 to a whole number in gpr g (as ToInt32 does, for the VM's range), or out.
+    void toInt(int g, int x) {
+        a_.cvttsd2si64(g, x);
+        a_.movImm(R11, 0x8000000000000000ull);
+        a_.cmp(g, R11);
+        guard(E);
+    }
+    // x OP y compared (xmm0, xmm1): the condition that's true when it holds.
+    int compare(Opc kind) {
+        switch (kind) {
+            case OpBLt: a_.ucomisd(XMM1, XMM0); return A;
+            case OpBLe: a_.ucomisd(XMM1, XMM0); return AE;
+            case OpBGt: a_.ucomisd(XMM0, XMM1); return A;
+            case OpBGe: a_.ucomisd(XMM0, XMM1); return AE;
+            case OpBStrictEq: case OpBEq: a_.ucomisd(XMM0, XMM1); return E;
+            default: a_.ucomisd(XMM0, XMM1); return NE;
+        }
+    }
+    static int negate(int cc) {
+        switch (cc) {
+            case A: return BE;
+            case AE: return B;
+            default: return cc ^ 1;
+        }
+    }
+    // A conditional jump on x OP y: to t when it's `when`. (== and != mind the NaN.)
+    void jumpOn(Opc kind, bool when, uint32_t t) {
+        const int cc = compare(kind);
+        const bool eq = kind == OpBStrictEq;
+        if (eq) {
+            if (when) {
+                const size_t nan = a_.jcc(P);
+                jumpTo(E, t);
+                a_.bind(nan, a_.pos());
+            } else {
+                jumpTo(P, t);
+                jumpTo(NE, t);
+            }
+            return;
+        }
+        jumpTo(when ? cc : negate(cc), t);
+    }
+
+    bool op(uint32_t pc) {
+        const uint32_t* o = ops_.data() + pc;
+        switch (static_cast<Opc>(o[0])) {
+            case OpSite: {
+                a_.load(RAX, R12, kFrameSteps);
+                a_.load(RCX, RAX, 0);
+                a_.addImm8(RCX, 1);
+                a_.testImm32(RCX, 0x3FFF);
+                guard(E);
+                a_.load(RDX, R12, kFrameBudget);
+                a_.cmpMem(RCX, RDX, 0);
+                guard(A);
+                a_.store(RAX, 0, RCX);
+                a_.storeImm32(R12, kFrameSite, pc);
+                return true;
+            }
+            case OpLoop:
+                a_.subMem32Imm8(R12, kFrameFuel, 1);
+                guard(LE);
+                return true;
+            case OpUndef: case OpNull: case OpTrue: case OpFalse: case OpEmpty: case OpInt: {
+                plainDest(o[1]);
+                uint64_t v = kUndefined;
+                switch (static_cast<Opc>(o[0])) {
+                    case OpNull: v = kNull; break;
+                    case OpTrue: v = kTrue; break;
+                    case OpFalse: v = kFalse; break;
+                    case OpEmpty: v = kEmpty; break;
+                    case OpInt: v = doubleBits(static_cast<double>(o[2])); break;
+                    default: break;
+                }
+                a_.movImm(RAX, v);
+                a_.store(RBX, reg(o[1]), RAX);
+                return true;
+            }
+            case OpConst: {
+                // A number, or anything else held without a count (the code's constants
+                // keep it alive); a string is the interpreter's.
+                if (o[2] >= consts_.size() || consts_[o[2]] >= kCounted) return false;
+                plainDest(o[1]);
+                a_.movImm(RAX, consts_[o[2]]);
+                a_.store(RBX, reg(o[1]), RAX);
+                return true;
+            }
+            case OpToNumeric: case OpPlus: {
+                number(XMM0, RAX, o[2]);
+                plainDest(o[1]);
+                a_.store(RBX, reg(o[1]), RAX);
+                return true;
+            }
+            case OpNeg: {
+                number(XMM0, RAX, o[2]);
+                plainDest(o[1]);
+                a_.movImm(RCX, 0x8000000000000000ull);
+                a_.xor64(RAX, RCX);   // the sign flipped (0 to -0, as it should)
+                a_.movqToX(XMM0, RAX);
+                storeDouble(o[1], XMM0);
+                return true;
+            }
+            case OpBitNot: {
+                number(XMM0, RAX, o[2]);
+                plainDest(o[1]);
+                toInt(RAX, XMM0);
+                a_.alu32Imm(6, RAX, 0xFFFFFFFFu);
+                storeInt32(o[1], RAX, false);
+                return true;
+            }
+            case OpAddInPlace: {
+                number(XMM0, RAX, o[1]);
+                number(XMM1, RCX, o[2]);
+                a_.sd(0x58, XMM0, XMM1);
+                storeDouble(o[1], XMM0);
+                return true;
+            }
+            case OpMov: case OpLoadLex: {
+                a_.load(RAX, RBX, reg(o[2]));
+                a_.cmp(RAX, R14);
+                guard(AE);
+                if (o[0] == OpLoadLex) {
+                    a_.movImm(RCX, kEmpty);
+                    a_.cmp(RAX, RCX);
+                    guard(E);
+                }
+                plainDest(o[1]);
+                a_.store(RBX, reg(o[1]), RAX);
+                return true;
+            }
+            case OpJump: jumpTo(o[1]); return true;
+            case OpJumpIfTrue: case OpJumpIfFalse: {
+                const bool on_true = o[0] == OpJumpIfTrue;
+                a_.load(RAX, RBX, reg(o[1]));
+                a_.cmp(RAX, R13);
+                const size_t not_number = a_.jcc(AE);
+                a_.movqToX(XMM0, RAX);
+                a_.xorpd(XMM1, XMM1);
+                a_.ucomisd(XMM0, XMM1);   // 0, -0 and NaN set ZF: false
+                jumpTo(on_true ? NE : E, o[2]);
+                jumpTo(pc + 3);
+                a_.bind(not_number, a_.pos());
+                const std::pair<uint64_t, bool> known[] = {{kTrue, true}, {kFalse, false}, {kUndefined, false}, {kNull, false}};
+                for (const auto& [bits, truthy] : known) {
+                    a_.movImm(RCX, bits);
+                    a_.cmp(RAX, RCX);
+                    if (truthy == on_true) jumpTo(E, o[2]);
+                    else jumpTo(E, pc + 3);
+                }
+                exits_here_.push_back(a_.jmp());   // anything else (an object, a string): out
+                return true;
+            }
+            case OpBAdd: case OpBSub: case OpBMul: case OpBDiv: {
+                number(XMM0, RAX, o[2]);
+                number(XMM1, RCX, o[3]);
+                plainDest(o[1]);
+                const uint8_t code = o[0] == OpBAdd ? 0x58 : o[0] == OpBSub ? 0x5C : o[0] == OpBMul ? 0x59 : 0x5E;
+                a_.sd(code, XMM0, XMM1);
+                storeDouble(o[1], XMM0);
+                return true;
+            }
+            case OpIAdd: case OpISub: {
+                number(XMM0, RAX, o[2]);
+                plainDest(o[1]);
+                immediate(XMM1, static_cast<int32_t>(o[3]));
+                a_.sd(o[0] == OpIAdd ? 0x58 : 0x5C, XMM0, XMM1);
+                storeDouble(o[1], XMM0);
+                return true;
+            }
+            case OpInc: case OpDec: {
+                number(XMM0, RAX, o[2]);
+                plainDest(o[1]);
+                immediate(XMM1, 1);
+                a_.sd(o[0] == OpInc ? 0x58 : 0x5C, XMM0, XMM1);
+                storeDouble(o[1], XMM0);
+                return true;
+            }
+            case OpBLt: case OpBGt: case OpBLe: case OpBGe: case OpBStrictEq: case OpBStrictNe: case OpBEq: case OpBNe: {
+                number(XMM0, RAX, o[2]);
+                number(XMM1, RCX, o[3]);
+                plainDest(o[1]);
+                storeFlag(o[1], compare(static_cast<Opc>(o[0])));
+                return true;
+            }
+            case OpILt: case OpIGt: case OpILe: case OpIGe: {
+                number(XMM0, RAX, o[2]);
+                plainDest(o[1]);
+                immediate(XMM1, static_cast<int32_t>(o[3]));
+                const Opc as = o[0] == OpILt ? OpBLt : o[0] == OpIGt ? OpBGt : o[0] == OpILe ? OpBLe : OpBGe;
+                storeFlag(o[1], compare(as));
+                return true;
+            }
+            case OpIStrictEq: case OpIStrictNe: {
+                plainDest(o[1]);
+                const bool eq = o[0] == OpIStrictEq;
+                a_.load(RAX, RBX, reg(o[2]));
+                a_.cmp(RAX, R13);
+                const size_t not_number = a_.jcc(AE);
+                a_.movqToX(XMM0, RAX);
+                immediate(XMM1, static_cast<int32_t>(o[3]));
+                storeFlag(o[1], compare(eq ? OpBStrictEq : OpBStrictNe));
+                const size_t done = a_.jmp();
+                a_.bind(not_number, a_.pos());
+                a_.movImm(RAX, eq ? kFalse : kTrue);
+                a_.store(RBX, reg(o[1]), RAX);
+                a_.bind(done, a_.pos());
+                return true;
+            }
+            case OpBBitAnd: case OpBBitOr: case OpBBitXor: case OpBShl: case OpBShr: case OpBUShr: {
+                number(XMM0, RAX, o[2]);
+                number(XMM1, RCX, o[3]);
+                plainDest(o[1]);
+                toInt(RAX, XMM0);
+                toInt(RCX, XMM1);
+                switch (static_cast<Opc>(o[0])) {
+                    case OpBBitAnd: a_.alu32(0x21, RAX, RCX); break;
+                    case OpBBitOr: a_.alu32(0x09, RAX, RCX); break;
+                    case OpBBitXor: a_.alu32(0x31, RAX, RCX); break;
+                    case OpBShl: a_.shiftCl(4, RAX); break;
+                    case OpBShr: a_.shiftCl(7, RAX); break;
+                    default: a_.shiftCl(5, RAX); break;
+                }
+                storeInt32(o[1], RAX, o[0] == OpBUShr);
+                return true;
+            }
+            case OpIBitAnd: case OpIBitOr: case OpIBitXor: case OpIShl: case OpIShr: case OpIUShr: {
+                number(XMM0, RAX, o[2]);
+                plainDest(o[1]);
+                toInt(RAX, XMM0);
+                const uint32_t imm = o[3];
+                switch (static_cast<Opc>(o[0])) {
+                    case OpIBitAnd: a_.alu32Imm(4, RAX, imm); break;
+                    case OpIBitOr: a_.alu32Imm(1, RAX, imm); break;
+                    case OpIBitXor: a_.alu32Imm(6, RAX, imm); break;
+                    case OpIShl: a_.shiftImm(4, RAX, static_cast<uint8_t>(imm & 31)); break;
+                    case OpIShr: a_.shiftImm(7, RAX, static_cast<uint8_t>(imm & 31)); break;
+                    default: a_.shiftImm(5, RAX, static_cast<uint8_t>(imm & 31)); break;
+                }
+                storeInt32(o[1], RAX, o[0] == OpIUShr);
+                return true;
+            }
+            case OpJRLtT: case OpJRLtF: case OpJRLeT: case OpJRLeF: case OpJRGtT: case OpJRGtF: case OpJRGeT: case OpJRGeF:
+            case OpJRStrictEqT: case OpJRStrictEqF: {
+                number(XMM0, RAX, o[1]);
+                number(XMM1, RCX, o[2]);
+                const Opc k = static_cast<Opc>(o[0]);
+                const Opc as = k <= OpJRStrictEqF ? OpBStrictEq : k <= OpJRLtF ? OpBLt : k <= OpJRLeF ? OpBLe : k <= OpJRGtF ? OpBGt : OpBGe;
+                const bool when = k == OpJRStrictEqT || k == OpJRLtT || k == OpJRLeT || k == OpJRGtT || k == OpJRGeT;
+                jumpOn(as, when, o[3]);
+                return true;
+            }
+            case OpJILtT: case OpJILtF: case OpJILeT: case OpJILeF: case OpJIGtT: case OpJIGtF: case OpJIGeT: case OpJIGeF: {
+                number(XMM0, RAX, o[1]);
+                immediate(XMM1, static_cast<int32_t>(o[2]));
+                const Opc k = static_cast<Opc>(o[0]);
+                const Opc as = k <= OpJILtF ? OpBLt : k <= OpJILeF ? OpBLe : k <= OpJIGtF ? OpBGt : OpBGe;
+                const bool when = k == OpJILtT || k == OpJILeT || k == OpJIGtT || k == OpJIGeT;
+                jumpOn(as, when, o[3]);
+                return true;
+            }
+            case OpJIStrictEqT: case OpJIStrictEqF: {
+                const bool when = o[0] == OpJIStrictEqT;
+                a_.load(RAX, RBX, reg(o[1]));
+                a_.cmp(RAX, R13);
+                // Not a number: never equal.
+                if (when) {
+                    jumpTo(AE, pc + 4);
+                } else {
+                    jumpTo(AE, o[3]);
+                }
+                a_.movqToX(XMM0, RAX);
+                immediate(XMM1, static_cast<int32_t>(o[2]));
+                jumpOn(OpBStrictEq, when, o[3]);
+                return true;
+            }
+            default: return false;
+        }
+    }
+};
+
+}  // namespace
+
+std::unique_ptr<Code> compile(const std::vector<uint32_t>& ops, const std::vector<uint32_t>& starts, const std::vector<uint64_t>& consts) {
+    if (!enabled() || starts.empty()) return nullptr;
+    std::vector<uint8_t> bytes;
+    std::unique_ptr<Code> code(new Code);
+    Compiler c(ops, starts, consts);
+    if (!c.run(bytes, code->entry_)) return nullptr;
+    const size_t page = 4096;
+    const size_t size = (bytes.size() + page - 1) / page * page;
+    void* m = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (m == MAP_FAILED) return nullptr;
+    std::memcpy(m, bytes.data(), bytes.size());
+    if (mprotect(m, size, PROT_READ | PROT_EXEC) != 0) {
+        munmap(m, size);
+        return nullptr;
+    }
+    code->mem_ = m;
+    code->size_ = size;
+    return code;
+}
+
+#else
+
+std::unique_ptr<Code> compile(const std::vector<uint32_t>&, const std::vector<uint32_t>&, const std::vector<uint64_t>&) { return nullptr; }
+
+#endif
+
+}  // namespace fbx::xweb::js::jit

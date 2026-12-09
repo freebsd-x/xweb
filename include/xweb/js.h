@@ -701,6 +701,9 @@ public:
     std::function<void()> on_breathe;
     // A new task (an event, a timer) starts with the whole budget again.
     void resetSteps() { steps_ = 0; }
+    // For machine code that counts steps itself (js/jit.h).
+    uint64_t* stepCounter() noexcept { return &steps_; }
+    const uint64_t* stepBudget() const noexcept { return &step_budget_; }
 
     [[nodiscard]] Object* global() const noexcept { return global_; }
 

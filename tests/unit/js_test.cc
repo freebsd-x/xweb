@@ -1062,3 +1062,41 @@ TEST(Js, BreakOutOfALabeledBlockKeepsTheScopeAroundIt) {
                   "  return r.join() })()"),
               "1,5,1,1,5,1");
 }
+
+// The JIT (jit.h): loops long enough to be compiled partway through, through each of its
+// fast paths (numbers, bits and shifts past 32 bits, compares with NaN, -0, truthiness, a
+// register that held a string, constants) and out of them; the same as the interpreter
+// gives (XWEB_NO_JIT=1).
+TEST(Js, MachineCodeAgreesWithTheInterpreter) {
+    EXPECT_EQ(run(
+                  "(function () {\n"
+                  "  var out = [];\n"
+                  "  // numbers, bits, compares, truthiness, NaN and -0, strings in registers: each loop runs\n"
+                  "  // long enough to be compiled partway through\n"
+                  "  var s = 0, h = 0x12345678, c = 0, nan = 0, negz = 0, str = '', t = 0, f = 1.5;\n"
+                  "  for (var i = 0; i < 6000; i++) {\n"
+                  "    s += i * 0.5 - (i & 7);\n"
+                  "    h = ((h << 5) | (h >>> 27)) ^ (i * 2654435761);\n"
+                  "    h = (h + 0x9e3779b9) | 0;\n"
+                  "    h = h >> 1 ^ ~h;\n"
+                  "    var big = 4294967296 + i;\n"
+                  "    c += (big | 0) === i ? 1 : 0;\n"
+                  "    var q = (i % 3 ? 0 : Infinity) * 0;\n"
+                  "    if (q !== q) nan++;\n"
+                  "    if (Object.is(-(i & 1 ? 0 : -0), i & 1 ? -0 : 0)) negz++;\n"
+                  "    if (i % 500 === 0) str = 'x' + i;\n"
+                  "    var k = i;\n"
+                  "    k = 'k';\n"
+                  "    k = i;\n"
+                  "    if (k < 3000 && !(k >= 2999)) t++;\n"
+                  "    if (null || undefined || 0 || -0 || NaN || false) t += 1000;\n"
+                  "    f = f / 1.0001 + (i >= 5999);\n"
+                  "  }\n"
+                  "  out.push(s, h, c, nan, negz, str, t, f);\n"
+                  "  var u = 0, j = 0;\n"
+                  "  for (j = 0; j < 7000; j++) u = (u + j) >>> 3;\n"
+                  "  out.push(u, j);\n"
+                  "  return out.join();\n"
+                  "})()\n"),
+              "8977500,-1444690737,6000,2000,6000,x5500,2999,1.823242149388812,999,7000");
+}
