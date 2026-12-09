@@ -645,9 +645,18 @@ public:
     // wanted (the result's value); a page's scripts don't need one, and keeping each
     // statement's held on to strings a script then couldn't grow in place.
     Result evaluate(std::string_view source, std::string_view name = "script", bool want_value = true);
+    // The same, with `scope` as the script's own global: its names are looked up there
+    // first (then in the global object), and its var and function declarations are made
+    // there (a blank frame's script, its window an object over this one's global).
+    Result evaluateIn(std::string_view source, std::string_view name, Object* scope);
     // Whether statements' completion values are kept: while running code whose value
     // someone wants (eval, a script asked for its result).
     bool want_completion = true;
+
+private:
+    Result evaluateScript(std::string_view source, std::string_view name, bool want_value, Object* scope);
+
+public:
 
     // Modules. The loader fetches a module's source by its absolute URL and calls
     // `done` with it, now or later (from the embedder's event loop). Without one,

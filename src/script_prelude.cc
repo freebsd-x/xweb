@@ -2055,7 +2055,8 @@ const char* const kScriptPrelude = R"JS(
 
   // An <iframe>'s window, as a cross-origin one looks from outside: we don't run what's
   // inside, so messages to it go nowhere, but scripts that post to it carry on.
-  const framePost = global.__xwebFramePost, parentPost = global.__xwebParentPost, frameHtml = global.__xwebFrameHtml;
+  const framePost = global.__xwebFramePost, parentPost = global.__xwebParentPost, frameHtml = global.__xwebFrameHtml, frameScope = global.__xwebFrameScope;
+  delete global.__xwebFrameScope;
   delete global.__xwebFramePost;
   delete global.__xwebParentPost;
   delete global.__xwebFrameHtml;
@@ -2082,7 +2083,7 @@ const char* const kScriptPrelude = R"JS(
             get closed() { return !frame.isConnected; },
             get parent() { return global; }, get top() { return global; }, get opener() { return null; },
             get frames() { return w; }, get self() { return w; }, get window() { return w; }, get globalThis() { return w; }, length: 0,
-            get location() { return { get href() { return frame.src || 'about:blank'; }, replace() {}, assign() {} }; },
+            get location() { return frameLocation(frame); }, set location(v) {},
             get document() { return frameDocument(frame); },
           };
           w = Object.create(global);
@@ -2095,9 +2096,26 @@ const char* const kScriptPrelude = R"JS(
     });
     // Its document, when nothing's loaded in it (no src, or about:blank): a blank one of
     // its own, which pages write into (a webmail's message, chosun.com's loader:
-    // contentWindow.document.open()/write()). What it comes to is shown in the frame
-    // (its scripts not run: they'd be the page's, reaching into it).
-    const docs = new WeakMap();
+    // contentWindow.document.open()/write()). What it comes to is shown in the frame, and
+    // the scripts put in it run with its window as their global (ad tags write theirs
+    // into one), reaching this page's as a same-origin frame's do.
+    const docs = new WeakMap(), locations = new WeakMap(), opened = new WeakSet();
+    // Its location: the frame's src, or about:blank (the page's own URL once its document
+    // has been written, as document.open() makes it). Going elsewhere isn't done.
+    const frameLocation = (frame) => {
+      let l = locations.get(frame);
+      if (!l) {
+        const at = () => {
+          if (blank(frame)) return opened.has(frame) ? location : new URL('about:blank');
+          try { return new URL(frame.src, location.href); } catch { return new URL('about:blank'); }
+        };
+        l = { assign() {}, replace() {}, reload() {}, toString() { return this.href; } };
+        for (const k of ['href', 'protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash', 'origin'])
+          Object.defineProperty(l, k, { get() { return String(at()[k]); }, set() {}, enumerable: true, configurable: true });
+        locations.set(frame, l);
+      }
+      return l;
+    };
     const blank = frame => { const s = frame.getAttribute('src'); return !frame.hasAttribute('srcdoc') && (!s || s === 'about:blank'); };
     const frameDocument = (frame) => {
       if (!frame.isConnected) return null;
@@ -2122,12 +2140,13 @@ const char* const kScriptPrelude = R"JS(
           else d.appendChild(parsed.documentElement);
         };
         const methods = {
-          open() { written = ''; return this; },
+          open() { opened.add(frame); written = ''; return this; },
           close() { commit(); },
-          write(...parts) { if (written === null) written = ''; written += parts.join(''); queueMicrotask(commit); },
+          write(...parts) { opened.add(frame); if (written === null) written = ''; written += parts.join(''); queueMicrotask(commit); },
           writeln(...parts) { this.write(...parts, '\n'); },
         };
         for (const k of Object.keys(methods)) Object.defineProperty(d, k, { value: methods[k], writable: true, configurable: true });
+        if (blank(frame) && typeof frameScope === 'function') frameScope(d, frame.contentWindow);
         if (typeof MutationObserver === 'function')
           new MutationObserver(later).observe(d, { subtree: true, childList: true, attributes: true, characterData: true });
         docs.set(frame, d);

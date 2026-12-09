@@ -2437,8 +2437,10 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
     const auto findGlobal = [&](uint32_t ni) -> Value {
         Node* nm = code.nodes[ni];
         Object* with = nullptr;
+        // (Not cached when a with scope was passed on the way: its object may have the
+        // name later, and then it's that.)
         if (plain_global && global->elements.empty() && !findBinding(closure, nm->str, nullptr, nullptr, &with, nameHash(nm), nm) && !with &&
-            globalObject(closure) == global) {
+            nm->scope_hops != -2 && globalObject(closure) == global) {
             const ptrdiff_t at = global->ownPos(nameKey(nm), nameHash(nm));
             if (at >= 0)
                 if (const Property* p = global->ownAt(static_cast<size_t>(at), nameKey(nm), nameHash(nm)); p && !(p->flags & kAccessor)) {

@@ -276,6 +276,14 @@ void PageScript::Impl::installWorkers() {
         self->dirty = true;
         return Value::undefined();
     });
+    // __xwebFrameScope(document, window): a blank frame's document and its window, the
+    // global its scripts run with.
+    method(rt.global(), u"__xwebFrameScope", 2, [self](Runtime&, const Value&, Args a) {
+        Node* d = self->node(arg(a, 0));
+        if (!d || d->type != NodeType::Document || !arg(a, 1).isObject() || self->frame_scopes.size() >= 256) return Value::undefined();
+        self->frame_scopes[d] = arg(a, 1).asObject();
+        return Value::undefined();
+    });
     // __xwebFramePost(iframe, wire, targetOrigin): to a frame of this page.
     method(rt.global(), u"__xwebFramePost", 3, [self](Runtime& rt, const Value&, Args a) {
         if (!self->host.post_to_frame || !arg(a, 0).isObject()) return Value::undefined();

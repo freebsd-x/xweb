@@ -1063,6 +1063,17 @@ TEST(Js, BreakOutOfALabeledBlockKeepsTheScopeAroundIt) {
               "1,5,1,1,5,1");
 }
 
+// A name a function inside a with statement finds in the global object, until the with's
+// object has it: then it's that object's (a cache of where it was found once said global).
+TEST(Js, AWithsObjectGainingANameIsFoundThereAfterwards) {
+    EXPECT_EQ(run("var shadow = 'global', o = {}, g, before;"
+                  "with (o) { g = function () { return shadow; }; }"
+                  "for (var i = 0; i < 3000; i++) before = g();"
+                  "o.shadow = 'o';"
+                  "before + ',' + g()"),
+              "global,o");
+}
+
 // The JIT (jit.h): loops long enough to be compiled partway through, through each of its
 // fast paths (numbers, bits and shifts past 32 bits, compares with NaN, -0, truthiness, a
 // register that held a string, constants) and out of them; the same as the interpreter

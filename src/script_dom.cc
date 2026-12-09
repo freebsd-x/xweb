@@ -246,7 +246,11 @@ void PageScript::Impl::afterInsert(Node* parent, Node* child, Node* prev, Node* 
     queueMutation(u"childList", parent, {child}, {}, prev, next, nullptr, nullptr);
     if (parent->shadow_root) noteSlots(parent->shadow_root);
     if (Node* r = parent->shadow_host ? parent : const_cast<Node*>(parent->containingShadowRoot())) noteSlots(r);
-    if (!inDocument(parent)) return;
+    if (!inDocument(parent)) {
+        // A blank frame's document: its scripts run, as that frame's.
+        if (Object* scope = frameScopeOf(parent)) scriptsInserted(child, scope);
+        return;
+    }
     scriptsInserted(child);
     if (custom_definitions.empty()) return;
     std::vector<Node*> els;

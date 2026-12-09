@@ -1052,6 +1052,63 @@ TEST(Script, BlankFramesDocumentsAreShown) {
     EXPECT_EQ(p.console, "log:<p>two</p>\n");
 }
 
+TEST(Script, BlankFramesRunTheirScripts) {
+    Page p(R"(<body><iframe id=a></iframe><iframe id=c src="https://x.example/"></iframe><script>
+        var outer = 'page', shadow = 'global';
+        const w = document.getElementById('a').contentWindow;
+        w.handed = 5;
+        const d = w.document;
+        d.open();
+        d.write('<script>var inner = handed + 1; function f() { return [outer, inner, window === parent ? "same" : "own", document === parent.document].join(":"); }' +
+                ' function g() { return shadow; } let mine = 1; parent.fromFrame = typeof f + typeof mine;<\/script>');
+        d.close();
+        const s = d.createElement('script');
+        s.textContent = 'var late = inner * 2';
+        d.body.appendChild(s);
+        // (Something loaded in it: its document isn't the frame's, and runs nothing.)
+        const cd = document.getElementById('c').contentDocument, cs = cd.createElement('script');
+        cs.textContent = 'parent.ranInC = true';
+        cd.body.appendChild(cs);
+        let before;
+        for (let i = 0; i < 3000; i++) before = w.g();
+        w.shadow = 'frame';
+        console.log(w.inner, w.f(), w.late, typeof inner, fromFrame, typeof ranInC, 'outer' in w, w.hasOwnProperty('outer'), before, w.g());
+        </script>)");
+    EXPECT_EQ(p.console, "log:6 page:6:own:false 12 undefined functionnumber undefined true false global frame\n");
+}
+
+// An event fired by the browser outlives the collections its handlers' microtasks start.
+// (Read when freed, it's only sure to be seen with AddressSanitizer.)
+TEST(Script, AnEventIsKeptThroughItsMicrotasks) {
+    setenv("XWEB_GC_STRESS", "1", 1);
+    {
+        Page p(R"(<body><script>
+            const s = document.createElement('script');
+            s.src = 'chunk.js';
+            s.onload = () => { Promise.resolve().then(() => { let n = 0; for (let i = 0; i < 300000; i++) n += [{ i }].length; console.log('made', n); }); };
+            document.body.appendChild(s);
+            </script>)");
+        p.deliver();
+        EXPECT_EQ(p.console, "log:chunk ran undefined\nlog:made 300000\n");
+    }
+    unsetenv("XWEB_GC_STRESS");
+}
+
+// Scripts written into a blank frame together run in order, an external one waited for;
+// its location is the page's, its document having been opened.
+TEST(Script, BlankFramesScriptsRunInOrder) {
+    Page p(R"(<body><iframe id=a></iframe><iframe id=b></iframe><script>
+        const a = document.getElementById('a').contentWindow, b = document.getElementById('b').contentWindow;
+        console.log(b.location.href, b.location.search.split('&').length);
+        a.document.write('<script src="chunk.js"><\/script><script>console.log("inline after", window.chunkLoaded, window !== parent, ' +
+                         'location.href === parent.location.href, location.search.length)<\/script>');
+        a.document.close();
+        console.log('page', typeof chunkLoaded, typeof a.chunkLoaded);
+        </script>)");
+    p.deliver();
+    EXPECT_EQ(p.console, "log:about:blank 1\nlog:page undefined undefined\nlog:chunk ran undefined\nlog:inline after true true true 0\n") << p.console;
+}
+
 TEST(Script, ImageBitmapsAndBlobOrigins) {
     Page p(R"(<body><canvas id=c width=4 height=4></canvas><script>
         const out = [new URL('blob:https://a.example/1-2').origin, new URL('blob:file:///x').origin, new URL('blob:nothing').origin];

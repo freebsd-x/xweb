@@ -1590,9 +1590,17 @@ void Runtime::collect(bool mid_script) {
 // ── Evaluating scripts ────────────────────────────────────────────────────────
 
 Runtime::Result Runtime::evaluate(std::string_view source, std::string_view name, bool want_value) {
+    return evaluateScript(source, name, want_value, nullptr);
+}
+
+Runtime::Result Runtime::evaluateIn(std::string_view source, std::string_view name, Object* scope) {
+    return evaluateScript(source, name, false, scope);
+}
+
+Runtime::Result Runtime::evaluateScript(std::string_view source, std::string_view name, bool want_value, Object* scope) {
     if (!current_co && !onEngineStack()) {
         Result result;
-        runOnEngineStack([&] { result = evaluate(source, name, want_value); });
+        runOnEngineStack([&] { result = evaluateScript(source, name, want_value, scope); });
         return result;
     }
     struct WantValue {
@@ -1617,7 +1625,17 @@ Runtime::Result Runtime::evaluate(std::string_view source, std::string_view name
     programs_.push_back(prog);
     try {
         Interpreter interp(*this, prog);
-        result.value = interp.runScript(global_env_);
+        if (scope) {
+            // Its names through `scope` (as a with statement's), its declarations on it,
+            // its let and const in a scope of their own.
+            Env* over = allocate<Env>(global_env_);
+            over->with_object = scope;
+            env_stack.push_back(over);   // (kept through what's allocated next; dropped below)
+            Env* lex = allocate<Env>(over);
+            result.value = interp.runEval(lex, nullptr, scope, prog->top->strict);
+        } else {
+            result.value = interp.runScript(global_env_);
+        }
         result.ok = true;
     } catch (const Thrown& t) {
         try {

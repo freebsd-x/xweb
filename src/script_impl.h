@@ -283,6 +283,7 @@ struct PageScript::Impl {
                           proto_html_element, proto_svg_element, proto_unknown, proto_fragment, proto_shadow_root})
             if (p) roots.push_back(Value::object(p));
         for (auto& [name, p] : interface_protos) roots.push_back(Value::object(p));
+        for (auto& [d, w] : frame_scopes) roots.push_back(Value::object(w));
     }
 
     Runtime rt;
@@ -1024,6 +1025,12 @@ struct PageScript::Impl {
 
     // Dispatches through the target's ancestors and the window; true unless cancelled.
     bool dispatch(Object* target_obj, Object* event) {
+        // Held until it's over: this may be on the browser's stack, which a collection
+        // mid-script doesn't scan, and the microtasks at the end may start one (a
+        // script's load event was freed there, then asked whether it was prevented).
+        std::vector<Value> held{Value::object(target_obj), Value::object(event)};
+        rt.temp_lists.push_back(&held);
+        struct Unroot { Runtime& rt; ~Unroot() { rt.temp_lists.pop_back(); } } unroot{rt};
         const std::u16string type = rt.toStringValue(rt.get(Value::object(event), u"type"));
         const bool bubbles = rt.toBoolean(rt.get(Value::object(event), u"bubbles"));
         rt.put(event, u"target", Value::object(target_obj), js::kEnumerable | js::kWritable);
@@ -1093,11 +1100,17 @@ struct PageScript::Impl {
     std::function<std::optional<std::string>(const std::string&)> source;
     std::vector<const Node*> ran;   // each script runs once
 
-    void runScript(Node* s) {
+    // `scope`: a blank frame's window, for a script in its document.
+    void runScript(Node* s, Object* scope = nullptr) {
         if (std::find(ran.begin(), ran.end(), s) != ran.end() || !runnable(s)) return;
         ran.push_back(s);
+        if (scope && isModule(s)) return;   // (not in frames yet)
         if (const std::string* src = s->attr("src")) {
             const std::string url = resolveUrl(host.base, *src);
+            if (scope) {
+                fetchFrameScript(s, url, {});
+                return;
+            }
             if (const auto w = waited.find(url); w != waited.end()) {
                 std::optional<std::string> body = std::move(w->second);
                 waited.erase(w);
@@ -1131,13 +1144,55 @@ struct PageScript::Impl {
             fire(s, u"error", false, false);
             return;
         }
-        runScriptCode(s, s->textContent(), "inline script");
+        runScriptCode(s, s->textContent(), scope ? "inline script (frame)" : "inline script", scope);
     }
 
     static constexpr int kMaxPendingScriptFetches = 64;
     int pending_script_fetches = 0;
 
-    void runScriptCode(Node* s, std::string code, const std::string& name) {
+    // A blank frame's external script: fetched, run if its document still has a window by
+    // then, and then `then`.
+    void fetchFrameScript(Node* s, const std::string& url, std::function<void()> then) {
+        if (!host.fetch_script || pending_script_fetches >= kMaxPendingScriptFetches) {
+            fire(s, u"error", false, false);
+            if (then) then();
+            return;
+        }
+        ++pending_script_fetches;
+        const Node* root = s;
+        while (root->parent) root = root->parent;
+        const std::string* cs = s->attr("charset");
+        host.fetch_script(url, cs ? *cs : std::string{}, false, [this, s, url, root, then = std::move(then)](std::optional<std::string> body) {
+            --pending_script_fetches;
+            rt.setStepBudget(kTaskBudget);
+            const auto it = frame_scopes.find(root);
+            if (!body || it == frame_scopes.end()) task([&] { fire(s, u"error", false, false); });
+            else runScriptCode(s, std::move(*body), url, it->second);
+            drainMicrotasks();
+            if (then) then();
+            dirty = true;
+        });
+    }
+
+    // The scripts that came into a blank frame's document at once (a document.write), in
+    // order: each after the one before it, an external one waited for (as a parser would).
+    void runFrameScripts(std::shared_ptr<const std::vector<Node*>> list, size_t i, const Node* root) {
+        for (; i < list->size(); ++i) {
+            Node* s = (*list)[i];
+            const auto it = frame_scopes.find(root);
+            if (it == frame_scopes.end()) return;
+            const std::string* src = s->attr("src");
+            if (src && !s->attr("async") && !s->attr("defer") && !isModule(s) && runnable(s) &&
+                std::find(ran.begin(), ran.end(), s) == ran.end()) {
+                ran.push_back(s);
+                fetchFrameScript(s, resolveUrl(host.base, *src), [this, list, i, root] { runFrameScripts(list, i + 1, root); });
+                return;
+            }
+            runScript(s, it->second);
+        }
+    }
+
+    void runScriptCode(Node* s, std::string code, const std::string& name, Object* scope = nullptr) {
         // XWEB_DEBUG_PERF: each script that took a while, for finding a slow page's.
         static const bool perf = std::getenv("XWEB_DEBUG_PERF") != nullptr;
         const auto started = std::chrono::steady_clock::now();
@@ -1169,19 +1224,19 @@ struct PageScript::Impl {
             return;
         }
         current_script = s;
-        const Runtime::Result r = rt.evaluate(code, name, false);
+        const Runtime::Result r = scope ? rt.evaluateIn(code, name, scope) : rt.evaluate(code, name, false);
         if (!r.ok) report(r.error + (r.where.empty() ? " (" + name + ")" : r.where));
         // The microtask checkpoint is part of running the script, before currentScript is
         // put back: what a script's promises do next still sees it (Turbopack's runtime
         // awaits its chunks, then reads currentScript; Next.js stopped there).
         drainMicrotasks();
-        flushWrites(s);
+        if (!scope) flushWrites(s);   // (a frame's document.write is its document's own)
         current_script = saved;
         if (s->attr("src")) fire(s, u"load", false, false);
     }
 
     // Scripts that just came into the document (appendChild, innerHTML) run now.
-    void scriptsInserted(Node* root) {
+    void scriptsInserted(Node* root, Object* scope = nullptr) {
         // Even during the first pass: its list was made before any script ran, so one a
         // script adds is never in it. (Each runs once whichever way it's reached.)
         std::vector<Node*> found;
@@ -1191,13 +1246,19 @@ struct PageScript::Impl {
             todo.pop_back();
             if (n->isHtml("script")) {
                 // (Written while parsing: queued to run next, not now; see insertWritten.)
-                if (writing && !n->attr("async") && !n->attr("defer") && !isModule(n) && written_scripts.size() < 1000) written_scripts.push_back(n);
+                if (!scope && writing && !n->attr("async") && !n->attr("defer") && !isModule(n) && written_scripts.size() < 1000) written_scripts.push_back(n);
                 else found.push_back(n);
             }
-            else if (n->isHtml("link")) linkInserted(n);
+            else if (n->isHtml("link") && !scope) linkInserted(n);
             todo.insert(todo.end(), n->children.rbegin(), n->children.rend());
         }
-        for (Node* s : found) runScript(s);
+        if (scope && found.size() > 1) {
+            const Node* top = found.front();
+            while (top->parent) top = top->parent;
+            runFrameScripts(std::make_shared<const std::vector<Node*>>(std::move(found)), 0, top);
+            return;
+        }
+        for (Node* s : found) runScript(s, scope);
     }
     // A stylesheet's <link> (or a style's preload) put in the page for a sheet that's
     // here already: its "load" as a task, as from a cache (React waits on it).
@@ -1299,6 +1360,15 @@ struct PageScript::Impl {
     bool canvas_drawn = false;   // a canvas has new pixels (takeCanvasDrawn())
     Value blob_lookup;   // the prelude's: a blob: URL's [bytes, type], or null
     std::unordered_map<const Node*, std::string> frame_html;   // blank frames' documents, as HTML (__xwebFrameHtml)
+    // Blank frames' documents (their nodes) and their windows: scripts that come into one
+    // run with that window as their global (__xwebFrameScope).
+    std::unordered_map<const Node*, Object*> frame_scopes;
+    Object* frameScopeOf(const Node* n) const {
+        if (frame_scopes.empty() || !n) return nullptr;
+        while (n->parent) n = n->parent;
+        const auto it = frame_scopes.find(n);
+        return it == frame_scopes.end() ? nullptr : it->second;
+    }
     // A canvas's pixels as they'd be shown, whichever its context.
     std::shared_ptr<const Raster> canvasPixels(Node* canvas);
     // WebGL contexts (script_webgl.cc), by the prelude's number for each.
