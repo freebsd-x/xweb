@@ -2055,9 +2055,10 @@ const char* const kScriptPrelude = R"JS(
 
   // An <iframe>'s window, as a cross-origin one looks from outside: we don't run what's
   // inside, so messages to it go nowhere, but scripts that post to it carry on.
-  const framePost = global.__xwebFramePost, parentPost = global.__xwebParentPost;
+  const framePost = global.__xwebFramePost, parentPost = global.__xwebParentPost, frameHtml = global.__xwebFrameHtml;
   delete global.__xwebFramePost;
   delete global.__xwebParentPost;
+  delete global.__xwebFrameHtml;
   if (typeof HTMLIFrameElement === 'function') {
     const frames = new WeakMap();
     Object.defineProperty(HTMLIFrameElement.prototype, 'contentWindow', {
@@ -2092,16 +2093,43 @@ const char* const kScriptPrelude = R"JS(
       },
       configurable: true, enumerable: true,
     });
-    // Its document: a blank one of its own (nothing loads in frames yet), which loaders
-    // write their tags into (chosun.com's: contentWindow.document.open()).
+    // Its document, when nothing's loaded in it (no src, or about:blank): a blank one of
+    // its own, which pages write into (a webmail's message, chosun.com's loader:
+    // contentWindow.document.open()/write()). What it comes to is shown in the frame
+    // (its scripts not run: they'd be the page's, reaching into it).
     const docs = new WeakMap();
+    const blank = frame => { const s = frame.getAttribute('src'); return !frame.hasAttribute('srcdoc') && (!s || s === 'about:blank'); };
     const frameDocument = (frame) => {
       if (!frame.isConnected) return null;
       let d = docs.get(frame);
       if (!d && typeof DOMParser === 'function') {
         d = new DOMParser().parseFromString('<!doctype html><html><head></head><body></body></html>', 'text/html');
-        for (const [k, f] of [['open', function () { return this; }], ['close', function () {}], ['write', function () {}], ['writeln', function () {}]])
-          Object.defineProperty(d, k, { value: f, writable: true, configurable: true });
+        let written = null, queued = false, shown = '';
+        const show = () => {
+          queued = false;
+          if (!blank(frame) || typeof frameHtml !== 'function') return;
+          const html = d.documentElement ? d.documentElement.outerHTML : '';
+          if (html !== shown) frameHtml(frame, shown = html);
+        };
+        const later = () => { if (!queued) { queued = true; queueMicrotask(show); } };
+        // What's been written, made the document (at close(), or once the script that
+        // wrote it is done).
+        const commit = () => {
+          if (written === null) return;
+          const parsed = new DOMParser().parseFromString(written, 'text/html');
+          written = null;
+          if (d.documentElement) d.replaceChild(parsed.documentElement, d.documentElement);
+          else d.appendChild(parsed.documentElement);
+        };
+        const methods = {
+          open() { written = ''; return this; },
+          close() { commit(); },
+          write(...parts) { if (written === null) written = ''; written += parts.join(''); queueMicrotask(commit); },
+          writeln(...parts) { this.write(...parts, '\n'); },
+        };
+        for (const k of Object.keys(methods)) Object.defineProperty(d, k, { value: methods[k], writable: true, configurable: true });
+        if (typeof MutationObserver === 'function')
+          new MutationObserver(later).observe(d, { subtree: true, childList: true, attributes: true, characterData: true });
         docs.set(frame, d);
       }
       return d || null;

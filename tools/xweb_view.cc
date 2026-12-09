@@ -3306,6 +3306,8 @@ private:
             // (srcdoc, if it has one, before src: its page is that text. Told apart by the
             // text, so a new one is a new page.)
             const std::string* srcdoc = op.node->attr("srcdoc");
+            // (Nothing loaded in it, but its document written by the page's script: that.)
+            if (!srcdoc && (!src || src->empty() || *src == "about:blank") && owner->script) srcdoc = owner->script->frameHtml(op.node);
             const std::string url = srcdoc ? std::string(kSrcdoc) : src && !src->empty() ? web::resolveUrl(owner->base, *src) : std::string{};
             if (url.empty() ||
                 !(srcdoc || url.starts_with("http://") || url.starts_with("https://") || (url.starts_with("file:") && owner->url.starts_with("file:"))))
@@ -3478,11 +3480,18 @@ public:
             const uint64_t mine = generation_.load();
             // <iframe srcdoc>: its page is that text, with the page's base URL.
             std::optional<std::string> srcdoc;
-            if (url == kSrcdoc)
-                if (const std::string* s = iframe->attr("srcdoc")) srcdoc = *s;
+            bool written = false;   // (a blank frame's document, as its page's script made it)
+            if (url == kSrcdoc) {
+                if (const std::string* s = iframe->attr("srcdoc")) {
+                    srcdoc = *s;
+                } else if (page->script) {
+                    if (const std::string* w = page->script->frameHtml(iframe)) srcdoc = *w, written = true;
+                }
+            }
             // <iframe sandbox> without allow-scripts: its scripts don't run.
             bool scripted = true;
             if (const std::string* sb = iframe->attr("sandbox")) scripted = (" " + *sb + " ").find(" allow-scripts ") != std::string::npos;
+            if (written) scripted = false;
             std::thread([this, page, iframe, url = std::move(url), mine, scripted, post = std::move(post), srcdoc = std::move(srcdoc)] {
                 Resource got;
                 if (srcdoc) {

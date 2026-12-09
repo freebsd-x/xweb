@@ -1733,7 +1733,7 @@ void Object::makeOwn() const {
     Runtime& rt = *f->later_;
     f->later_ = nullptr;
     FunctionInfo* info = f->code->info;
-    static const PropertyKey k_length(u"length"), k_name(u"name"), k_caller(u"caller"), k_arguments(u"arguments"),
+    thread_local static const PropertyKey k_length(u"length"), k_name(u"name"), k_caller(u"caller"), k_arguments(u"arguments"),
         k_prototype(u"prototype"), k_constructor(u"constructor");
     const bool sloppy_own = !info->strict && !info->arrow && !info->is_method && !info->is_async && !info->is_generator;
     f->reserveProps(2 + (sloppy_own ? 2 : 0) + (f->constructor || info->is_generator ? 1 : 0));

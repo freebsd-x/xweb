@@ -213,6 +213,9 @@ public:
     // A blob: URL's bytes and MIME type, if the page made one of a Blob it hasn't revoked
     // (for an <img> of one: its bytes only the page has).
     bool blobBytes(const std::string& url, std::string& bytes, std::string& type);
+    // What a page's script has put in the document of an <iframe> with nothing loaded in
+    // it (contentDocument, document.write), as HTML: null if nothing.
+    [[nodiscard]] const std::string* frameHtml(const Node* iframe) const;
     bool takeCanvasDrawn();
     [[nodiscard]] const std::vector<const Node*>* onlyChangedIn() const;
     // The same, without forgetting it (a script asking where something is now).

@@ -1294,6 +1294,7 @@ struct PageScript::Impl {
     std::unordered_map<const Node*, std::unique_ptr<CanvasSurface>> canvases;
     bool canvas_drawn = false;   // a canvas has new pixels (takeCanvasDrawn())
     Value blob_lookup;   // the prelude's: a blob: URL's [bytes, type], or null
+    std::unordered_map<const Node*, std::string> frame_html;   // blank frames' documents, as HTML (__xwebFrameHtml)
     // A canvas's pixels as they'd be shown, whichever its context.
     std::shared_ptr<const Raster> canvasPixels(Node* canvas);
     // WebGL contexts (script_webgl.cc), by the prelude's number for each.

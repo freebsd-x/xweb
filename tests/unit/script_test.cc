@@ -1025,6 +1025,33 @@ TEST(Script, WebGLDrawsAndChecks) {
     EXPECT_EQ(p.console, "log:[object WebGLRenderingContext] 1282 1282 255,0,0,255 0,0,255,255 1282 9,8,7,6 0 16 null null true\n") << p.console;
 }
 
+TEST(Script, BlankFramesDocumentsAreShown) {
+    Page p(R"(<body><iframe id=a></iframe><iframe id=b></iframe><iframe id=c src="https://x.example/"></iframe><script>
+        const a = document.getElementById('a'), b = document.getElementById('b'), c = document.getElementById('c');
+        a.contentDocument.body.innerHTML = '<i>one</i>';
+        const d = b.contentWindow.document; d.open(); d.write('<p>two'); d.write('</p>'); d.close();
+        c.contentDocument.body.textContent = 'not shown';
+        console.log(d.body.innerHTML);
+        </script>)");
+    p.deliver();
+    const auto frame = [&](const char* id) -> const std::string* {
+        std::vector<const Node*> todo{p.doc->root()};
+        while (!todo.empty()) {
+            const Node* n = todo.back();
+            todo.pop_back();
+            if (const std::string* v = n->attr("id"); v && *v == id) return p.script->frameHtml(n);
+            todo.insert(todo.end(), n->children.begin(), n->children.end());
+        }
+        return nullptr;
+    };
+    ASSERT_NE(frame("a"), nullptr);
+    EXPECT_EQ(*frame("a"), "<html><head></head><body><i>one</i></body></html>");
+    ASSERT_NE(frame("b"), nullptr);
+    EXPECT_EQ(*frame("b"), "<html><head></head><body><p>two</p></body></html>");
+    EXPECT_EQ(frame("c"), nullptr);   // (something's loaded in it)
+    EXPECT_EQ(p.console, "log:<p>two</p>\n");
+}
+
 TEST(Script, ImageBitmapsAndBlobOrigins) {
     Page p(R"(<body><canvas id=c width=4 height=4></canvas><script>
         const out = [new URL('blob:https://a.example/1-2').origin, new URL('blob:file:///x').origin, new URL('blob:nothing').origin];

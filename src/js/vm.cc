@@ -2396,7 +2396,7 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
             for (int i = 0; i < 16; ++i) out.emplace_back(utf16(std::to_string(i)));
             return out;
         }();
-        static const PropertyKey k_length(u"length"), k_callee(u"callee"), k_values(u"values"), k_caller(u"caller");
+        thread_local static const PropertyKey k_length(u"length"), k_callee(u"callee"), k_values(u"values"), k_caller(u"caller");
         Object* a = rt_.allocate<Object>(rt_.object_prototype, ObjectClass::Arguments);
         a->reserveProps(args.size() + 3);
         for (size_t i = 0; i < args.size(); ++i) a->defineNew(i < k_index.size() ? k_index[i] : PropertyKey(utf16(std::to_string(i))), {args[i]});
@@ -2512,7 +2512,7 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                             Object* obj = r[o[2]].asObject();
                             // A typed array's length, in a loop over it: %TypedArray%'s getter's
                             // answer (when that's what it has: none of its own).
-                            static const PropertyKey k_length(u"length");
+                            thread_local static const PropertyKey k_length(u"length");
                             if (obj->cls == ObjectClass::TypedArray && rt_.typed_array_length_getter && m->str == u"length" && obj->prototype && obj->prototype->prototype) {
                                 const Property* p = obj->prototype->prototype->own(k_length);
                                 if (p && p->getter == rt_.typed_array_length_getter && !obj->prototype->own(k_length) && !obj->own(k_length)) {

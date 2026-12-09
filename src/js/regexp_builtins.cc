@@ -44,12 +44,14 @@ size_t advance(const std::u16string& s, size_t i, bool unicode) {
     return s[i] >= 0xD800 && s[i] <= 0xDBFF && s[i + 1] >= 0xDC00 && s[i + 1] <= 0xDFFF ? i + 2 : i + 1;
 }
 
-// (Keys made once: one from a literal is a new string each time, and exec runs in loops.)
-const PropertyKey& kLastIndex() { static const PropertyKey k(u"lastIndex"); return k; }
-const PropertyKey& kExecKey() { static const PropertyKey k(u"exec"); return k; }
-const PropertyKey& kIndexKey() { static const PropertyKey k(u"index"); return k; }
-const PropertyKey& kInputKey() { static const PropertyKey k(u"input"); return k; }
-const PropertyKey& kGroupsKey() { static const PropertyKey k(u"groups"); return k; }
+// (Keys made once: one from a literal is a new string each time, and exec runs in loops.
+// Once a thread: their strings are counted, not atomically, and workers run on threads of
+// their own: shared, two threads' counting freed one still in use.)
+const PropertyKey& kLastIndex() { thread_local static const PropertyKey k(u"lastIndex"); return k; }
+const PropertyKey& kExecKey() { thread_local static const PropertyKey k(u"exec"); return k; }
+const PropertyKey& kIndexKey() { thread_local static const PropertyKey k(u"index"); return k; }
+const PropertyKey& kInputKey() { thread_local static const PropertyKey k(u"input"); return k; }
+const PropertyKey& kGroupsKey() { thread_local static const PropertyKey k(u"groups"); return k; }
 
 void setLastIndex(Runtime& rt, Object* r, double v) {
     // Its own writable data property, as a RegExp's is: set in place.

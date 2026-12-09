@@ -2529,6 +2529,11 @@ bool PageScript::blobBytes(const std::string& url, std::string& bytes, std::stri
     return s.rt.bufferBytes(data, bytes);
 }
 
+const std::string* PageScript::frameHtml(const Node* iframe) const {
+    const auto it = impl_->frame_html.find(iframe);
+    return it == impl_->frame_html.end() ? nullptr : &it->second;
+}
+
 bool PageScript::takeCanvasDrawn() { return std::exchange(impl_->canvas_drawn, false); }
 
 const std::vector<const Node*>* PageScript::onlyChangedIn() const {

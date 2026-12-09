@@ -32,7 +32,7 @@ void checkNewArrayLength(Runtime& rt, uint64_t n) {
 // object, which the method fills with fillSpecies (core-js tests this, and replaces
 // slice, concat, map and filter with its own slow ones where it fails).
 Object* arraySpeciesCreate(Runtime& rt, Object* original, uint64_t length) {
-    static const PropertyKey k_constructor(u"constructor");
+    thread_local static const PropertyKey k_constructor(u"constructor");
     // A plain array, Array's constructor and species as they were: a plain array (the
     // usual case, every slice and map; the lookups below were most of a small slice).
     if (original->cls == ObjectClass::Array && original->prototype == rt.array_prototype && !original->own(k_constructor)) {

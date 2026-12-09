@@ -265,6 +265,17 @@ void PageScript::receiveMessage(std::shared_ptr<const CrossMessage> message, con
 void PageScript::Impl::installWorkers() {
     Impl* self = this;
     if (host.framed) rt.put(rt.global(), u"__xwebFramed", Value::boolean(true));
+    // __xwebFrameHtml(iframe, html): what the document of a frame with nothing loaded in it
+    // (no src) has been made to hold, for showing; "" for nothing.
+    method(rt.global(), u"__xwebFrameHtml", 2, [self](Runtime& rt, const Value&, Args a) {
+        const Node* frame = arg(a, 0).isObject() ? self->thisElement(arg(a, 0)) : nullptr;
+        if (!frame) return Value::undefined();
+        std::string html = js::utf8(rt.toStringValue(arg(a, 1)));
+        if (html.empty()) self->frame_html.erase(frame);
+        else if (self->frame_html.size() < 64 || self->frame_html.count(frame)) self->frame_html[frame] = std::move(html);
+        self->dirty = true;
+        return Value::undefined();
+    });
     // __xwebFramePost(iframe, wire, targetOrigin): to a frame of this page.
     method(rt.global(), u"__xwebFramePost", 3, [self](Runtime& rt, const Value&, Args a) {
         if (!self->host.post_to_frame || !arg(a, 0).isObject()) return Value::undefined();
