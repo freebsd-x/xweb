@@ -1046,3 +1046,19 @@ TEST(Js, AnotherRuntimeCalledFromACoroutine) {
     ASSERT_TRUE(r.ok) << r.error;
     EXPECT_EQ(utf8(a.toStringValue(r.value)), "8000,x");
 }
+
+// `break` out of a labeled block inside a block scope a closure sees (a catch's here,
+// Google's ad frames): it leaves the scopes entered inside the label, not the one
+// around it (which the compiled code went on reading its variables through).
+TEST(Js, BreakOutOfALabeledBlockKeepsTheScopeAroundIt) {
+    EXPECT_EQ(run("(function () { var l = 5, r = [];"
+                  "  try { throw 1 } catch (a) {"
+                  "    const f = () => a;"
+                  "    b: { try { r.push(f()); break b } catch (e) {} r.push('no') }"
+                  "    r.push(l, a, f());"
+                  "    c: { let k = 2; const g = () => k; if (g()) break c; }"
+                  "    r.push(l, a);"
+                  "  }"
+                  "  return r.join() })()"),
+              "1,5,1,1,5,1");
+}

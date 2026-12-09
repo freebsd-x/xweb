@@ -712,6 +712,7 @@ private:
                 t.breakable = false;
                 t.brk = newLabel();
                 t.finally_depth = finallies_.size();
+                t.env_depth = env_depth_;   // (a break leaves the scopes entered inside it, no more)
                 targets_.push_back(t);
                 stmt(body);
                 targets_.pop_back();
