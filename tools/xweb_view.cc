@@ -901,6 +901,9 @@ private:
     mutable std::string resolved_base_;
 };
 
+// The URL an <iframe srcdoc>'s page has.
+constexpr const char* kSrcdoc = "about:srcdoc";
+
 class RenderWebPage : public RenderNode {
 public:
     RenderWebPage() { setKeepColors(true); }   // a page's colours are the page's, in every theme
@@ -2735,10 +2738,18 @@ private:
 
     // A <canvas>'s pixels as its scripts left them: a new image (a new texture) each
     // time they change, the old one let go when it's no longer drawn.
+    // (A frame's: from its page's scripts.)
+    [[nodiscard]] web::PageScript* scriptOwning(const web::Node* n) const {
+        if (!page_) return nullptr;
+        if (frames_.empty()) return page_->script.get();
+        const std::shared_ptr<Page> frame = frameOwning(n);
+        return frame ? frame->script.get() : page_->script.get();
+    }
     const LoadedImage* canvasImage(const web::Node* canvas) {
-        if (!page_ || !page_->script || !canvas) return nullptr;
+        web::PageScript* script = canvas ? scriptOwning(canvas) : nullptr;
+        if (!script) return nullptr;
         uint64_t version = 0;
-        const std::shared_ptr<const web::Raster> raster = page_->script->canvasImage(canvas, version);
+        const std::shared_ptr<const web::Raster> raster = script->canvasImage(canvas, version);
         if (!raster || raster->empty()) return nullptr;
         auto& [shown_version, image] = canvas_images_[canvas];
         if (shown_version != version || image.width == 0) {
@@ -2916,9 +2927,9 @@ private:
                     mix(&here, sizeof here);
                     // A <canvas>: what its scripts have drawn so far (a map's tiles drawn into
                     // a scaled canvas stayed the empty first picture of it).
-                    if (op.text == web::kCanvasSource && page_ && page_->script && op.node) {
+                    if (web::PageScript* script = op.text == web::kCanvasSource && op.node ? scriptOwning(op.node) : nullptr) {
                         uint64_t version = 0;
-                        (void)page_->script->canvasImage(op.node, version);
+                        (void)script->canvasImage(op.node, version);
                         mix(&version, sizeof version);
                     }
                     if (op.filter)
@@ -3292,11 +3303,18 @@ private:
             }
             if (depth >= 3) continue;
             const std::string* src = op.node->attr("src");
-            const std::string url = src && !src->empty() ? web::resolveUrl(owner->base, *src) : std::string{};
-            if (url.empty() || !(url.starts_with("http://") || url.starts_with("https://") || (url.starts_with("file:") && owner->url.starts_with("file:")))) continue;
+            // (srcdoc, if it has one, before src: its page is that text. Told apart by the
+            // text, so a new one is a new page.)
+            const std::string* srcdoc = op.node->attr("srcdoc");
+            const std::string url = srcdoc ? std::string(kSrcdoc) : src && !src->empty() ? web::resolveUrl(owner->base, *src) : std::string{};
+            if (url.empty() ||
+                !(srcdoc || url.starts_with("http://") || url.starts_with("https://") || (url.starts_with("file:") && owner->url.starts_with("file:"))))
+                continue;
+            const std::string key = srcdoc ? url + "#" + std::to_string(std::hash<std::string>{}(*srcdoc)) : url;
             Frame& f = frames_[op.node];
-            if (f.src != url) {
-                f.src = f.url = url;
+            if (f.src != key) {
+                f.src = key;
+                f.url = url;
                 f.page.reset();
                 if (on_frame_ && frames_.size() <= 32) on_frame_(owner, op.node, url);
                 continue;
@@ -3458,17 +3476,30 @@ public:
                 frame_posts_.erase(it);
             }
             const uint64_t mine = generation_.load();
+            // <iframe srcdoc>: its page is that text, with the page's base URL.
+            std::optional<std::string> srcdoc;
+            if (url == kSrcdoc)
+                if (const std::string* s = iframe->attr("srcdoc")) srcdoc = *s;
             // <iframe sandbox> without allow-scripts: its scripts don't run.
             bool scripted = true;
             if (const std::string* sb = iframe->attr("sandbox")) scripted = (" " + *sb + " ").find(" allow-scripts ") != std::string::npos;
-            std::thread([this, page, iframe, url = std::move(url), mine, scripted, post = std::move(post)] {
-                Resource got = post ? loadPost(*post, web::sameSite(page->url, url)) : load(url, web::sameSite(page->url, url), referrerFor(page->url, url));
+            std::thread([this, page, iframe, url = std::move(url), mine, scripted, post = std::move(post), srcdoc = std::move(srcdoc)] {
+                Resource got;
+                if (srcdoc) {
+                    got.ok = true;
+                    got.http_status = 200;
+                    got.body = *srcdoc;
+                    got.content_type = "text/html; charset=utf-8";
+                    got.final_url = url;
+                } else {
+                    got = post ? loadPost(*post, web::sameSite(page->url, url)) : load(url, web::sameSite(page->url, url), referrerFor(page->url, url));
+                }
                 if (!got.ok || got.http_status >= 400 || generation_.load() != mine) return;
                 if (!got.content_type.empty() && got.content_type.find("html") == std::string::npos) return;
                 auto child = std::make_shared<Page>();
                 child->url = got.final_url.empty() ? url : got.final_url;
                 child->doc = web::parseHtml(htmlFor(got, child->url), web::ParseOptions{.scripting = scripted && !std::getenv("XWEB_NO_FRAME_SCRIPTS")});
-                child->base = findBase(*child->doc, child->url);
+                child->base = findBase(*child->doc, srcdoc ? page->base : child->url);
                 // Its pictures by absolute URL: they're looked up as the outer page's are.
                 std::vector<web::Node*> todo{child->doc->root()};
                 while (!todo.empty()) {
@@ -4152,11 +4183,19 @@ private:
             return canvasText(text, font, scale, render);
         };
         // A loaded image's pixels for a canvas: an SVG drawn at its own size.
-        host.image_pixels = [raw](const std::string& url) -> std::shared_ptr<const web::Raster> {
+        host.image_pixels = [this, raw](const std::string& url) -> std::shared_ptr<const web::Raster> {
             Page* p = raw;   // (the page owns its script: it outlives this)
-            const auto it = p->images.find(web::resolveUrl(p->base, url));
-            if (it == p->images.end() || !it->second) return nullptr;
-            const LoadedImage& img = *it->second;
+            const std::string key = web::resolveUrl(p->base, url);
+            const auto find = [&key](const Page* in) -> const LoadedImage* {
+                const auto it = in->images.find(key);
+                return it == in->images.end() ? nullptr : it->second.get();
+            };
+            const LoadedImage* found = find(p);
+            // (A frame's videos' pictures are kept with the page it's in.)
+            if (!found)
+                if (const Page* top = node_->picturesOf(p); top != p) found = find(top);
+            if (!found) return nullptr;
+            const LoadedImage& img = *found;
             auto r = std::make_shared<web::Raster>();
             if (img.svg) {
                 const web::SvgSize& z = img.svg->size();

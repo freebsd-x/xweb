@@ -1284,6 +1284,28 @@ void Runtime::collectMidScript() {
 }
 
 void Runtime::collect(bool mid_script) {
+    // XWEB_DEBUG_GC=1: each collection's heap before and after, the ArrayBuffer bytes
+    // since the last, and its time (for telling what a page's memory is).
+    static const bool debug = std::getenv("XWEB_DEBUG_GC") != nullptr;
+    const auto began = std::chrono::steady_clock::now();
+    const size_t cells_before = cells_.size(), external_before = external_since_gc_;
+    struct Report {
+        bool on;
+        const Runtime& rt;
+        size_t before, external;
+        std::chrono::steady_clock::time_point began;
+        ~Report() {
+            if (!on) return;
+            size_t live_external = 0;
+            for (const Cell* c : rt.cells_)
+                if (c->cell_kind == Cell::Kind::Object) {
+                    const auto* o = static_cast<const Object*>(c);
+                    if (o->cls == ObjectClass::ArrayBuffer && o->buffer) live_external += o->buffer->bytes.size();
+                }
+            std::fprintf(stderr, "[gc] %zu -> %zu cells, %zu MB of new buffers, %zu MB in live ones, %.1f ms\n", before, rt.cells_.size(), external >> 20,
+                         live_external >> 20, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count());
+        }
+    } report{debug, *this, cells_before, external_before, began};
     std::vector<Cell*> todo;
     static const bool check = std::getenv("XWEB_GC_CHECK") != nullptr;
     std::unordered_set<const Cell*> known;
