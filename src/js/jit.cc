@@ -6,8 +6,10 @@
 
 #include <algorithm>
 #include <unordered_map>
+#include <unordered_set>
 #include <cstdio>
 #include <cstdlib>
+#include <cstddef>
 #include <cstring>
 
 #include "vm_ops.h"
@@ -90,7 +92,8 @@ enum Cc : int { O = 0, B = 2, AE = 3, E = 4, NE = 5, BE = 6, A = 7, P = 0xA, NP 
 constexpr int XMM0 = 0, XMM1 = 1;
 
 // Frame's fields (jit.h).
-constexpr int32_t kFrameR = 0, kFrameSteps = 8, kFrameBudget = 16, kFrameSite = 24, kFrameFuel = 28;
+constexpr int32_t kFrameR = 0, kFrameSteps = 8, kFrameBudget = 16, kFrameSite = 24, kFrameFuel = 28, kFrameCtx = 32;
+static_assert(offsetof(Frame, fuel) == kFrameFuel && offsetof(Frame, ctx) == kFrameCtx && offsetof(Frame, site) == kFrameSite);
 
 struct Asm {
     std::vector<uint8_t> b;
@@ -146,6 +149,7 @@ struct Asm {
     void orByte(int dst, int src) { u8(0x08); modrr(src, dst); }
     void push(int r) { if (r >= 8) u8(0x41); u8(static_cast<uint8_t>(0x50 + (r & 7))); }
     void pop(int r) { if (r >= 8) u8(0x41); u8(static_cast<uint8_t>(0x58 + (r & 7))); }
+    void testAl() { u8(0x84); u8(0xC0); }
     void callReg(int r) { rex(false, 0, r); u8(0xFF); modrr(2, r); }
     void lea(int dst, int base, int32_t disp) { rex(true, dst, base); u8(0x8D); mem(dst, base, disp); }
     void jmpReg(int r) { rex(false, 0, r); u8(0xFF); modrr(4, r); }
@@ -170,11 +174,13 @@ struct Asm {
 
 class Compiler {
 public:
-    Compiler(const std::vector<uint32_t>& ops, const std::vector<uint32_t>& starts, const std::vector<uint64_t>& consts)
-        : ops_(ops), starts_(starts), consts_(consts) {}
+    Compiler(const std::vector<uint32_t>& ops, const std::vector<uint32_t>& starts, const std::vector<uint64_t>& consts, const Helpers& helpers,
+             const std::vector<uint32_t>& avoid)
+        : ops_(ops), starts_(starts), consts_(consts), helpers_(helpers), avoid_(avoid.begin(), avoid.end()) {}
 
-    bool run(std::vector<uint8_t>& out, std::vector<int32_t>& entry) {
+    bool run(std::vector<uint8_t>& out, std::vector<int32_t>& entry, std::vector<uint8_t>& is_fast) {
         entry.assign(ops_.size(), -1);
+        is_fast.assign(ops_.size(), 0);
         std::vector<int32_t> at(ops_.size(), -1);   // every instruction's code (an exit at least)
         // Entry: (Frame* rdi, code rsi). rbx the registers, r12 the frame, r13 and r14 the
         // number and counted boundaries.
@@ -203,8 +209,9 @@ public:
             exits_here_.clear();
             releases_here_.clear();
             const size_t jumps_before = jumps_.size();
-            if (op(pc)) {
+            if (!avoid_.count(pc) && op(pc)) {
                 fast_at.push_back(pc);
+                is_fast[pc] = 1;
                 // Where it goes on: where it jumps, and the next instruction unless it
                 // only jumps.
                 std::vector<uint32_t>& next = succ_[pc];
@@ -239,31 +246,40 @@ public:
         // Falling off the end (never, as compiled: a return ends each function).
         exitTo(static_cast<uint32_t>(ops_.size()));
         if (fast == 0) return false;
-        // Coming in and going out cost about as much as several instructions here save:
-        // only where at least so many follow (the longer way at a branch, as round a loop:
-        // a loop of nothing else counts as no end of them) is it worth it. So a loop that
-        // calls out each turn stays the interpreter's.
+        // Coming in and going out cost about as much as several instructions here save
+        // (more where the instruction it stops at allocates). So it's come into only
+        // inside a loop that's all machine code (a loop's body is one stretch, from where
+        // its back edge jumps to, to that jump), or where at least kRun instructions follow
+        // straight on, whichever way a branch goes: a loop that calls out each turn, and
+        // a few instructions between calls, stay the interpreter's.
         {
-            std::unordered_map<uint32_t, uint32_t> run;   // how many follow, to kWorthIt
-            for (uint32_t pc : fast_at) run[pc] = kWorthIt;
-            for (bool changed = true; changed;) {
-                changed = false;
-                for (uint32_t pc : fast_at) {
-                    uint32_t most = 0;
-                    for (uint32_t s : succ_[pc]) {
-                        const auto it = run.find(s);
-                        most = std::max(most, it == run.end() ? 0 : it->second);
-                    }
-                    const uint32_t v = std::min<uint32_t>(most + 1, kWorthIt);
-                    if (v < run[pc]) {
-                        run[pc] = v;
-                        changed = true;
-                    }
-                }
-            }
+            std::vector<uint8_t> fast(ops_.size() + 1, 0);
+            for (uint32_t pc : fast_at) fast[pc] = 1;
+            std::vector<size_t> index(ops_.size() + 1, 0);   // an instruction's place in starts_
+            for (size_t i = 0; i < starts_.size(); ++i) index[starts_[i]] = i;
             for (uint32_t pc : fast_at)
-                if (run[pc] >= kWorthIt) entry[pc] = at[pc];
+                for (uint32_t t : succ_[pc]) {
+                    if (t > pc) continue;   // a back edge: the loop t..pc
+                    bool all = true;
+                    for (size_t k = index[t]; k <= index[pc] && all; ++k) all = fast[starts_[k]] != 0;
+                    if (!all) continue;
+                    for (size_t k = index[t]; k <= index[pc]; ++k) entry[starts_[k]] = at[starts_[k]];
+                }
+            // Straight on: the least that follow (forward only), from the end back.
+            std::unordered_map<uint32_t, uint32_t> run;
+            for (size_t i = fast_at.size(); i-- > 0;) {
+                const uint32_t pc = fast_at[i];
+                uint32_t least = kRun;
+                for (uint32_t t : succ_[pc]) {
+                    const auto it = t > pc ? run.find(t) : run.end();   // (a back edge: as an end)
+                    least = std::min(least, it == run.end() ? 0u : it->second);
+                }
+                if (succ_[pc].empty()) least = 0;
+                run[pc] = std::min<uint32_t>(least + 1, kRun);
+                if (run[pc] >= kRun) entry[pc] = at[pc];
+            }
         }
+        if (std::none_of(entry.begin(), entry.end(), [](int32_t e) { return e >= 0; })) return false;   // (nowhere worth coming in)
         for (const auto& [operand, target] : jumps_) {
             if (target >= at.size() || at[target] < 0) return false;
             a_.bind(operand, static_cast<size_t>(at[target]));
@@ -276,6 +292,8 @@ private:
     const std::vector<uint32_t>& ops_;
     const std::vector<uint32_t>& starts_;
     const std::vector<uint64_t>& consts_;
+    const Helpers& helpers_;
+    std::unordered_set<uint32_t> avoid_;
     Asm a_;
     size_t epilogue_ = 0;
     uint32_t pc_ = 0;
@@ -283,7 +301,7 @@ private:
     std::vector<std::pair<size_t, uint32_t>> releases_here_;
     std::vector<std::pair<size_t, uint32_t>> jumps_;
     std::unordered_map<uint32_t, std::vector<uint32_t>> succ_;
-    static constexpr uint32_t kWorthIt = 12;
+    static constexpr uint32_t kRun = 16;
 
     static int32_t reg(uint32_t i) { return static_cast<int32_t>(i * 8); }
     void exitTo(uint32_t pc) {
@@ -308,6 +326,19 @@ private:
     }
     // The register written mustn't hold a reference (a string's) to let go of.
     // (It does: let go of it, then the instruction again from its start.)
+    // The instruction by a helper (helpers_): out when it says it isn't its case.
+    bool callOut(Helpers::Fn fn, uint32_t pc) {
+        if (!fn) return false;
+        a_.load(RDI, R12, kFrameCtx);
+        a_.movImm(RSI, reinterpret_cast<uint64_t>(ops_.data() + pc));
+        a_.movImm(RAX, reinterpret_cast<uint64_t>(fn));
+        a_.addImm8(RSP, -8);   // (the stack 16-aligned at the call)
+        a_.callReg(RAX);
+        a_.addImm8(RSP, 8);
+        a_.testAl();
+        guard(E);
+        return true;
+    }
     void plainDest(uint32_t d) {
         a_.load(RDX, RBX, reg(d));
         a_.cmp(RDX, R14);
@@ -464,9 +495,28 @@ private:
                 storeDouble(o[1], XMM0);
                 return true;
             }
+            case OpGetElem: return callOut(helpers_.get_elem, pc);
+            case OpSetElem: return callOut(helpers_.set_elem, pc);
+            case OpLoadFree: return callOut(helpers_.load_free, pc);
+            case OpGetNamed: return callOut(helpers_.get_named, pc);
+            case OpSetNamed: return callOut(helpers_.set_named, pc);
+            case OpLoadCap: return callOut(helpers_.load_cap, pc);
+            case OpStoreCap: return callOut(helpers_.store_cap, pc);
+            case OpInitCap: return callOut(helpers_.init_cap, pc);
             case OpMov: case OpLoadLex: {
+                // A string's (counted): moved by the helper; else here.
                 a_.load(RAX, RBX, reg(o[2]));
                 a_.cmp(RAX, R14);
+                if (o[0] == OpMov && helpers_.mov) {
+                    const size_t plain = a_.jcc(B);
+                    callOut(helpers_.mov, pc);
+                    const size_t done = a_.jmp();
+                    a_.bind(plain, a_.pos());
+                    plainDest(o[1]);
+                    a_.store(RBX, reg(o[1]), RAX);
+                    a_.bind(done, a_.pos());
+                    return true;
+                }
                 guard(AE);
                 if (o[0] == OpLoadLex) {
                     a_.movImm(RCX, kEmpty);
@@ -629,12 +679,13 @@ private:
 
 }  // namespace
 
-std::unique_ptr<Code> compile(const std::vector<uint32_t>& ops, const std::vector<uint32_t>& starts, const std::vector<uint64_t>& consts) {
+std::unique_ptr<Code> compile(const std::vector<uint32_t>& ops, const std::vector<uint32_t>& starts, const std::vector<uint64_t>& consts,
+                              const Helpers& helpers, const std::vector<uint32_t>& avoid) {
     if (!enabled() || starts.empty()) return nullptr;
     std::vector<uint8_t> bytes;
     std::unique_ptr<Code> code(new Code);
-    Compiler c(ops, starts, consts);
-    if (!c.run(bytes, code->entry_)) return nullptr;
+    Compiler c(ops, starts, consts, helpers, avoid);
+    if (!c.run(bytes, code->entry_, code->fast_)) return nullptr;
     const size_t page = 4096;
     const size_t size = (bytes.size() + page - 1) / page * page;
     void* m = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
@@ -651,7 +702,10 @@ std::unique_ptr<Code> compile(const std::vector<uint32_t>& ops, const std::vecto
 
 #else
 
-std::unique_ptr<Code> compile(const std::vector<uint32_t>&, const std::vector<uint32_t>&, const std::vector<uint64_t>&) { return nullptr; }
+std::unique_ptr<Code> compile(const std::vector<uint32_t>&, const std::vector<uint32_t>&, const std::vector<uint64_t>&, const Helpers&,
+                              const std::vector<uint32_t>&) {
+    return nullptr;
+}
 
 #endif
 

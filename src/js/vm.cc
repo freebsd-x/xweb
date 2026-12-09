@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -50,6 +51,12 @@ struct VmCode {
     std::unique_ptr<jit::Code> jit;
     uint32_t heat = 0;
     bool jit_tried = false;
+    // Where its fast paths said no, how often; those that keep saying it are left to the
+    // interpreter next time it's compiled (a few times at most). Earlier code is kept:
+    // calls further up may still be in it.
+    std::unordered_map<uint32_t, uint32_t> jit_misses;
+    std::vector<uint32_t> jit_avoid;
+    std::vector<std::unique_ptr<jit::Code>> jit_retired;
     std::vector<Value> consts;
     std::vector<Node*> nodes;
     struct Handler {
@@ -1975,22 +1982,39 @@ inline int32_t toI32(double d) { return static_cast<int32_t>(static_cast<uint32_
 // The JIT's: how hot a function gets before it's compiled (a call counts so many loop
 // turns), and how many loop turns it runs before one goes by the interpreter's safe point.
 constexpr uint32_t kJitHeat = 2000, kJitCallHeat = 20;
+constexpr uint32_t kJitMisses = 64, kJitRecompiles = 4;   // (jitMissed)
 constexpr int32_t kJitFuel = 1000;
 
 bool vmProfiling();
 
+const jit::Helpers& jitHelpers();
+
 // Warmer by so much; compiled to machine code once hot enough (the code, if any).
+const jit::Code* compileJit(VmCode& code) {
+    if (!jit::enabled() || vmProfiling()) return nullptr;
+    std::vector<uint64_t> bits(code.consts.size());
+    static_assert(sizeof(Value) == sizeof(uint64_t));
+    if (!bits.empty()) std::memcpy(bits.data(), static_cast<const void*>(code.consts.data()), bits.size() * sizeof(uint64_t));
+    if (code.jit) code.jit_retired.push_back(std::move(code.jit));
+    code.jit = jit::compile(code.ops, code.starts, bits, jitHelpers(), code.jit_avoid);
+    return code.jit.get();
+}
+
 [[gnu::noinline]] const jit::Code* warm(VmCode& code, uint32_t by) {
     if (code.jit_tried) return nullptr;
     if ((code.heat += by) < kJitHeat && !jit::eager()) return nullptr;
     code.jit_tried = true;
-    if (jit::enabled() && !vmProfiling()) {
-        std::vector<uint64_t> bits(code.consts.size());
-        static_assert(sizeof(Value) == sizeof(uint64_t));
-        if (!bits.empty()) std::memcpy(bits.data(), static_cast<const void*>(code.consts.data()), bits.size() * sizeof(uint64_t));
-        code.jit = jit::compile(code.ops, code.starts, bits);
-    }
-    return code.jit.get();
+    return compileJit(code);
+}
+
+// The machine code stopped at pc, a fast path's guard saying no: once that's happened
+// often there, compiled again without it (the code to go on in).
+[[gnu::noinline]] const jit::Code* jitMissed(VmCode& code, uint32_t pc, Opc op) {
+    if (op == OpSite || op == OpLoop) return code.jit.get();   // (by design, now and then)
+    if (++code.jit_misses[pc] < kJitMisses || code.jit_retired.size() >= kJitRecompiles) return code.jit.get();
+    code.jit_avoid.push_back(pc);
+    code.jit_misses.clear();
+    return compileJit(code);
 }
 
 bool vmProfiling() {
@@ -2086,6 +2110,211 @@ inline bool cachedAdd(const VmCode::PropCache& c, Object* o) {
     return p == nullptr;
 }
 
+}  // namespace
+
+// What the JIT's calls out work with: a running function's (runVm's).
+struct JitCtx {
+    Interpreter* in = nullptr;
+    Runtime* rt = nullptr;
+    VmCode* code = nullptr;
+    Env* closure = nullptr;
+    Object* global = nullptr;
+    bool plain_global = false;
+    Value* r = nullptr;
+};
+
+// The JIT's calls out (jit::Helpers): each an instruction's fast path as runVm has it,
+// false (nothing done) otherwise. Nothing here throws, calls script or allocates.
+struct JitHelpers {
+    static bool getElem(void* p, const uint32_t* o) noexcept {
+        JitCtx& c = *static_cast<JitCtx*>(p);
+        Value* r = c.r;
+        const Value& base = r[o[2]];
+        const Value& k = r[o[3]];
+        if (!k.isNumber() || !base.isObject()) return false;
+        const Object* a = base.asObject();
+        const double d = k.asNumber();
+        if (a->cls == ObjectClass::Array) {
+            if (!(d >= 0 && d < static_cast<double>(a->elements.size()))) return false;
+            const auto i = static_cast<size_t>(d);
+            if (static_cast<double>(i) != d || a->elements[i].isEmpty()) return false;
+            r[o[1]] = a->elements[i];
+            return true;
+        }
+        if (a->cls == ObjectClass::TypedArray) {
+            Value got;
+            if (!typedGetFast(a, d, got)) return false;
+            r[o[1]] = got;
+            return true;
+        }
+        return false;
+    }
+    static bool setElem(void* p, const uint32_t* o) noexcept {
+        JitCtx& c = *static_cast<JitCtx*>(p);
+        Value* r = c.r;
+        const Value& base = r[o[1]];
+        const Value& k = r[o[2]];
+        if (!k.isNumber() || !base.isObject()) return false;
+        Object* a = base.asObject();
+        const double d = k.asNumber();
+        if (a->cls == ObjectClass::Array) {
+            if (!a->extensible || !(d >= 0 && d < static_cast<double>(a->elements.size()))) return false;
+            const auto i = static_cast<size_t>(d);
+            if (static_cast<double>(i) != d || a->elements[i].isEmpty()) return false;
+            a->elements[i] = r[o[3]];
+            return true;
+        }
+        return a->cls == ObjectClass::TypedArray && typedSetFast(a, d, r[o[3]]);
+    }
+    static bool loadFree(void* p, const uint32_t* o) noexcept {
+        JitCtx& c = *static_cast<JitCtx*>(p);
+        const uint32_t ni = o[2];
+        Node* nm = c.code->nodes[ni];
+        const VmCode::GlobalCache& g = c.code->globals[ni];
+        if (g.gen == c.rt->scope_gen && c.plain_global && c.global->elements.empty()) {
+            const Property* prop = c.global->ownAt(g.pos, Interpreter::nameKey(nm), Interpreter::nameHash(nm));
+            if (prop && !(prop->flags & kAccessor)) {
+                c.r[o[1]] = prop->value;
+                return true;
+            }
+        }
+        if (Binding* b = c.in->cachedBinding(c.closure, nm); b && b->initialized) {
+            c.r[o[1]] = b->value;
+            return true;
+        }
+        return false;
+    }
+    static bool getNamed(void* p, const uint32_t* o) noexcept {
+        JitCtx& c = *static_cast<JitCtx*>(p);
+        const Value& v = c.r[o[2]];
+        // An array's length and a string's (as Runtime::get has them: never a property).
+        if (v.isString() || (v.isObject() && v.asObject()->cls == ObjectClass::Array)) {
+            if (c.code->nodes[o[3]]->str == u"length") {
+                c.r[o[1]] = Value::number(static_cast<double>(v.isString() ? v.stringLength() : v.asObject()->elements.size()));
+                return true;
+            }
+        }
+        if (!v.isObject() || o[3] >= c.code->get_cache.size()) return false;
+        const Property* prop = cachedGet(c.code->get_cache[o[3]], v.asObject());
+        if (!prop || (prop->flags & kAccessor)) return false;
+        c.r[o[1]] = prop->value;
+        return true;
+    }
+    static bool setNamed(void* p, const uint32_t* o) noexcept {
+        JitCtx& c = *static_cast<JitCtx*>(p);
+        Object* obj = c.r[o[1]].isObject() ? c.r[o[1]].asObject() : nullptr;
+        if (!obj || o[2] >= c.code->set_cache.size()) return false;
+        const VmCode::PropCache& pc = c.code->set_cache[o[2]];
+        if (!pc.shape || obj->shape() != pc.shape || obj->ownLater()) return false;
+        Property& prop = obj->slot(pc.slot);
+        if ((prop.flags & (kAccessor | kWritable)) != kWritable) return false;
+        prop.value = c.r[o[3]];
+        return true;
+    }
+    // A scope variable (as runVm's cap): so many scopes out, at its place there.
+    static Binding& cap(const JitCtx& c, uint32_t arg) noexcept {
+        Env* e = c.rt->env_stack.back();   // (runVm's env, as setEnv keeps it there)
+        for (uint32_t hops = arg >> 24; hops > 0; --hops) e = e->outer;
+        return e->vars.entryAt(arg & 0xFFFFFF)->second;
+    }
+    static bool loadCap(void* p, const uint32_t* o) noexcept {
+        JitCtx& c = *static_cast<JitCtx*>(p);
+        const Binding& b = cap(c, o[2]);
+        if (!b.initialized) return false;
+        c.r[o[1]] = b.value;
+        return true;
+    }
+    static bool storeCap(void* p, const uint32_t* o) noexcept {
+        JitCtx& c = *static_cast<JitCtx*>(p);
+        Binding& b = cap(c, o[1]);
+        if (!b.initialized) return false;
+        b.value = c.r[o[2]];
+        return true;
+    }
+    static bool initCap(void* p, const uint32_t* o) noexcept {
+        JitCtx& c = *static_cast<JitCtx*>(p);
+        Binding& b = cap(c, o[1]);
+        b.value = c.r[o[2]];
+        b.initialized = true;
+        return true;
+    }
+    static bool mov(void* p, const uint32_t* o) noexcept {
+        JitCtx& c = *static_cast<JitCtx*>(p);
+        c.r[o[1]] = c.r[o[2]];
+        return true;
+    }
+};
+
+// runVm's machine code state, made when it's first gone into.
+struct JitState {
+    jit::Frame f;
+    JitCtx c;
+};
+
+struct JitEntry {
+    Interpreter* in;
+    std::optional<JitState>* state;
+    VmCode* code;
+    Env* closure;
+    Object* global;
+    bool plain_global;
+    Value* r;
+    ThrowSite* site;
+    Program* prog;
+
+    // Into the machine code at pc, and back: where it stopped (the interpreter's to run).
+    [[gnu::noinline]] static uint32_t enter(const JitEntry& e, uint32_t pc);
+};
+
+uint32_t JitEntry::enter(const JitEntry& e, uint32_t pc) {
+    std::optional<JitState>& st = *e.state;
+    VmCode& code = *e.code;
+    if (!st) {
+        st.emplace();
+        st->f.r = e.r;
+        st->f.steps = e.in->rt_.stepCounter();
+        st->f.budget = e.in->rt_.stepBudget();
+        st->f.fuel = kJitFuel;
+        st->c = JitCtx{e.in, &e.in->rt_, &code, e.closure, e.global, e.plain_global, e.r};
+        st->f.ctx = &st->c;
+    }
+    jit::Frame& jf = st->f;
+    jf.site = kNone;
+    if (jit::stats()) jit::noteExit(256 + code.ops[pc]);
+    pc = code.jit->run(jf, pc);   // (the function's code now: a call further in may have made it again)
+    // The last statement it ran: where errors are reported from now.
+    if (jf.site != kNone) {
+        const Node* n = code.nodes[code.ops[jf.site + 1]];
+        e.site->url = &e.prog->url;
+        e.site->line_starts = &e.prog->line_starts;
+        e.site->line = n->line;
+        e.site->offset = n->offset;
+    }
+    if (jit::stats()) jit::noteExit(code.ops[pc]);
+    if (code.jit->fast(pc)) [[unlikely]] {
+        jitMissed(code, pc, static_cast<Opc>(code.ops[pc]));
+        jf.fuel = kJitFuel;
+    }
+    return pc;
+}
+
+namespace {
+const jit::Helpers& jitHelpers() {
+    static const jit::Helpers h = [] {
+        jit::Helpers x;
+        x.get_elem = &JitHelpers::getElem;
+        x.set_elem = &JitHelpers::setElem;
+        x.load_free = &JitHelpers::loadFree;
+        x.get_named = &JitHelpers::getNamed;
+        x.set_named = &JitHelpers::setNamed;
+        x.load_cap = &JitHelpers::loadCap;
+        x.store_cap = &JitHelpers::storeCap;
+        x.init_cap = &JitHelpers::initCap;
+        x.mov = &JitHelpers::mov;
+        return x;
+    }();
+    return h;
+}
 }  // namespace
 
 Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::span<const Value> args, Object* new_target) {
@@ -2254,24 +2483,20 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
     uint32_t pc = 0;
     uint32_t at = 0;   // where the instruction running now starts (for its handler)
     ThrowSite& site = throwSite();   // (this thread's: looked up once)
-    const auto siteAt = [&](uint32_t p) {
-        const Node* n = nodes[ops[p + 1]];
-        site.url = &prog_->url;
-        site.line_starts = &prog_->line_starts;
-        site.line = n->line;
-        site.offset = n->offset;
-    };
 
-    // Machine code: made once the function's been hot enough; then each instruction it
-    // has runs there, and the rest here (jit.h). jit_out: where it last stopped, which runs
-    // here once before it's gone back to.
-    const jit::Code* machine = code.jit_tried ? code.jit.get() : warm(code, kJitCallHeat);
-    jit::Frame jf;
-    jf.r = r;
-    jf.steps = rt_.stepCounter();
-    jf.budget = rt_.stepBudget();
-    jf.fuel = kJitFuel;
-    uint32_t jit_out = kNone;
+    // Machine code: made once the function's been hot enough; then what it has runs
+    // there, and the rest here (jit.h).
+    // (Read from code.jit where it's needed, not kept in a variable: the interpreter's
+    // loop has no register to spare.)
+    if (!code.jit_tried) warm(code, kJitCallHeat);
+    // (Set up when it's first gone into: most calls never do.)
+    std::optional<JitState> jst;
+    // Gone into at the start (and where a throw is caught) and at a loop's back edge, the
+    // code's own or this loop's: nowhere else, so the interpreter's loop tests nothing
+    // for it (a test at each instruction cost calls a twentieth, a call there a tenth).
+    const auto goIn = [&](uint32_t at_pc) -> uint32_t {
+        return JitEntry::enter(JitEntry{this, &jst, &code, closure, global, plain_global, r, &site, prog_.get()}, at_pc);
+    };
 
     const auto nameError = [&](Node* nm) {
         rt_.throwError("ReferenceError", "can't use '" + utf8(nm->str) + "' before it's declared");
@@ -2306,23 +2531,22 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
 
     Value result;
     for (;;) {
+        if (code.jit && code.jit->has(pc)) [[unlikely]] pc = goIn(pc);   // (then that one here)
         bool caught = false;
         Value exception;
         try {
             for (;;) {
-                if (machine && pc != jit_out && machine->has(pc)) [[unlikely]] {
-                    jf.site = kNone;
-                    if (jit::stats()) jit::noteExit(256 + ops[pc]);
-                    pc = jit_out = machine->run(jf, pc);
-                    if (jf.site != kNone) siteAt(jf.site);
-                    if (jit::stats()) jit::noteExit(ops[pc]);
-                }
+                // (All of it out of line: kept here, it cost the interpreter's loop a tenth.)
                 at = pc;
                 const uint32_t* o = ops + pc;
                 switch (static_cast<Opc>(o[0])) {
                     case OpSite: {
                         rt_.step();
-                        siteAt(pc);
+                        const Node* n = nodes[o[1]];
+                        site.url = &prog_->url;
+                        site.line_starts = &prog_->line_starts;
+                        site.line = n->line;
+                        site.offset = n->offset;
                         pc += 2;
                         break;
                     }
@@ -3226,9 +3450,10 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                     }
                     case OpLoop:
                         rt_.safePoint();
-                        jf.fuel = kJitFuel;
-                        if (!code.jit_tried) [[unlikely]] machine = warm(code, 1);
+                        if (jst) jst->f.fuel = kJitFuel;
+                        if (!code.jit_tried) [[unlikely]] warm(code, 1);
                         pc += 1;
+                        if (code.jit && code.jit->has(pc)) [[unlikely]] pc = goIn(pc);   // (then that one here)
                         break;
                     case OpLoadCap: {
                         const Binding& b = cap(o[2]);

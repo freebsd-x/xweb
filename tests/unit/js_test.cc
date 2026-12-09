@@ -1100,3 +1100,38 @@ TEST(Js, MachineCodeAgreesWithTheInterpreter) {
                   "})()\n"),
               "8977500,-1444690737,6000,2000,6000,x5500,2999,1.823242149388812,999,7000");
 }
+
+// The JIT's calls out (vm.cc's JitHelpers): array elements (holes, past the end, a
+// string, a typed array, a frozen array), properties by shapes (and a getter, which isn't
+// theirs), a global changed from outside, block and closure variables; as the
+// interpreter gives.
+TEST(Js, MachineCodeCallsOutAsTheInterpreterWould) {
+    EXPECT_EQ(run(
+                  "(function () {\n"
+                  "  var out = [];\n"
+                  "  var a = [1, 2, , 4, 'five'], ta = new Int32Array(8), fz = Object.freeze([9, 9]);\n"
+                  "  var o = { x: 1, y: 'y' }, acc = { get g() { return 7 } }, sum = 0, str = '', got = 0;\n"
+                  "  globalThis.G = 0;\n"
+                  "  var fns = [];\n"
+                  "  for (var i = 0; i < 6000; i++) {\n"
+                  "    var k = i % 6;\n"
+                  "    var v = a[k];                       // dense, a hole, past the end, a string\n"
+                  "    if (v === undefined) sum += 1000; else if (typeof v === 'string') str = v; else sum += v;\n"
+                  "    ta[i & 7] = i; sum += ta[(i + 1) & 7];   // typed array, both ways\n"
+                  "    fz[0] = i;                          // frozen: not written\n"
+                  "    o.x = o.x + 1; o.y = str;           // shapes: own data\n"
+                  "    got += acc.g;                       // a getter: the interpreter's\n"
+                  "    G = G + 1;                          // a global, read and written\n"
+                  "    if (i === 3000) globalThis.G = 0.5; // changed from outside\n"
+                  "    let b = i;                          // a block's, seen by a closure\n"
+                  "    if (i % 1000 === 0) fns.push(() => b);\n"
+                  "  }\n"
+                  "  out.push(sum, str, ta.join('|'), fz[0], o.x, o.y, got, G, fns.map(f => f()).join(':'));\n"
+                  "  var counter = 0;\n"
+                  "  function bump() { counter++ }       // a closure's variable, from outside\n"
+                  "  for (var j = 0; j < 5000; j++) { bump(); counter += 2 }\n"
+                  "  out.push(counter);\n"
+                  "  return out.join();\n"
+                  "})()\n"),
+              "19962028,five,5992|5993|5994|5995|5996|5997|5998|5999,9,6001,five,42000,2999.5,0:1000:2000:3000:4000:5000,15000");
+}

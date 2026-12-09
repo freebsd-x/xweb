@@ -33,6 +33,18 @@ struct Frame {
     const uint64_t* budget = nullptr; // and its limit
     uint32_t site = 0xFFFFFFFFu;      // the last statement's instruction run here (OpSite), if any
     int32_t fuel = 0;                 // back edges left before one goes by the interpreter (its safe point)
+    void* ctx = nullptr;              // what the helpers work with (vm.cc's)
+};
+
+// Instructions done by a call out (vm.cc): each the interpreter's fast path alone, for an
+// instruction (`o`, its words) whose values the machine code doesn't know (an array's
+// element, a global, a property by the shapes, a string moved). Done: true. Not that
+// case: false, having changed nothing, and the interpreter runs the instruction. They
+// never throw.
+struct Helpers {
+    using Fn = bool (*)(void* ctx, const uint32_t* o) noexcept;
+    Fn get_elem = nullptr, set_elem = nullptr, load_free = nullptr, get_named = nullptr, set_named = nullptr;
+    Fn load_cap = nullptr, store_cap = nullptr, init_cap = nullptr, mov = nullptr;
 };
 
 class Code {
@@ -43,22 +55,28 @@ public:
 
     // Where instruction pc's code is, if it has any (else the interpreter runs it).
     [[nodiscard]] bool has(uint32_t pc) const noexcept { return pc < entry_.size() && entry_[pc] >= 0; }
+    // Whether pc is done here (stopping there: its fast path's guard said no).
+    [[nodiscard]] bool fast(uint32_t pc) const noexcept { return pc < fast_.size() && fast_[pc]; }
     // Runs from pc (has(pc)) until an instruction the interpreter has to: its place.
     uint32_t run(Frame& f, uint32_t pc) const;
     [[nodiscard]] size_t bytes() const noexcept { return size_; }
 
 private:
-    friend std::unique_ptr<Code> compile(const std::vector<uint32_t>& ops, const std::vector<uint32_t>& starts, const std::vector<uint64_t>& consts);
+    friend std::unique_ptr<Code> compile(const std::vector<uint32_t>& ops, const std::vector<uint32_t>& starts, const std::vector<uint64_t>& consts,
+                                         const Helpers& helpers, const std::vector<uint32_t>& avoid);
     Code() = default;
     void* mem_ = nullptr;
     size_t size_ = 0;
     std::vector<int32_t> entry_;   // per instruction word: its code's offset, or -1
+    std::vector<uint8_t> fast_;    // per instruction word: done here
 };
 
 // Machine code for a compiled function's instructions (`starts`: where each begins;
-// `consts`: its constants' bits, as Values), or null (not on this machine, nothing worth
-// it, no executable memory).
-std::unique_ptr<Code> compile(const std::vector<uint32_t>& ops, const std::vector<uint32_t>& starts, const std::vector<uint64_t>& consts);
+// `consts`: its constants' bits, as Values; `avoid`: instructions left to the interpreter,
+// whose fast paths kept saying no), or null (not on this machine, nothing worth it, no
+// executable memory).
+std::unique_ptr<Code> compile(const std::vector<uint32_t>& ops, const std::vector<uint32_t>& starts, const std::vector<uint64_t>& consts,
+                              const Helpers& helpers, const std::vector<uint32_t>& avoid = {});
 
 bool enabled();
 bool eager();

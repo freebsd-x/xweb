@@ -55,6 +55,9 @@ inline VmCode* vmCodeFor(FunctionInfo* info) {
     return info->vm_state == 1 ? info->vm.get() : vmCodeForSlow(info);
 }
 
+struct JitHelpers;
+struct JitEntry;
+
 class Interpreter {
 public:
     // prog is held by reference: every caller's outlives the Interpreter (a function's
@@ -543,6 +546,8 @@ private:
     };
     std::unordered_map<const Node*, ReusedScope> block_scopes_;
     friend class Runtime;
+    friend struct JitHelpers;   // vm.cc: the JIT's calls out
+    friend struct JitEntry;     // and its way in
 };
 
 }  // namespace fbx::xweb::js
