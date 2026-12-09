@@ -420,7 +420,7 @@ void PageScript::Impl::installCanvas() {
         self->blob_lookup = arg(a, 0);
         return Value::undefined();
     });
-    rt.method(n, u"videoKey", 1, [self](Runtime& r, const Value&, Args a) {
+    rt.method(n, u"videoKey", 1, [self](Runtime&, const Value&, Args a) {
         Node* v = self->node(arg(a, 0));
         if (!v || !v->isHtml("video")) return Value::string(std::u16string());
         return Value::string(js::utf16(videoSource(v)));
@@ -466,10 +466,7 @@ std::shared_ptr<const Raster> PageScript::canvasImage(const Node* canvas, uint64
     const auto it = impl_->canvases.find(canvas);
     if (it == impl_->canvases.end()) return nullptr;
     const Impl::CanvasSurface& s = *it->second;
-    if (s.gl) {
-        version = s.version;
-        return impl_->glFrame(*s.gl);
-    }
+    if (s.gl) return impl_->glShown(*s.gl, version);
     if (!s.shown || s.shown_version != s.version) {
         s.shown = std::make_shared<const Raster>(s.pixels->toRaster());
         s.shown_version = s.version;

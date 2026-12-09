@@ -214,6 +214,13 @@ struct GlCanvas {
     int next_sync = 1;
     std::shared_ptr<const Raster> frame;
     std::shared_ptr<Raster> spare;                  // the frame before, its pixels reused once nothing holds it
+    // Read back for painting without waiting on the GPU: into a pixel buffer, behind a
+    // fence, taken at a later paint. Each drawing counted (seq), so a frame read late
+    // never replaces a newer one read at once (for toDataURL, say).
+    GLuint pbo = 0;
+    size_t pbo_size = 0;
+    GLsync pending = nullptr;
+    uint64_t seq = 1, frame_seq = 0, pending_seq = 0;
 
     ~GlCanvas() {
         if (ctx == EGL_NO_CONTEXT) return;
@@ -375,6 +382,10 @@ bool allocate(GlCanvas& c, uint32_t w, uint32_t h) {
     gl.glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, c.shown_color);
     complete = complete && gl.glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
     c.spare.reset();
+    if (c.pending) {
+        gl.glDeleteSync(c.pending);
+        c.pending = nullptr;
+    }
     c.width = w;
     c.height = h;
     // Cleared, whatever the page has set its clearing to.
@@ -411,52 +422,54 @@ bool allocate(GlCanvas& c, uint32_t w, uint32_t h) {
     rebind(c);
     settle();
     c.drawn = true;
+    ++c.seq;
     return complete;
 }
 
-// What the drawing buffer holds, as the page would be painted with it.
-std::shared_ptr<const Raster> present(GlCanvas& c) {
-    if (!c.drawn || !makeCurrent(c)) return c.frame;
-    c.drawn = false;
-    const size_t w = c.width, h = c.height;
-    std::shared_ptr<Raster> out;
-    if (c.spare && c.spare.use_count() == 1 && c.spare->width == w && c.spare->height == h) {
-        out = std::move(c.spare);
-    } else {
-        out = std::make_shared<Raster>();
-        out->width = c.width;
-        out->height = c.height;
-        out->rgba.resize(w * h * 4);
-    }
-    const auto t0 = std::chrono::steady_clock::now();
+// The drawing buffer blitted into the shown one, upside down (as it's painted) and RGBA,
+// and that bound to read from. Our state: the page's is put back by finishShown().
+struct ShownState {
+    GLboolean scissor, discard;
+    GLint read_buffer;
+};
+ShownState blitShown(GlCanvas& c) {
+    ShownState st{gl.glIsEnabled(GL_SCISSOR_TEST), gl.glIsEnabled(GL_RASTERIZER_DISCARD), GL_COLOR_ATTACHMENT0};
     keepErrors(c);
     resolve(c);
-    const GLboolean scissor = gl.glIsEnabled(GL_SCISSOR_TEST);
-    const GLboolean discard = gl.glIsEnabled(GL_RASTERIZER_DISCARD);
-    if (scissor) gl.glDisable(GL_SCISSOR_TEST);
-    if (discard) gl.glDisable(GL_RASTERIZER_DISCARD);
-    GLint read_buffer = GL_COLOR_ATTACHMENT0;
+    if (st.scissor) gl.glDisable(GL_SCISSOR_TEST);
+    if (st.discard) gl.glDisable(GL_RASTERIZER_DISCARD);
     gl.glBindFramebuffer(GL_READ_FRAMEBUFFER, c.samples ? c.resolve_fbo : c.fbo);
-    gl.glGetIntegerv(GL_READ_BUFFER, &read_buffer);
+    gl.glGetIntegerv(GL_READ_BUFFER, &st.read_buffer);
     gl.glReadBuffer(GL_COLOR_ATTACHMENT0);   // (whatever the page made it)
     gl.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, c.shown_fbo);
-    const auto gw = static_cast<GLint>(w), gh = static_cast<GLint>(h);
-    gl.glBlitFramebuffer(0, 0, gw, gh, 0, gh, gw, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);   // (upside down)
-    gl.glReadBuffer(static_cast<GLenum>(read_buffer));
+    const auto w = static_cast<GLint>(c.width), h = static_cast<GLint>(c.height);
+    gl.glBlitFramebuffer(0, 0, w, h, 0, h, w, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    gl.glReadBuffer(static_cast<GLenum>(st.read_buffer));
     gl.glBindFramebuffer(GL_READ_FRAMEBUFFER, c.shown_fbo);
-    {
-        const OwnTransfer own(true);
-        gl.glReadPixels(0, 0, gw, gh, GL_RGBA, GL_UNSIGNED_BYTE, out->rgba.data());
-    }
-    if (scissor) gl.glEnable(GL_SCISSOR_TEST);
-    if (discard) gl.glEnable(GL_RASTERIZER_DISCARD);
+    return st;
+}
+void finishShown(GlCanvas& c, const ShownState& st) {
+    if (st.scissor) gl.glEnable(GL_SCISSOR_TEST);
+    if (st.discard) gl.glEnable(GL_RASTERIZER_DISCARD);
     rebind(c);
     settle();
-    const auto t1 = std::chrono::steady_clock::now();
-    // Its colours premultiplied, when the page said they are. (Without alpha, read as 1.)
+}
+
+// A frame's pixels to fill: the spare one, if nothing else holds it now.
+std::shared_ptr<Raster> newFrame(GlCanvas& c, uint32_t w, uint32_t h) {
+    if (c.spare && c.spare.use_count() == 1 && c.spare->width == w && c.spare->height == h) return std::move(c.spare);
+    auto out = std::make_shared<Raster>();
+    out->width = w;
+    out->height = h;
+    out->rgba.resize(static_cast<size_t>(w) * h * 4);
+    return out;
+}
+// Made the canvas's frame: unpremultiplied, when the page said its colours are
+// premultiplied (without alpha, alpha's read as 1).
+void installFrame(GlCanvas& c, std::shared_ptr<Raster> out, uint64_t seq) {
     if (c.alpha && c.premultiplied) {
         uint8_t* px = out->rgba.data();
-        for (size_t i = 0, n = w * h * 4; i < n; i += 4) {
+        for (size_t i = 0, n = out->rgba.size(); i < n; i += 4) {
             const unsigned a = px[i + 3];
             if (a == 255 || a == 0) continue;
             for (int k = 0; k < 3; ++k) px[i + k] = static_cast<uint8_t>(std::min(255u, (px[i + k] * 255u + a / 2) / a));
@@ -464,12 +477,90 @@ std::shared_ptr<const Raster> present(GlCanvas& c) {
     }
     if (c.frame) c.spare = std::const_pointer_cast<Raster>(std::exchange(c.frame, nullptr));
     c.frame = std::move(out);
-    if (g_stats.on) {
-        const auto t2 = std::chrono::steady_clock::now();
-        ++g_stats.frames;
-        g_stats.readback_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
-        g_stats.convert_ms += std::chrono::duration<double, std::milli>(t2 - t1).count();
-        g_stats.report();
+    c.frame_seq = seq;
+}
+
+void countFrame(std::chrono::steady_clock::time_point t0, std::chrono::steady_clock::time_point t1) {
+    if (!g_stats.on) return;
+    const auto t2 = std::chrono::steady_clock::now();
+    ++g_stats.frames;
+    g_stats.readback_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+    g_stats.convert_ms += std::chrono::duration<double, std::milli>(t2 - t1).count();
+    g_stats.report();
+}
+
+// What the drawing buffer holds, as the page would be painted with it: now (for the page's
+// own reading of it).
+std::shared_ptr<const Raster> present(GlCanvas& c) {
+    if (!c.drawn || !makeCurrent(c)) return c.frame;
+    c.drawn = false;
+    const auto t0 = std::chrono::steady_clock::now();
+    std::shared_ptr<Raster> out = newFrame(c, c.width, c.height);
+    const ShownState st = blitShown(c);
+    {
+        const OwnTransfer own(true);
+        gl.glReadPixels(0, 0, static_cast<GLsizei>(c.width), static_cast<GLsizei>(c.height), GL_RGBA, GL_UNSIGNED_BYTE, out->rgba.data());
+    }
+    finishShown(c, st);
+    const auto t1 = std::chrono::steady_clock::now();
+    installFrame(c, std::move(out), c.seq);
+    countFrame(t0, t1);
+    return c.frame;
+}
+
+// The same for painting: the newest frame the GPU has finished, a read of the one drawn
+// since started. `more`: one's on its way (paint again).
+std::shared_ptr<const Raster> presentLater(GlCanvas& c, bool& more) {
+    static const bool at_once = std::getenv("XWEB_WEBGL_READ_AT_ONCE") != nullptr;
+    more = false;
+    if (at_once) return present(c);
+    if ((!c.pending && !c.drawn) || !makeCurrent(c)) return c.frame;
+    const size_t size = static_cast<size_t>(c.width) * c.height * 4;
+    if (c.pending) {
+        const GLenum waited = gl.glClientWaitSync(c.pending, 0, 0);
+        if (waited == GL_TIMEOUT_EXPIRED) {
+            more = true;
+            return c.frame;
+        }
+        gl.glDeleteSync(c.pending);
+        c.pending = nullptr;
+        if (waited != GL_WAIT_FAILED && c.pending_seq > c.frame_seq && c.pbo_size == size) {
+            const auto t0 = std::chrono::steady_clock::now();
+            keepErrors(c);
+            GLint bound = 0;
+            gl.glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &bound);
+            gl.glBindBuffer(GL_PIXEL_PACK_BUFFER, c.pbo);
+            if (const void* map = gl.glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, static_cast<GLsizeiptr>(size), GL_MAP_READ_BIT)) {
+                std::shared_ptr<Raster> out = newFrame(c, c.width, c.height);
+                std::memcpy(out->rgba.data(), map, size);
+                gl.glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+                const auto t1 = std::chrono::steady_clock::now();
+                installFrame(c, std::move(out), c.pending_seq);
+                countFrame(t0, t1);
+            }
+            gl.glBindBuffer(GL_PIXEL_PACK_BUFFER, static_cast<GLuint>(bound));
+            settle();
+        }
+    }
+    if (c.drawn) {
+        c.drawn = false;
+        const ShownState st = blitShown(c);
+        {
+            const OwnTransfer own(true);   // (the page's pack buffer set aside)
+            if (!c.pbo) gl.glGenBuffers(1, &c.pbo);
+            gl.glBindBuffer(GL_PIXEL_PACK_BUFFER, c.pbo);
+            if (c.pbo_size != size) {
+                gl.glBufferData(GL_PIXEL_PACK_BUFFER, static_cast<GLsizeiptr>(size), nullptr, GL_STREAM_READ);
+                c.pbo_size = size;
+            }
+            gl.glReadPixels(0, 0, static_cast<GLsizei>(c.width), static_cast<GLsizei>(c.height), GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            gl.glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+        }
+        c.pending = gl.glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        gl.glFlush();
+        c.pending_seq = c.seq;
+        finishShown(c, st);
+        more = c.pending != nullptr;
     }
     return c.frame;
 }
@@ -801,12 +892,24 @@ void PageScript::Impl::glDrew(GlCanvas& c) {
     if (g_stats.on) ++g_stats.draws;
     if (c.draw_fbo || c.drawn) return;
     c.drawn = true;
+    ++c.seq;
     if (const auto it = canvases.find(c.canvas); it != canvases.end()) ++it->second->version;
     dirty.set = true;
     canvas_drawn = true;
 }
 
 std::shared_ptr<const Raster> PageScript::Impl::glFrame(GlCanvas& c) { return present(c); }
+
+std::shared_ptr<const Raster> PageScript::Impl::glShown(GlCanvas& c, uint64_t& version) {
+    bool more = false;
+    std::shared_ptr<const Raster> frame = presentLater(c, more);
+    if (more) {   // (painted again when it's come)
+        dirty.set = true;
+        canvas_drawn = true;
+    }
+    version = c.frame_seq;
+    return frame;
+}
 
 void PageScript::Impl::glResize(GlCanvas& c, uint32_t w, uint32_t h) {
     if (!makeCurrent(c)) return;
