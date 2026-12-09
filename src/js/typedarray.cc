@@ -154,6 +154,7 @@ Object* newBuffer(Runtime& rt, size_t bytes, Object* proto = nullptr) {
     Object* b = rt.allocate<Object>(proto ? proto : rt.array_buffer_prototype, ObjectClass::ArrayBuffer);
     b->buffer = std::make_shared<BufferData>();
     b->buffer->bytes.assign(bytes, 0);
+    rt.noteExternal(bytes);
     return b;
 }
 

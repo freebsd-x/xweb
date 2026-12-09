@@ -849,8 +849,13 @@ public:
     // round, a call's start): it does once the heap has grown enough, unless C++ that
     // holds values where the collector can't see them is on the stack (NoGc).
     void safePoint() {
-        if (cells_.size() >= gc_next_ && gc_inhibit == 0) collectMidScript();
+        if ((cells_.size() >= gc_next_ || external_since_gc_ >= kExternalGrowth) && gc_inhibit == 0) collectMidScript();
     }
+    // Bytes held off the heap for a cell (an ArrayBuffer's), which the cell count doesn't
+    // show: so many since the last collection start one too. (A video player's segments,
+    // a few MB an ArrayBuffer, had piled up to a GB before the cells had doubled.)
+    void noteExternal(size_t bytes) noexcept { external_since_gc_ += bytes; }
+    static constexpr size_t kExternalGrowth = 64u << 20;
     // While one lives, no collection runs mid-script: a built-in that keeps values in
     // its own heap buffers while calling back into JavaScript holds one.
     struct NoGc {
@@ -947,6 +952,7 @@ private:
     size_t cells_sorted_ = 0;   // so many of cells_, from the start, by address
     size_t allocations_ = 0;
     size_t gc_next_ = 500'000;   // the heap size at which a safe point collects
+    size_t external_since_gc_ = 0;
     void collectMidScript();
     void collect(bool mid_script);
     std::vector<std::shared_ptr<struct Program>> programs_;   // every script's tree, kept for its functions

@@ -1562,6 +1562,7 @@ void Runtime::collect(bool mid_script) {
     for (Env* e : owned_stack) e->marked = false;
     allocations_ = cells_.size();
     gc_next_ = std::max(cells_.size() * 2, cells_.size() + gc_min_growth);
+    external_since_gc_ = 0;
 }
 
 // ── Evaluating scripts ────────────────────────────────────────────────────────
