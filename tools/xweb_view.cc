@@ -3788,10 +3788,23 @@ public:
         std::erase_if(frame_scripts_running_, [](const std::weak_ptr<Page>& w) { return w.expired(); });
         // The page's event loop: timers and animation frames.
         if (Page* page = node_->page(); page && page->script) {
-            // Its animation frames when there may be a draw after them.
-            if (page->script->busy()) page->script->tick(page->script->framesDue() && node_->mayDraw());
+            // Its animation frames when there may be a draw after them: started as long
+            // before that as they've lately taken, so the draw comes when it may. (Begun
+            // only once it could, each frame cost the wait, then the scripts, then the
+            // draw: a page whose frames took 10 ms was drawn every 27.)
+            const double lead = std::min(frame_scripts_ms_, 16.0);
+            if (page->script->busy()) {
+                const bool frames = page->script->framesDue() && node_->drawIn() <= lead + 0.5;
+                const auto began = std::chrono::steady_clock::now();
+                page->script->tick(frames);
+                if (frames) {
+                    const double took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
+                    frame_scripts_ms_ = 0.75 * frame_scripts_ms_ + 0.25 * took;
+                }
+            }
             if (dirtied(page)) node_->invalidate(true);
-            if (const auto due = page->script->dueIn()) XApplication::wakeIn(std::max(*due, page->script->framesDue() ? node_->drawIn() : 0.0));
+            if (const auto due = page->script->dueIn())
+                XApplication::wakeIn(std::max(*due, page->script->framesDue() ? std::max(0.0, node_->drawIn() - lead) : 0.0));
         }
         if (!relayout_wanted_) return;
         const auto now = std::chrono::steady_clock::now();
@@ -3814,6 +3827,7 @@ private:
     std::shared_ptr<Page> scripts_pending_;   // installed, its scripts not run yet
     std::vector<std::weak_ptr<Page>> frame_scripts_running_;   // frames' pages whose scripts are still starting
     int scripts_wait_frames_ = 0;
+    double frame_scripts_ms_ = 0;   // what the page's animation frames have lately taken
     std::chrono::steady_clock::time_point load_started_ = std::chrono::steady_clock::now();
 
     struct Entry {
