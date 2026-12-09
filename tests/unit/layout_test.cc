@@ -1479,6 +1479,24 @@ TEST(Keep, RepaintOnlyWhatItCan) {
     EXPECT_FALSE(repaintPage(*doc, s4, text, nullptr, 500, 300, nullptr, state).has_value());
 }
 
+// A masked element whose custom property changes (Daum's countdown ring, --progress in a
+// conic-gradient, ~20 times a second): its mask is made anew with each styling, but it
+// only paints, so the element is painted again, not laid out.
+TEST(Keep, MaskedElementIsPaintedAgain) {
+    auto doc = parseHtml("<!doctype html><body><span id=a style='display:inline-block;width:32px;height:32px;--progress:10%;"
+                         "background:conic-gradient(red var(--progress), blue 0);mask:radial-gradient(farthest-side,transparent 50%,#000 51%)'></span></body>");
+    FixedText text;
+    LayoutState state;
+    StyledDocument s1(*doc, css::MediaContext{400, 300});
+    (void)layoutPage(*doc, s1, text, nullptr, 400, 300, nullptr, &state);
+    Node* a = doc->body()->children[0];
+    ASSERT_TRUE(a->isElement() && a->attrs.size() == 2);
+    std::string& style = a->attrs[1].value;
+    style.replace(style.find("10%"), 3, "60%");
+    StyledDocument s2(*doc, css::MediaContext{400, 300}, StyledDocument::SheetLoader{}, StyledDocument::ChMeasure{}, nullptr, &s1);
+    EXPECT_TRUE(repaintPage(*doc, s2, text, nullptr, 400, 300, nullptr, state).has_value());
+}
+
 // Pages changed at random, laid out with what's unchanged kept: every box and everything
 // painted as laying them out afresh gives.
 TEST(Keep, RandomChangesLayOutAsAfresh) {

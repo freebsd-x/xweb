@@ -5983,14 +5983,18 @@ uint64_t Layouter::printOf(const Node* el) {
 }
 
 std::optional<PageLayout> Layouter::repaint(const Document& doc) {
-    if (!state_) return std::nullopt;
+    static const bool dbg = std::getenv("XWEB_DEBUG_LAYOUT") != nullptr;
+    const auto no = [](const char* why) -> std::optional<PageLayout> {
+        if (dbg) std::fprintf(stderr, "[layout] not painted again: %s\n", why);
+        return std::nullopt;
+    };
+    if (!state_) return no("no state");
     LayoutState::Impl& st = *state_->impl;
     const Node* root_el = doc.documentElement();
     const ComputedStyle* root_style = root_el ? styles_.styleOf(root_el) : nullptr;
     if (!st.root || !root_style || root_style->display == Display::None || st.root->node != root_el || st.vw != vw_ || st.vh != vh_ ||
         st.quirks != doc.quirks)
-        return std::nullopt;
-    static const bool dbg = std::getenv("XWEB_DEBUG_LAYOUT") != nullptr;
+        return no("root or viewport");
     using Clock = std::chrono::steady_clock;
     const auto t0 = Clock::now();
     // Each box takes its element's style now (a box of another's, made from a style
@@ -6004,28 +6008,28 @@ std::optional<PageLayout> Layouter::repaint(const Document& doc) {
         Box* b = todo.back();
         todo.pop_back();
         for (const auto& k : b->kids) todo.push_back(k.get());
-        if (b->style_kind == 4) return std::nullopt;   // (a style whose it is isn't known)
+        if (b->style_kind == 4) return no("a style not known");   // (a style whose it is isn't known)
         if (!b->style_kind || !b->style_of) {
             others.push_back(b);
             continue;
         }
         const Node* el = b->style_of;
         const ComputedStyle* s = b->style_kind == 1 ? styles_.styleOf(el) : b->style_kind == 2 ? styles_.beforeOf(el) : styles_.afterOf(el);
-        if (!s) return std::nullopt;
+        if (!s) return no("an element without style");
         if (s == b->style) {
             standing.insert(s);
             continue;
         }
         // (Laid out as it was: only how it's painted may differ. Its old style is alive,
         // held by the state, till the next layout.)
-        if (!laysOutAs(*b->style, *s)) return std::nullopt;
+        if (!laysOutAs(*b->style, *s)) return no(el->name.c_str());
         now.emplace(b->style, s);
         restyled.insert(el);
         b->style = s;
     }
     // (Another's style, made from one that's changed: an anonymous box's, from its parent's.)
     for (const Box* b : others)
-        if (b->style && now.count(b->style)) return std::nullopt;
+        if (b->style && now.count(b->style)) return no("an anonymous box");
     // Text runs: to their element's style now. One with a style that's neither that nor one
     // that stands (nor layout's own) would be left with the last document's: laid out instead.
     std::unordered_set<const ComputedStyle*> moved_to;
@@ -6039,7 +6043,7 @@ std::optional<PageLayout> Layouter::repaint(const Document& doc) {
         for (Box::Fragment& f : b->fragments) {
             if (!f.style || f.style->anonymous || standing.count(f.style) || moved_to.count(f.style)) continue;
             const auto it = now.find(f.style);
-            if (it == now.end()) return std::nullopt;
+            if (it == now.end()) return no("a text run");
             moves.emplace_back(&f, it->second);
         }
     }

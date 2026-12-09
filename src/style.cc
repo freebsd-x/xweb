@@ -6994,6 +6994,9 @@ bool laysOutAs(const ComputedStyle& laid, const ComputedStyle& now) {
     t.background = laid.background;
     t.background_layers = laid.background_layers;
     t.masked = laid.masked;
+    t.mask_layers = laid.mask_layers;   // (painted only; made anew with each styling)
+    t.mask_composite = laid.mask_composite;
+    t.mask_ring = laid.mask_ring;
     for (int i = 0; i < 4; ++i) {
         t.border_color[i] = laid.border_color[i];
         t.radius[i][0] = laid.radius[i][0];

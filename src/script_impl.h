@@ -339,7 +339,11 @@ struct PageScript::Impl {
         }
         operator bool() const { return set; }
         void style(const Node* n) {
-            if (debug()) std::fprintf(stderr, "[dirty] style of <%s>\n", n->name.c_str());
+            if (debug()) {
+                const std::string* c = n->attr("class");
+                const std::string* st = n->attr("style");
+                std::fprintf(stderr, "[dirty] style of <%s class=%.40s> %.120s\n", n->name.c_str(), c ? c->c_str() : "", st ? st->c_str() : "");
+            }
             ++changes;
             set = true;
             if (style_attributes.size() >= 4096) other = true;
