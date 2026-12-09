@@ -101,14 +101,22 @@ void scanCoroutineStack(const Coroutine& co, const std::function<void(uintptr_t)
 // The engine's own stack: JavaScript runs on a large one (only the pages it touches are
 // committed), so deep recursion in real pages (React renders) has room. Whoever calls
 // into the engine from outside gets switched onto it; calls from inside don't switch.
+// (Inside: on it, or anywhere while a run on it is going on, on this thread.)
 bool onEngineStack() noexcept;
 // Deeper than this, on the engine's stack, is "too much recursion".
 const char* engineStackLimit() noexcept;
 // The engine stack's bottom and the lowest a frame may go on it (null until it's made):
 // for the check every evaluation makes, without a call.
-extern const char* g_engine_stack_bottom;
-extern const char* g_engine_stack_limit;
+extern thread_local const char* g_engine_stack_bottom;
+extern thread_local const char* g_engine_stack_limit;
+// Runs `fn` on the engine stack. If that's in use further down already (another runtime
+// on this thread, a page's, is in a coroutine of its own and calls into this one: a
+// frame's), `fn` runs where it is instead: the engine stack's top holds that one's frames.
 void runOnEngineStack(const std::function<void()>& fn);
+// The coroutine running now on this thread, whichever runtime's (null: none): a runtime
+// called from inside another's coroutine is on that stack, and is checked by its limit.
+struct Coroutine;
+extern thread_local const Coroutine* g_running_coroutine;
 
 // What a coroutine runs (async.cc).
 void runCoroutineBody(Coroutine& co);

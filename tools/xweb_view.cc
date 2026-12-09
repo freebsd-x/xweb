@@ -2293,8 +2293,18 @@ private:
         }
         if (fonts_changed_before) layout_state_.reset();
         std::optional<web::PageLayout> again;
-        if (paint_only && !fonts_changed_before && keepsLayouts())
-            again = web::repaintPage(*page.doc, styles, measurer_, &images_, width, height, &page_->forms, layout_state_);
+        if (paint_only && !fonts_changed_before && keepsLayouts()) {
+            // The page as last painted (its frames' ops not in it): a change to some boxes'
+            // decoration alone is painted into it, those boxes only.
+            web::PageLayout previous = std::move(layout_);
+            if (own_ops_) {
+                previous.ops = std::move(*own_ops_);
+                previous.images_wanted.resize(std::min(previous.images_wanted.size(), own_images_));
+                previous.images_wanted_at.resize(std::min(previous.images_wanted_at.size(), own_images_));
+                own_ops_.reset();
+            }
+            again = web::repaintPage(*page.doc, styles, measurer_, &images_, width, height, &page_->forms, layout_state_, &previous);
+        }
         if (again) {
             layout_ = std::move(*again);
             ++perf_.repaints;

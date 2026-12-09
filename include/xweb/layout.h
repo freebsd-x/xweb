@@ -118,6 +118,7 @@ struct PaintOp {
     float blur = 0;        // TransformBegin: the group blurred, this deviation (px; filter: blur())
     float opacity = 1;     // Svg, Box: all of it. (An Image's is its colour's alpha, but a tint's.)
     int pin = -1;          // PinBegin: which
+    const void* decoration_of = nullptr;   // the box whose own decoration this is (painted again alone, see repaintPage)
 };
 
 struct LinkArea {
@@ -154,6 +155,7 @@ struct PageLayout {
         float x = 0, w = 0;   // (where across: whether it's on the screen, not just near it)
     };
     std::vector<LazyImage> lazy_images;       // <img loading=lazy>s not loaded yet: wanted when they come near
+    uint64_t state_painted = 0;   // which painting of its LayoutState it is (0: none kept)
 };
 
 // A StyledDocument::ChMeasure that asks `text`.
@@ -182,8 +184,13 @@ public:
 // since changes only how things are painted (an animation's transform, opacity, background,
 // border colour, corners or filter; see Animator::lastTickPaintOnly), not where. Nothing if
 // there's no such layout, or a box can't take its element's style now: lay out instead.
+// `previous`: the page this state last laid out or painted, its ops as made (none of a
+// frame's put in). Given, and all that's changed is some boxes' own decoration (a
+// background, a border's colour), only those boxes are painted again, into it: the page is
+// taken from there. (Otherwise it's left as it was.)
 [[nodiscard]] std::optional<PageLayout> repaintPage(const Document& doc, const StyledDocument& styles, TextMeasurer& text, ImageSizes* images,
-                                                    float viewport_width, float viewport_height, const FormState* forms, LayoutState& state);
+                                                    float viewport_width, float viewport_height, const FormState* forms, LayoutState& state,
+                                                    PageLayout* previous = nullptr);
 
 [[nodiscard]] PageLayout layoutPage(const Document& doc, const StyledDocument& styles, TextMeasurer& text,
                                     ImageSizes* images, float viewport_width, float viewport_height,

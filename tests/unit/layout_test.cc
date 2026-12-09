@@ -1375,12 +1375,13 @@ TEST(Keep, PaintOnlyChangesPaintAsAfresh) {
         "position:sticky;top:0", "opacity:.5;z-index:0;position:relative", "transform:translateX(5px)", "display:list-item",
         "display:contents", "display:contents;color:red", "display:inline-block;padding:3px"};
     static const char* const kTags[] = {"div", "span", "p", "button", "li", "b", "table", "td", "section", "img"};
-    size_t repainted = 0;
+    size_t repainted = 0, patched = 0;
     for (int round = 0; round < rounds; ++round) {
         auto doc = parseHtml("<!doctype html><style>b::before{content:'q'} [data-m='1']{transform:translate(7px,3px)} [data-m='2']{transform:rotate(15deg) scale(1.2)}"
                              " [data-m='3']{opacity:.5} [data-m='4']{background:#0a0} [data-m='5']{translate:10% 5px} [data-m='6']{filter:blur(1px)}"
                              " [data-m='7']{border-color:blue} [data-m='8']{border-radius:6px} [data-m='9']{rotate:30deg} [data-m='9'] b::before{transform:scale(2)}"
-                             " [data-m='10']{background:linear-gradient(red,blue);opacity:.8;transform:translateY(-4px)}</style><body><div id=top></div></body>");
+                             " [data-m='10']{background:linear-gradient(red,blue);opacity:.8;transform:translateY(-4px)}"
+                             " [data-m='11']{box-shadow:2px 3px 4px #333} [data-m='12']{outline:2px solid red} [data-m='13']{mask:linear-gradient(#000,transparent);background:#00f}</style><body><div id=top></div></body>");
         std::vector<Node*> all;
         for (Node* c : doc->body()->children)
             if (c->isElement()) all.push_back(c);
@@ -1409,18 +1410,27 @@ TEST(Keep, PaintOnlyChangesPaintAsAfresh) {
         LayoutState state;
         std::unique_ptr<StyledDocument> styles;
         FixedText text;
+        std::optional<PageLayout> last;
         for (int step = 0; step < 25; ++step) {
             Node* n = all[rnd(static_cast<uint32_t>(all.size()))];
             const bool paint_only = styles && rnd(4) != 0;
-            if (paint_only) setAttribute(n, "data-m", std::to_string(rnd(11)));
+            if (paint_only) setAttribute(n, "data-m", std::to_string(rnd(14)));
             else setAttribute(n, "style", kStyles[rnd(std::size(kStyles))]);
             auto next = std::make_unique<StyledDocument>(*doc, css::MediaContext{400, 300}, StyledDocument::SheetLoader{}, StyledDocument::ChMeasure{}, nullptr, styles.get());
             std::optional<PageLayout> a;
             // (Any change, as long as nothing gains or loses a box: what repaintPage takes
             // must be what laying out gives; what it can't, it refuses.)
-            if (paint_only || (styles && showsAsBefore({n}, *styles, *next))) a = repaintPage(*doc, *next, text, nullptr, 400, 300, nullptr, state);
+            // (Given the last page, half the time: a change to boxes' decoration alone is
+            // painted into it.)
+            PageLayout previous;
+            const bool give = last && rnd(2);
+            if (give) previous = *last;
+            if (paint_only || (styles && showsAsBefore({n}, *styles, *next)))
+                a = repaintPage(*doc, *next, text, nullptr, 400, 300, nullptr, state, give ? &previous : nullptr);
             if (a) ++repainted;
             else a = layoutPage(*doc, *next, text, nullptr, 400, 300, nullptr, &state);
+            if (give && a && previous.ops.empty() && !a->ops.empty()) ++patched;
+            last = *a;
             styles = std::move(next);
             const PageLayout b = layoutPage(*doc, *styles, text, nullptr, 400, 300);
             ASSERT_EQ(a->boxes.size(), b.boxes.size()) << round << " " << step;
@@ -1441,6 +1451,15 @@ TEST(Keep, PaintOnlyChangesPaintAsAfresh) {
                 ASSERT_NEAR(p.h, q.h, 0.01) << round << " " << step << " op " << i;
                 ASSERT_TRUE(p.color == q.color) << round << " " << step << " op " << i;
                 ASSERT_EQ(p.text, q.text) << round << " " << step << " op " << i;
+                ASSERT_EQ(!p.box, !q.box) << round << " " << step << " op " << i;
+                ASSERT_EQ(!p.gradient, !q.gradient) << round << " " << step << " op " << i;
+                if (p.box && q.box) {
+                    ASSERT_EQ(static_cast<int>(p.box->part), static_cast<int>(q.box->part)) << round << " " << step << " op " << i;
+                    ASSERT_TRUE(p.box->background == q.box->background) << round << " " << step << " op " << i;
+                    ASSERT_EQ(p.box->masks.size(), q.box->masks.size()) << round << " " << step << " op " << i;
+                    ASSERT_NEAR(p.box->shadow.blur, q.box->shadow.blur, 1e-4) << round << " " << step << " op " << i;
+                    for (int c = 0; c < 4; ++c) ASSERT_TRUE(p.box->colors[c] == q.box->colors[c]) << round << " " << step << " op " << i;
+                }
                 ASSERT_NEAR(p.opacity, q.opacity, 1e-4) << round << " " << step << " op " << i;
                 ASSERT_NEAR(p.blur, q.blur, 1e-4) << round << " " << step << " op " << i;
                 for (float Matrix::* f : {&Matrix::a, &Matrix::b, &Matrix::c, &Matrix::d, &Matrix::e, &Matrix::f})
@@ -1450,6 +1469,7 @@ TEST(Keep, PaintOnlyChangesPaintAsAfresh) {
         }
     }
     EXPECT_GT(repainted, static_cast<size_t>(rounds * 5));   // (most paint-only changes were painted again)
+    EXPECT_GT(patched, static_cast<size_t>(rounds / 2));      // (and some only their decoration)
 }
 
 // Nothing laid out yet, or a style change a box can't take: nothing painted again.

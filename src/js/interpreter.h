@@ -30,6 +30,9 @@ inline bool stackExhausted(const char* sp) {
 inline bool stackTooDeep(const Runtime& rt, const char* sp) {
     for (const Coroutine* co = rt.current_co; co; co = co->resumer)
         if (co->mem && sp >= co->mem && sp < co->mem + co->mem_size) return sp < co->stack_limit;
+    // (Called from another runtime's coroutine: on that one's stack.)
+    for (const Coroutine* co = g_running_coroutine; co; co = co->resumer)
+        if (co->mem && sp >= co->mem && sp < co->mem + co->mem_size) return sp < co->stack_limit;
     return stackExhausted(sp);
 }
 

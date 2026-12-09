@@ -242,6 +242,11 @@ struct ComputedStyle;
 // transforms, backgrounds, borders' colours, corners, shadows, filters, outlines, z-index) or in
 // what's already had its effect (custom properties, transitions and animations as written).
 [[nodiscard]] bool laysOutAs(const ComputedStyle& laid, const ComputedStyle& now);
+// Of styles that lay out alike: whether `now` paints exactly as `laid` (custom properties,
+// transitions and animations as written aside), and whether all it changes is the box's own
+// decoration (its background, mask, borders' colours, shadows and outline), nothing in it.
+[[nodiscard]] bool paintsAs(const ComputedStyle& laid, const ComputedStyle& now);
+[[nodiscard]] bool decoratesOnlyOtherwise(const ComputedStyle& laid, const ComputedStyle& now);
 class StyledDocument;
 // Whether each element in `roots` (and in them), styled `now`, is shown as in `before`:
 // displayed, positioned and floated alike, with the same pseudo-elements (so nothing there

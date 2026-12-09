@@ -198,7 +198,10 @@ void resumeCoroutine(Coroutine& co) {
     void* fake = nullptr;
     __sanitizer_start_switch_fiber(&fake, co.mem + pageSize(), kStackSize - pageSize());
 #endif
+    const Coroutine* const outer_running = g_running_coroutine;
+    g_running_coroutine = &co;
     fbx_js_switch(&co.caller_sp, co.sp);
+    g_running_coroutine = outer_running;
 #ifdef FBX_JS_ASAN
     __sanitizer_finish_switch_fiber(fake, nullptr, nullptr);
 #endif
@@ -252,6 +255,7 @@ struct EngineStack {
     void* caller_sp = nullptr;
     const std::function<void()>* fn = nullptr;
     std::exception_ptr error;
+    bool busy = false;   // a run is on it (its top is in use till it switches back)
     const void* asan_caller_bottom = nullptr;
     size_t asan_caller_size = 0;
 };
@@ -321,10 +325,14 @@ __attribute__((no_sanitize("address"), noinline)) bool scanActiveStacks(const Ru
     return true;
 }
 
-const char* g_engine_stack_bottom = nullptr;
-const char* g_engine_stack_limit = nullptr;
+thread_local const Coroutine* g_running_coroutine = nullptr;
+thread_local const char* g_engine_stack_bottom = nullptr;
+thread_local const char* g_engine_stack_limit = nullptr;
 
 bool onEngineStack() noexcept {
+    // (Or inside a run on it, on a coroutine's stack: one runtime called from another's
+    // coroutine is inside the engine already, and mustn't start again at its stack's top.)
+    if (engine.busy) return true;
     const char* sp = static_cast<const char*>(__builtin_frame_address(0));
     return engine.mem && sp > engine.mem && sp < engine.mem + kEngineStackSize;
 }
@@ -332,6 +340,10 @@ bool onEngineStack() noexcept {
 const char* engineStackLimit() noexcept { return engine.mem ? engine.mem + pageSize() + kStackReserve * 4 : nullptr; }
 
 void runOnEngineStack(const std::function<void()>& fn) {
+    if (engine.busy) {
+        fn();
+        return;
+    }
     if (!engine.mem) {
         void* m = mmap(nullptr, kEngineStackSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
         if (m == MAP_FAILED) {
@@ -359,6 +371,7 @@ void runOnEngineStack(const std::function<void()>& fn) {
     void* saved_caller = engine.caller_sp;
     engine.fn = &fn;
     engine.error = nullptr;
+    engine.busy = true;
 #ifdef FBX_JS_ASAN
     void* fake = nullptr;
     __sanitizer_start_switch_fiber(&fake, engine.mem + pageSize(), kEngineStackSize - pageSize());
@@ -367,6 +380,7 @@ void runOnEngineStack(const std::function<void()>& fn) {
 #ifdef FBX_JS_ASAN
     __sanitizer_finish_switch_fiber(fake, nullptr, nullptr);
 #endif
+    engine.busy = false;
     std::exception_ptr error = engine.error;
     engine.error = nullptr;
     engine.fn = saved_fn;

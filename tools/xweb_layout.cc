@@ -78,6 +78,24 @@ int main(int argc, char** argv) {
     fbx::xweb::tools::FileImages images(base);
     // XWEB_LAYOUT_BENCH=N: styled afresh, styled again (all kept) and laid out N times
     // each, and how long each took on average, for measuring the engine on a real page.
+    // XWEB_LAYOUT_BENCH_REPAINT=N: laid out once, then painted again N times (what a
+    // paint-only change costs), and how long each took on average.
+    if (const char* bench = std::getenv("XWEB_LAYOUT_BENCH_REPAINT")) {
+        const int n = std::max(1, std::atoi(bench));
+        LayoutState state;
+        const PageLayout first = layoutPage(*doc, styles, text, &images, w, h, nullptr, &state);
+        const auto t = std::chrono::steady_clock::now();
+        int did = 0;
+        size_t ops = 0;
+        for (int i = 0; i < n; ++i)
+            if (auto again = repaintPage(*doc, styles, text, &images, w, h, nullptr, state)) {
+                ++did;
+                ops = again->ops.size();
+            }
+        std::fprintf(stderr, "bench: painted again %.2f ms (%d of %d; %zu ops, first layout %zu)\n",
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count() / n, did, n, ops, first.ops.size());
+        return 0;
+    }
     if (const char* bench = std::getenv("XWEB_LAYOUT_BENCH")) {
         const int n = std::max(1, std::atoi(bench));
         using Clock = std::chrono::steady_clock;

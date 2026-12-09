@@ -104,6 +104,10 @@ struct Box {
     // (0: an anonymous box's, made from its parent's): to be painted again with what it is now.
     uint8_t style_kind = 0;
     const Node* style_of = nullptr;   // the element whose (or whose pseudo-element's) it is
+    // Where its own decoration (background, borders, shadows, outline) was last painted, and
+    // at what opacity; `decorated` if that can be painted again alone (see repaintPage).
+    mutable float deco_x = 0, deco_y = 0, deco_opacity = 1;
+    mutable bool decorated = false;
 
     struct Fragment {
         float x = 0, y = 0, w = 0, h = 0;
@@ -382,7 +386,9 @@ public:
 
     // The last layout's boxes painted again with the styles now, if they're those it was laid
     // out by in all but how they're painted (the caller knows: see repaintPage).
-    std::optional<PageLayout> repaint(const Document& doc);
+    std::optional<PageLayout> repaint(const Document& doc, PageLayout* previous = nullptr);
+    bool patchDecorations(PageLayout& page, const std::vector<const Box*>& boxes);
+    void stampPainted(PageLayout& page);
 
     static std::string titleOf(const Document& doc) {
         if (const Node* head = doc.head())
@@ -437,6 +443,7 @@ public:
         flushPositioned();
         placeBelowContent();
         roundClippedCorners(page.ops);
+        stampPainted(page);
         page.height = std::max({vh_, max_bottom_, root_y + root->outerHeight() + root->margin_bottom_outer});
         // The canvas's images, under everything: placed for their element, drawn everywhere.
         if (skip_bg && skip_bg->style->background_layers) {
@@ -4529,7 +4536,19 @@ private:
         addRect(ox + ow - t, oy + t, t, oh - 2 * t, c);
     }
 
+    // A box of the tree's own decoration: its ops marked as its, and where they were painted
+    // kept, so a change to its decoration alone can paint just them again. (Not with colour
+    // filters from what it's in, nor for the canvas's background or a native control.)
     void paintFrame(const Box& b, float x, float y, float opacity) {
+        const size_t from = out_->ops.size();
+        paintFrameOps(b, x, y, opacity);
+        b.deco_x = x;
+        b.deco_y = y;
+        b.deco_opacity = opacity;
+        b.decorated = color_filters_.empty() && &b != skip_background_ && !nativeControl(b);
+        for (size_t i = from; i < out_->ops.size(); ++i) out_->ops[i].decoration_of = &b;
+    }
+    void paintFrameOps(const Box& b, float x, float y, float opacity) {
         // The picture (or control) inside a block-level replaced element: its block has the
         // frame, outline and shadows; drawn again here they were a second box around the
         // content (twitch.tv's display:flex search field, its border an inset shadow).
@@ -5064,7 +5083,7 @@ private:
             const ComputedStyle& ds = *d.style;
             const bool bordered = std::any_of(std::begin(frame.border), std::end(frame.border), [](float w) { return w > 0; });
             if (bordered || ds.background.visible() || ds.background_layers || ds.box_shadow || ds.outline)
-                paintFrame(frame, fx, fy, opacity * decoOpacity(&d, lifted_style));
+                paintFrameOps(frame, fx, fy, opacity * decoOpacity(&d, lifted_style));   // (a box of the moment's: not marked)
         }
     }
 
@@ -5850,6 +5869,7 @@ private:
     std::deque<Node> synthetic_nodes_;   // pseudo-elements' pictures, for this layout only
     PageLayout* out_ = nullptr;
     const Box* skip_background_ = nullptr;
+    bool repainting_ = false;   // painting the last layout's boxes again (repaint): kept as they are
     const Box* root_ = nullptr;
     float max_bottom_ = 0;
     std::vector<Positioned> positioned_;
@@ -5895,6 +5915,7 @@ struct LayoutState::Impl {
     std::deque<ComputedStyle> anon_styles;
     std::deque<Node> synthetic_nodes;
     std::vector<std::shared_ptr<const void>> alive;   // what the boxes' styles are in
+    uint64_t painted = 0;   // paintings of `root` (a page's PageLayout::state_painted)
 };
 
 LayoutState::LayoutState() : impl(std::make_unique<Impl>()) {}
@@ -6005,7 +6026,7 @@ uint64_t Layouter::printOf(const Node* el) {
     return result;
 }
 
-std::optional<PageLayout> Layouter::repaint(const Document& doc) {
+std::optional<PageLayout> Layouter::repaint(const Document& doc, PageLayout* previous) {
     static const bool dbg = std::getenv("XWEB_DEBUG_LAYOUT") != nullptr;
     const auto no = [](const char* why) -> std::optional<PageLayout> {
         if (dbg) std::fprintf(stderr, "[layout] not painted again: %s\n", why);
@@ -6024,7 +6045,12 @@ std::optional<PageLayout> Layouter::repaint(const Document& doc) {
     // that's changed, can't: laid out again).
     std::unordered_map<const ComputedStyle*, const ComputedStyle*> now;
     std::unordered_set<const ComputedStyle*> standing;   // the document's styles that are still its
+    standing.reserve(st.boxes.size() * 2 + 64);
     std::unordered_set<const Node*> restyled;
+    // Those whose own decoration alone is painted otherwise (all of them, or `patchable` is
+    // false): just they are painted again, into the previous page.
+    std::vector<const Box*> redecorated;
+    bool patchable = previous && previous->state_painted != 0 && previous->state_painted == st.painted;
     std::vector<Box*> others;
     std::vector<Box*> todo{st.root.get()};
     while (!todo.empty()) {
@@ -6046,6 +6072,14 @@ std::optional<PageLayout> Layouter::repaint(const Document& doc) {
         // (Laid out as it was: only how it's painted may differ. Its old style is alive,
         // held by the state, till the next layout.)
         if (!laysOutAs(*b->style, *s)) return no(el->name.c_str());
+        if (patchable && !paintsAs(*b->style, *s)) {
+            if (b->decorated && decoratesOnlyOtherwise(*b->style, *s)) redecorated.push_back(b);
+            else {
+                patchable = false;
+                if (dbg) std::fprintf(stderr, "[layout] not just decoration: <%s class=%.40s>%s\n", el->name.c_str(), el->attr("class") ? el->attr("class")->c_str() : "",
+                                      b->decorated ? "" : " (not marked)");
+            }
+        }
         now.emplace(b->style, s);
         restyled.insert(el);
         b->style = s;
@@ -6071,6 +6105,17 @@ std::optional<PageLayout> Layouter::repaint(const Document& doc) {
         }
     }
     for (auto& [f, style] : moves) f->style = style;
+    if (dbg && previous && !patchable && previous->state_painted != st.painted)
+        std::fprintf(stderr, "[layout] not just decoration: the last page isn't this state's (%llu, %llu)\n",
+                     static_cast<unsigned long long>(previous->state_painted), static_cast<unsigned long long>(st.painted));
+    if (patchable && patchDecorations(*previous, redecorated)) {
+        // (The boxes have the new styles now: those are what to keep alive, as keepFor does.)
+        st.alive = styles_.keepAlive();
+        previous->state_painted = ++st.painted;
+        if (dbg) std::fprintf(stderr, "[layout] decoration painted again (%zu boxes): %.1f ms\n", redecorated.size(),
+                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+        return std::move(*previous);
+    }
     PageLayout page;
     page.width = vw_;
     page.title = titleOf(doc);
@@ -6079,11 +6124,64 @@ std::optional<PageLayout> Layouter::repaint(const Document& doc) {
     quirks_ = doc.quirks;
     std::unique_ptr<Box> root = std::move(st.root);
     root_ = root.get();
+    repainting_ = true;
     paintAll(doc, page, std::move(root), *root_style);
+    repainting_ = false;
     last_ops = std::max<size_t>(1024, page.ops.size());
     if (dbg) std::fprintf(stderr, "[layout] painted again (%zu restyled): %.1f ms; %zu ops, %zu boxes\n", restyled.size(),
                           std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), page.ops.size(), page.boxes.size());
     return page;
+}
+
+void Layouter::stampPainted(PageLayout& page) {
+    if (state_) page.state_painted = ++state_->impl->painted;
+}
+
+// Each box's own decoration painted again where it was, its ops put in place of its old
+// ones in `page`. False, and `page` as it was, if one can't be: its old ops aren't together
+// in one run, it had none (nowhere to put new ones), or it now wants an image.
+bool Layouter::patchDecorations(PageLayout& page, const std::vector<const Box*>& boxes) {
+    struct Run {
+        size_t from = 0, to = 0;   // [from, to)
+        std::vector<PaintOp> ops;
+    };
+    std::vector<Run> runs;
+    runs.reserve(boxes.size());
+    for (const Box* b : boxes) {
+        Run r;
+        bool found = false;
+        for (size_t i = 0; i < page.ops.size(); ++i) {
+            if (page.ops[i].decoration_of != b) continue;
+            if (found && i != r.to) return false;   // (not together)
+            if (!found) r.from = i;
+            found = true;
+            r.to = i + 1;
+        }
+        if (!found) return false;
+        PageLayout fresh;
+        out_ = &fresh;
+        skip_background_ = nullptr;
+        paintFrame(*b, b->deco_x, b->deco_y, b->deco_opacity);
+        out_ = nullptr;
+        if (!fresh.images_wanted.empty() || !b->decorated) return false;
+        r.ops = std::move(fresh.ops);
+        runs.push_back(std::move(r));
+    }
+    // Last first: the earlier runs' places stay where they were.
+    std::sort(runs.begin(), runs.end(), [](const Run& a, const Run& b) { return a.from > b.from; });
+    for (size_t i = 1; i < runs.size(); ++i)
+        if (runs[i].to > runs[i - 1].from) return false;   // (overlapping: can't be)
+    for (Run& r : runs) {
+        const size_t n = std::min(r.to - r.from, r.ops.size());
+        std::move(r.ops.begin(), r.ops.begin() + static_cast<ptrdiff_t>(n), page.ops.begin() + static_cast<ptrdiff_t>(r.from));
+        if (r.ops.size() > n)
+            page.ops.insert(page.ops.begin() + static_cast<ptrdiff_t>(r.to), std::make_move_iterator(r.ops.begin() + static_cast<ptrdiff_t>(n)),
+                            std::make_move_iterator(r.ops.end()));
+        else if (r.to - r.from > n)
+            page.ops.erase(page.ops.begin() + static_cast<ptrdiff_t>(r.from + n), page.ops.begin() + static_cast<ptrdiff_t>(r.to));
+    }
+    roundClippedCorners(page.ops);   // (as each painting does; again on the rest changes nothing)
+    return true;
 }
 
 void Layouter::startKeeping(const Node* root_el) {
@@ -6122,6 +6220,13 @@ std::unique_ptr<Box> Layouter::kept(const Node* el, const ComputedStyle& parent)
 void Layouter::keepFor(std::unique_ptr<Box> root) {
     if (!state_) return;
     LayoutState::Impl& st = *state_->impl;
+    // Painted again: the same boxes, each with its element's style of the same kind (repaint
+    // checked), so what's kept of them stands; only the styles they now have to keep alive.
+    if (repainting_) {
+        st.root = std::move(root);
+        st.alive = styles_.keepAlive();
+        return;
+    }
     st.boxes.clear();
     st.root = std::move(root);   // (the last one's go, those not kept)
     // (Each with the element it's in: a pseudo-element's box, and text's, have no element of
@@ -6203,12 +6308,15 @@ PageLayout layoutPage(const Document& doc, const StyledDocument& styles, TextMea
 }
 
 std::optional<PageLayout> repaintPage(const Document& doc, const StyledDocument& styles, TextMeasurer& text, ImageSizes* images,
-                                      float viewport_width, float viewport_height, const FormState* forms, LayoutState& state) {
-    // XWEB_NO_REPAINT=1: laid out again for every change.
+                                      float viewport_width, float viewport_height, const FormState* forms, LayoutState& state,
+                                      PageLayout* previous) {
+    // XWEB_NO_REPAINT=1: laid out again for every change. XWEB_NO_PATCH=1: all painted again.
+    static const bool no_patch = std::getenv("XWEB_NO_PATCH") != nullptr;
+    if (no_patch) previous = nullptr;
     static const bool off = std::getenv("XWEB_NO_REPAINT") != nullptr || std::getenv("XWEB_NO_LAYOUT_STATE") != nullptr;
     static const bool check = std::getenv("XWEB_CHECK_LAYOUT") != nullptr;
     if (off) return std::nullopt;
-    auto page = Layouter(styles, text, images, viewport_width, viewport_height, forms, &state).repaint(doc);
+    auto page = Layouter(styles, text, images, viewport_width, viewport_height, forms, &state).repaint(doc, previous);
     if (check && page) checkLayout(*page, Layouter(styles, text, images, viewport_width, viewport_height, forms).run(doc));
     return page;
 }

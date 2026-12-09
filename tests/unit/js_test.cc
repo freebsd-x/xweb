@@ -1016,3 +1016,33 @@ TEST(Js, WebAssemblyTakesBrokenModules) {
     )";
     EXPECT_EQ(run(setup), "300");
 }
+
+// Two runtimes on one thread (a page and its frame): one, inside a generator (on a
+// coroutine's stack), calls into the other, which ran on the engine stack's top, where the
+// first's frames still were: those were overwritten, and its unwinding crashed (SIGILL on
+// daum.net with Google's ad safeframe).
+TEST(Js, AnotherRuntimeCalledFromACoroutine) {
+    Runtime a, b;
+    a.setStepBudget(5'000'000);
+    b.setStepBudget(5'000'000);
+    int n = 0;
+    a.method(a.global(), u"callB", 0, [&b, &n](Runtime&, const Value&, std::span<const Value>) -> Value {
+        // (Its own names each time: evaluated again, `let` would be declared twice.)
+        const std::string k = std::to_string(n++);
+        const Runtime::Result r = b.evaluate("function f" + k + "(n) { return n ? f" + k + "(n - 1) + 1 : 0 } let s" + k + " = 0; for (let i = 0; i < 200; ++i) s" + k +
+                                             " += f" + k + "(40); s" + k);
+        return Value::number(r.ok ? b.toNumber(r.value) : -1);
+    });
+    const Runtime::Result r = a.evaluate(R"(
+        function deep(n) { return n ? deep(n - 1) : 0 }
+        function* g() { const x = callB(); yield x; }
+        let out = [];
+        for (let i = 0; i < 20; ++i) {
+            out.push(g().next().value);
+            try { deep(200); throw new Error('x') } catch (e) { out.push(e.message) }
+        }
+        (async () => { await 0; out.push(callB()) })();
+        out.slice(0, 2).join())");
+    ASSERT_TRUE(r.ok) << r.error;
+    EXPECT_EQ(utf8(a.toStringValue(r.value)), "8000,x");
+}

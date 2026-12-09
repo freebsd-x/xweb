@@ -6986,6 +6986,36 @@ void StyledDocument::checkReuse(const Document& doc, const SheetLoader& loader) 
     if (++checks % 20 == 0 || differ) std::fprintf(stderr, "[reuse] check %zu: %zu of %zu differ\n", checks, differ, fresh.styles_.size());
 }
 
+bool paintsAs(const ComputedStyle& laid, const ComputedStyle& now) {
+    if (&laid == &now) return true;
+    ComputedStyle t = now;
+    t.custom = laid.custom;
+    t.transitions = laid.transitions;
+    t.animations = laid.animations;
+    return t == laid;
+}
+
+bool decoratesOnlyOtherwise(const ComputedStyle& laid, const ComputedStyle& now) {
+    ComputedStyle t = now;
+    t.custom = laid.custom;
+    t.transitions = laid.transitions;
+    t.animations = laid.animations;
+    t.background = laid.background;
+    t.background_layers = laid.background_layers;
+    t.mask_layers = laid.mask_layers;
+    t.mask_composite = laid.mask_composite;
+    t.mask_ring = laid.mask_ring;
+    t.masked = laid.masked;
+    for (int i = 0; i < 4; ++i) t.border_color[i] = laid.border_color[i];
+    t.box_shadow = laid.box_shadow;
+    t.outline = laid.outline;
+    t.outline_width = laid.outline_width;
+    t.outline_offset = laid.outline_offset;
+    t.outline_color_set = laid.outline_color_set;
+    t.outline_color = laid.outline_color;
+    return t == laid;
+}
+
 bool laysOutAs(const ComputedStyle& laid, const ComputedStyle& now) {
     if (&laid == &now) return true;
     ComputedStyle t = now;
