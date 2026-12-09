@@ -1545,6 +1545,48 @@ Raster renderBoxPaint(const BoxPaint& box, float area_w, float area_h, uint32_t 
             canvas.composite(fill, 1, &mask);
             break;
         }
+        case BoxPaint::Part::Masked: {
+            // The box's paint, unmasked; then through its shape times the masks' alpha.
+            Canvas fill(px_w, px_h);
+            if (box.background.visible()) fill.fillRect(box.ox * kx, box.oy * ky, box.w * kx, box.h * ky, box.background);
+            const uint32_t gw = static_cast<uint32_t>(std::lround(box.w * kx)), gh = static_cast<uint32_t>(std::lround(box.h * ky));
+            for (const auto& g : box.gradients) {
+                const Raster r = renderGradient(*g, box.w, box.h, gw, gh);
+                if (!r.empty()) fill.drawRaster(r, box.ox * kx, box.oy * ky, box.w * kx, box.h * ky);
+            }
+            // The layers' alpha over the box, combined from the bottom one up.
+            std::vector<float> alpha;
+            for (size_t i = box.masks.size(); i-- > 0;) {
+                const Raster r = box.masks[i] ? renderGradient(*box.masks[i], box.w, box.h, gw, gh) : Raster{};
+                std::vector<float> a(static_cast<size_t>(gw) * gh, 0.0f);
+                if (r.width == gw && r.height == gh)
+                    for (size_t k = 0; k < a.size(); ++k) a[k] = r.rgba[4 * k + 3] / 255.0f;
+                if (alpha.empty()) {
+                    alpha = std::move(a);
+                    continue;
+                }
+                for (size_t k = 0; k < a.size(); ++k) {
+                    const float s = a[k], d = alpha[k];
+                    switch (box.mask_composite) {
+                        case 1: alpha[k] = s * (1 - d); break;               // subtract
+                        case 2: alpha[k] = s * d; break;                     // intersect
+                        case 3: alpha[k] = s * (1 - d) + d * (1 - s); break; // exclude
+                        default: alpha[k] = s + d * (1 - s); break;          // add
+                    }
+                }
+            }
+            std::vector<float> cov = coverageOf(W, H, outer, false);
+            const int x0 = static_cast<int>(std::lround(box.ox * kx)), y0 = static_cast<int>(std::lround(box.oy * ky));
+            for (int y = 0; y < H; ++y)
+                for (int x = 0; x < W; ++x) {
+                    const int gx = x - x0, gy = y - y0;
+                    const bool in = gx >= 0 && gy >= 0 && gx < static_cast<int>(gw) && gy < static_cast<int>(gh) && !alpha.empty();
+                    cov[static_cast<size_t>(y) * W + x] *= in ? alpha[static_cast<size_t>(gy) * gw + gx] : 0.0f;
+                }
+            const Canvas mask = Canvas::fromAlpha(px_w, px_h, cov);
+            canvas.composite(fill, 1, &mask);
+            break;
+        }
         case BoxPaint::Part::Border: {
             const Contours inner = scaled(insetShape(0, 0, box.w, box.h, box.radii, b[0], b[1], b[2], b[3]), kx, ky, box.ox, box.oy);
             Contours both = outer;

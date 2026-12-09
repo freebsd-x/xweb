@@ -151,8 +151,13 @@ struct BoxPaint {
         // `background` then `gradients` (bottom first, each over the whole box), only in the
         // band `border` wide inside its edge: a mask-composite ring.
         Ring,
+        // `background` then `gradients`, as Ring, through `masks`' alpha (each over the
+        // whole box, the first on top, combined by `mask_composite`): a gradient mask.
+        Masked,
     } part = Part::Background;
     std::vector<std::shared_ptr<const Gradient>> gradients;
+    std::vector<std::shared_ptr<const Gradient>> masks;
+    uint8_t mask_composite = 0;   // add, subtract, intersect, exclude
     bool checked = false;
     float w = 0, h = 0;      // the border box
     float ox = 0, oy = 0;    // where its top left is in the area drawn

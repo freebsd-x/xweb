@@ -4595,8 +4595,31 @@ private:
             if (p->background.visible() || !p->gradients.empty()) addBoxPaint(x, y, w, h, std::move(p));
             if (s.box_shadow) paintShadows(base, x, y, opacity, true, *s.box_shadow);
         }
+        // Gradients for a mask, each over the whole box (a ring around a countdown): the
+        // background and its gradients through them. (Not with images among either.)
+        bool gradient_mask = false;
+        if (own_background && s.mask_layers && !s.masked && !s.mask_ring && !s.mask_layers->images.empty()) {
+            const BackgroundLayers& L = *s.mask_layers;
+            gradient_mask = true;
+            for (size_t i = 0; i < L.images.size() && gradient_mask; ++i) {
+                const BackgroundSize& sz = L.sizes[i % L.sizes.size()];
+                gradient_mask = L.images[i].gradient && sz.kind == BackgroundSize::Kind::Explicit && sz.width.is_auto && sz.height.is_auto;
+            }
+            if (gradient_mask && s.background_layers)
+                for (const BackgroundImage& im : s.background_layers->images) gradient_mask = gradient_mask && !!im.gradient;
+            if (gradient_mask) {
+                auto p = std::make_shared<BoxPaint>(base);
+                p->part = BoxPaint::Part::Masked;
+                p->background = faded(s.background, opacity);
+                if (s.background_layers)
+                    for (size_t i = s.background_layers->images.size(); i-- > 0;) p->gradients.push_back(s.background_layers->images[i].gradient);
+                for (const BackgroundImage& im : L.images) p->masks.push_back(im.gradient);
+                p->mask_composite = s.mask_composite;
+                if (p->background.visible() || !p->gradients.empty()) addBoxPaint(x, y, w, h, std::move(p));
+            }
+        }
         // A mask shows the background colour only where the mask's images are.
-        const Color bg = !own_background || s.masked || s.mask_ring ? Color{0, 0, 0, 0} : faded(s.background, opacity);
+        const Color bg = !own_background || s.masked || s.mask_ring || gradient_mask ? Color{0, 0, 0, 0} : faded(s.background, opacity);
         if (bg.visible()) {
             if (uniform) {
                 addRect(x, y, w, h, bg, r0);
@@ -4607,7 +4630,7 @@ private:
                 addBoxPaint(x, y, w, h, std::move(p));
             }
         }
-        if (own_background && !s.mask_ring) {
+        if (own_background && !s.mask_ring && !gradient_mask) {
             if (s.masked) {
                 const Color tint = faded(s.background, opacity);
                 if (tint.visible()) paintLayers(b, x, y, *s.mask_layers, opacity, &tint, Rect{0, 0, 0, 0}, false);

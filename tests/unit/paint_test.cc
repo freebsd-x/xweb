@@ -624,6 +624,32 @@ TEST(BoxPaint, ARingShowsItsPaintOnlyNearTheEdge) {
     EXPECT_EQ(at(r, 10, 10).a, 0);
 }
 
+// A gradient mask: the paint shows as much as the mask's alpha (a fade, top to bottom
+// here); layers combine by mask-composite.
+TEST(BoxPaint, GradientMasksShowThePaintThroughTheirAlpha) {
+    const auto stops = [](uint8_t a0, uint8_t a1) {
+        auto g = std::make_shared<Gradient>();
+        g->stops = {{Color{0, 0, 0, a0}}, {Color{0, 0, 0, a1}}};
+        return g;
+    };
+    BoxPaint b;
+    b.part = BoxPaint::Part::Masked;
+    b.w = b.h = 40;
+    b.background = {0, 128, 0, 255};
+    b.masks.push_back(stops(255, 0));
+    const Raster r = renderBoxPaint(b, 40, 40, 40, 40);
+    EXPECT_GT(at(r, 20, 1).a, 240);
+    EXPECT_EQ(at(r, 20, 1).g, 128);
+    EXPECT_NEAR(at(r, 20, 20).a, 128, 12);
+    EXPECT_LT(at(r, 20, 38).a, 15);
+    // Opaque over transparent: added, all of it; intersected, none.
+    BoxPaint c = b;
+    c.masks = {stops(255, 255), stops(0, 0)};
+    EXPECT_EQ(at(renderBoxPaint(c, 40, 40, 40, 40), 20, 20).a, 255);
+    c.mask_composite = 2;
+    EXPECT_EQ(at(renderBoxPaint(c, 40, 40, 40, 40), 20, 20).a, 0);
+}
+
 TEST(BoxPaint, ShadowsAndCorners) {
     // An inset shadow darkens the edges, not the middle.
     BoxPaint b;

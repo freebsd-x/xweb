@@ -2595,6 +2595,8 @@ private:
         std::string k = keyNum(static_cast<int>(b.part)) + (b.checked ? "x" : "o");
         for (const auto& g : b.gradients)
             if (g) k += "[" + gradientKey(*g) + "]";
+        for (const auto& g : b.masks) k += "m[" + (g ? gradientKey(*g) : std::string()) + "]";
+        if (!b.masks.empty()) k += keyNum(static_cast<int>(b.mask_composite));
         const auto f = [&](float v) { k += "," + keyNum(v); };
         f(b.w); f(b.h); f(b.ox); f(b.oy);
         for (const auto& r : b.radii) { f(r[0]); f(r[1]); }
