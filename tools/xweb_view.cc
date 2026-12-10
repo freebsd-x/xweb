@@ -441,6 +441,15 @@ struct Page {
     std::map<std::string, std::string> sheets;   // by absolute URL
     std::map<std::string, std::shared_ptr<LoadedImage>> images;   // by absolute URL, UI thread only
     std::set<std::string> requested;   // images asked for, loaded or not; UI thread only
+    // Those still to be fetched, and how many threads are at it.
+    struct ImageJob {
+        std::string url;
+        bool cors = false;              // an <img crossorigin> wants it
+        std::optional<Resource> blob;   // a blob: URL's, read from the page when it was asked for
+    };
+    std::mutex image_mutex;
+    std::deque<ImageJob> image_queue;
+    size_t image_workers = 0;
     std::multiset<std::string> images_asked;   // by its scripts, about to be requested; UI thread only
     std::set<std::string> cors_images;   // those asked for with a crossorigin attribute; UI thread only
     // Images shown where the page is now, by the last layout: fetched before the rest
@@ -3632,8 +3641,9 @@ public:
     explicit Browser(std::shared_ptr<RenderWebPage> node) : node_(std::move(node)) {
         node_->onFontsWanted([this](const std::shared_ptr<Page>& page, std::vector<web::WebFontFace> faces) { loadFonts(page, std::move(faces)); });
         node_->onImagesWanted([this](const std::shared_ptr<Page>& page, std::vector<std::string> urls) {
-            // Not from inside layout: next turn of the loop.
-            XApplication::post([this, page, urls = std::move(urls)]() mutable { loadImages(page, std::move(urls), generation_.load()); });
+            // Now, not at the next turn of the loop: painting what's just been laid out
+            // comes first there, and a page's first whole one can take most of a second.
+            loadImages(page, std::move(urls), generation_.load());
         });
         node_->onFrameWanted([this](const std::shared_ptr<Page>& page, const web::Node* iframe, std::string url) {
             // (A form posted in it: sent with its body.)
@@ -4372,7 +4382,11 @@ private:
         Page* raw = page.get();
         host.activate = [this](const web::Node* n) { activateNode(n); };
         host.load_image = [this, page_weak = std::weak_ptr<Page>(page)](const std::string& url, bool cors) {
-            if (std::shared_ptr<Page> p = page_weak.lock()) p->images_asked.insert(url);
+            if (std::shared_ptr<Page> p = page_weak.lock()) {
+                p->images_asked.insert(url);
+                // Fetched from now, while the script runs on (Daum's goes on for seconds).
+                if (!cors && p->script) loadImages(p, {url}, generation_.load(), /*from_script=*/true);
+            }
             XApplication::post([this, page_weak, url, cors] {
                 std::shared_ptr<Page> p = page_weak.lock();
                 if (!p) return;
@@ -5128,31 +5142,28 @@ private:
         }
     }
 
-    void loadImages(const std::shared_ptr<Page>& page, std::vector<std::string> sources, uint64_t mine) {
+    void loadImages(const std::shared_ptr<Page>& page, std::vector<std::string> sources, uint64_t mine, bool from_script = false) {
         static const bool no_images = std::getenv("XWEB_NO_IMAGES") != nullptr;   // for telling what images do
         if (no_images) return;
         std::erase_if(sources, [&](const std::string& url) {
             return page->requested.size() >= kMaxImages || !page->requested.insert(url).second;
         });
         if (sources.empty()) return;
-        struct Work {
-            std::mutex mutex;
-            std::deque<std::string> queue;
-            std::unordered_map<std::string, Resource> blobs;   // blob: URLs, read from the page here
-            std::set<std::string> cors;   // those an <img crossorigin> wants
-        };
-        auto work = std::make_shared<Work>();
+        std::vector<Page::ImageJob> jobs;
         for (const std::string& url : sources) {
+            Page::ImageJob& job = jobs.emplace_back();
+            job.url = url;
             Resource r;
             if (url.starts_with("blob:") && page->script && page->script->blobBytes(url, r.body, r.content_type)) {
                 r.ok = true;
                 r.http_status = 200;
                 r.final_url = url;
-                work->blobs.emplace(url, std::move(r));
+                job.blob = std::move(r);
             }
         }
         // Those wanted by an <img crossorigin> in the page, when there's another site's here.
-        if (page->doc && std::any_of(sources.begin(), sources.end(), [&](const std::string& url) { return !sameOrigin(page->url, url); })) {
+        // (A script's asking says which it is, each time.)
+        if (!from_script && page->doc && std::any_of(sources.begin(), sources.end(), [&](const std::string& url) { return !sameOrigin(page->url, url); })) {
             int win_w = 0, win_h = 0;
             XApplication::windowSize(win_w, win_h);
             const web::css::MediaContext viewport{win_w > 0 ? static_cast<float>(win_w) : 1000, win_h > 0 ? static_cast<float>(win_h) - kToolbarHeight : 800};
@@ -5165,27 +5176,34 @@ private:
                 todo.insert(todo.end(), n->children.begin(), n->children.end());
             }
         }
-        for (const std::string& url : sources)
-            if (page->cors_images.count(url)) work->cors.insert(url);
-        work->queue.assign(std::make_move_iterator(sources.begin()), std::make_move_iterator(sources.end()));
-        for (size_t i = 0; i < kImageWorkers; ++i) {
-            std::thread([this, page, work, mine] {
-                while (generation_.load() == mine) {
-                    std::string url;
+        std::lock_guard<std::mutex> queue_lock(page->image_mutex);
+        for (Page::ImageJob& job : jobs) {
+            job.cors = page->cors_images.count(job.url) > 0;
+            page->image_queue.push_back(std::move(job));
+        }
+        for (; page->image_workers < std::min(kImageWorkers, page->image_queue.size()); ++page->image_workers) {
+            std::thread([this, page, mine] {
+                while (true) {
+                    Page::ImageJob job;
                     {
-                        std::lock_guard<std::mutex> lock(work->mutex);
-                        if (work->queue.empty()) return;
+                        std::lock_guard<std::mutex> lock(page->image_mutex);
+                        if (generation_.load() != mine || page->image_queue.empty()) {
+                            --page->image_workers;
+                            return;
+                        }
                         // One on the screen first, if there's one waiting.
-                        auto it = work->queue.begin();
+                        auto it = page->image_queue.begin();
                         {
                             std::lock_guard<std::mutex> shown_lock(page->shown_mutex);
                             if (!page->shown_images.empty())
-                                it = std::find_if(work->queue.begin(), work->queue.end(), [&](const std::string& u) { return page->shown_images.count(u) > 0; });
+                                it = std::find_if(page->image_queue.begin(), page->image_queue.end(),
+                                                  [&](const Page::ImageJob& j) { return page->shown_images.count(j.url) > 0; });
                         }
-                        if (it == work->queue.end()) it = work->queue.begin();
-                        url = std::move(*it);
-                        work->queue.erase(it);
+                        if (it == page->image_queue.end()) it = page->image_queue.begin();
+                        job = std::move(*it);
+                        page->image_queue.erase(it);
                     }
+                    const std::string& url = job.url;
                     // XWEB_DEBUG_IMAGES=1: what each image came to, for finding why one's missing.
                     static const bool debug = std::getenv("XWEB_DEBUG_IMAGES") != nullptr;
                     if (debug) std::fprintf(stderr, "[image] fetching %s\n", url.c_str());
@@ -5193,14 +5211,14 @@ private:
                     auto entered = asked;
                     Resource got;
                     bool readable = url.starts_with("data:") || url.starts_with("blob:");
-                    if (const auto blob = work->blobs.find(url); blob != work->blobs.end()) {
-                        got = blob->second;   // (the map's not changed once the workers start)
+                    if (job.blob) {
+                        got = std::move(*job.blob);
                     } else if (url.starts_with("blob:")) {
                         got.error = "no such blob";
                     } else {
-                        if (!NetGate::get().enterImage([&] { return generation_.load() == mine; }, [&] { return page->shown(url); })) return;
+                        if (!NetGate::get().enterImage([&] { return generation_.load() == mine; }, [&] { return page->shown(url); })) continue;   // (the page went)
                         entered = std::chrono::steady_clock::now();
-                        if (work->cors.count(url) && !sameOrigin(page->url, url)) got = loadCors(page->url, url, readable);
+                        if (job.cors && !sameOrigin(page->url, url)) got = loadCors(page->url, url, readable);
                         else got = load(url, web::sameSite(page->url, url), referrerFor(page->url, url));
                         NetGate::get().leaveImage();
                         readable = readable || (sameOrigin(page->url, url) && sameOrigin(page->url, got.final_url));
@@ -5240,7 +5258,7 @@ private:
                     }
                     auto image = std::make_shared<LoadedImage>(std::move(*decoded));
                     image->readable = readable;
-                    XApplication::post([this, page, url, image, mine, asked_cors = work->cors.count(url) > 0] {
+                    XApplication::post([this, page, url, image, mine, asked_cors = job.cors] {
                         if (generation_.load() != mine) return;
                         // (Asked for again since, so as to be read: that one's waited for.)
                         if (!asked_cors && page->cors_images.count(url)) return;
