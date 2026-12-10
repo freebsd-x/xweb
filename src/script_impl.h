@@ -1398,6 +1398,15 @@ struct PageScript::Impl {
     void installDom();
     // A sheet's text as styling has it, made once (the same for all that adopt it).
     std::unordered_map<Object*, SheetText> sheet_texts;
+    // What a sheet's cssRules were made of, and the rules made: kept (the array, on the sheet)
+    // till the sheet changes. Asked for with each rule put in (CSS-in-JS libraries: "insert
+    // at cssRules.length"), making them all again took longer the more there were.
+    struct SheetRules {
+        size_t text_size = 0, text_hash = 0;
+        bool from_text = false;
+        std::vector<SheetText> adopted;
+    };
+    std::unordered_map<Object*, SheetRules> sheet_rules;
     void syncAdopted(Node* node, Object* arr) {
         node->adopted_css.clear();
         for (const Value& v : arr->elements) {

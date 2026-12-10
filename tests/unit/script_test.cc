@@ -644,6 +644,38 @@ TEST(Script, StyleSheetsOfElements) {
     ASSERT_EQ(p.byId("s")->adopted_css.size(), 1u);
 }
 
+TEST(Script, CssRulesFollowTheirSheet) {
+    // The rules are kept from one asking to the next: never when the sheet has changed.
+    Page p(R"(<head><style id=s>i{} u{}</style></head><body><script>
+        const out = [];
+        const el = document.getElementById('s'), sheet = el.sheet;
+        const now = s => out.push([...s.cssRules].map(r => r.cssText).join(' ') || '-');
+        const held = sheet.cssRules, first = held[0];
+        now(sheet);
+        out.push(sheet.cssRules === held, sheet.cssRules[0] === first);
+        el.textContent = 'b{}'; now(sheet);
+        el.textContent = ''; now(sheet);
+        sheet.insertRule('.a{}', 0); now(sheet);
+        sheet.insertRule('.b{}', 1); now(sheet);
+        sheet.insertRule('.c{}', 1); now(sheet);
+        const a = sheet.cssRules[0];
+        sheet.deleteRule(1); now(sheet);
+        sheet.insertRule('.d{}', sheet.cssRules.length); now(sheet);
+        out.push(sheet.cssRules[0] === a, held.length);
+        sheet.deleteRule(0); now(sheet);
+        sheet.insertRule('.a{}', 0); now(sheet);
+        sheet.cssRules.length = 1; now(sheet);
+        sheet.cssRules.length = 0; now(sheet);
+        const made = new CSSStyleSheet(); now(made);
+        made.replaceSync('x{}'); now(made);
+        made.insertRule('y{}', 1); now(made);
+        made.replaceSync('z{}'); now(made);
+        console.log(out.join('|'));
+        </script>)");
+    EXPECT_EQ(p.console, "log:i{} u{}|true|true|b{}|-|.a{}|.a{} .b{}|.a{} .c{} .b{}|.a{} .b{}|.a{} .b{} .d{}|true|3|.b{} .d{}|.a{} .b{} .d{}|"
+                         ".a{} .b{} .d{}|.a{} .b{} .d{}|-|x{}|x{} y{}|z{}\n");
+}
+
 TEST(Script, InsertedScriptsAreFetchedAndRun) {
     // What bundlers do to load a chunk: a <script src> added later, waited on by load.
     Page p(R"(<body><script>

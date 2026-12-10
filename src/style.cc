@@ -2295,7 +2295,7 @@ public:
         collectSheets(doc_.root());
         for (const auto& css : doc_.root()->adopted_css) addSheet(css, Origin::Author);   // document.adoptedStyleSheets
         recording_ = false;
-        useIndex();
+        useIndex(previous ? static_cast<const Cached*>(previous->index_kept_.get()) : nullptr, previous);
         collectShadowScopes();
         out_.has_hosts_ = !hosts_.empty();
         out_.asks_style_ = style_selector_;
@@ -2342,12 +2342,12 @@ public:
 
     // The user agent's and the document's rules, indexed: those made last time if the
     // sheets and the viewport are the same, else made now (and kept for next time).
-    void useIndex() {
+    void useIndex(const Cached* before, const StyledDocument* previous) {
         static std::mutex mutex;
         // The last few: a page and its iframes' documents styled in turn each made theirs
         // again, and with it, styled everything afresh (11st.co.kr's 9000 elements).
         static std::vector<std::shared_ptr<const Cached>> recent;
-        constexpr size_t kRecent = 4;
+        constexpr size_t kRecent = 8;
         const auto same = [&](const Cached& c) {
             if (c.width != out_.media_.width || c.height != out_.media_.height || c.uses.size() != uses_.size()) return false;
             for (size_t i = 0; i < uses_.size(); ++i)
@@ -2359,7 +2359,11 @@ public:
         {
             std::lock_guard<std::mutex> lock(mutex);
             std::shared_ptr<const Cached> last;
-            for (size_t i = 0; i < recent.size(); ++i)
+            // The one this document was last styled by first, however many others have been
+            // since (chosun.com's dozen frames of advertisements each put its out of the
+            // few kept, and all its 3700 elements were styled afresh).
+            if (before && same(*before)) last = std::static_pointer_cast<const Cached>(previous->index_kept_);
+            for (size_t i = 0; !last && i < recent.size(); ++i)
                 if (same(*recent[i])) {
                     last = recent[i];
                     recent.erase(recent.begin() + static_cast<ptrdiff_t>(i));

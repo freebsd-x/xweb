@@ -1375,20 +1375,59 @@ void PageScript::Impl::installDom() {
                 else if (c == u';' && depth == 0) { add(std::u16string_view(css).substr(start, i + 1 - start)); start = i + 1; }
             }
         };
+        if (!t.isObject()) return Value::object(rt.newArray({}));
+        Object* const sheet = t.asObject();
+        const PropertyKey kept_key(u"[[rules]]");
+        Object* kept = nullptr;
+        if (const js::Property* p = sheet->own(kept_key); p && p->value.isObject()) kept = p->value.asObject();
+        Impl::SheetRules& made_of = self->sheet_rules[sheet];
+        if (!kept) made_of = {};   // (or another sheet's, gone, that was there before)
+        const auto keep = [&] {
+            if (kept) {
+                kept->elements = std::move(rules);
+                return Value::object(kept);
+            }
+            Object* list = rt.newArray(std::move(rules));
+            rt.put(sheet, kept_key, Value::object(list), 0);
+            return Value::object(list);
+        };
+        // Made again only from a text that isn't the one it was made of.
+        const auto fromText = [&](const auto& text, const auto& wide) {
+            const size_t size = text.size(), hash = std::hash<std::decay_t<decltype(text)>>{}(text);
+            if (kept && made_of.from_text && made_of.text_size == size && made_of.text_hash == hash) return Value::object(kept);
+            made_of = {size, hash, true, {}};
+            split(wide(text));
+            return keep();
+        };
+        const auto wide = [](const std::string& s) { return js::utf16(s); };
         if (Node* n = owner(t)) {
             // Rules a script put in; else the <style>'s own text, or the <link>'s sheet's
             // (no rules at all was each page's sheets to a script reading them).
             if (!n->adopted_css.empty()) {
-                for (const SheetText& css : n->adopted_css) add(js::utf16(*css));
+                // Those that were there before, as they were: from where they differ, made.
+                size_t same = 0;
+                if (kept && !made_of.from_text && kept->elements.size() == made_of.adopted.size())
+                    while (same < made_of.adopted.size() && same < n->adopted_css.size() && made_of.adopted[same] == n->adopted_css[same]) ++same;
+                const bool more_only = kept && same > 0 && same == made_of.adopted.size();
+                if (!more_only && same > 0) rules.assign(kept->elements.begin(), kept->elements.begin() + static_cast<ptrdiff_t>(same));
+                for (size_t i = same; i < n->adopted_css.size(); ++i) add(js::utf16(*n->adopted_css[i]));
+                made_of.from_text = false;
+                made_of.adopted.resize(same);
+                made_of.adopted.insert(made_of.adopted.end(), n->adopted_css.begin() + static_cast<ptrdiff_t>(same), n->adopted_css.end());
+                if (!more_only) return keep();
+                kept->elements.insert(kept->elements.end(), rules.begin(), rules.end());
+                return Value::object(kept);
             } else if (n->isHtml("style")) {
-                split(js::utf16(n->textContent()));
+                return fromText(n->textContent(), wide);
             } else if (const std::string* href = n->isHtml("link") ? n->attr("href") : nullptr; href && self->host.sheet_text) {
-                if (const auto text = self->host.sheet_text(resolveUrl(self->host.base, *href))) split(js::utf16(*text));
+                if (const auto text = self->host.sheet_text(resolveUrl(self->host.base, *href))) return fromText(*text, wide);
             }
-        } else if (t.isObject() && t.asObject()->primitive.isString()) {
-            split(t.asObject()->primitive.asString());
+        } else if (sheet->primitive.isString()) {
+            const std::u16string text(sheet->primitive.asString());
+            return fromText(text, [](const std::u16string& s) { return s; });
         }
-        return Value::object(rt.newArray(std::move(rules)));
+        made_of = {};
+        return keep();
     });
     accessor(sheet_proto, u"ownerNode", [self, owner](Runtime&, const Value& t, Args) { return self->wrap(owner(t)); });
     // <style>.sheet and <link rel=stylesheet>.sheet, one each, kept on the element's wrapper.

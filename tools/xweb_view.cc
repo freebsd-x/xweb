@@ -1068,6 +1068,7 @@ public:
         animate_only_ = states_only_ = paint_only_ = false;
         images_.setPage(page_.get());
         rasters_.clear();
+        raster_pixels_ = 0;   // (kept counting, it went past the budget in a few pages, and each was drawn again every paint)
         canvas_images_.clear();   // another page's nodes
         dirty_ = true;
         ++change_gen_;
@@ -1335,6 +1336,11 @@ public:
         perf_.report();
         Timed timed{perf_.on, perf_.paint_ms};
         ++paint_frame_;
+        // (As far down as the window goes: a tall page's next 8000 px were drawn too,
+        // most of naver.com's frame.)
+        int win_w = 0, win_h = 0;
+        XApplication::windowSize(win_w, win_h);
+        view_bottom_ = win_h > 0 ? std::min(static_cast<float>(win_h), kMaxWindowHeight) : kMaxWindowHeight;
         fill(dl, at.x_, at.y_, size_.width_, size_.height_, layout_.canvas);
         // Clips nest, but the engine only has "set" and "reset": each is set to what it
         // and its parents leave, and a pop goes back to the one before. The bottom of the
@@ -1393,7 +1399,7 @@ public:
                 continue;
             }
             const float y = op.y + at.y_;
-            if (y > kMaxWindowHeight + kOffscreenMargin || y + op.h < -kOffscreenMargin) continue;
+            if (y > view_bottom_ + kOffscreenMargin || y + op.h < -kOffscreenMargin) continue;
             switch (op.kind) {
                 case web::PaintKind::Rect: fill(dl, op.x + at.x_, y, op.w, op.h, op.color, op.radius); break;
                 case web::PaintKind::Text: text(dl, op, op.x + at.x_, text_y_[i] + at.y_); break;
@@ -2477,6 +2483,7 @@ private:
 
     // One line's text, in the fonts it takes: usually there's only one.
     void text(fbx::xrender::DisplayList& dl, const web::PaintOp& op, float x, float y) {
+        if (op.font.letter_spacing == 0) return plainText(dl, op, x, y);
         for (auto& [piece, at] : spacedPieces(op))
             plainText(dl, piece, x + at, y);
     }
@@ -2628,6 +2635,7 @@ private:
         float fx = NAN, fy = NAN;
         std::string key;
     };
+    float view_bottom_ = kMaxWindowHeight;   // where the window ends, as of this paint
     std::vector<OpMemo> op_memo_;
     uint64_t op_memo_gen_ = ~0ull;
     OpMemo* memoFor(const web::PaintOp& op) {
@@ -2644,11 +2652,11 @@ private:
         if (!op.gradient || op.w <= 0 || op.h <= 0) return;
         const auto [pw, ph] = rasterSize(op.w, op.h);
         OpMemo* memo = memoFor(op);
-        const std::string corners = op.radius > 0 ? ":r" + keyNum(op.radius) + "," + keyNum(op.radius_y) : std::string();
-        if (memo && memo->key.empty()) memo->key = "g:" + gradientKey(*op.gradient) + ":" + keyNum(op.w) + "x" + keyNum(op.h) + corners;
-        std::string fallback;   // (no copy of the memo's key: a ?: would make one)
-        if (!memo) fallback = "g:" + gradientKey(*op.gradient) + ":" + keyNum(op.w) + "x" + keyNum(op.h) + corners;
-        const std::string& key = memo ? memo->key : fallback;
+        std::string fallback;
+        std::string& key = memo ? memo->key : fallback;
+        if (key.empty())
+            key = "g:" + gradientKey(*op.gradient) + ":" + keyNum(op.w) + "x" + keyNum(op.h) +
+                  (op.radius > 0 ? ":r" + keyNum(op.radius) + "," + keyNum(op.radius_y) : std::string());
         const web::Gradient& g = *op.gradient;
         const float w = op.w, h = op.h, rx = op.radius, ry = op.radius_y;
         if (const CachedRaster* r = cached(key, [&, pw = pw, ph = ph] {
@@ -2687,22 +2695,25 @@ private:
         x = std::round(x * 4) / 4;
         y = std::round(y * 4) / 4;
         const float x0 = std::floor(x), y0 = std::floor(y);
-        web::BoxPaint box = *op.box;
-        box.ox += x - x0;
-        box.oy += y - y0;
+        const auto placed = [&] {
+            web::BoxPaint box = *op.box;
+            box.ox += x - x0;
+            box.oy += y - y0;
+            return box;
+        };
         const float w = std::ceil(op.w + x - x0), h = std::ceil(op.h + y - y0);
         const auto [pw, ph] = rasterSize(w, h);
         OpMemo* memo = memoFor(op);
         const float fx = x - x0, fy = y - y0;
         if (memo && (memo->key.empty() || memo->fx != fx || memo->fy != fy)) {
-            memo->key = "b:" + boxKey(box) + ":" + keyNum(pw) + "x" + keyNum(ph);
+            memo->key = "b:" + boxKey(placed()) + ":" + keyNum(pw) + "x" + keyNum(ph);
             memo->fx = fx;
             memo->fy = fy;
         }
         std::string fallback;
-        if (!memo) fallback = "b:" + boxKey(box) + ":" + keyNum(pw) + "x" + keyNum(ph);
+        if (!memo) fallback = "b:" + boxKey(placed()) + ":" + keyNum(pw) + "x" + keyNum(ph);
         const std::string& key = memo ? memo->key : fallback;
-        if (const CachedRaster* r = cached(key, [&, pw = pw, ph = ph] { return web::renderBoxPaint(box, w, h, pw, ph); })) drawRaster(dl, *r, x0, y0, w, h, op.opacity);
+        if (const CachedRaster* r = cached(key, [&, pw = pw, ph = ph] { return web::renderBoxPaint(placed(), w, h, pw, ph); })) drawRaster(dl, *r, x0, y0, w, h, op.opacity);
     }
 
     void inlineSvg(fbx::xrender::DisplayList& dl, const web::PaintOp& op, float x, float y) {
@@ -3157,7 +3168,7 @@ private:
         b = std::ceil(b);
         const web::Point p0 = m0.apply({l, t}), p1 = m0.apply({r, b});
         const float y = p0.y + at.y_;
-        if (y > kMaxWindowHeight + kOffscreenMargin || p1.y + at.y_ < -kOffscreenMargin) return true;
+        if (y > view_bottom_ + kOffscreenMargin || p1.y + at.y_ < -kOffscreenMargin) return true;
         const auto [pw, ph] = rasterSize(r - l, b - t);
         // Its content without the outermost transform: the same whatever the scale.
         const std::string key = "s:" + groupKey(begin + 1, end) + ":" + keyNum(l) + "," + keyNum(t) + ":" + keyNum(pw) + "x" + keyNum(ph);
@@ -3279,7 +3290,7 @@ private:
         r = std::ceil(r);
         b = std::ceil(b);
         const float y = t + at.y_;
-        if (y > kMaxWindowHeight + kOffscreenMargin || y + (b - t) < -kOffscreenMargin) return true;
+        if (y > view_bottom_ + kOffscreenMargin || y + (b - t) < -kOffscreenMargin) return true;
         const auto [pw, ph] = rasterSize(r - l, b - t);
         // Keyed by what the group holds, not by the layout it came in: a page that lays
         // itself out again and again (a ticker, a carousel) used to have every group drawn
