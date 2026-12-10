@@ -648,7 +648,7 @@ public:
     // The same, with `scope` as the script's own global: its names are looked up there
     // first (then in the global object), and its var and function declarations are made
     // there (a blank frame's script, its window an object over this one's global).
-    Result evaluateIn(std::string_view source, std::string_view name, Object* scope);
+    Result evaluateIn(std::string_view source, std::string_view name, Object* scope, bool want_value = false);
     // Whether statements' completion values are kept: while running code whose value
     // someone wants (eval, a script asked for its result).
     bool want_completion = true;

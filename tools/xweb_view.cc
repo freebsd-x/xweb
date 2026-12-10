@@ -389,6 +389,13 @@ struct VideoPlayer {
 };
 
 struct Page {
+    Page() : forms(own_forms) {}
+    // A blank frame's, live: its document is among its owner's nodes, and its scripts and
+    // what its controls hold are its owner's.
+    Page(std::shared_ptr<Page> in, web::Node* root)
+        : doc(std::make_unique<web::Document>(root)), url(in->url), base(in->base), own_forms(), forms(in->forms), charset(in->charset), script(in->script), live_in(std::move(in)) {}
+    Page(const Page&) = delete;
+    Page& operator=(const Page&) = delete;
     std::unique_ptr<web::Document> doc;
     // How many times it's been changed (by its scripts, or typed into): a frame's layout is
     // kept while this, and what else it's laid out from, stay the same.
@@ -412,16 +419,20 @@ struct Page {
     std::function<void(const web::Node*)> video_laid_out;   // a <video> layout came to (UI thread)
     uint64_t pixels = 0;
     bool fonts_known = false;   // its @font-face rules are in force, and what they need asked for
-    web::FormState forms;       // what its controls hold; UI thread only
+    web::FormState own_forms;
+    web::FormState& forms;      // what its controls hold; UI thread only
     std::map<std::string, std::string> scripts;   // external scripts' text, by absolute URL
     std::string charset;   // what the page itself was in (empty: UTF-8, as nothing said otherwise)
     std::set<std::string> sheets_requested;   // stylesheets asked for after it was shown; UI thread only
-    std::unique_ptr<web::PageScript> script;      // its scripts' world; UI thread only. Last: it refers to doc
+    std::shared_ptr<web::PageScript> script;      // its scripts' world; UI thread only. After doc, which it refers to
+    std::shared_ptr<Page> live_in;                // a blank frame's: the page it's in, whose its nodes and scripts are
+    uint64_t frames_seen = 0;                     // script->frameChanges() when its frames were last drawn
 };
 
 // Whether its scripts have changed it since asked (and counted, if they have).
 template <class P>
 static bool dirtied(const P& page) {
+    if (page->live_in) return false;   // (its owner's to say; what's changed in it, noteFrames())
     if (!page->script->takeDirty()) return false;
     ++page->changes;
     return true;
@@ -903,6 +914,8 @@ private:
 
 // The URL an <iframe srcdoc>'s page has.
 constexpr const char* kSrcdoc = "about:srcdoc";
+// What's said to be shown in a blank frame whose document is its page's scripts' making.
+constexpr const char* kLive = "about:live";
 
 class RenderWebPage : public RenderNode {
 public:
@@ -1197,6 +1210,27 @@ public:
     [[nodiscard]] bool mayDraw() const { return drawIn() <= 0.5; }
     // A frame's page changed, and nothing else: laid out and drawn again, its owner not.
     void frameChanged() { frames_dirty_ = true; }
+    // Blank frames its scripts have changed: those to draw again.
+    void noteFrames(Page& page) {
+        if (!page.script || page.live_in) return;
+        const uint64_t now = page.script->frameChanges();
+        if (now != page.frames_seen) frames_dirty_ = true;
+        page.frames_seen = now;
+    }
+    // For a script's question about what's in a blank frame of its page: that frame's page,
+    // laid out as things are now (null: not in one, or it isn't shown).
+    [[nodiscard]] std::shared_ptr<Page> liveFrameFor(Page& asking, const web::Node* n) {
+        if (!asking.script || !asking.script->inFrame(n)) return nullptr;
+        noteFrames(asking);
+        if (&asking == page_.get()) {
+            if (dirtied(&asking)) invalidate(true);
+            const bool changed = takeUnasked();
+            if (changed || layoutStale() || stale()) refreshForScript();
+        }
+        if (frames_dirty_) spliceAgain();
+        std::shared_ptr<Page> frame = frameOwning(n);
+        return frame && frame->live_in ? frame : nullptr;
+    }
     [[nodiscard]] bool changedSinceDrawn() const { return dirty_ || canvas_drawn_ || frames_dirty_; }
 
     // All that's changed since the last layout is in elements inside a display: none one,
@@ -3318,8 +3352,18 @@ private:
             // (srcdoc, if it has one, before src: its page is that text. Told apart by the
             // text, so a new one is a new page.)
             const std::string* srcdoc = op.node->attr("srcdoc");
-            // (Nothing loaded in it, but its document written by the page's script: that.)
-            if (!srcdoc && (!src || src->empty() || *src == "about:blank") && owner->script) srcdoc = owner->script->frameHtml(op.node);
+            // Nothing loaded in it, but a document of the page's scripts' making: that itself.
+            uint64_t live_changes = 0;
+            web::Node* live = !srcdoc && (!src || src->empty() || *src == "about:blank") && owner->script ? owner->script->frameDocument(op.node, &live_changes) : nullptr;
+            if (live) {
+                Frame& f = frames_[op.node];
+                // (Unless a link in it has been followed elsewhere since.)
+                if (f.src != kLive || (f.page && f.page->live_in && f.page->doc->root() != live)) {
+                    f.src = kLive;
+                    f.url = "about:blank";
+                    f.page = frames_.size() <= 32 ? std::make_shared<Page>(owner, live) : nullptr;
+                }
+            } else {
             const std::string url = srcdoc ? std::string(kSrcdoc) : src && !src->empty() ? web::resolveUrl(owner->base, *src) : std::string{};
             if (url.empty() ||
                 !(srcdoc || url.starts_with("http://") || url.starts_with("https://") || (url.starts_with("file:") && owner->url.starts_with("file:"))))
@@ -3333,7 +3377,9 @@ private:
                 if (on_frame_ && frames_.size() <= 32) on_frame_(owner, op.node, url);
                 continue;
             }
-            const bool resized = f.page && f.page->script && f.w > 0 && (std::abs(f.w - op.w) > 0.5f || std::abs(f.h - op.h) > 0.5f);
+            }
+            Frame& f = frames_[op.node];
+            const bool resized = f.page && f.page->script && !f.page->live_in && f.w > 0 && (std::abs(f.w - op.w) > 0.5f || std::abs(f.h - op.h) > 0.5f);
             f.w = op.w;
             f.h = op.h;
             if (resized) {
@@ -3349,12 +3395,17 @@ private:
             if (!f.page || !f.page->doc || ++frames_drawn > 16) continue;
             std::shared_ptr<Page> child_page = f.page;
             Page& child = *child_page;
-            const auto loader = [&child](const std::string& href) {
-                const auto it = child.sheets.find(web::resolveUrl(child.base, href));
-                return it == child.sheets.end() ? std::string{} : it->second;
+            std::vector<std::string> missing_sheets;
+            const auto loader = [&child, &missing_sheets](const std::string& href) {
+                std::string url = web::resolveUrl(child.base, href);
+                const auto it = child.sheets.find(url);
+                if (it != child.sheets.end()) return it->second;
+                // (A live one's come as they're put in it; another's were fetched with it.)
+                if (child.live_in && child.sheets_requested.insert(url).second) missing_sheets.push_back(std::move(url));
+                return std::string{};
             };
             // (Unchanged since it was laid out, and nothing it's laid out from either: as it was.)
-            const Frame::LaidFor laid_for{&child, child.changes, fonts_epoch_, op.w, op.h, child.sheets.size(),
+            const Frame::LaidFor laid_for{&child, child.changes + (child.live_in ? live_changes : 0), fonts_epoch_, op.w, op.h, child.sheets.size(),
                                           page_ ? page_->images.size() : 0, page_ ? page_->failed_images.size() : 0};
             static const bool keep_frames = std::getenv("XWEB_NO_FRAME_KEEP") == nullptr;
             web::PageLayout inner;
@@ -3368,6 +3419,7 @@ private:
                 f.styles = styles;
                 f.laid = inner;
                 f.laid_for = laid_for;
+                if (!missing_sheets.empty() && on_sheets_) on_sheets_(child_page, std::move(missing_sheets));
             }
             f.texts.clear();
             for (const web::PaintOp& k : inner.ops)
@@ -3492,18 +3544,11 @@ public:
             const uint64_t mine = generation_.load();
             // <iframe srcdoc>: its page is that text, with the page's base URL.
             std::optional<std::string> srcdoc;
-            bool written = false;   // (a blank frame's document, as its page's script made it)
-            if (url == kSrcdoc) {
-                if (const std::string* s = iframe->attr("srcdoc")) {
-                    srcdoc = *s;
-                } else if (page->script) {
-                    if (const std::string* w = page->script->frameHtml(iframe)) srcdoc = *w, written = true;
-                }
-            }
+            if (url == kSrcdoc)
+                if (const std::string* s = iframe->attr("srcdoc")) srcdoc = *s;
             // <iframe sandbox> without allow-scripts: its scripts don't run.
             bool scripted = true;
             if (const std::string* sb = iframe->attr("sandbox")) scripted = (" " + *sb + " ").find(" allow-scripts ") != std::string::npos;
-            if (written) scripted = false;
             std::thread([this, page, iframe, url = std::move(url), mine, scripted, post = std::move(post), srcdoc = std::move(srcdoc)] {
                 Resource got;
                 if (srcdoc) {
@@ -3826,7 +3871,7 @@ public:
             }
         // Frames' scripts: some more of those starting, and the timers of the rest.
         for (const auto& [iframe, child] : node_->framePages()) {
-            if (!child->script) continue;
+            if (!child->script || child->live_in) continue;   // (a live one's scripts are its page's)
             if (const auto it = std::find_if(frame_scripts_running_.begin(), frame_scripts_running_.end(), [&](const auto& w) { return w.lock() == child; });
                 it != frame_scripts_running_.end()) {
                 if (child->script->runSome(20)) frame_scripts_running_.erase(it);
@@ -3835,6 +3880,7 @@ public:
                 child->script->tick(child->script->framesDue() && node_->mayDraw());
             }
             if (dirtied(child)) node_->frameChanged();
+            node_->noteFrames(*child);
             if (const auto due = child->script->dueIn()) XApplication::wakeIn(*due);
         }
         std::erase_if(frame_scripts_running_, [](const std::weak_ptr<Page>& w) { return w.expired(); });
@@ -3855,6 +3901,7 @@ public:
                 }
             }
             if (dirtied(page)) node_->invalidate(true);
+            node_->noteFrames(*page);
             if (const auto due = page->script->dueIn())
                 XApplication::wakeIn(std::max(*due, page->script->framesDue() ? std::max(0.0, node_->drawIn() - lead) : 0.0));
         }
@@ -4158,6 +4205,10 @@ private:
         host.rect = [this, raw = page.get()](const web::Node* n) -> std::optional<web::ElementRect> {
             // Laid out again once per change, not per question: a script asking for many
             // boxes or styles in one turn mustn't redo the whole page each time.
+            if (raw->script && raw->script->inFrame(n)) {
+                const std::shared_ptr<Page> in = node_->liveFrameFor(*raw, n);
+                return in ? node_->frameRectOf(in.get(), n) : std::nullopt;
+            }
             if (raw->script && dirtied(raw)) node_->invalidate(true);
             const bool changed = node_->takeUnasked();
             if (changed || node_->layoutStale() || node_->stale()) node_->refreshForScript();
@@ -4168,19 +4219,31 @@ private:
             return std::nullopt;
         };
         host.text_rects = [this, raw = page.get()](const web::Node* n) {
+            if (raw->script && raw->script->inFrame(n)) {
+                const std::shared_ptr<Page> in = node_->liveFrameFor(*raw, n);
+                return in ? node_->frameTextRectsOf(in.get(), n) : std::vector<web::ElementRect>{};
+            }
             if (raw->script && dirtied(raw)) node_->invalidate(true);
             const bool changed = node_->takeUnasked();
             if (changed || node_->layoutStale() || node_->stale()) node_->refreshForScript();
             return node_->textRectsOf(n);
         };
-        host.computed_style = [this, raw = page.get()](const web::Node* n) {
+        host.computed_style = [this, raw = page.get()](const web::Node* n) -> std::shared_ptr<const std::unordered_map<std::string, std::string>> {
+            if (raw->script && raw->script->inFrame(n)) {
+                const std::shared_ptr<Page> in = node_->liveFrameFor(*raw, n);
+                return in ? node_->frameComputedStyle(in.get(), n) : nullptr;
+            }
             // Styled again, not laid out: styles are all it asks about.
             if (raw->script && dirtied(raw)) node_->invalidate(true);
             const bool changed = node_->takeUnasked();
             if (changed || node_->stale()) node_->restyleForScript();
             return node_->computedStyleShared(n);
         };
-        host.computed_value = [this, raw = page.get()](const web::Node* n, const std::string& name) {
+        host.computed_value = [this, raw = page.get()](const web::Node* n, const std::string& name) -> std::optional<std::string> {
+            if (raw->script && raw->script->inFrame(n)) {
+                const std::shared_ptr<Page> in = node_->liveFrameFor(*raw, n);
+                return in ? node_->frameComputedValue(in.get(), n, name) : std::nullopt;
+            }
             if (raw->script && dirtied(raw)) node_->invalidate(true);
             const bool changed = node_->takeUnasked();
             return node_->computedValueForScript(n, name, changed);
@@ -4485,7 +4548,7 @@ private:
                 if (std::getenv("XWEB_DEBUG_FRAMES"))
                     std::fprintf(stderr, "[frame] page -> %s (for %s)%s\n", child ? child->url.substr(0, 80).c_str() : "(no frame page)", target.c_str(),
                                  child && child->script && originAllows(target, child->url) ? "" : ", not delivered");
-                if (!child || !child->script || !originAllows(target, child->url)) return;
+                if (!child || !child->script || child->live_in || !originAllows(target, child->url)) return;
                 XApplication::post([this, weak = std::weak_ptr<Page>(child), m, from] {
                     std::shared_ptr<Page> c = weak.lock();
                     if (!c || !c->script) return;
@@ -4526,6 +4589,7 @@ private:
             // script has changed since is laid out with the page's next layout).
             host.rect = [this, raw = page.get()](const web::Node* n) {
                 if (raw->script && dirtied(raw)) node_->invalidate(true);
+                if (const std::shared_ptr<Page> in = node_->liveFrameFor(*raw, n)) return node_->frameRectOf(in.get(), n);
                 return node_->frameRectOf(raw, n);
             };
             host.text_rects = [this, raw = page.get()](const web::Node* n) { return node_->frameTextRectsOf(raw, n); };
@@ -4538,7 +4602,7 @@ private:
             host.scroll_to = nullptr;
             host.scroll_y = nullptr;
         }
-        page->script = std::make_unique<web::PageScript>(*page->doc, std::move(host));
+        page->script = std::make_shared<web::PageScript>(*page->doc, std::move(host));
         page->script->begin([raw](const std::string& url) -> std::optional<std::string> {
             const auto it = raw->scripts.find(url);
             if (it == raw->scripts.end()) return std::nullopt;
@@ -5245,7 +5309,7 @@ public:
             else if (key == "Tab") code = 9;
             else if (key.starts_with("Arrow")) code = key == "ArrowLeft" ? 37 : key == "ArrowUp" ? 38 : key == "ArrowRight" ? 39 : 40;
             if (down) g_last_activation = std::chrono::steady_clock::now();
-            const bool go_on = page->script->key(const_cast<web::Node*>(field), down, key, code, event.modifiers_);
+            const bool go_on = page->script->key(field ? const_cast<web::Node*>(field) : page->live_in ? page->doc->body() : nullptr, down, key, code, event.modifiers_);
             if (dirtied(page)) changed();
             if (!go_on && field) return true;
         }
@@ -5446,6 +5510,9 @@ private:
 
     void changed() {
         if (Page* p = inputPage()) ++p->changes;
+        // (What blank frames' controls hold is their page's: typed there, or set here.)
+        for (const auto& [iframe, child] : node_->framePages())
+            if (child->live_in) ++child->changes;
         node_->invalidate();
     }
 

@@ -290,7 +290,10 @@ struct PageScript::Impl {
                           proto_html_element, proto_svg_element, proto_unknown, proto_fragment, proto_shadow_root})
             if (p) roots.push_back(Value::object(p));
         for (auto& [name, p] : interface_protos) roots.push_back(Value::object(p));
-        for (auto& [d, f] : frame_scopes) roots.push_back(Value::object(f.window));
+        for (auto& [d, f] : frame_scopes) {
+            roots.push_back(Value::object(f.window));
+            roots.push_back(Value::object(f.events));
+        }
     }
 
     Runtime rt;
@@ -688,7 +691,7 @@ struct PageScript::Impl {
     // Whether an element is drawn at all: in the page, and neither it nor an ancestor
     // display:none (nor it display:contents). getClientRects and offsetParent by it.
     bool hasBox(const Node* el) const {
-        if (!el || !inDocument(el)) return false;
+        if (!el || !connected(el)) return false;
         if (!host.computed_value) return true;
         for (const Node* x = el; x && x->isElement(); x = x->parent) {
             const std::optional<std::string> d = host.computed_value(x, "display");
@@ -731,7 +734,7 @@ struct PageScript::Impl {
         parent->insertBefore(child, before);
         if (names_known && noteNames(child)) ids_found.clear();
         // (Into what's out of the page, a <template> being filled, nothing shown changes.)
-        if (!inDocument(parent)) {}
+        if (!inDocument(parent)) changedOutside(parent);
         else if (child->type == NodeType::Text || child->type == NodeType::Comment) dirty.attribute(parent);
         else if (child->isElement()) dirty.children(parent, child);
         else dirty = true;
@@ -747,7 +750,7 @@ struct PageScript::Impl {
         Node* next = it != parent->children.end() && it + 1 != parent->children.end() ? *(it + 1) : nullptr;
         const bool was_connected = inDocument(parent);
         parent->remove(child);
-        if (!was_connected) {}
+        if (!was_connected) changedOutside(parent);
         else if (child->type == NodeType::Text || child->type == NodeType::Comment) dirty.attribute(parent);
         else if (child->isElement()) dirty.children(parent, child);
         else dirty = true;
@@ -777,7 +780,7 @@ struct PageScript::Impl {
         if (!n->isElement() && n->type != NodeType::Fragment) {
             const std::string old = n->data;
             n->data = text;
-            if (!inDocument(n)) {}
+            if (!inDocument(n)) changedOutside(n);
             else if (n->type == NodeType::Text || n->type == NodeType::Comment) dirty.attribute(n->parent);
             else dirty = true;
             afterCharacterData(n, old);
@@ -878,7 +881,7 @@ struct PageScript::Impl {
         afterAttr(n, name, nullptr);
     }
     void attributeChanged(const Node* n, const std::string& name) {
-        if (!inDocument(n)) return;
+        if (!inDocument(n)) return changedOutside(n);
         if (name == "style") dirty.style(n);
         else dirty.attribute(n);
     }
@@ -1004,9 +1007,16 @@ struct PageScript::Impl {
             if (const js::Property* p = target->own(PropertyKey(on)); p && !(p->flags & js::kAccessor)) handler = p->value;
             if (!rt.isCallable(handler) && target->host_kind == kNodeWrapper) {
                 const Node* n = static_cast<Node*>(target->host);
-                if (const std::string* code = n->attr(js::utf8(on))) {
+                // (In a document of a script's own, or a sandboxed frame's, they don't run;
+                // in a blank frame's, its window is their global.)
+                const Node* top = n;
+                while (top->parent || top->shadow_host) top = top->parent ? top->parent : top->shadow_host;
+                Object* scope = frameScopeOf(top);
+                const bool runs = top->type != NodeType::Document || top == doc.root() || scope;
+                if (const std::string* code = runs ? n->attr(js::utf8(on)) : nullptr) {
                     task([&] {
-                        const Runtime::Result r = rt.evaluate("(function (event) {\n" + *code + "\n})", "handler");
+                        const std::string fn = "(function (event) {\n" + *code + "\n})";
+                        const Runtime::Result r = scope ? rt.evaluateIn(fn, "handler", scope, true) : rt.evaluate(fn, "handler");
                         if (r.ok) handler = r.value;
                         else report(r.error);
                     });
@@ -1052,7 +1062,10 @@ struct PageScript::Impl {
             // Up through shadow roots to their hosts: events from inside a shadow tree
             // reach the page around it.
             for (const Node* p = n->parent; p; p = p->parent ? p->parent : p->shadow_host) path.push_back(wrap(p).asObject());
-            if (inDocument(n) && type != u"load") path.push_back(rt.global());
+            if (type != u"load") {
+                if (inDocument(n)) path.push_back(rt.global());
+                else if (const FrameScope* f = frameHolding(n)) path.push_back(f->events);
+            }
         }
         const auto stopped = [&] { return event->own(PropertyKey(stop_flag)) || event->own(PropertyKey(stop_now_flag)); };
         for (size_t i = path.size(); i-- > 1 && !stopped();) invoke(path[i], event, type, 1);
@@ -1366,13 +1379,43 @@ struct PageScript::Impl {
     std::unordered_map<const Node*, std::unique_ptr<CanvasSurface>> canvases;
     bool canvas_drawn = false;   // a canvas has new pixels (takeCanvasDrawn())
     Value blob_lookup;   // the prelude's: a blob: URL's [bytes, type], or null
-    std::unordered_map<const Node*, std::string> frame_html;   // blank frames' documents, as HTML (__xwebFrameHtml)
     // Blank frames' documents (their nodes) and their windows: scripts that come into one
-    // run with that window as their global (__xwebFrameScope).
+    // run with that window as their global (__xwebFrameScope), unless it was sandboxed
+    // when made. And how many times each has been changed, and all of them together.
     struct FrameScope {
         Object* window;
+        Object* events;   // where its window's listeners are kept
         const Node* iframe;
+        bool runs;
+        uint64_t changes = 0;
     };
+    uint64_t frame_changes = 0;
+    // The blank frame a node is in (null: none's).
+    const FrameScope* frameHolding(const Node* n) const {
+        if (frame_scopes.empty()) return nullptr;
+        while (n && (n->parent || n->shadow_host)) n = n->parent ? n->parent : n->shadow_host;
+        const auto it = frame_scopes.find(n);
+        return it == frame_scopes.end() ? nullptr : &it->second;
+    }
+    // Something out of the page changed: if that's a blank frame's, so has what it shows.
+    void changedOutside(const Node* n) {
+        if (frame_scopes.empty()) return;
+        if (const FrameScope* f = frameHolding(n)) {
+            ++const_cast<FrameScope*>(f)->changes;
+            ++frame_changes;
+        }
+    }
+    // In the page, or in a blank frame's document that is.
+    bool connected(const Node* n) const {
+        for (int depth = 0; n && depth < 16; ++depth) {
+            if (inDocument(n)) return true;
+            const FrameScope* f = frameHolding(n);
+            n = f ? f->iframe : nullptr;
+        }
+        return false;
+    }
+    // How far what's at `n` is scrolled: the page is, what's in a blank frame isn't.
+    float scrolledAt(const Node* n) const { return host.scroll_y && !frameHolding(n) ? host.scroll_y() : 0; }
     std::unordered_map<const Node*, FrameScope> frame_scopes;
     // Whether a frame's scripts may run as this page's: they reach all of it, so a
     // sandbox has to allow both scripts and its origin (else a page's way of showing
@@ -1392,7 +1435,7 @@ struct PageScript::Impl {
         if (frame_scopes.empty() || !n) return nullptr;
         while (n->parent) n = n->parent;
         const auto it = frame_scopes.find(n);
-        return it == frame_scopes.end() || !sandboxRuns(it->second.iframe) ? nullptr : it->second.window;
+        return it == frame_scopes.end() || !it->second.runs || !sandboxRuns(it->second.iframe) ? nullptr : it->second.window;
     }
     // A canvas's pixels as they'd be shown, whichever its context.
     std::shared_ptr<const Raster> canvasPixels(Node* canvas);

@@ -1034,21 +1034,22 @@ TEST(Script, BlankFramesDocumentsAreShown) {
         console.log(d.body.innerHTML);
         </script>)");
     p.deliver();
-    const auto frame = [&](const char* id) -> const std::string* {
+    const auto frame = [&](const char* id) -> std::string {
         std::vector<const Node*> todo{p.doc->root()};
         while (!todo.empty()) {
             const Node* n = todo.back();
             todo.pop_back();
-            if (const std::string* v = n->attr("id"); v && *v == id) return p.script->frameHtml(n);
+            if (const std::string* v = n->attr("id"); v && *v == id) {
+                const Node* d = p.script->frameDocument(n);
+                return d ? serializeChildren(*d) : "none";
+            }
             todo.insert(todo.end(), n->children.begin(), n->children.end());
         }
-        return nullptr;
+        return "no frame";
     };
-    ASSERT_NE(frame("a"), nullptr);
-    EXPECT_EQ(*frame("a"), "<html><head></head><body><i>one</i></body></html>");
-    ASSERT_NE(frame("b"), nullptr);
-    EXPECT_EQ(*frame("b"), "<html><head></head><body><p>two</p></body></html>");
-    EXPECT_EQ(frame("c"), nullptr);   // (something's loaded in it)
+    EXPECT_EQ(frame("a"), "<!DOCTYPE html><html><head></head><body><i>one</i></body></html>");
+    EXPECT_EQ(frame("b"), "<!DOCTYPE html><html><head></head><body><p>two</p></body></html>");
+    EXPECT_EQ(frame("c"), "none");   // (something's loaded in it)
     EXPECT_EQ(p.console, "log:<p>two</p>\n");
 }
 
@@ -1115,6 +1116,64 @@ TEST(Script, SandboxedBlankFramesRunNothing) {
         </script>)");
     p.deliver();
     EXPECT_EQ(p.console, "log:written 3,put 3\nlog:chunk ran undefined\n") << p.console;
+}
+
+// What's in a blank frame is the frame's, live: clicks there are heard by its elements,
+// its document and its window, where its handlers have its window as their global; those
+// of a sandboxed one, and of a document of a script's own, don't run.
+TEST(Script, BlankFramesAreLive) {
+    Page p(R"X(<body><iframe id=a></iframe><iframe id=s sandbox="allow-same-origin"></iframe><p id=go></p><script>
+        const out = window.out = [], w = a.contentWindow, d = a.contentDocument;
+        d.write('<button id=b onclick="out.push(typeof mine, mine, window !== parent)">x</button><input id=i>');
+        d.close();
+        w.mine = 'own';
+        const b = d.getElementById('b');
+        b.addEventListener('click', (e) => out.push('element ' + e.clientY));
+        d.addEventListener('click', () => out.push('document'));
+        w.addEventListener('click', () => out.push('window'));
+        addEventListener('click', () => out.push('NOT the page'));
+        out.push(b.isConnected, d.defaultView === w, d.activeElement === d.body);
+        // Nested: a blank frame in one.
+        const n = d.createElement('iframe');
+        d.body.appendChild(n);
+        out.push(!!n.contentWindow, n.contentWindow.frameElement === n);
+        n.remove();
+        out.push(n.isConnected, n.contentWindow);
+        const sd = s.contentDocument;
+        sd.body.innerHTML = '<button id=sb onclick="parent.out.push(1), out.push(\'SANDBOXED RAN\')">x</button>';
+        sd.addEventListener('click', () => out.push('the page hears it'));
+        const own = new DOMParser().parseFromString('<p onclick="out.push(\'PARSED RAN\')">', 'text/html');
+        own.querySelector('p').click();
+        go.onchange = () => { out.push(document.activeElement === a, d.activeElement.id); d.body.append('more'); console.log(out.join(' ')); };
+        </script>)X");
+    const auto find = [&](const char* frame, const char* id) -> Node* {
+        std::vector<Node*> todo{p.doc->root()};
+        while (!todo.empty()) {
+            Node* n = todo.back();
+            todo.pop_back();
+            if (const std::string* v = n->attr("id")) {
+                if (*v == id) return n;
+                if (*v == frame)
+                    if (Node* d = p.script->frameDocument(n)) todo.push_back(d);
+            }
+            todo.insert(todo.end(), n->children.begin(), n->children.end());
+        }
+        return nullptr;
+    };
+    Node *b = find("a", "b"), *sb = find("s", "sb"), *i = find("a", "i");
+    ASSERT_TRUE(b && sb && i);
+    EXPECT_TRUE(p.script->inFrame(b));
+    EXPECT_FALSE(p.script->inFrame(p.doc->body()));
+    (void)p.script->takeDirty();
+    const uint64_t before = p.script->frameChanges();
+    EXPECT_TRUE(p.script->click(b, 5, 7));
+    EXPECT_TRUE(p.script->click(sb, 5, 7));
+    EXPECT_EQ(p.script->frameChanges(), before);
+    p.forms.focused = i;
+    p.script->change(find("", "go"));
+    EXPECT_EQ(p.script->frameChanges(), before + 1);
+    EXPECT_FALSE(p.script->takeDirty());   // (the frame's to draw again, not the page)
+    EXPECT_EQ(p.console, "log:true true true true true false  element 7 string own true document window the page hears it true i\n") << p.console;
 }
 
 // Scripts written into a blank frame together run in order, an external one waited for;

@@ -383,25 +383,14 @@ void PageScript::receiveMessage(std::shared_ptr<const CrossMessage> message, con
 void PageScript::Impl::installWorkers() {
     Impl* self = this;
     if (host.framed) rt.put(rt.global(), u"__xwebFramed", Value::boolean(true));
-    // __xwebFrameHtml(iframe, html): what the document of a frame with nothing loaded in it
-    // (no src) has been made to hold, for showing; "" for nothing.
-    method(rt.global(), u"__xwebFrameHtml", 2, [self](Runtime& rt, const Value&, Args a) {
-        const Node* frame = arg(a, 0).isObject() ? self->thisElement(arg(a, 0)) : nullptr;
-        if (!frame) return Value::undefined();
-        std::string html = js::utf8(rt.toStringValue(arg(a, 1)));
-        if (html.empty()) self->frame_html.erase(frame);
-        else if (self->frame_html.size() < 64 || self->frame_html.count(frame)) self->frame_html[frame] = std::move(html);
-        self->dirty = true;
-        return Value::undefined();
-    });
-    // __xwebFrameScope(document, window, iframe): a blank frame's document and its window,
-    // the global its scripts run with. Never, for a frame sandboxed when it's made.
-    method(rt.global(), u"__xwebFrameScope", 3, [self](Runtime&, const Value&, Args a) {
+    // __xwebFrameScope(document, window, iframe, events): a blank frame's document and its
+    // window, the global its scripts run with. (They never do, if it's sandboxed when made.)
+    method(rt.global(), u"__xwebFrameScope", 4, [self](Runtime&, const Value&, Args a) {
         Node* d = self->node(arg(a, 0));
-        if (!d || d->type != NodeType::Document || !arg(a, 1).isObject() || self->frame_scopes.size() >= 256) return Value::undefined();
+        if (!d || d->type != NodeType::Document || !arg(a, 1).isObject() || !arg(a, 3).isObject() || self->frame_scopes.size() >= 256) return Value::undefined();
         const Node* iframe = arg(a, 2).isObject() ? self->thisElement(arg(a, 2)) : nullptr;
-        if (!iframe || !sandboxRuns(iframe)) return Value::undefined();
-        self->frame_scopes[d] = {arg(a, 1).asObject(), iframe};
+        if (!iframe) return Value::undefined();
+        self->frame_scopes[d] = {arg(a, 1).asObject(), arg(a, 3).asObject(), iframe, sandboxRuns(iframe)};
         return Value::undefined();
     });
     // MessagePorts with an end in another engine (PortHub): __xwebPortPair() makes two

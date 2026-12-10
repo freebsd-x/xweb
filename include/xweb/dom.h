@@ -99,6 +99,9 @@ void attachDeclarativeShadowRoots(class Document& doc);
 class Document {
 public:
     Document();
+    // A document whose tree is kept elsewhere (a blank frame's, among its page's nodes):
+    // this only looks at it, and mustn't outlive it.
+    explicit Document(Node* elsewhere) : root_(elsewhere) {}
     [[nodiscard]] Node* root() const noexcept { return root_; }
     [[nodiscard]] Node* make(NodeType type);
     [[nodiscard]] Node* documentElement() const noexcept;

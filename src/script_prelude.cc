@@ -2061,13 +2061,12 @@ const char* const kScriptPrelude = R"JS(
 
   // An <iframe>'s window, as a cross-origin one looks from outside: we don't run what's
   // inside, so messages to it go nowhere, but scripts that post to it carry on.
-  const framePost = global.__xwebFramePost, parentPost = global.__xwebParentPost, frameHtml = global.__xwebFrameHtml, frameScope = global.__xwebFrameScope;
+  const framePost = global.__xwebFramePost, parentPost = global.__xwebParentPost, frameScope = global.__xwebFrameScope;
   delete global.__xwebFrameScope;
   delete global.__xwebFramePost;
   delete global.__xwebParentPost;
-  delete global.__xwebFrameHtml;
   if (typeof HTMLIFrameElement === 'function') {
-    const frames = new WeakMap();
+    const frames = new WeakMap(), heard = new WeakMap();
     Object.defineProperty(HTMLIFrameElement.prototype, 'contentWindow', {
       get() {
         if (!this.isConnected) return null;
@@ -2078,6 +2077,7 @@ const char* const kScriptPrelude = R"JS(
           // constructors from a frame's (rrweb's contentWindow.Element.prototype, a clean
           // Array or fetch), and there's only the one realm to give them.
           const events = new EventTarget();   // (a blank frame's window's listeners)
+          heard.set(frame, events);
           const own = {
             postMessage(data, targetOrigin, transfer) {
               let target = targetOrigin && typeof targetOrigin === 'object' ? targetOrigin.targetOrigin : targetOrigin;
@@ -2106,6 +2106,8 @@ const char* const kScriptPrelude = R"JS(
             get frames() { return w; }, get self() { return w; }, get window() { return w; }, get globalThis() { return w; }, length: 0,
             get location() { return frameLocation(frame); }, set location(v) {},
             get document() { return frameDocument(frame); },
+            get innerWidth() { return frame.clientWidth; }, get innerHeight() { return frame.clientHeight; },
+            get frameElement() { return frame; },
           };
           w = Object.create(global);
           for (const k of Reflect.ownKeys(own)) Object.defineProperty(w, k, Object.getOwnPropertyDescriptor(own, k));
@@ -2143,14 +2145,7 @@ const char* const kScriptPrelude = R"JS(
       let d = docs.get(frame);
       if (!d && typeof DOMParser === 'function') {
         d = new DOMParser().parseFromString('<!doctype html><html><head></head><body></body></html>', 'text/html');
-        let written = null, queued = false, shown = '';
-        const show = () => {
-          queued = false;
-          if (!blank(frame) || typeof frameHtml !== 'function') return;
-          const html = d.documentElement ? d.documentElement.outerHTML : '';
-          if (html !== shown) frameHtml(frame, shown = html);
-        };
-        const later = () => { if (!queued) { queued = true; queueMicrotask(show); } };
+        let written = null;
         // What's been written, made the document (at close(), or once the script that
         // wrote it is done).
         const commit = () => {
@@ -2167,9 +2162,10 @@ const char* const kScriptPrelude = R"JS(
           writeln(...parts) { this.write(...parts, '\n'); },
         };
         for (const k of Object.keys(methods)) Object.defineProperty(d, k, { value: methods[k], writable: true, configurable: true });
-        if (blank(frame) && typeof frameScope === 'function') frameScope(d, frame.contentWindow, frame);
-        if (typeof MutationObserver === 'function')
-          new MutationObserver(later).observe(d, { subtree: true, childList: true, attributes: true, characterData: true });
+        if (blank(frame) && typeof frameScope === 'function') {
+          const w = frame.contentWindow;
+          frameScope(d, w, frame, heard.get(frame));
+        }
         docs.set(frame, d);
       }
       return d || null;

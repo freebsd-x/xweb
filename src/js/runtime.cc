@@ -1593,8 +1593,8 @@ Runtime::Result Runtime::evaluate(std::string_view source, std::string_view name
     return evaluateScript(source, name, want_value, nullptr);
 }
 
-Runtime::Result Runtime::evaluateIn(std::string_view source, std::string_view name, Object* scope) {
-    return evaluateScript(source, name, false, scope);
+Runtime::Result Runtime::evaluateIn(std::string_view source, std::string_view name, Object* scope, bool want_value) {
+    return evaluateScript(source, name, want_value, scope);
 }
 
 Runtime::Result Runtime::evaluateScript(std::string_view source, std::string_view name, bool want_value, Object* scope) {

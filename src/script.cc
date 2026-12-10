@@ -198,7 +198,7 @@ void PageScript::Impl::installNode() {
         const Node* n = self->thisNode(t);
         return n->type == NodeType::Document ? Value::null() : self->wrap(self->doc.root());
     });
-    accessor(p, u"isConnected", [self](Runtime&, const Value& t, Args) { return Value::boolean(self->inDocument(self->thisNode(t))); });
+    accessor(p, u"isConnected", [self](Runtime&, const Value& t, Args) { return Value::boolean(self->connected(self->thisNode(t))); });
     method(p, u"hasChildNodes", 0, [self](Runtime&, const Value& t, Args) { return Value::boolean(!self->thisNode(t)->children.empty()); });
     method(p, u"appendChild", 1, [self](Runtime& rt, const Value& t, Args a) {
         Node* c = self->node(arg(a, 0));
@@ -659,7 +659,7 @@ void PageScript::Impl::installElement() {
     };
     method(p, u"getBoundingClientRect", 0, [self, rectOf](Runtime& rt, const Value& t, Args) {
         const ElementRect r = rectOf(t);
-        const float sy = self->host.scroll_y ? self->host.scroll_y() : 0;
+        const float sy = self->scrolledAt(self->thisElement(t));
         Object* o = rt.newObject();
         rt.put(o, u"x", Value::number(r.x), js::kDefaultFlags);
         rt.put(o, u"y", Value::number(r.y - sy), js::kDefaultFlags);
@@ -822,6 +822,7 @@ void PageScript::Impl::installElement() {
             self->setAttr(n, "value", v);
         }
         if (self->inDocument(n)) self->dirty.attribute(n);   // (its look and what's in it)
+        else self->changedOutside(n);
         return Value::undefined();
     });
     accessor(p, u"checked", [self](Runtime&, const Value& t, Args) {
@@ -830,6 +831,7 @@ void PageScript::Impl::installElement() {
     }, [self](Runtime& rt, const Value& t, Args a) {
         if (self->host.forms) self->host.forms->setChecked(self->thisElement(t), rt.toBoolean(arg(a, 0)));
         if (self->inDocument(self->thisElement(t))) self->dirty.attribute(self->thisElement(t));
+        else self->changedOutside(self->thisElement(t));
         return Value::undefined();
     });
     accessor(p, u"selectedIndex", [self](Runtime&, const Value& t, Args) {
@@ -837,6 +839,7 @@ void PageScript::Impl::installElement() {
     }, [self](Runtime& rt, const Value& t, Args a) {
         if (self->host.forms) self->host.forms->select(self->thisElement(t), static_cast<int>(rt.toIntegerOrInfinity(arg(a, 0))));
         if (self->inDocument(self->thisElement(t))) self->dirty.attribute(self->thisElement(t));
+        else self->changedOutside(self->thisElement(t));
         return Value::undefined();
     });
     accessor(p, u"options", [self](Runtime&, const Value& t, Args) {
@@ -1423,11 +1426,23 @@ void PageScript::Impl::installDocument() {
     accessor(p, u"contentType", [](Runtime&, const Value&, Args) { return str("text/html"); });
     accessor(p, u"visibilityState", [](Runtime&, const Value&, Args) { return str("visible"); });
     accessor(p, u"hidden", [](Runtime&, const Value&, Args) { return Value::boolean(false); });
-    accessor(p, u"defaultView", [self](Runtime&, const Value&, Args) { return Value::object(self->rt.global()); });
+    accessor(p, u"defaultView", [self](Runtime&, const Value& t, Args) {
+        const Impl::FrameScope* f = self->frameHolding(self->docNode(t));
+        return Value::object(f ? f->window : self->rt.global());
+    });
     accessor(p, u"currentScript", [self](Runtime&, const Value&, Args) { return self->wrap(self->current_script); });
-    accessor(p, u"activeElement", [self](Runtime&, const Value&, Args) {
-        if (self->host.forms && self->host.forms->focused) return self->wrap(self->host.forms->focused);
-        return self->wrap(self->doc.body());
+    accessor(p, u"activeElement", [self](Runtime&, const Value& t, Args) {
+        // (One in a blank frame: its document's; the page's is the frame.)
+        Node* d = self->docNode(t);
+        const Node* focused = self->host.forms ? self->host.forms->focused : nullptr;
+        for (int depth = 0; focused && depth < 16; ++depth) {
+            const Node* top = focused;
+            while (top->parent || top->shadow_host) top = top->parent ? top->parent : top->shadow_host;
+            if (top == d) return self->wrap(focused);
+            const Impl::FrameScope* f = self->frameHolding(top);
+            focused = f ? f->iframe : nullptr;
+        }
+        return self->wrap(childElementNamed(documentElementOf(d), "body"));
     });
     method(p, u"hasFocus", 0, [](Runtime&, const Value&, Args) { return Value::boolean(true); });
     const auto collection = [self](std::function<bool(const Node*)> keep) {
@@ -2187,7 +2202,7 @@ bool PageScript::runSome(double ms) {
 }
 
 bool PageScript::Impl::firePointer(Node* target, const std::u16string& type, bool bubbles, float page_x, float page_y, int buttons, Node* related, bool cancelable) {
-    const float sy = host.scroll_y ? host.scroll_y() : 0;
+    const float sy = scrolledAt(target);
     const bool pointer = type.starts_with(u"pointer");
     return fire(target, type, bubbles, cancelable, [&](Object* e) {
         for (auto [k, v] : std::initializer_list<std::pair<const char16_t*, double>>{
@@ -2529,10 +2544,17 @@ bool PageScript::blobBytes(const std::string& url, std::string& bytes, std::stri
     return s.rt.bufferBytes(data, bytes);
 }
 
-const std::string* PageScript::frameHtml(const Node* iframe) const {
-    const auto it = impl_->frame_html.find(iframe);
-    return it == impl_->frame_html.end() ? nullptr : &it->second;
+Node* PageScript::frameDocument(const Node* iframe, uint64_t* changes) const {
+    for (const auto& [d, f] : impl_->frame_scopes)
+        if (f.iframe == iframe && f.changes) {
+            if (changes) *changes = f.changes;
+            return const_cast<Node*>(d);
+        }
+    return nullptr;
 }
+
+uint64_t PageScript::frameChanges() const { return impl_->frame_changes; }
+bool PageScript::inFrame(const Node* n) const { return impl_->frameHolding(n) != nullptr; }
 
 bool PageScript::takeCanvasDrawn() { return std::exchange(impl_->canvas_drawn, false); }
 
