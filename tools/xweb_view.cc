@@ -932,7 +932,7 @@ public:
     void setFrame(const web::Node* iframe, std::shared_ptr<Page> frame) {
         frames_[iframe].page = std::move(frame);
         frames_dirty_ = true;   // (its scripts may ask where things are before it's drawn)
-        invalidate();
+        contentCame();
     }
     // What a frame wants shown now (empty: no such frame).
     [[nodiscard]] std::string frameUrl(const web::Node* iframe) const {
@@ -1086,6 +1086,15 @@ public:
         animate_only_ = false;
         paint_only_ = false;
     }
+
+    // A picture or a frame's page has come, or won't: laid out again, the styles as they
+    // are (but what the script says has changed). Each restyled all of chosun.com's 3750
+    // elements, to keep them all.
+    void contentCame() {
+        content_came_ = true;
+        invalidate(true);
+    }
+    bool content_came_ = false;
 
     // ── Transitions and animations ──
     // (XWEB_NO_ANIMATIONS=1: none, all at their styles' own values.)
@@ -1264,7 +1273,7 @@ public:
     // styling. (Nor with a :has() anchored above one, by which a style can come of what's in it.)
     bool onlyHiddenChanged() {
         static const bool off = std::getenv("XWEB_NO_HIDDEN_SKIP") != nullptr;
-        if (off || styles_other_ || !styles_ || !styles_unbroken_ || fonts_changed_ || page_changed_ || canvas_drawn_ ||
+        if (off || styles_other_ || !styles_ || !styles_unbroken_ || fonts_changed_ || page_changed_ || content_came_ || canvas_drawn_ ||
             !page_ || !page_->script || !keepsLayouts() || laid_out_width_ != laid_out_for_w_ || laid_out_height_ != laid_out_for_h_)
             return false;
         // (A canvas drawn on: a change that shows, though in no element's list. Its frames
@@ -2166,20 +2175,21 @@ private:
         if (page_->script && page_->script->takeChanges(style_attributes, attributes)) other = true;
         hidden_checked_ = 0;
         // (Styled for a script's question in between: whether what was taken could show.)
-        if (other || !style_attributes.empty() || !before || !allHidden(attributes, 0, *before)) shown_changed_ = true;
+        const bool came = std::exchange(content_came_, false);
+        if (other || came || !style_attributes.empty() || !before || !allHidden(attributes, 0, *before)) shown_changed_ = true;
         std::unique_ptr<web::StyledDocument> made;
         styles_paint_only_ = false;
         if (!other && before) {
             made = web::StyledDocument::withStyleAttributes(style_attributes, attributes, *page.doc, media, sheetLoader(missing), ch, &page_->forms, *before);
             if (made) ++perf_.styled_parts;
         }
-        if (other || !attributes.empty()) content_as_laid_out_ = false;
+        if (other || came || !attributes.empty()) content_as_laid_out_ = false;
         if (!made) made = std::make_unique<web::StyledDocument>(*page.doc, media, sheetLoader(missing), ch, &page_->forms, before);
         // What changed starts moving; what's moving is laid over them.
         if (animates()) animator_.styled(*made, before, seconds());
         // Only style attributes, and everything still shown as it was (nothing gains or loses a
         // box): maybe only how it's painted has changed (repaintPage checks each box).
-        if (made && before && before == styles_.get() && !other && attributes.empty() && !style_attributes.empty())
+        if (made && before && before == styles_.get() && !other && !came && attributes.empty() && !style_attributes.empty())
             styles_paint_only_ = web::showsAsBefore(style_attributes, *before, *made);
         return made;
     }
@@ -3641,7 +3651,7 @@ public:
                     if (generation_.load() != mine || (node_->page() != page.get() && !node_->frameOf(page.get()))) return;
                     if (node_->frameUrl(iframe) != url) return;   // (gone on to another since)
                     node_->setFrame(iframe, child);
-                    relayout_wanted_ = true;
+                    content_wanted_ = true;
                     if (scripted && !std::getenv("XWEB_NO_FRAME_SCRIPTS")) {
                         startScripts(child, iframe);
                         frame_scripts_running_.push_back(child);
@@ -3948,12 +3958,13 @@ public:
             if (const auto due = page->script->dueIn())
                 XApplication::wakeIn(std::max(*due, page->script->framesDue() ? std::max(0.0, node_->drawIn() - lead) : 0.0));
         }
-        if (!relayout_wanted_) return;
+        if (!relayout_wanted_ && !content_wanted_) return;
         const auto now = std::chrono::steady_clock::now();
         if (now - last_relayout_ < kRelayoutEvery) return;
         last_relayout_ = now;
-        relayout_wanted_ = false;
-        node_->invalidate();
+        content_wanted_ = false;
+        if (std::exchange(relayout_wanted_, false)) node_->invalidate();
+        else node_->contentCame();
     }
 
     [[nodiscard]] RenderWebPage& node() { return *node_; }
@@ -5094,7 +5105,7 @@ private:
                         XApplication::post([this, page, url, mine] {
                             if (generation_.load() != mine) return;
                             page->failed_images.insert(url);
-                            relayout_wanted_ = true;   // now its alt text shows
+                            content_wanted_ = true;   // now its alt text shows
                             if (page->script) {
                                 page->script->imageLoaded(url, false);
                                 (void)dirtied(page);
@@ -5123,12 +5134,12 @@ private:
                         if (page->pixels + pixels > kMaxPagePixels) {
                             if (std::getenv("XWEB_DEBUG_IMAGES")) std::fprintf(stderr, "[image] %s: over the page's pixel budget\n", url.c_str());
                             page->failed_images.insert(url);   // not coming: its alt text, then
-                            relayout_wanted_ = true;
+                            content_wanted_ = true;
                             return;
                         }
                         page->pixels += pixels;
                         page->images[url] = image;
-                        relayout_wanted_ = true;
+                        content_wanted_ = true;
                         // "load" at its <img>s: pages hide placeholders, start fades, measure.
                         if (page->script) {
                             page->script->imageLoaded(url, true);
@@ -5194,7 +5205,7 @@ private:
     bool keep_bounces_ = false;       // the next navigate() is the one handed over
     std::atomic<uint64_t> generation_{0};
     std::string pending_fragment_;
-    bool relayout_wanted_ = false;
+    bool relayout_wanted_ = false, content_wanted_ = false;   // (the latter: with the styles as they are)
     std::chrono::steady_clock::time_point last_relayout_{};
 };
 

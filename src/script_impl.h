@@ -383,13 +383,23 @@ struct PageScript::Impl {
             attribute(parent);
             if (child->parent != parent && !other) attribute(child);   // (out: dropped)
         }
-        static bool sheetLike(const Node* n) { return n->name == "style" || n->name == "link" || n->name == "base" || n->name == "meta"; }
+        static bool sheetLike(const Node* n) { return n->name == "style" || n->name == "link" || n->name == "base"; }
+        // Whether styling looks at it: a <link> that's a style sheet's, or one's preload
+        // (put in by the dozen, for scripts and fonts and to preconnect, they restyled it all).
+        static bool styles(const Node* n) {
+            if (!sheetLike(n)) return false;
+            if (n->name != "link") return true;
+            const std::string* rel = n->attr("rel");
+            const std::string r = rel ? lower(*rel) : std::string();
+            const std::string* as = n->attr("as");
+            return r.find("stylesheet") != std::string::npos || (r.find("preload") != std::string::npos && as && lower(*as) == "style");
+        }
         static bool holdsSheet(const Node* n) {
             std::vector<const Node*> todo{n};
             for (size_t k = 0; !todo.empty(); ++k) {
                 const Node* e = todo.back();
                 todo.pop_back();
-                if (k > 20000 || (e->isElement() && sheetLike(e)) || e->template_content || e->shadow_root) return true;
+                if (k > 20000 || (e->isElement() && styles(e)) || e->template_content || e->shadow_root) return true;
                 for (const Node* c : e->children)
                     if (c->isElement()) todo.push_back(c);
             }
@@ -1209,8 +1219,7 @@ struct PageScript::Impl {
                         runScriptCode(s, std::move(*body), url);
                         late_script = was;
                     }
-                    drainMicrotasks();
-                    dirty = true;
+                    drainMicrotasks();   // (what it changed, it's said so itself)
                 });
                 return;
             }
@@ -1243,7 +1252,6 @@ struct PageScript::Impl {
             else runScriptCode(s, std::move(*body), url, scope);
             drainMicrotasks();
             if (then) then();
-            dirty = true;
         });
     }
 

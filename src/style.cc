@@ -2322,7 +2322,7 @@ public:
             out_.asks_fonts_ = previous->asks_fonts_;
             if (previous->kept_.size() + 1 < kMaxKeptGenerations) {
                 out_.kept_ = previous->kept_;
-                out_.kept_.push_back(previous->storage_);
+                if (!previous->storage_->empty()) out_.kept_.push_back(previous->storage_);
             } else {
                 copy_kept_ = true;   // copied into this one's storage: the old ones go
             }
@@ -2516,7 +2516,7 @@ public:
         out_.asks_style_ = false;
         out_.asks_fonts_ = previous.asks_fonts_;
         out_.kept_ = previous.kept_;
-        out_.kept_.push_back(previous.storage_);
+        if (!previous.storage_->empty()) out_.kept_.push_back(previous.storage_);   // (nothing's in it: nothing was styled anew)
         previous_ = &previous;
         if (!again.maps) return;
         out_.styles_ = previous.styles_;

@@ -2091,7 +2091,6 @@ void PageScript::Impl::install() {
             rt.setStepBudget(kTaskBudget);
             task([&] { done(std::move(src)); });
             drainMicrotasks();
-            dirty = true;
         });
     });
     installNode();
