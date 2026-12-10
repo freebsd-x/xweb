@@ -722,6 +722,8 @@ std::u16string uriDecode(Runtime& rt, const std::u16string& s, const char* reser
 
 // ── Setting up ────────────────────────────────────────────────────────────────
 
+extern const char* const kEsPrelude;   // es_prelude.cc
+
 Runtime::Runtime() {
     object_prototype = allocate<Object>(nullptr);
     function_prototype = allocate<Object>(object_prototype, ObjectClass::Function);
@@ -730,6 +732,7 @@ Runtime::Runtime() {
     global_env_ = allocate<Env>(nullptr);
     global_env_->global_object = global_;
     installBuiltins();
+    if (const Result made = evaluate(kEsPrelude, "prelude"); !made.ok) std::fprintf(stderr, "[js] the language's prelude failed: %s\n", made.error.c_str());
     // XWEB_GC_STRESS=n: collect mid-script whenever the heap has grown by n cells (1:
     // at nearly every safe point), to shake out anything the collector can't see.
     if (const char* stress = std::getenv("XWEB_GC_STRESS"); stress && *stress) setGcGrowth(std::strtoull(stress, nullptr, 10));

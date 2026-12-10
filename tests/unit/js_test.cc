@@ -1254,3 +1254,21 @@ TEST(Js, NamesAndWhatFollows) {
               "2,2,function,function,7,5,1,2,3,4,0.5,1,(z) => z,function inner() { function deep() {} },"
               "SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError");
 }
+
+// Newer ones of the language's own functions (es_prelude.cc).
+TEST(Js, NewerBuiltins) {
+    EXPECT_EQ(run(R"X((function () {
+  var out = [], a = [3, 1, 2];
+  out.push(a.toSorted().join('') + a.toReversed().join('') + a.with(-1, 9).join('') + a.toSpliced(1, 1, 7, 8).join('') + a.join(''));
+  out.push([1, 2, 3, 4, 5].copyWithin(0, 3).join(''), new Uint8Array([2, 1]).toSorted().join(''));
+  var s = new Set([1, 2, 3]), t = new Set([3, 4]);
+  out.push([...s.union(t)].join(''), [...s.intersection(t)].join(''), [...s.difference(t)].join(''), [...s.symmetricDifference(t)].join(''),
+           s.isSubsetOf(t), s.isDisjointFrom(new Set([9])));
+  out.push([1, 2, 3, 4].values().filter(x => x % 2).map(x => x * 10).toArray().join(), [1, 2, 3].values().drop(1).take(1).toArray().join());
+  out.push('\ud800'.isWellFormed(), '\ud800'.toWellFormed() === '�', RegExp.escape('a.b'));
+  out.push(new Uint8Array([1, 2, 255]).toBase64(), Uint8Array.fromHex('0aff').join(), Object.keys([]).concat(Object.keys(new Set())).length);
+  for (var k in [1]) out.push('key' + k);   // (nothing of theirs to be enumerated)
+  return out.join(' ');
+})())X"),
+              "1232133193782312 45345 12 1234 3 12 124 false true 10,30 2 false true \\x61\\.b AQL/ 10,255 0 key0");
+}

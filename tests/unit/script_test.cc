@@ -2844,3 +2844,19 @@ TEST(Script, FrameMessages) {
                        "page got https://frame.example true 1 2; https://frame.example true 3 3\n");
     EXPECT_EQ(iframe, frameNode());
 }
+
+// A body's onload, onresize and so on are its window's handlers, as attributes or set.
+TEST(Script, BodyHandlersAreTheWindows) {
+    Page p(R"X(<body onload="console.log('load', this === window, event.type)" onresize="console.log('resize')" onclick="console.log('click')">
+<script>
+  window.addEventListener('load', () => {
+    window.dispatchEvent(new Event('resize'));
+    document.body.dispatchEvent(new Event('load'));    // (not the window's)
+    document.body.dispatchEvent(new Event('click', { bubbles: true }));
+    document.body.onresize = () => console.log('set');
+    console.log(document.body.onresize === window.onresize);
+    window.dispatchEvent(new Event('resize'));
+  });
+</script></body>)X");
+    EXPECT_EQ(p.console, "log:resize\nlog:click\nlog:true\nlog:set\nlog:load true load\n");
+}

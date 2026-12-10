@@ -1067,26 +1067,12 @@ struct PageScript::Impl {
             Value handler;
             if (const js::Property* p = target->own(PropertyKey(on)); p && !(p->flags & js::kAccessor)) handler = p->value;
             if (!rt.isCallable(handler) && target->host_kind == kNodeWrapper) {
-                const Node* n = static_cast<Node*>(target->host);
-                // (In a document of a script's own, or a sandboxed frame's, they don't run;
-                // in a blank frame's, its window is their global.)
-                const Node* top = n;
-                while (top->parent || top->shadow_host) top = top->parent ? top->parent : top->shadow_host;
-                Object* scope = frameScopeOf(top);
-                const bool runs = top->type != NodeType::Document || top == doc.root() || scope;
-                if (const std::string* code = runs ? n->attr(js::utf8(on)) : nullptr) {
-                    task([&] {
-                        const std::string fn = "(function (event) {\n" + *code + "\n})";
-                        const Runtime::Result r = scope ? rt.evaluateIn(fn, "handler", scope, true) : rt.evaluate(fn, "handler");
-                        if (r.ok) handler = r.value;
-                        else report(r.error);
-                    });
-                }
-            } else if (!rt.isCallable(handler) && target == rt.global()) {
-                // (window.onload etc. are plain properties of the global object)
+                Node* n = static_cast<Node*>(target->host);
+                // (The body's onload, onresize and so on are its window's.)
+                if (!(n->isHtml("body") && bodysForWindow(type))) handler = attributeHandler(n, on);
             }
-            if (target == rt.global())
-                if (const js::Property* p = rt.global()->own(PropertyKey(on)); p && !(p->flags & js::kAccessor)) handler = p->value;
+            if (!rt.isCallable(handler) && bodysForWindow(type))
+                if (Node* body = bodyOfWindow(target)) handler = attributeHandler(body, on);
             if (rt.isCallable(handler)) {
                 const Value ev = Value::object(event);
                 task([&] {
@@ -1095,6 +1081,47 @@ struct PageScript::Impl {
                 });
             }
         }
+    }
+
+    // The events whose handler attributes on a <body> are its window's handlers.
+    static bool bodysForWindow(const std::u16string& type) {
+        static constexpr std::u16string_view kTypes[] = {
+            u"load", u"resize", u"scroll", u"focus", u"blur", u"error", u"unload", u"beforeunload", u"hashchange", u"popstate", u"message",
+            u"messageerror", u"storage", u"online", u"offline", u"pageshow", u"pagehide", u"beforeprint", u"afterprint", u"languagechange",
+            u"rejectionhandled", u"unhandledrejection"};
+        return std::ranges::find(kTypes, std::u16string_view(type)) != std::end(kTypes);
+    }
+    // The body of the document in this window (the page's, or a frame's); null: no window.
+    Node* bodyOfWindow(const Object* window) const {
+        const Node* top = window == rt.global() ? doc.root() : nullptr;
+        if (!top)
+            for (const auto& [n, f] : frame_scopes)
+                if (f.events == window) top = n;
+        if (!top) return nullptr;
+        for (Node* html : top->children)
+            if (html->isHtml("html"))
+                for (Node* n : html->children)
+                    if (n->isHtml("body")) return n;
+        return nullptr;
+    }
+    // What an element's on<type> attribute says to run, compiled (undefined: nothing).
+    Value attributeHandler(const Node* n, const std::u16string& on) {
+        // (In a document of a script's own, or a sandboxed frame's, they don't run; in a
+        // blank frame's, its window is their global.)
+        const Node* top = n;
+        while (top->parent || top->shadow_host) top = top->parent ? top->parent : top->shadow_host;
+        Object* scope = frameScopeOf(top);
+        const bool runs = top->type != NodeType::Document || top == doc.root() || scope;
+        Value handler;
+        if (const std::string* code = runs ? n->attr(js::utf8(on)) : nullptr) {
+            task([&] {
+                const std::string fn = "(function (event) {\n" + *code + "\n})";
+                const Runtime::Result r = scope ? rt.evaluateIn(fn, "handler", scope, true) : rt.evaluate(fn, "handler");
+                if (r.ok) handler = r.value;
+                else report(r.error);
+            });
+        }
+        return handler;
     }
 
     void preventDefault(Object* event) {

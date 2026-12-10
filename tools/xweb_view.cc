@@ -1340,7 +1340,9 @@ public:
 
     void paintSelf(fbx::xrender::DisplayList& dl, Offset at) noexcept override {
         wantNearImages(at);
-        drawn_at_ = std::chrono::steady_clock::now();
+        // (Not by a draw before the next may be, for a video's new frame: one after another,
+        // they'd put off the scripts' animation frames for ever.)
+        if (drawIn() <= 0) drawn_at_ = std::chrono::steady_clock::now();
         canvas_drawn_ = false;
         ++perf_.paints;
         perf_.report();
