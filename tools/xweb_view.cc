@@ -1161,6 +1161,7 @@ public:
         invalidate();
     }
     [[nodiscard]] Page* page() const { return page_.get(); }
+    [[nodiscard]] std::shared_ptr<Page> sharedPage() const { return page_; }
 
     [[nodiscard]] Size performLayout(const Constraints& c) noexcept override {
         const float width = c.max_width_ < 1e6f ? c.max_width_ : 1000.0f;
@@ -1168,7 +1169,7 @@ public:
         XApplication::windowSize(window_w, window_h);
         const float height = window_h > 0 ? static_cast<float>(window_h) - kToolbarHeight : 800.0f;
         // The scroll view shows the window's worth, not the page's height: it would be
-        // nothing to scroll otherwise. Windows don't resize, so this stays true.
+        // nothing to scroll otherwise.
         if (RenderNode* scroll = parentNode()) scroll->setFixedSize(0, height);
         // Laid out for a script's question since the last change: that layout stands.
         if (dirty_ && fresh_gen_ == change_gen_ && width == laid_out_width_ && height == laid_out_height_) dirty_ = false;
@@ -1484,6 +1485,19 @@ public:
         if (laid_out_width_ > 0) relayout(laid_out_width_, laid_out_height_);
     }
 
+    // The window's another size: laid out at it, for the next frame or the first question
+    // of a script told of it.
+    void resizeTo(float width, float height) {
+        if (RenderNode* scroll = parentNode()) scroll->setFixedSize(0, height);
+        if (laid_out_width_ <= 0) return;   // (nothing laid out yet)
+        laid_out_width_ = width;
+        laid_out_height_ = height;
+        computed_cache_.clear();
+        computed_values_.clear();
+        invalidate();
+        stale_ = true;
+    }
+
     // For a script's question about where something is, after it changed the page: laid
     // out now, and painted at the next frame without being laid out again for it.
     void refreshForScript() {
@@ -1494,6 +1508,7 @@ public:
         // What it changed came to nothing (a style set and put back, something in a part
         // that isn't shown: three in four of yanolja.com's questions): the last layout
         // still answers. (The next frame lays the page out all the same.)
+        const bool same_size = laid_out_width_ == laid_out_for_w_ && laid_out_height_ == laid_out_for_h_;
         if (nothingChanged()) return;
         if (!restyled_ || restyled_gen_ != change_gen_ || restyled_w_ != laid_out_width_ || restyled_h_ != laid_out_height_) {
             std::vector<std::string> missing;
@@ -1504,7 +1519,7 @@ public:
             restyled_h_ = laid_out_height_;
             restyled_missing_ = std::move(missing);
         }
-        if (keepsLayouts() && !fonts_changed_ && styles_unbroken_ && restyled_->allKept() && restyled_missing_.empty() && (content_as_laid_out_ || contentPrint(false) == laid_out_print_)) {
+        if (same_size && keepsLayouts() && !fonts_changed_ && styles_unbroken_ && restyled_->allKept() && restyled_missing_.empty() && (content_as_laid_out_ || contentPrint(false) == laid_out_print_)) {
             ++perf_.script_kept;
             styles_ = std::move(restyled_);
             computed_cache_.clear();
@@ -1528,6 +1543,7 @@ public:
     }
     bool nothingChanged() {
         if (!keepsLayouts()) return false;
+        if (laid_out_width_ != laid_out_for_w_ || laid_out_height_ != laid_out_for_h_) return false;   // (resized)
         if (restyled_ || fonts_changed_ || !styles_ || !styles_unbroken_) return false;
         // (Style attributes have, and nothing else: styling those again is sooner done than
         // looking at everything.)
@@ -2365,7 +2381,7 @@ private:
             web::setPageWebFonts(std::move(faces));
             if (on_fonts_) on_fonts_(page_, web::wantedWebFonts(*page.doc, styles));
         }
-        if (fonts_changed_before) layout_state_.reset();
+        if (fonts_changed_before || !same_size) layout_state_.reset();
         std::optional<web::PageLayout> again;
         if (paint_only && !fonts_changed_before && keepsLayouts()) {
             // The page as last painted (its frames' ops not in it): a change to some boxes'
@@ -3895,6 +3911,17 @@ public:
             return false;
         }
         return !node_->changedOnlyHidden();
+    }
+
+    // The window's been resized: the page is laid out for it, and its scripts told.
+    void windowResized(int w, int h) {
+        const float width = static_cast<float>(w), height = std::max(1.0f, static_cast<float>(h) - kToolbarHeight);
+        node_->resizeTo(width, height);
+        // (Kept while its scripts run.)
+        const std::shared_ptr<Page> page = node_->sharedPage();
+        if (!page || !page->script) return;
+        page->script->resized(width, height);
+        if (dirtied(page)) node_->invalidate(true);
     }
 
     void onFrame() {
@@ -5852,7 +5879,9 @@ int webViewMain(int argc, char** argv) {
     button("Back", 56, [] { browser.back(); });
     button("Forward", 72, [] { browser.forward(); });
     button("Reload", 64, [] { browser.reload(); });
-    toolbar->addChild(std::make_shared<FlexibleWidget>(address));
+    address->setFixedSize(0, 30);   // (as wide as the buttons leave it)
+    address->setFlexGrow(1.0f);
+    toolbar->addChild(address);
     button("Open in Chromium", kChromiumButtonWidth, [] { openInChromium(browser.currentUrl()); });
 
     auto page = std::make_shared<WebPageWidget>(node, &browser);
@@ -5864,6 +5893,7 @@ int webViewMain(int argc, char** argv) {
 
     XApplication::setOnFrame([] { browser.onFrame(); });
     XApplication::setDrawNeeded([] { return browser.drawNeeded(); });
+    XApplication::setOnResize([](int w, int h) { browser.windowResized(w, h); });
     XApplication::setOnShortcut([address](const fbx::shared::InputMessage& key) {
         constexpr int kF5 = 63, kL = 38, kR = 19, kLeft = 105, kRight = 106;
         constexpr uint32_t kCtrl = 2, kAlt = 4;
@@ -5888,13 +5918,9 @@ int webViewMain(int argc, char** argv) {
     fbx::xkit::useFetchChannel();
     // The graphics driver for WebGL, opened meanwhile (it reads files: before the sandbox).
     std::thread webgl_driver([] { (void)web::prepareWebGL(); });
-    const int status = XApplication::Run(root, "/tmp/freebsdx.sock", false, false, [start, address_field = address, &webgl_driver](XBusClient& xbus) {
+    const int status = XApplication::Run(root, "/tmp/freebsdx.sock", false, false, [start, &webgl_driver](XBusClient& xbus) {
         g_xbus = &xbus;
         if (webgl_driver.joinable()) webgl_driver.join();
-        // The field takes the rest of the row, which only now has a known width.
-        int window_w = 0, window_h = 0;
-        XApplication::windowSize(window_w, window_h);
-        if (window_w > 0) address_field->setFixedSize(static_cast<float>(window_w) - 56 - 72 - 64 - kChromiumButtonWidth - 6 * 6, 30);
         // The last chance to open font files: the sandbox closes right after this.
         using fbx::xrender::FontManager;
         using fbx::xrender::FontStyle;

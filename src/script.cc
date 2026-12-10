@@ -1840,9 +1840,7 @@ void PageScript::Impl::installWindow() {
         Object* m = rt.newObject();
         rt.put(m, u"media", str(q), js::kEnumerable);
         rt.put(m, u"matches", Value::boolean(css::mediaMatches(css::tokenize(q), {self->host.viewport_w, self->host.viewport_h})), js::kEnumerable);
-        for (const char16_t* name : {u"addListener", u"removeListener", u"addEventListener", u"removeEventListener"})
-            rt.method(m, name, 1, [](Runtime&, const Value&, Args) { return Value::undefined(); });
-        return Value::object(m);
+        return Value::object(m);   // (the prelude makes a MediaQueryList of it)
     });
     // atob and btoa: Latin-1 strings and base64.
     method(g, u"btoa", 1, [](Runtime& rt, const Value&, Args a) {
@@ -2312,7 +2310,10 @@ void PageScript::resized(float w, float h) {
     if (s.host.viewport_w == w && s.host.viewport_h == h) return;
     s.host.viewport_w = w;
     s.host.viewport_h = h;
-    s.task([&] { s.fire(nullptr, u"resize", false, false); });
+    s.task([&] {
+        s.fire(nullptr, u"resize", false, false);
+        s.callGlobal(u"__xwebMediaChanged", {});   // (matchMedia's lists: those now otherwise)
+    });
     s.drainMicrotasks();
 }
 

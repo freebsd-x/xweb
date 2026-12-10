@@ -5092,6 +5092,53 @@ const char* const kScriptPrelude = R"JS(
     Object.defineProperty(global, 'FontFace', { value: FontFace, writable: true, configurable: true });
     Object.defineProperty(global, 'FontFaceSet', { value: fonts.constructor, writable: true, configurable: true });
   }
+  // matchMedia's lists: whether they match now, and a "change" event when the window's
+  // size has changed that. (Those listened to are kept: they've to be told.)
+  if (typeof global.matchMedia === 'function') {
+    const ask = global.matchMedia, listened = new Set(), init = Symbol('init');
+    class MediaQueryListEvent extends Event {
+      constructor(type, o = {}) {
+        super(type, o);
+        Object.defineProperties(this, { media: { value: String(o.media || ''), enumerable: true }, matches: { value: !!o.matches, enumerable: true } });
+      }
+    }
+    class MediaQueryList extends EventTarget {
+      #media; #was; #onchange = null;
+      constructor(key, query) {
+        if (key !== init) throw new TypeError('Illegal constructor');
+        super();
+        const r = ask(query);
+        this.#media = r.media;
+        this.#was = r.matches;
+      }
+      get media() { return this.#media; }
+      get matches() { return ask(this.#media).matches; }
+      get onchange() { return this.#onchange; }
+      set onchange(f) {
+        if (this.#onchange) super.removeEventListener('change', this.#onchange);
+        this.#onchange = typeof f === 'function' ? f : null;
+        if (this.#onchange) this.addEventListener('change', this.#onchange);
+      }
+      addEventListener(type, ...rest) {
+        if (type === 'change' && !listened.has(this)) { this.#was = this.matches; listened.add(this); }
+        return super.addEventListener(type, ...rest);
+      }
+      addListener(f) { if (f) this.addEventListener('change', f); }
+      removeListener(f) { if (f) this.removeEventListener('change', f); }
+      static told(list) {
+        const now = list.matches;
+        if (now === list.#was) return;
+        list.#was = now;
+        list.dispatchEvent(new MediaQueryListEvent('change', { media: list.#media, matches: now }));
+      }
+    }
+    const told = MediaQueryList.told;
+    delete MediaQueryList.told;
+    Object.defineProperty(global, 'matchMedia', { value: function matchMedia(query) { return new MediaQueryList(init, query); }, writable: true, configurable: true, enumerable: true });
+    Object.defineProperty(global, 'MediaQueryList', { value: MediaQueryList, writable: true, configurable: true });
+    Object.defineProperty(global, 'MediaQueryListEvent', { value: MediaQueryListEvent, writable: true, configurable: true });
+    Object.defineProperty(global, '__xwebMediaChanged', { value: () => { for (const list of [...listened]) try { told(list); } catch (e) { console.error(e); } } });
+  }
   // window.postMessage, to this window (the only one a page here has): a "message"
   // event as a task, if the target origin allows. Schedulers use it to yield.
   {

@@ -2720,6 +2720,43 @@ TEST(Script, FrameReferrerAncestorsAndResize) {
     EXPECT_EQ(console, "https://page.example/,1,https://page.example,https://page.example,,true,300 -> 700x394\n");
 }
 
+// matchMedia: what it says follows the window's size, and those listening hear of it
+// once for each change (after "resize"), but not those that stopped, nor of sizes that
+// change nothing for them.
+TEST(Script, MatchMediaFollowsTheSize) {
+    auto doc = parseHtml(R"(<body><script>
+        const log = (...a) => console.log(a.join(' '));
+        const wide = matchMedia('(min-width: 500px)'), other = matchMedia('(min-width: 500px)'), tall = matchMedia('(min-height: 1000px)');
+        log(wide.matches, wide.media, wide instanceof MediaQueryList, wide instanceof EventTarget);
+        addEventListener('resize', () => log('resize', innerWidth, wide.matches));
+        wide.addEventListener('change', e => log('change', e.type, e.matches, e.media, e.target === wide));
+        const old = e => log('old', e.matches), gone = () => log('gone');
+        other.addListener(old);
+        other.addListener(gone);
+        other.removeListener(gone);
+        other.onchange = e => log('on', e.matches);
+        tall.onchange = () => log('tall');
+        </script>)");
+    std::string console;
+    PageScript::Host host;
+    host.url = host.base = "https://a.example/";
+    host.viewport_w = 300;
+    host.viewport_h = 150;
+    host.console = [&console](std::string_view, const std::string& text) { console += text + "\n"; };
+    PageScript script(*doc, host);
+    script.run([](const std::string&) { return std::nullopt; });
+    script.resized(400, 150);   // (nothing matches otherwise)
+    script.resized(700, 150);
+    script.resized(800, 150);
+    script.resized(300, 150);
+    EXPECT_EQ(console,
+              "false (min-width: 500px) true true\n"
+              "resize 400 false\n"
+              "resize 700 true\nchange change true (min-width: 500px) true\nold true\non true\n"
+              "resize 800 true\n"
+              "resize 300 false\nchange change false (min-width: 500px) true\nold false\non false\n");
+}
+
 // A frame in a frame: parent and top are other windows; postMessage to each goes its way.
 TEST(Script, NestedFrameTop) {
     auto doc = parseHtml(R"(<body><script>
