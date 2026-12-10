@@ -2238,6 +2238,22 @@ TEST(Script, WrittenMarkupIsThereAtOnce) {
     EXPECT_EQ(p.console, "log:menu true\nlog:split early false\nlog:split true\nlog:SCRIPT,menu,split,after\n");
 }
 
+// Written by a script in the head: what's the head's stays there, and from the first thing
+// that isn't it's in the body, before what the page has there (Google's ad frames).
+TEST(Script, WrittenInTheHeadGoesToTheBody) {
+    Page p(R"X(<head><script id=w>
+        document.open('text/html', 'replace');
+        document.write('<!doctype html><html><head><style>p{}</style></head><body leftmargin=0><script>window.order = ["first"]<\/script><div id=ad>ad</div>');
+        console.log(!!document.getElementById('ad'));
+        document.write('<style id=late></style><script>order.push(document.getElementById("ad").parentNode.tagName)<\/script><i id=end></i>');
+        document.close();
+        </script><script id=n>document.write('<b id=second></b>'); document.write('<meta name=m>');</script></head><body><p id=own></p><script>
+        const kids = (n) => [...n.children].map(e => e.id || e.tagName).join();
+        console.log(order.join(), kids(document.head), '|', kids(document.body), document.body.getAttribute('leftmargin'));
+        </script></body>)X");
+    EXPECT_EQ(p.console, "log:true\nlog:first,BODY w,STYLE,n | SCRIPT,ad,late,SCRIPT,end,second,META,own,SCRIPT 0\n") << p.console;
+}
+
 // document.cookie keeps what scripts set, for the page's origin and path: a page that
 // reads back the cookie it set (wavve.com, checking cookies work) found nothing and
 // reloaded itself for ever.

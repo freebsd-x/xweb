@@ -423,6 +423,13 @@ struct PageScript::Impl {
             ~Writing() { on = was; }
         } writing_now{writing, writing};
         writing = parsing;
+        // From a script in the head as the page is read: what may be there goes there, and
+        // from the first thing that mayn't on it's the body, as a parser takes it (Google's
+        // ad frames write the whole ad from their head: none of it showed).
+        if (parsing && !late_script && script && target == doc.head() && doc.body()) {
+            writeFromHead(html, script);
+            return;
+        }
         auto frag = parseFragmentIn(html, target);
         if (const Node* holder = frag->documentElement()) {
             Node* after = nullptr;
@@ -442,6 +449,50 @@ struct PageScript::Impl {
             }
         }
     }
+    void writeFromHead(const std::string& html, Node* script) {
+        Node *head = doc.head(), *body = doc.body();
+        const auto put = [this](Node* parent, const Node* what, Node* after) {
+            Node* made = clone(what, true);
+            Node* before = nullptr;
+            if (after) {
+                const auto it = std::find(parent->children.begin(), parent->children.end(), after);
+                if (it != parent->children.end() && it + 1 != parent->children.end()) before = *(it + 1);
+            } else if (!parent->children.empty()) {
+                before = parent->children.front();
+            }
+            insert(parent, made, before);
+            return made;
+        };
+        const auto into_body = [&](const Node* from) {
+            for (const Node* c : from->children) {
+                const bool follows = head_wrote_last && head_wrote_last->parent == body;
+                head_wrote_last = put(body, c, follows ? head_wrote_last : nullptr);
+            }
+        };
+        if (head_wrote_body_for == script) {
+            const auto frag = parseFragmentIn(html, body);
+            if (const Node* holder = frag->documentElement()) into_body(holder);
+            return;
+        }
+        const auto parsed = parseHtml(html, ParseOptions{.scripting = true});
+        if (const Node* h = parsed->head())
+            for (const Node* c : h->children) {
+                const bool follows = write_tail_for == script && write_tail && write_tail->parent == head;
+                write_tail = put(head, c, follows ? write_tail : script);
+                write_tail_for = script;
+            }
+        const Node* b = parsed->body();
+        if (!b || (b->children.empty() && b->attrs.empty())) return;
+        for (const Attribute& a : b->attrs)
+            if (!body->attr(a.name)) setAttr(body, a.name, a.value);
+        if (b->children.empty()) return;
+        head_wrote_body_for = script;
+        into_body(b);
+    }
+    const Node* head_wrote_body_for = nullptr;   // the head script whose writing has come to the body
+    Node* head_wrote_last = nullptr;             // the last thing put in the body so: the next follows it
+    bool late_script = false;                    // running one fetched on its own (the parser isn't at it)
+
     Node* write_tail = nullptr;       // the last thing write_tail_for wrote, which its next writing follows
     const Node* write_tail_for = nullptr;
 
@@ -451,7 +502,7 @@ struct PageScript::Impl {
     // finds it (kt.com's header writes its HTML, then fills it in; it stayed empty).
     static bool writtenWhole(const std::string& h) {
         static const std::unordered_set<std::string> kVoid = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link",
-                                                               "meta", "param", "source", "track", "wbr", "!doctype"};
+                                                               "meta", "param", "source", "track", "wbr", "!doctype", "html", "head", "body"};   // (those last: often never closed)
         int depth = 0;
         size_t i = 0;
         while (i < h.size()) {
@@ -1154,7 +1205,9 @@ struct PageScript::Impl {
                     if (!body) {
                         task([&] { fire(s, u"error", false, false); });
                     } else {
+                        const bool was = std::exchange(late_script, true);
                         runScriptCode(s, std::move(*body), url);
+                        late_script = was;
                     }
                     drainMicrotasks();
                     dirty = true;

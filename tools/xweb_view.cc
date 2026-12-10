@@ -931,6 +931,7 @@ public:
     // An <iframe>'s page, fetched with its stylesheets and scripts: drawn in its area.
     void setFrame(const web::Node* iframe, std::shared_ptr<Page> frame) {
         frames_[iframe].page = std::move(frame);
+        frames_dirty_ = true;   // (its scripts may ask where things are before it's drawn)
         invalidate();
     }
     // What a frame wants shown now (empty: no such frame).
@@ -1216,6 +1217,29 @@ public:
         const uint64_t now = page.script->frameChanges();
         if (now != page.frames_seen) frames_dirty_ = true;
         page.frames_seen = now;
+    }
+    // For a question of a frame's script about its own page: laid out as it is now.
+    void freshFrame(Page& page) {
+        if (page.script && dirtied(&page)) frames_dirty_ = true;
+        noteFrames(page);
+        if (frames_dirty_) spliceAgain();
+    }
+    // XWEB_DEBUG_FRAMES=2: what's in each frame, and where it is.
+    void dumpFrames() const {
+        for (const auto& [iframe, f] : frames_) {
+            std::fprintf(stderr, "[frame dump] %s at %.0f,%.0f %.0fx%.0f, %zu boxes%s\n", f.url.c_str(), f.x, f.y, f.w, f.h, f.boxes.size(),
+                         !f.page ? ", no page" : f.page->live_in ? ", live" : "");
+            if (f.page && f.page->doc) {
+                std::string html = web::serializeDocument(*f.page->doc);
+                for (size_t at = 0; (at = html.find("<script", at)) != std::string::npos;) {   // (scripts' own text left out)
+                    const size_t from = html.find('>', at), to = from == std::string::npos ? from : html.find("</script", from);
+                    if (to == std::string::npos) break;
+                    if (to - from > 300) html.replace(from + 201, to - from - 201, "...");
+                    at = from;
+                }
+                std::fprintf(stderr, "[frame html] %.12000s\n", html.c_str());
+            }
+        }
     }
     // For a script's question about what's in a blank frame of its page: that frame's page,
     // laid out as things are now (null: not in one, or it isn't shown).
@@ -3854,6 +3878,14 @@ public:
 
     void onFrame() {
         refreshIfDue();
+        static const char* debug_frames = std::getenv("XWEB_DEBUG_FRAMES");
+        if (debug_frames && *debug_frames == '2') {
+            static auto last = std::chrono::steady_clock::now();
+            if (const auto t = std::chrono::steady_clock::now(); t - last > std::chrono::seconds(10)) {
+                last = t;
+                node_->dumpFrames();
+            }
+        }
         // A page shown last frame: its scripts now. (Something posted, so the loop comes
         // round again rather than wait for input.)
         if (scripts_pending_) {
@@ -4587,15 +4619,20 @@ private:
             host.navigate = nullptr;
             // Where things are and their styles: as the frame was last laid out (what its
             // script has changed since is laid out with the page's next layout).
-            host.rect = [this, raw = page.get()](const web::Node* n) {
-                if (raw->script && dirtied(raw)) node_->invalidate(true);
-                if (const std::shared_ptr<Page> in = node_->liveFrameFor(*raw, n)) return node_->frameRectOf(in.get(), n);
-                return node_->frameRectOf(raw, n);
+            // (what its script has changed since laid out first).
+            const auto whose = [this, raw = page.get()](const web::Node* n) -> std::shared_ptr<Page> {
+                if (std::shared_ptr<Page> in = node_->liveFrameFor(*raw, n)) return in;
+                node_->freshFrame(*raw);
+                return std::shared_ptr<Page>(std::shared_ptr<Page>{}, raw);
             };
-            host.text_rects = [this, raw = page.get()](const web::Node* n) { return node_->frameTextRectsOf(raw, n); };
-            host.element_at = [this, raw = page.get()](float x, float y) { return node_->frameElementAt(raw, x, y); };
-            host.computed_style = [this, raw = page.get()](const web::Node* n) { return node_->frameComputedStyle(raw, n); };
-            host.computed_value = [this, raw = page.get()](const web::Node* n, const std::string& name) { return node_->frameComputedValue(raw, n, name); };
+            host.rect = [this, whose](const web::Node* n) { return node_->frameRectOf(whose(n).get(), n); };
+            host.text_rects = [this, whose](const web::Node* n) { return node_->frameTextRectsOf(whose(n).get(), n); };
+            host.element_at = [this, raw = page.get()](float x, float y) {
+                node_->freshFrame(*raw);
+                return node_->frameElementAt(raw, x, y);
+            };
+            host.computed_style = [this, whose](const web::Node* n) { return node_->frameComputedStyle(whose(n).get(), n); };
+            host.computed_value = [this, whose](const web::Node* n, const std::string& name) { return node_->frameComputedValue(whose(n).get(), n, name); };
             host.activate = nullptr;
             host.submit = nullptr;
             host.focus = nullptr;
