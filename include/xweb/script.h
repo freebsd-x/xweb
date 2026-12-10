@@ -57,8 +57,11 @@ public:
         std::function<std::optional<CanvasText>(const std::string& text, const std::string& font, float scale, bool render)> canvas_text;
         // Load this image (an <img> a script set a src on): imageLoaded() says when, even
         // when it was here already.
-        std::function<void(const std::string& url)> load_image;
-        // A loaded image's pixels, by its URL (null if it isn't loaded).
+        // `cors`: with a crossorigin attribute (so a canvas it's drawn on can be read, if
+        // its server lets the page).
+        std::function<void(const std::string& url, bool cors)> load_image;
+        // A loaded image's pixels, by its URL (null if it isn't loaded): `tainted` if it's
+        // another site's, which didn't let the page read it.
         std::function<std::shared_ptr<const Raster>(const std::string& url)> image_pixels;
         // Image bytes (a PNG, JPEG, ... of this MIME type) decoded: null if they aren't one.
         std::function<std::shared_ptr<const Raster>(const std::string& bytes, const std::string& type)> decode_image;

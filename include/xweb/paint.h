@@ -23,6 +23,7 @@ namespace fbx::xweb {
 struct Raster {
     uint32_t width = 0, height = 0;
     std::vector<uint8_t> rgba;
+    bool tainted = false;   // another site's, not let read by the page's scripts
     [[nodiscard]] bool empty() const noexcept { return width == 0 || height == 0; }
 };
 

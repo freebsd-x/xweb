@@ -3772,6 +3772,11 @@ const char* const kScriptPrelude = R"JS(
   if (global.__xwebCanvas2d && typeof HTMLCanvasElement === 'function') {
     const N = global.__xwebCanvas2d;
     delete global.__xwebCanvas2d;
+    // What was read of a canvas; nothing, when another site's picture is on it.
+    const readable = got => {
+      if (got === null) throw new DOMException('The canvas has been tainted by cross-origin data.', 'SecurityError');
+      return got;
+    };
     N.blobLookup(url => {
       const b = blobUrls.get(String(url));
       return b ? [b[bytes], b.type] : null;
@@ -4160,7 +4165,7 @@ const char* const kScriptPrelude = R"JS(
         if (!w || !h) throw new DOMException('the size is zero', 'IndexSizeError');
         if (w < 0) { x += w; w = -w; }
         if (h < 0) { y += h; h = -h; }
-        const buf = N.read(this.canvas, x | 0, y | 0, w | 0, h | 0);
+        const buf = readable(N.read(this.canvas, x | 0, y | 0, w | 0, h | 0));
         return new ImageData(new Uint8ClampedArray(buf), w | 0, h | 0);
       }
       putImageData(img, dx, dy, sx, sy, sw, sh) {
@@ -4273,9 +4278,9 @@ const char* const kScriptPrelude = R"JS(
           N.reset(this);
         },
         configurable: true, enumerable: true });
-    P.toDataURL = function toDataURL() { return N.dataUrl(this); };
+    P.toDataURL = function toDataURL() { return readable(N.dataUrl(this)); };
     P.toBlob = function toBlob(cb, type) {
-      const bytes = N.png(this);
+      const bytes = readable(N.png(this));
       setTimeout(() => cb(new Blob([bytes], { type: 'image/png' })), 0);
     };
     P.captureStream = function () { throw new DOMException('canvas streams are not supported', 'NotSupportedError'); };
@@ -4768,8 +4773,11 @@ const char* const kScriptPrelude = R"JS(
         }
         _texSource(sub, target, level, internalformat, x, y, format, type, src, part) {
           // (part, WebGL 2's: which layer it's put at, and the size of what's taken of it)
-          const send = part ? (kind, a, b, c) => G.texSource(this._id, sub, target, level, internalformat, x, y, format, type, kind, a, b, c, ...part)
-                            : (kind, a, b, c) => G.texSource(this._id, sub, target, level, internalformat, x, y, format, type, kind, a, b, c);
+          const put = part ? (kind, a, b, c) => G.texSource(this._id, sub, target, level, internalformat, x, y, format, type, kind, a, b, c, ...part)
+                           : (kind, a, b, c) => G.texSource(this._id, sub, target, level, internalformat, x, y, format, type, kind, a, b, c);
+          const send = (kind, a, b, c) => {
+            if (put(kind, a, b, c) === null) throw new DOMException('The image is cross-origin, and its server does not let the page read it.', 'SecurityError');
+          };
           if (src == null) throw new TypeError('no source for the texture');
           if (src._xwebBitmapOf instanceof HTMLCanvasElement) {
             const flip = this._flipY, premultiply = this._premultiply, raw = src._xwebRaw;

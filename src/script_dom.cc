@@ -289,11 +289,11 @@ void PageScript::Impl::afterAttr(Node* n, const std::string& name, const std::st
     // An image a script points somewhere loads whether or not it's in the page (new
     // Image() for a canvas, preloading): its load event comes when it has.
     if ((name == "src" || name == "srcset") && n->isHtml("img")) image_fired.erase(n);   // its next source has its own event
-    if ((name == "src" || name == "srcset") && n->isHtml("img") && host.load_image)
+    if ((name == "src" || name == "srcset" || name == "crossorigin") && n->isHtml("img") && host.load_image)
         if (const std::optional<std::string> src = imageSourceOf(n, {host.viewport_w, host.viewport_h})) {
             if (std::find(script_images.begin(), script_images.end(), n) == script_images.end() && script_images.size() < 10000)
                 script_images.push_back(n);
-            if (!loadsLazily(n)) host.load_image(resolveUrl(host.base, *src));
+            if (!loadsLazily(n)) host.load_image(resolveUrl(host.base, *src), n->attr("crossorigin") != nullptr);
         }
     if (n->custom_state != 2) return;
     const CustomDefinition* def = definitionFor(n);
@@ -778,7 +778,8 @@ void PageScript::Impl::installDom() {
     //   "drop", source, buffer (removeSourceBuffer: a player reading it has its end)
     method(rt.global(), u"__xwebMse", 4, [self](Runtime& rt, const Value&, Args a) -> Value {
         const std::string op = js::utf8(rt.toStringValue(arg(a, 0)));
-        const int id = static_cast<int>(rt.toNumber(arg(a, 1)));
+        const double number = rt.toNumber(arg(a, 1));
+        const int id = number >= 0 && number < 1e9 ? static_cast<int>(number) : 0;
         const auto buffer = [&]() -> std::shared_ptr<MediaStream> {
             const auto it = self->media_buffers.find(id);
             return it == self->media_buffers.end() ? nullptr : it->second;

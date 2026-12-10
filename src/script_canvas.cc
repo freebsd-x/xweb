@@ -41,7 +41,9 @@ std::pair<uint32_t, uint32_t> canvasSize(const Node* canvas) { return sizeOf(can
 std::shared_ptr<const Raster> PageScript::Impl::canvasPixels(Node* canvas) {
     CanvasSurface& s = surfaceOf(canvas);
     if (s.gl) return glFrame(*s.gl);
-    return std::make_shared<const Raster>(s.pixels->toRaster());
+    auto r = std::make_shared<Raster>(s.pixels->toRaster());
+    r->tainted = s.tainted;
+    return r;
 }
 
 namespace {
@@ -261,6 +263,7 @@ void PageScript::Impl::installCanvas() {
         }
         it->second->pixels = std::make_unique<Canvas>(std::max(1u, w), std::max(1u, h));
         it->second->clip.reset();
+        it->second->tainted = false;
         changed(*it->second);
         return Value::undefined();
     });
@@ -325,9 +328,11 @@ void PageScript::Impl::installCanvas() {
         changed(s);
         return Value::undefined();
     });
-    // getImageData(canvas, x, y, w, h): the RGBA bytes, unpremultiplied.
+    // getImageData(canvas, x, y, w, h): the RGBA bytes, unpremultiplied. This and those that
+    // make a file of it give null for a canvas with another site's picture on it.
     rt.method(n, u"read", 5, [self, canvasArg](Runtime& r, const Value&, Args a) {
         CanvasSurface& s = self->surfaceOf(canvasArg(r, a));
+        if (s.tainted) return Value::null();
         const auto i = [&](size_t k) { return static_cast<int>(std::clamp(r.toNumber(arg(a, k)), -1e8, 1e8)); };
         const int w = i(3), h = i(4);
         if (w <= 0 || h <= 0 || static_cast<uint64_t>(w) * h > kMaxRasterPixels) r.throwError("RangeError", "IndexSizeError: bad image data size");
@@ -356,6 +361,7 @@ void PageScript::Impl::installCanvas() {
         const Matrix m = matrixOf(r, arg(a, 2));
         const float alpha = static_cast<float>(std::clamp(r.toNumber(arg(a, 3)), 0.0, 1.0));
         if (!image || image->empty()) return Value::undefined();
+        if (image->tainted) s.tainted = true;
         clipped(s, [&](Canvas& c) { c.drawRaster(*image, m, alpha); });
         changed(s);
         return Value::undefined();
@@ -409,6 +415,7 @@ void PageScript::Impl::installCanvas() {
         if (!image || image->empty()) return Value::boolean(false);
         const Matrix m = matrixOf(r, arg(a, 2));
         const float alpha = static_cast<float>(std::clamp(r.toNumber(arg(a, 3)), 0.0, 1.0));
+        if (image->tainted) s.tainted = true;
         clipped(s, [&](Canvas& c) { c.drawRaster(*image, m, alpha); });
         changed(s);
         return Value::boolean(true);
@@ -442,11 +449,15 @@ void PageScript::Impl::installCanvas() {
         return Value::object(r.newArray({Value::number(image ? image->width : 0), Value::number(image ? image->height : 0)}));
     });
     rt.method(n, u"png", 1, [self, canvasArg](Runtime& r, const Value&, Args a) {
-        const std::string png = encodePng(*self->canvasPixels(canvasArg(r, a)));
+        const std::shared_ptr<const Raster> pixels = self->canvasPixels(canvasArg(r, a));
+        if (pixels->tainted) return Value::null();
+        const std::string png = encodePng(*pixels);
         return Value::object(r.newArrayBuffer(png));
     });
     rt.method(n, u"dataUrl", 1, [self, canvasArg](Runtime& r, const Value&, Args a) {
-        const std::string png = encodePng(*self->canvasPixels(canvasArg(r, a)));
+        const std::shared_ptr<const Raster> pixels = self->canvasPixels(canvasArg(r, a));
+        if (pixels->tainted) return Value::null();
+        const std::string png = encodePng(*pixels);
         return Value::string(js::utf16("data:image/png;base64," + base64(png)));
     });
     rt.put(rt.global(), u"__xwebCanvas2d", Value::object(n), js::kWritable | js::kConfigurable);

@@ -2384,6 +2384,7 @@ void PageScript::Impl::installWebGL() {
         }
         GlCanvas* c = self->glUse(v[0]);
         if (!c || !image || image->empty()) return Value::undefined();
+        if (image->tainted) return Value::null();
         GLenum format = toUint(v[7]), type = toUint(v[8]);
         GLint internalformat = toInt(v[4]);
         if (!textureBound(*c, toUint(v[2])) || !textureFormat(*c, v[1] != 0, toUint(v[2]), toInt(v[3]), internalformat, format, type)) return Value::undefined();

@@ -2104,7 +2104,7 @@ TEST(Script, ImageLoadFiresOncePerSource) {
     PageScript::Host host;
     host.url = "https://example.org/dir/page.html";
     host.base = host.url;
-    host.load_image = [&asked](const std::string& url) { asked.push_back(url); };
+    host.load_image = [&asked](const std::string& url, bool) { asked.push_back(url); };
     host.console = [&console](std::string_view, const std::string& text) { console += text + "\n"; };
     PageScript script(*doc, host);
     script.run([](const std::string&) { return std::nullopt; });
@@ -2859,4 +2859,34 @@ TEST(Script, BodyHandlersAreTheWindows) {
   });
 </script></body>)X");
     EXPECT_EQ(p.console, "log:resize\nlog:click\nlog:true\nlog:set\nlog:load true load\n");
+}
+
+// Another site's picture drawn on a canvas: shown, but the canvas isn't to be read, nor
+// one it's drawn on in turn, until it's made anew.
+TEST(Script, AnothersPictureTaintsACanvas) {
+    const auto doc = parseHtml("<canvas id=a width=4 height=4></canvas><canvas id=b width=4 height=4></canvas><script>const own = new Image(); own.src = '/own.png';"
+        "const other = new Image(); other.crossOrigin = 'anonymous'; other.src = 'https://other.example/x.png';"
+        "const a = document.getElementById('a'), b = document.getElementById('b'), x = a.getContext('2d'), y = b.getContext('2d');"
+        "const tries = c => [() => c.getContext('2d').getImageData(0, 0, 1, 1), () => c.toDataURL(), () => c.toBlob(() => 0)]"
+        ".map(f => { try { f(); return 'read'; } catch (e) { return e.name; } }).join();"
+        "x.drawImage(own, 0, 0); console.log(tries(a));"
+        "x.drawImage(other, 0, 0); console.log(tries(a)); y.drawImage(a, 0, 0); console.log(tries(b));"
+        "a.width = 4; console.log(tries(a));"
+        "</script>");
+    std::string console, asked;
+    PageScript::Host host;
+    host.url = host.base = "https://example.org/page.html";
+    host.console = [&console](std::string_view, const std::string& text) { console += text + "\n"; };
+    host.load_image = [&asked](const std::string& url, bool cors) { asked += url + (cors ? " cors\n" : "\n"); };
+    host.image_pixels = [](const std::string& url) -> std::shared_ptr<const Raster> {
+        auto r = std::make_shared<Raster>();
+        r->width = r->height = 2;
+        r->rgba.assign(16, 200);
+        r->tainted = url.find("other") != std::string::npos;
+        return r;
+    };
+    PageScript script(*doc, host);
+    script.run([](const std::string&) { return std::nullopt; });
+    EXPECT_EQ(console, "read,read,read\nSecurityError,SecurityError,SecurityError\nSecurityError,SecurityError,SecurityError\nread,read,read\n");
+    EXPECT_EQ(asked, "https://example.org/own.png\nhttps://other.example/x.png cors\n");
 }

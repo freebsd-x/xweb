@@ -259,6 +259,39 @@ Resource load(const std::string& address, bool cookies = false, const std::strin
     return r;
 }
 
+// Where an address is from, as a page's scripts are told it ("https://example.org").
+std::string originOf(const std::string& address) {
+    const web::Url u = web::parseUrl(address);
+    return u.scheme + "://" + u.authority;
+}
+bool sameOrigin(const std::string& page, const std::string& address) {
+    if (address.starts_with("data:") || address.starts_with("blob:")) return true;
+    return originOf(page) == originOf(address);
+}
+// Whether what was fetched (with no cookies) says a page from there may read it.
+bool letsRead(const fbx::xkit::WebFetchResult& got, const std::string& origin) {
+    for (const auto& [name, value] : got.headers)
+        if (name == "access-control-allow-origin") return value == "*" || value == origin;
+    return false;
+}
+// Another site's picture, for an <img crossorigin>: whether the page may read it, too.
+// (One it may not is shown all the same, where browsers don't show it at all.)
+Resource loadCors(const std::string& page, const std::string& address, bool& readable) {
+    const std::string origin = originOf(page), referrer = referrerFor(page, address);
+    std::vector<std::pair<std::string, std::string>> headers{{"Origin", origin}};
+    if (!referrer.empty()) headers.emplace_back("Referer", referrer);
+    auto got = fbx::xkit::scriptWebBlocking("GET", web::parseUrl(address).withoutFragment(), headers, {}, false);
+    Resource r;
+    readable = letsRead(got, origin);
+    r.ok = got.ok();
+    r.http_status = got.http_status;
+    r.final_url = got.final_url.empty() ? address : got.final_url;
+    r.content_type = lowerCase(got.content_type);
+    r.body = std::move(got.body);
+    if (!r.ok) r.error = "The site can't be reached.";
+    return r;
+}
+
 // Several at once, the answers in the same order: a page's stylesheets and scripts,
 // which fetched one after another took seconds (bbc.com's 40 scripts: 3.6 s).
 constexpr size_t kFetchWorkers = 8;
@@ -330,6 +363,7 @@ struct LoadedImage {
     uint32_t width = 0, height = 0;
     uint32_t id = 0;
     std::shared_ptr<const web::SvgImage> svg;   // drawn at whatever size it's shown, instead
+    bool readable = false;   // a page's scripts may read its pixels (from a canvas it's drawn on)
 };
 
 // A <video>'s playing: fetched whole, decoded off the UI thread, its frames shown as the
@@ -341,6 +375,7 @@ struct VideoParts {
     static constexpr size_t kKept = 12;
     std::mutex mu;
     int64_t total = 0;   // once the first answer says
+    bool readable = false;   // (and whether the page's scripts may read its pictures)
     std::map<int64_t, std::shared_future<std::shared_ptr<const std::string>>> have;
     std::deque<int64_t> order;
 };
@@ -366,6 +401,7 @@ struct VideoPlayer {
     // Sound: muted (the page's say, its muted attribute to begin with) and its volume;
     // heard only once a user's click or key started it, as browsers allow.
     bool muted = true, sound_allowed = false;
+    std::atomic<bool> readable{false};   // the page's scripts may read its pictures (from a canvas)
     double volume = 1;
     uint32_t stream_id = 0;             // its audio service stream, once open
     bool stream_asked = false;
@@ -405,6 +441,7 @@ struct Page {
     std::map<std::string, std::string> sheets;   // by absolute URL
     std::map<std::string, std::shared_ptr<LoadedImage>> images;   // by absolute URL, UI thread only
     std::set<std::string> requested;   // images asked for, loaded or not; UI thread only
+    std::set<std::string> cors_images;   // those asked for with a crossorigin attribute; UI thread only
     // Images shown where the page is now, by the last layout: fetched before the rest
     // (hanatour.com's first picture waited 7 s behind 80 the page had further down).
     std::mutex shown_mutex;
@@ -4333,10 +4370,17 @@ private:
         };
         Page* raw = page.get();
         host.activate = [this](const web::Node* n) { activateNode(n); };
-        host.load_image = [this, page_weak = std::weak_ptr<Page>(page)](const std::string& url) {
-            XApplication::post([this, page_weak, url] {
+        host.load_image = [this, page_weak = std::weak_ptr<Page>(page)](const std::string& url, bool cors) {
+            XApplication::post([this, page_weak, url, cors] {
                 std::shared_ptr<Page> p = page_weak.lock();
                 if (!p || !p->script) return;
+                // To be read, and it was got without asking if it may be: got again.
+                if (cors && !sameOrigin(p->url, url) && p->cors_images.insert(url).second) {
+                    p->requested.erase(url);
+                    p->failed_images.erase(url);
+                    loadImages(p, {url}, generation_.load());
+                    return;
+                }
                 // Here or given up on already: say so now (the loader won't again).
                 if (p->images.count(url) || p->failed_images.count(url)) {
                     p->script->imageLoaded(url, p->images.count(url) > 0);
@@ -4372,6 +4416,7 @@ private:
                 r->height = img.height;
                 r->rgba = img.pixels;
             }
+            r->tainted = !img.readable;
             return r;
         };
         host.decode_image = [](const std::string& bytes, const std::string& type) -> std::shared_ptr<const web::Raster> {
@@ -4784,6 +4829,7 @@ private:
         };
         const web::Url u = web::parseUrl(v->url);
         if (u.scheme == "blob" || (page->script && page->script->mediaSourceOf(n))) {
+            v->readable = true;
             loadStreamVideo(page, n, v, failed);
             return;
         }
@@ -4798,15 +4844,17 @@ private:
         const bool same_site = web::sameSite(page->url, v->url);
         std::shared_ptr<VideoParts> parts = page->video_parts[v->url].lock();
         if (!parts) page->video_parts[v->url] = parts = std::make_shared<VideoParts>();
-        std::thread([this, weak, n, v, failed, same_site, parts, page_url = page->url] {
+        const bool same_origin = sameOrigin(page->url, v->url), cors = !same_origin && n->attr("crossorigin");
+        std::thread([this, weak, n, v, failed, same_site, same_origin, cors, parts, page_url = page->url] {
             // A part at a time where the server allows (Range), as a browser streams one: a
             // video may be larger than a page may fetch at once (posco.co.kr's: 90 MB).
             constexpr int64_t kChunk = VideoParts::kChunk;
             const std::string referrer = referrerFor(page_url, v->url);
-            const auto part = [url = v->url, same_site, referrer](int64_t from, int64_t to) {
+            const auto part = [url = v->url, same_site, cors, origin = originOf(page_url), referrer](int64_t from, int64_t to) {
                 std::vector<std::pair<std::string, std::string>> headers{{"Range", "bytes=" + std::to_string(from) + "-" + std::to_string(to)}};
                 if (!referrer.empty()) headers.emplace_back("Referer", referrer);
-                return scriptWebBlocking("GET", url, headers, {}, same_site);
+                if (cors) headers.emplace_back("Origin", origin);
+                return scriptWebBlocking("GET", url, headers, {}, same_site && !cors);
             };
             auto decoder = std::make_shared<fbx::xkit::VideoDecoder>();
             bool opened = false;
@@ -4814,10 +4862,16 @@ private:
             {
                 std::lock_guard<std::mutex> lock(parts->mu);
                 total = parts->total;
+                v->readable = same_origin || (cors && parts->readable);
             }
             fbx::xkit::WebFetchResult got;
             if (total == 0) {
                 got = part(0, kChunk - 1);
+                v->readable = same_origin ? sameOrigin(page_url, got.final_url.empty() ? v->url : got.final_url) : cors && letsRead(got, originOf(page_url));
+                {
+                    std::lock_guard<std::mutex> lock(parts->mu);
+                    parts->readable = v->readable;
+                }
                 if (got.ok() && got.http_status == 206)
                     for (const auto& [k, val] : got.headers)
                         if (k == "content-range")
@@ -4996,6 +5050,7 @@ private:
         if (!p || !v || !v->decoder) return;
         v->frame_due = false;
         auto image = std::make_shared<LoadedImage>();
+        image->readable = v->readable;
         if (!v->decoder->frame(v->version, image->pixels, image->width, image->height)) return;
         const bool resized = v->shown_w && (image->width != v->shown_w || image->height != v->shown_h);
         v->shown_w = image->width;
@@ -5077,6 +5132,7 @@ private:
             std::mutex mutex;
             std::deque<std::string> queue;
             std::unordered_map<std::string, Resource> blobs;   // blob: URLs, read from the page here
+            std::set<std::string> cors;   // those an <img crossorigin> wants
         };
         auto work = std::make_shared<Work>();
         for (const std::string& url : sources) {
@@ -5088,6 +5144,22 @@ private:
                 work->blobs.emplace(url, std::move(r));
             }
         }
+        // Those wanted by an <img crossorigin> in the page, when there's another site's here.
+        if (page->doc && std::any_of(sources.begin(), sources.end(), [&](const std::string& url) { return !sameOrigin(page->url, url); })) {
+            int win_w = 0, win_h = 0;
+            XApplication::windowSize(win_w, win_h);
+            const web::css::MediaContext viewport{win_w > 0 ? static_cast<float>(win_w) : 1000, win_h > 0 ? static_cast<float>(win_h) - kToolbarHeight : 800};
+            std::vector<const web::Node*> todo{page->doc->root()};
+            while (!todo.empty()) {
+                const web::Node* n = todo.back();
+                todo.pop_back();
+                if (n->isHtml("img") && n->attr("crossorigin"))
+                    if (const auto src = web::imageSourceOf(n, viewport)) page->cors_images.insert(web::resolveUrl(page->base, *src));
+                todo.insert(todo.end(), n->children.begin(), n->children.end());
+            }
+        }
+        for (const std::string& url : sources)
+            if (page->cors_images.count(url)) work->cors.insert(url);
         work->queue.assign(std::make_move_iterator(sources.begin()), std::make_move_iterator(sources.end()));
         for (size_t i = 0; i < kImageWorkers; ++i) {
             std::thread([this, page, work, mine] {
@@ -5113,6 +5185,7 @@ private:
                     const auto asked = std::chrono::steady_clock::now();
                     auto entered = asked;
                     Resource got;
+                    bool readable = url.starts_with("data:") || url.starts_with("blob:");
                     if (const auto blob = work->blobs.find(url); blob != work->blobs.end()) {
                         got = blob->second;   // (the map's not changed once the workers start)
                     } else if (url.starts_with("blob:")) {
@@ -5120,8 +5193,10 @@ private:
                     } else {
                         if (!NetGate::get().enterImage([&] { return generation_.load() == mine; }, [&] { return page->shown(url); })) return;
                         entered = std::chrono::steady_clock::now();
-                        got = load(url, web::sameSite(page->url, url), referrerFor(page->url, url));
+                        if (work->cors.count(url) && !sameOrigin(page->url, url)) got = loadCors(page->url, url, readable);
+                        else got = load(url, web::sameSite(page->url, url), referrerFor(page->url, url));
                         NetGate::get().leaveImage();
+                        readable = readable || (sameOrigin(page->url, url) && sameOrigin(page->url, got.final_url));
                     }
                     if (debug) {
                         using ms = std::chrono::milliseconds;
@@ -5157,8 +5232,11 @@ private:
                         continue;
                     }
                     auto image = std::make_shared<LoadedImage>(std::move(*decoded));
-                    XApplication::post([this, page, url, image, mine] {
+                    image->readable = readable;
+                    XApplication::post([this, page, url, image, mine, asked_cors = work->cors.count(url) > 0] {
                         if (generation_.load() != mine) return;
+                        // (Asked for again since, so as to be read: that one's waited for.)
+                        if (!asked_cors && page->cors_images.count(url)) return;
                         const uint64_t pixels = static_cast<uint64_t>(image->width) * image->height;
                         if (page->pixels + pixels > kMaxPagePixels) {
                             if (std::getenv("XWEB_DEBUG_IMAGES")) std::fprintf(stderr, "[image] %s: over the page's pixel budget\n", url.c_str());
