@@ -2301,7 +2301,7 @@ public:
         out_.asks_style_ = style_selector_;
         // Styles kept from the last time only with the same rules (and not too many
         // generations of kept storage: then everything's styled afresh, and let go).
-        out_.index_id_ = index_kept_.get();
+        out_.index_id_ = static_cast<const Cached*>(index_kept_.get())->lineage;
         out_.index_kept_ = index_kept_;
         // (Too many :has()s with nothing to tell their anchors by: every element one,
         // keyed by all that's under its parent. Any change restyles all of it anyway, the
@@ -2338,7 +2338,89 @@ public:
         size_t order = 0;
         Notes notes;
         std::vector<std::shared_ptr<const css::Stylesheet>> sheets;   // (what those are in)
+        // One made from another by some sheets put in or taken out (a script's insertRule,
+        // again and again) is of its lineage: styles from one are good for the other, but
+        // where a rule of those sheets could match. What an element must have for that (as
+        // featureHash) is salted: in an element's key, so it's styled again.
+        uint64_t lineage = 0;
+        std::unordered_map<uint32_t, uint64_t> salts;
     };
+
+    // What an element must have for a rule of the sheet to style it, into `out`; false if
+    // that can't be told, or it's more than rules of elements that's in the sheet.
+    bool subjectsOf(const SheetUse& use, std::vector<uint32_t>& out) const {
+        const css::Stylesheet& sheet = *use.sheet;
+        if (use.to_ua || !sheet.properties.empty() || !sheet.keyframes.empty() || !sheet.font_faces.empty() || !sheet.layer_names.empty()) return false;
+        for (const css::Rule& rule : sheet.rules) {
+            if (rule.declarations.empty()) continue;
+            if (!std::all_of(rule.media.begin(), rule.media.end(), [&](const Tokens& q) { return css::mediaMatches(q, out_.media_); })) continue;
+            for (const ComplexSelector& sel : rule.selectors) {
+                if (sel.parts.empty()) continue;
+                uint32_t type = 0, cls = 0, id = 0, attr = 0;
+                for (const SimpleSelector& s : sel.parts.back().simple) {
+                    if (s.kind == SimpleKind::PseudoElement && (s.name == "part" || s.name == "slotted")) return false;
+                    if (s.kind == SimpleKind::Id) id = featureHash('i', s.name);
+                    else if (s.kind == SimpleKind::Class) cls = featureHash('c', s.name);
+                    else if (s.kind == SimpleKind::Type) type = featureHash('t', lower(s.name));
+                    else if (s.kind == SimpleKind::Attribute) attr = featureHash('a', lower(s.name));
+                }
+                const uint32_t f = id ? id : cls ? cls : attr ? attr : type;
+                if (!f || out.size() >= kMaxSalts) return false;
+                out.push_back(f);
+            }
+        }
+        return true;
+    }
+    static constexpr size_t kMaxSalts = 4000;
+
+    // Whose lineage a new index is of: the last one's if all that's changed between them
+    // can be told by the elements it could be about; else its own.
+    void setLineage(Cached& made, const Cached* before) const {
+        static std::atomic<uint64_t> last{0};
+        made.lineage = ++last;
+        if (before && before->width == made.width && before->height == made.height) {
+            const auto same = [](const SheetUse& a, const SheetUse& b) {
+                return a.sheet == b.sheet && a.origin == b.origin && a.to_ua == b.to_ua && a.url == b.url;
+            };
+            const std::vector<SheetUse>&a = before->uses, &b = made.uses;
+            size_t front = 0, back = 0;
+            while (front < a.size() && front < b.size() && same(a[front], b[front])) ++front;
+            while (front + back < a.size() && front + back < b.size() && same(a[a.size() - 1 - back], b[b.size() - 1 - back])) ++back;
+            std::vector<uint32_t> subjects;
+            bool told = true;
+            for (size_t i = front; told && i + back < a.size(); ++i) told = subjectsOf(a[i], subjects);
+            for (size_t i = front; told && i + back < b.size(); ++i) told = subjectsOf(b[i], subjects);
+            if (told && before->salts.size() + subjects.size() <= kMaxSalts) {
+                made.salts = before->salts;
+                for (const uint32_t f : subjects) made.salts[f] = made.lineage;   // (new to all before it)
+                made.lineage = before->lineage;
+            }
+        }
+        made.doc->ident = made.lineage * 0x9E3779B97F4A7C15ull + 1;
+    }
+
+    // The salts of what an element has.
+    uint64_t salted(const Node* el, uint64_t h) const {
+        const std::unordered_map<uint32_t, uint64_t>& salts = static_cast<const Cached*>(index_kept_.get())->salts;
+        if (salts.empty()) return h;
+        const auto add = [&](char kind, std::string_view text) {
+            if (const auto it = salts.find(featureHash(kind, text)); it != salts.end()) h = mix(h, it->second);
+        };
+        add('t', lower(el->name));
+        for (const Attribute& a : el->attrs) {
+            add('a', lower(a.name));
+            if (a.name == "id") add('i', a.value);
+            if (a.name != "class") continue;
+            const std::string_view list = a.value;
+            for (size_t i = 0; i < list.size();) {
+                while (i < list.size() && isWsChar(list[i])) ++i;
+                const size_t b = i;
+                while (i < list.size() && !isWsChar(list[i])) ++i;
+                if (i > b) add('c', list.substr(b, i - b));
+            }
+        }
+        return h;
+    }
 
     // The user agent's and the document's rules, indexed: those made last time if the
     // sheets and the viewport are the same, else made now (and kept for next time).
@@ -2400,6 +2482,7 @@ public:
         made->sheets = sheets_;
         made->uses = std::move(uses_);
         uses_.clear();
+        setLineage(*made, before);
         ua_p_ = made->ua.get();
         doc_p_ = made->doc.get();
         index_kept_ = made;
@@ -6460,7 +6543,8 @@ private:
         h = mix(h, precedingPrint(el));
         if (follow_exact_any_ || anchorIn(el, follow_exact_anchors_)) h = mix(h, followingPrint(el, true));
         else if (follow_any_ || anchorIn(el, follow_anchors_)) h = mix(h, followingPrint(el, false));
-        h = mix(h, scope->host_el ? scope->ident : reinterpret_cast<uintptr_t>(scope));
+        h = mix(h, scope->ident ? scope->ident : reinterpret_cast<uintptr_t>(scope));
+        h = salted(el, h);
         h = mix(h, reinterpret_cast<uintptr_t>(slot));
         if (children_base) *children_base = mix(h, style_attr ? styleAttrPrint(*style_attr, true) : 0);
         if (style_attr) h = mix(h, styleAttrPrint(*style_attr, false));

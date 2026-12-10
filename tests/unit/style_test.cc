@@ -1592,6 +1592,82 @@ TEST(Restyle, UnaskedDataAttributesKeepStyles) {
     EXPECT_EQ(fourth.styleOf(elementById(*doc, "d")), third.styleOf(elementById(*doc, "d")));
 }
 
+// Rules put in and taken out (a script's insertRule): only what they could be about is
+// styled again, and it all comes out as styling it all gives.
+TEST(Restyle, RulesPutInAndTakenOut) {
+    auto doc = parseHtml("<!doctype html><style id=s>p{color:red}</style><div id=d class=a><p id=p class=b>x</p></div><div id=e><p id=q>y</p></div>");
+    Node* const sheet = elementById(*doc, "s");
+    const auto rule = [](const char* css) { return std::make_shared<const std::string>(css); };
+    auto styles = std::make_unique<StyledDocument>(*doc, css::MediaContext{800, 600});
+    const ComputedStyle* q = styles->styleOf(elementById(*doc, "q"));
+    const auto again = [&](const char* step) {
+        styles = std::make_unique<StyledDocument>(*doc, css::MediaContext{800, 600}, StyledDocument::SheetLoader{}, StyledDocument::ChMeasure{}, nullptr, styles.get());
+        expectSameAsFresh(*doc, *styles, step);
+    };
+    sheet->adopted_css.push_back(rule(".nothing{color:blue}"));
+    again("of nothing there");
+    EXPECT_TRUE(styles->allKept());
+    sheet->adopted_css.push_back(rule(".a{font-size:40px}"));
+    again("of the first div");
+    EXPECT_FALSE(styles->allKept());
+    EXPECT_EQ(styles->styleOf(elementById(*doc, "p"))->font_size, 40);
+    EXPECT_EQ(styles->styleOf(elementById(*doc, "q")), q);   // kept, the very one
+    sheet->adopted_css.pop_back();
+    again("taken out");
+    EXPECT_EQ(styles->styleOf(elementById(*doc, "q")), q);
+    sheet->adopted_css.push_back(rule("*{color:blue}"));
+    again("of everything");
+    EXPECT_NE(styles->styleOf(elementById(*doc, "q")), q);
+
+    uint32_t seed = std::getenv("FUZZ_SEED") ? static_cast<uint32_t>(std::atoi(std::getenv("FUZZ_SEED"))) : 7;
+    const int rounds = std::getenv("FUZZ_ROUNDS") ? std::atoi(std::getenv("FUZZ_ROUNDS")) : 30;
+    const auto rnd = [&seed](uint32_t n) {
+        seed = seed * 1664525 + 1013904223;
+        return (seed >> 8) % n;
+    };
+    const std::string classes[] = {"a", "b", "c", "d"}, tags[] = {"div", "p", "span"};
+    const auto simple = [&]() -> std::string {
+        switch (rnd(9)) {
+            case 0: return tags[rnd(3)];
+            case 1: return "#n" + std::to_string(rnd(40));
+            case 2: return "[data-x]";
+            case 3: return "[data-x=\"" + std::to_string(rnd(2)) + "\"]";
+            case 4: return "." + classes[rnd(4)] + "." + classes[rnd(4)];
+            case 5: return tags[rnd(3)] + ":has(." + classes[rnd(4)] + ")";
+            case 6: return "." + classes[rnd(4)] + ":not(." + classes[rnd(4)] + ")";
+            case 7: return "." + classes[rnd(4)] + (rnd(2) ? ":first-child" : ":last-child");
+            default: return "." + classes[rnd(4)];
+        }
+    };
+    const auto made = [&] {
+        std::string css = simple();
+        for (uint32_t n = rnd(3); n; --n) css += std::string(rnd(2) ? " " : rnd(2) ? ">" : rnd(2) ? "+" : "~") + simple();
+        if (rnd(12) == 0) css = "*";
+        css += "{" + (rnd(3) ? "color:rgb(" + std::to_string(rnd(200)) + ",0,0)" : rnd(2) ? "font-size:" + std::to_string(rnd(40) + 5) + "px" : std::string(rnd(2) ? "font-size:inherit" : "display:none")) + "}";
+        if (rnd(8) == 0) css = std::string("@media (min-width:") + (rnd(2) ? "100px" : "2000px") + "){" + css + "}";
+        return std::make_shared<const std::string>(css);
+    };
+    for (int r = 0; r < rounds; ++r) {
+        std::string html = "<!doctype html><style id=s>.a{color:green}</style><style id=t></style>";
+        for (int i = 0; i < 40; ++i) html += "<" + tags[rnd(3)] + " id=n" + std::to_string(i) + " class='" + classes[rnd(4)] + " " + classes[rnd(4)] + "'>" + (rnd(2) ? "</div></p></span>" : "");
+        doc = parseHtml(html);
+        styles = std::make_unique<StyledDocument>(*doc, css::MediaContext{800, 600});
+        for (int k = 0; k < 40; ++k) {
+            auto& css = elementById(*doc, rnd(2) ? "s" : "t")->adopted_css;
+            Node* const n = elementById(*doc, "n" + std::to_string(rnd(40)));
+            switch (rnd(6)) {
+                case 0: case 1: css.insert(css.begin() + rnd(static_cast<uint32_t>(css.size()) + 1), made()); break;
+                case 2: if (!css.empty()) css.erase(css.begin() + rnd(static_cast<uint32_t>(css.size()))); break;
+                case 3: if (css.size() > 1) std::swap(css[0], css[rnd(static_cast<uint32_t>(css.size()))]); break;
+                case 4: if (n) setAttribute(n, "class", classes[rnd(4)] + " " + classes[rnd(4)]); break;
+                default: if (n) setAttribute(n, rnd(2) ? "data-x" : "style", rnd(2) ? "1" : "font-size:9px"); break;
+            }
+            again("at random");
+            if (::testing::Test::HasFailure()) return;
+        }
+    }
+}
+
 // Style attributes changed at random, styled again with only those: as styling it all gives.
 TEST(Restyle, StyleAttributesOnly) {
     uint32_t seed = std::getenv("FUZZ_SEED") ? static_cast<uint32_t>(std::atoi(std::getenv("FUZZ_SEED"))) : 99;

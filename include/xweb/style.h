@@ -554,7 +554,7 @@ private:
     // A :has() anchor's rules that matched (a print of them): what its children's keys
     // are made from, instead of everything under it.
     std::unordered_map<const Node*, uint64_t> has_prints_;
-    const void* index_id_ = nullptr;
+    uint64_t index_id_ = 0;   // its rules' lineage (StyleResolver::Cached)
     std::shared_ptr<const void> index_kept_;
     bool reusable_ = false;
     bool uses_has_ = true;   // (till known not to)
