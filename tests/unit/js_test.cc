@@ -1229,3 +1229,28 @@ TEST(Js, CallsInMachineCode) {
 })();)X"),
               "ok");
 }
+
+// What the parser tells from the next character alone (a label's colon, an arrow), with
+// spaces and comments before it; names by their first letters; each function's text.
+TEST(Js, NamesAndWhatFollows) {
+    EXPECT_EQ(run(R"X((function () {
+  var out = [], x = 0, async = 5, $a1 = 1, breaker = 2, inn = 3, ab = 4;
+  one /* a comment */ : for (;;) { two
+    : for (;;) { break one; } }
+  three// and one to the line's end
+  : { break three; }
+  var f = a /* here */ => a + 1, g = async => async + 1, h = async (b) => b, k = async b => b;
+  var m = x
+    = 7;
+  x /2/ 1;
+  out.push(f(1), g(1), typeof h(1).then, typeof k(1).then, m, async, $a1, breaker, inn, ab);
+  var t = out ?.5 : 1, s = 1; s >>>= 0; s **= 2; s ??= 4;
+  out.push(t, s, (function (p, q) { return (z) => z })(), function inner() { function deep() {} }.toString());
+  for (var bad of ['a\n=> 1', 'a /*\n*/ => 1', 'var if', 'one: one: 1', 'x = if']) {
+    try { new Function(bad); out.push('ran ' + bad); } catch (e) { out.push(e.name); }
+  }
+  return out.join();
+})())X"),
+              "2,2,function,function,7,5,1,2,3,4,0.5,1,(z) => z,function inner() { function deep() {} },"
+              "SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError");
+}

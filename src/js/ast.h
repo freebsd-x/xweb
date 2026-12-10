@@ -172,7 +172,7 @@ struct FunctionInfo {
     std::vector<size_t> var_hashes;          // their hashes, worked out at the first call
     std::vector<Node*> function_decls;       // hoisted with their values
     std::vector<Node*> fields;               // a class constructor's instance fields
-    std::u16string source;                   // its text, for toString
+    std::u16string_view source;              // its text (Program::text's), for toString
     // Its bytecode, once compiled (vm.cc): vm_state 0 not tried yet, 1 compiled, 2 not
     // something the VM runs (the tree-walker does).
     std::shared_ptr<VmCode> vm;
@@ -217,6 +217,7 @@ struct Program {
             throwSite().line_starts = nullptr;
         }
     }
+    std::u16string text;             // its source, which its functions' texts are parts of
     std::string url;                 // a module's (or a script's) URL, for import() and import.meta
     std::vector<uint32_t> line_starts;   // the offset each line starts at, for columns
     uint32_t make_offset = 0;        // set by the parser: where the token being read starts
@@ -227,10 +228,10 @@ struct Program {
     Node* root = nullptr;
     FunctionInfo* top = nullptr;   // the script itself, as a function: its hoisting
     Node* make(N kind, uint32_t line) {
-        nodes.push_back(Node{kind});
-        nodes.back().line = line;
-        nodes.back().offset = make_offset;
-        return &nodes.back();
+        Node& n = nodes.emplace_back(kind);
+        n.line = line;
+        n.offset = make_offset;
+        return &n;
     }
 };
 
@@ -243,6 +244,8 @@ public:
     [[nodiscard]] uint32_t line() const noexcept { return line_; }
     [[nodiscard]] size_t pos() const noexcept { return i_; }
     void reset(size_t pos, uint32_t line) { i_ = pos; line_ = line; }
+    // The next character that isn't a space or a line's end (0: none left).
+    [[nodiscard]] char16_t nextChar() const;
     std::string error;
     bool module = false;   // module code: no HTML-like comments
 

@@ -1,7 +1,10 @@
 // The JavaScript lexer: ECMAScript's input elements, read from UTF-16 source.
 
+#include <array>
 #include <cmath>
 #include <cstdlib>
+#include <string_view>
+#include <vector>
 
 #include "ast.h"
 #include "xweb/js.h"
@@ -45,13 +48,20 @@ void appendCodePoint(std::u16string& out, char32_t cp) {
     }
 }
 
+// Words by their first letter: most names are ruled out by that, or by the few there are.
 bool isKeyword(std::u16string_view w) {
-    static const char16_t* kWords[] = {
-        u"break", u"case", u"catch", u"class", u"const", u"continue", u"debugger", u"default", u"delete", u"do",
-        u"else", u"export", u"extends", u"finally", u"for", u"function", u"if", u"import", u"in", u"instanceof",
-        u"new", u"return", u"super", u"switch", u"this", u"throw", u"try", u"typeof", u"var", u"void", u"while",
-        u"with", u"null", u"true", u"false", u"enum"};
-    for (const char16_t* k : kWords)
+    static const auto kByLetter = [] {
+        std::array<std::vector<std::u16string_view>, 26> out;
+        for (const std::u16string_view k : {
+                 u"break", u"case", u"catch", u"class", u"const", u"continue", u"debugger", u"default", u"delete", u"do",
+                 u"else", u"export", u"extends", u"finally", u"for", u"function", u"if", u"import", u"in", u"instanceof",
+                 u"new", u"return", u"super", u"switch", u"this", u"throw", u"try", u"typeof", u"var", u"void", u"while",
+                 u"with", u"null", u"true", u"false", u"enum"})
+            out[static_cast<size_t>(k[0] - u'a')].push_back(k);
+        return out;
+    }();
+    if (w.size() < 2 || w.size() > 10 || w[0] < u'a' || w[0] > u'z') return false;
+    for (const std::u16string_view k : kByLetter[static_cast<size_t>(w[0] - u'a')])
         if (w == k) return true;
     return false;
 }
@@ -129,28 +139,32 @@ Token Lexer::next(bool regex_allowed) {
     // Identifiers, keywords and private names.
     if (c == u'#' && i_ + 1 < s_.size() && (isIdStart(s_[i_ + 1]) || s_[i_ + 1] == u'\\')) {
         ++i_;
-        t = identifier(t);
+        t = identifier(std::move(t));
         t.type = Tok::PrivateName;
         return t;
     }
-    if (isIdStart(c) || c == u'\\' || (c >= 0xD800 && c <= 0xDBFF)) return identifier(t);
-    if ((c >= u'0' && c <= u'9') || (c == u'.' && i_ + 1 < s_.size() && s_[i_ + 1] >= u'0' && s_[i_ + 1] <= u'9')) return numberLiteral(t);
-    if (c == u'"' || c == u'\'') return stringLiteral(t, c);
+    if (isIdStart(c) || c == u'\\' || (c >= 0xD800 && c <= 0xDBFF)) return identifier(std::move(t));
+    if ((c >= u'0' && c <= u'9') || (c == u'.' && i_ + 1 < s_.size() && s_[i_ + 1] >= u'0' && s_[i_ + 1] <= u'9')) return numberLiteral(std::move(t));
+    if (c == u'"' || c == u'\'') return stringLiteral(std::move(t), c);
     if (c == u'`') {
         ++i_;
-        return templateLiteral(t);
+        return templateLiteral(std::move(t));
     }
-    if (c == u'/' && regex_allowed) return regexLiteral(t);
-    // Punctuators, longest first.
-    static const char16_t* kPuncts[] = {
+    if (c == u'/' && regex_allowed) return regexLiteral(std::move(t));
+    // Punctuators, longest first: those that begin with this character.
+    static const auto kByChar = [] {
+        std::array<std::vector<std::u16string_view>, 128> out;
+        for (const std::u16string_view p : {
         u">>>=", u"...", u"===", u"!==", u"**=", u"<<=", u">>=", u">>>", u"&&=", u"||=", u"?\?=",
         u"=>", u"==", u"!=", u"<=", u">=", u"&&", u"||", u"??", u"?.", u"++", u"--", u"+=", u"-=", u"*=", u"/=",
         u"%=", u"&=", u"|=", u"^=", u"<<", u">>", u"**",
         u"{", u"}", u"(", u")", u"[", u"]", u";", u",", u"<", u">", u"+", u"-", u"*", u"/", u"%", u"&", u"|",
-        u"^", u"!", u"~", u"?", u":", u"=", u".", u"@"};
-    for (const char16_t* p : kPuncts) {
-        const std::u16string_view pv(p);
-        if (s_.substr(i_, pv.size()) == pv) {
+        u"^", u"!", u"~", u"?", u":", u"=", u".", u"@"})
+            out[static_cast<size_t>(p[0])].push_back(p);
+        return out;
+    }();
+    if (c < 128) for (const std::u16string_view pv : kByChar[c]) {
+        if (pv.size() == 1 || s_.substr(i_, pv.size()) == pv) {
             // "?." followed by a digit is "?" then a number (a ? .5 : 1).
             if (pv == u"?." && i_ + 2 < s_.size() && s_[i_ + 2] >= u'0' && s_[i_ + 2] <= u'9') continue;
             t.type = Tok::Punct;
@@ -165,7 +179,28 @@ Token Lexer::next(bool regex_allowed) {
     return t;
 }
 
+char16_t Lexer::nextChar() const {
+    for (size_t i = i_; i < s_.size(); ++i)
+        if (!isJsSpace(s_[i]) && !isLineTerminator(s_[i])) return s_[i];
+    return 0;
+}
+
 Token Lexer::identifier(Token t) {
+    // All plain letters, as nearly every name is.
+    static constexpr auto kPlain = [] {
+        std::array<bool, 128> out{};
+        for (size_t c = 0; c < 128; ++c) out[c] = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '$' || c == '_';
+        return out;
+    }();
+    size_t end = i_;
+    while (end < s_.size() && s_[end] < 128 && kPlain[s_[end]]) ++end;
+    if (end > i_ && error.empty() && (end == s_.size() || (s_[end] < 128 && s_[end] != u'\\'))) {
+        t.value.assign(s_.substr(i_, end - i_));
+        i_ = end;
+        t.end = static_cast<uint32_t>(end);
+        t.type = isKeyword(t.value) ? Tok::Keyword : Tok::Identifier;
+        return t;
+    }
     std::u16string name;
     while (i_ < s_.size()) {
         char32_t cp = s_[i_];
@@ -470,7 +505,7 @@ Token Lexer::templatePart() {
     Token t;
     t.line = line_;
     t.begin = static_cast<uint32_t>(i_);
-    return templateLiteral(t);
+    return templateLiteral(std::move(t));
 }
 
 Token Lexer::regexLiteral(Token t) {

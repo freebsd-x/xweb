@@ -23,6 +23,15 @@ struct ParseError {
     uint32_t pos = 0;   // where in the source
 };
 
+// Whether a token's text is this literal. (Its length known here, not counted each time:
+// a page's scripts are millions of tokens, each asked several of these.)
+template <size_t N> [[gnu::always_inline]] inline bool eq(std::u16string_view v, const char16_t (&literal)[N]) {
+    if (v.size() != N - 1) return false;
+    for (size_t i = 0; i < N - 1; ++i)
+        if (v[i] != literal[i]) return false;
+    return true;
+}
+
 class Parser {
 public:
     Parser(std::u16string_view src, Program& prog, bool strict) : src_(src), lex_(src), p_(prog), strict_(strict) {}
@@ -69,14 +78,14 @@ private:
     bool regexAfter(const Token& t) const {
         // `yield /re/` and `await /re/`: operators there, so a regex may follow.
         if (t.type == Tok::Identifier && !t.escaped && fn_ &&
-            ((t.value == u"yield" && fn_->is_generator) || (t.value == u"await" && fn_->is_async)))
+            ((eq(t.value, u"yield") && fn_->is_generator) || (eq(t.value, u"await") && fn_->is_async)))
             return true;
         switch (t.type) {
             case Tok::Number: case Tok::String: case Tok::Regex: case Tok::Identifier: case Tok::PrivateName: return false;
             case Tok::Template: return !t.template_tail;
-            case Tok::Keyword: return !(t.value == u"this" || t.value == u"super" || t.value == u"null" || t.value == u"true" || t.value == u"false");
+            case Tok::Keyword: return !(eq(t.value, u"this") || eq(t.value, u"super") || eq(t.value, u"null") || eq(t.value, u"true") || eq(t.value, u"false"));
             // (After x++ or x--, a / divides: d++/2. A regex can't follow ++ or -- anyway.)
-            case Tok::Punct: return !(t.value == u")" || t.value == u"]" || t.value == u"}" || t.value == u"++" || t.value == u"--");
+            case Tok::Punct: return !(eq(t.value, u")") || eq(t.value, u"]") || eq(t.value, u"}") || eq(t.value, u"++") || eq(t.value, u"--"));
             default: return true;
         }
     }
@@ -104,7 +113,7 @@ private:
     // switch), a / starts a regex: `function f(){}/re/.test(s)`. The token after it was
     // read as a division; read it again.
     void slashStartsRegex() {
-        if (cur_.type != Tok::Punct || (cur_.value != u"/" && cur_.value != u"/=")) return;
+        if (cur_.type != Tok::Punct || (!eq(cur_.value, u"/") && !eq(cur_.value, u"/="))) return;
         const bool newline = cur_.newline_before;
         lex_.reset(cur_.begin, cur_.line);
         cur_ = lex_.next(true);
@@ -122,15 +131,18 @@ private:
         return t;
     }
 
-    [[nodiscard]] bool is(const char16_t* punct) const { return cur_.type == Tok::Punct && cur_.value == punct; }
-    [[nodiscard]] bool isKw(const char16_t* kw) const { return cur_.type == Tok::Keyword && cur_.value == kw; }
-    [[nodiscard]] bool isIdent(const char16_t* name) const { return cur_.type == Tok::Identifier && !cur_.escaped && cur_.value == name; }
-    bool eat(const char16_t* punct) {
+    template <size_t N> [[nodiscard]] bool is(const char16_t (&punct)[N]) const { return cur_.type == Tok::Punct && eq(cur_.value, punct); }
+    [[nodiscard]] bool is(std::u16string_view punct) const { return cur_.type == Tok::Punct && cur_.value == punct; }
+    template <size_t N> [[nodiscard]] bool isKw(const char16_t (&kw)[N]) const { return cur_.type == Tok::Keyword && eq(cur_.value, kw); }
+    template <size_t N> [[nodiscard]] bool isIdent(const char16_t (&name)[N]) const {
+        return cur_.type == Tok::Identifier && !cur_.escaped && eq(cur_.value, name);
+    }
+    template <size_t N> bool eat(const char16_t (&punct)[N]) {
         if (!is(punct)) return false;
         advance();
         return true;
     }
-    void expect(const char16_t* punct) {
+    template <size_t N> void expect(const char16_t (&punct)[N]) {
         if (!eat(punct)) fail("expected '" + utf8(punct) + "' but found '" + utf8(cur_.value) + "'");
     }
     void semicolon() {
@@ -170,10 +182,10 @@ private:
 
     // A name used as an identifier where it may not be one.
     void checkName(const std::u16string& name, bool binding) {
-        if (name == u"yield" && (strict_ || fn_->is_generator)) fail("yield can't be a name here");
-        if (name == u"await" && (p_.module || fn_->is_async || static_await_)) fail("await can't be a name here");
+        if (eq(name, u"yield") && (strict_ || fn_->is_generator)) fail("yield can't be a name here");
+        if (eq(name, u"await") && (p_.module || fn_->is_async || static_await_)) fail("await can't be a name here");
         if (strict_ && strictReserved(name)) fail("'" + utf8(name) + "' is reserved in strict code");
-        if (binding && strict_ && (name == u"eval" || name == u"arguments")) fail("can't bind eval or arguments in strict code");
+        if (binding && strict_ && (eq(name, u"eval") || eq(name, u"arguments"))) fail("can't bind eval or arguments in strict code");
     }
 
     // A var declaration: hoisted to its function, through every block on the way,
@@ -227,7 +239,7 @@ private:
         if (inLexical(&v, name)) fail("redeclaration of '" + utf8(name) + "'");
         if (const auto& vars = scope_vars_.back(); std::find(vars.begin(), vars.end(), name) != vars.end())
             fail("redeclaration of '" + utf8(name) + "'");
-        if (name == u"let") fail("let can't be a lexically declared name");
+        if (eq(name, u"let")) fail("let can't be a lexically declared name");
         v.push_back(name);
     }
 
@@ -249,9 +261,9 @@ private:
         while (cur_.type == Tok::String) {
             const std::u16string_view raw = src_.substr(cur_.begin + 1, cur_.end - cur_.begin - 2);
             const Token t = peek();
-            const bool alone = t.type == Tok::Eof || (t.type == Tok::Punct && (t.value == u";" || t.value == u"}")) || t.newline_before;
+            const bool alone = t.type == Tok::Eof || (t.type == Tok::Punct && (eq(t.value, u";") || eq(t.value, u"}"))) || t.newline_before;
             if (!alone) break;
-            if (raw == u"use strict") {
+            if (eq(raw, u"use strict")) {
                 fn->strict = true;
                 strict_ = true;
                 said = true;
@@ -305,7 +317,7 @@ private:
     std::u16string localName() {
         if (cur_.type != Tok::Identifier) fail("expected a name to bind");
         std::u16string n = cur_.value;
-        if (n == u"await" || n == u"yield" || n == u"let") fail("'" + utf8(n) + "' can't be bound in a module");
+        if (eq(n, u"await") || eq(n, u"yield") || eq(n, u"let")) fail("'" + utf8(n) + "' can't be bound in a module");
         advance();
         return n;
     }
@@ -406,7 +418,7 @@ private:
                     const uint32_t lline = lex_.line();
                     Token a = lex_.next(false);
                     Token b = lex_.next(false);
-                    if (b.type == Tok::Punct && b.value == u"*") b = lex_.next(false);
+                    if (b.type == Tok::Punct && eq(b.value, u"*")) b = lex_.next(false);
                     lex_.reset(pos, lline);
                     lex_.error.clear();
                     (void)a;
@@ -420,7 +432,7 @@ private:
                     n->a = functionDeclaration();
                     return n;
                 }
-                if (t.type == Tok::Punct && t.value == u"*") {
+                if (t.type == Tok::Punct && eq(t.value, u"*")) {
                     // function* NAME?
                     const size_t pos = lex_.pos();
                     const uint32_t lline = lex_.line();
@@ -529,13 +541,13 @@ private:
 
     bool peekIsFunctionAfterAsync() {
         const Token t = peek();
-        return t.type == Tok::Keyword && t.value == u"function" && !t.newline_before;
+        return t.type == Tok::Keyword && eq(t.value, u"function") && !t.newline_before;
     }
 
     bool letStartsDeclaration() {
         const Token t = peek();
-        return t.type == Tok::Identifier || (t.type == Tok::Punct && (t.value == u"[" || t.value == u"{")) ||
-               (t.type == Tok::Keyword && (t.value == u"yield" || t.value == u"await"));
+        return t.type == Tok::Identifier || (t.type == Tok::Punct && (eq(t.value, u"[") || eq(t.value, u"{"))) ||
+               (t.type == Tok::Keyword && (eq(t.value, u"yield") || eq(t.value, u"await")));
     }
 
     Node* statement() {
@@ -552,14 +564,14 @@ private:
         }
         if (cur_.type == Tok::Keyword) {
             const std::u16string& k = cur_.value;
-            if (k == u"var") {
+            if (eq(k, u"var")) {
                 Node* n = variableDeclaration(kVar, true);
                 semicolon();
                 return n;
             }
-            if (k == u"if") return ifStatement();
-            if (k == u"for") return forStatement();
-            if (k == u"while") {
+            if (eq(k, u"if")) return ifStatement();
+            if (eq(k, u"for")) return forStatement();
+            if (eq(k, u"while")) {
                 advance();
                 Node* n = p_.make(N::While, line);
                 expect(u"(");
@@ -568,7 +580,7 @@ private:
                 n->b = loopBody();
                 return n;
             }
-            if (k == u"do") {
+            if (eq(k, u"do")) {
                 advance();
                 Node* n = p_.make(N::DoWhile, line);
                 n->a = loopBody();
@@ -580,7 +592,7 @@ private:
                 eat(u";");   // a do-while's semicolon is always optional
                 return n;
             }
-            if (k == u"return") {
+            if (eq(k, u"return")) {
                 if (fn_ == p_.top || fn_ == static_block_fn_) fail("return outside a function");
                 advance();
                 Node* n = p_.make(N::Return, line);
@@ -588,8 +600,8 @@ private:
                 semicolon();
                 return n;
             }
-            if (k == u"break" || k == u"continue") {
-                const bool brk = k == u"break";
+            if (eq(k, u"break") || eq(k, u"continue")) {
+                const bool brk = eq(k, u"break");
                 advance();
                 Node* n = p_.make(brk ? N::Break : N::Continue, line);
                 if (cur_.type == Tok::Identifier && !cur_.newline_before) {
@@ -603,7 +615,7 @@ private:
                 semicolon();
                 return n;
             }
-            if (k == u"throw") {
+            if (eq(k, u"throw")) {
                 advance();
                 if (cur_.newline_before) fail("no line break is allowed after throw");
                 Node* n = p_.make(N::Throw, line);
@@ -611,18 +623,18 @@ private:
                 semicolon();
                 return n;
             }
-            if (k == u"try") return tryStatement();
-            if (k == u"switch") return switchStatement();
-            if (k == u"debugger") {
+            if (eq(k, u"try")) return tryStatement();
+            if (eq(k, u"switch")) return switchStatement();
+            if (eq(k, u"debugger")) {
                 advance();
                 semicolon();
                 return p_.make(N::Debugger, line);
             }
-            if (k == u"function") {
+            if (eq(k, u"function")) {
                 // In sloppy code, a function declaration where only a statement may go.
                 return functionDeclaration();
             }
-            if (k == u"with") {
+            if (eq(k, u"with")) {
                 // Sloppy code's object scope: names inside are looked up on the object first.
                 if (strict_) fail("with isn't allowed in strict mode");
                 advance();
@@ -633,19 +645,20 @@ private:
                 n->b = loopBody();   // a statement, not a declaration (as a loop's body)
                 return n;
             }
-            if (k == u"import" || k == u"export") {
+            if (eq(k, u"import") || eq(k, u"export")) {
                 const Token t = peek();
-                if (!(k == u"import" && t.type == Tok::Punct && (t.value == u"(" || t.value == u"."))) {
+                if (!(eq(k, u"import") && t.type == Tok::Punct && (eq(t.value, u"(") || eq(t.value, u".")))) {
                     if (!p_.module) fail(utf8(k) + " is only valid in a module");
                     if (!top_item || fn_ != p_.top || lexical_.size() != 1) fail(utf8(k) + " is only valid at a module's top level");
-                    return k == u"import" ? importDeclaration() : exportDeclaration();
+                    return eq(k, u"import") ? importDeclaration() : exportDeclaration();
                 }
             }
         }
         // A label.
         if (cur_.type == Tok::Identifier) {
-            const Token t = peek();
-            if (t.type == Tok::Punct && t.value == u":") {
+            const char16_t next = lex_.nextChar();   // (or a comment, first)
+            const Token t = next == u':' || next == u'/' || next == u'<' || next == u'-' ? peek() : Token();
+            if (t.type == Tok::Punct && eq(t.value, u":")) {
                 Node* n = p_.make(N::Labeled, line);
                 n->str = cur_.value;
                 checkName(n->str, false);
@@ -671,7 +684,7 @@ private:
     }
 
     Node* loopBody() {
-        if (isKw(u"function") || isKw(u"class") || isKw(u"const") || (isIdent(u"let") && peek().type == Tok::Punct && peek().value == u"[") ||
+        if (isKw(u"function") || isKw(u"class") || isKw(u"const") || (isIdent(u"let") && peek().type == Tok::Punct && eq(peek().value, u"[")) ||
             (isIdent(u"async") && peekIsFunctionAfterAsync()))
             fail("a declaration isn't allowed as a loop's body");
         ++loop_depth_;
@@ -707,7 +720,7 @@ private:
             std::vector<std::u16string> names;
             boundNames(d->a, names);
             for (const auto& name : names) {
-                if (name == u"let" && kind != kVar) fail("let can't be a name here");
+                if (eq(name, u"let") && kind != kVar) fail("let can't be a name here");
                 if (kind == kVar) addVarDecl(name);
                 else addLexical(name);
             }
@@ -893,7 +906,7 @@ private:
         }
         advance();   // function
         const bool generator = eat(u"*");
-        if (cur_.type != Tok::Identifier && !(cur_.type == Tok::Keyword && (cur_.value == u"yield" || cur_.value == u"await"))) fail("a function declaration needs a name");
+        if (cur_.type != Tok::Identifier && !(cur_.type == Tok::Keyword && (eq(cur_.value, u"yield") || eq(cur_.value, u"await")))) fail("a function declaration needs a name");
         checkName(cur_.value, true);
         Node* n = p_.make(N::FunctionDecl, line);
         n->str = cur_.value;
@@ -952,7 +965,7 @@ private:
         base_lexical_depth_ = outer_base;
         fn_ = outer;
         strict_ = outer_strict;
-        fn->source = std::u16string(src_.substr(begin, prev_end_ - begin));
+        fn->source = src_.substr(begin, prev_end_ - begin);
         return fn;
     }
 
@@ -1109,7 +1122,7 @@ private:
         base_lexical_depth_ = outer_base;
         fn_ = outer;
         strict_ = outer_strict;
-        fn->source = std::u16string(src_.substr(begin, prev_end_ - begin));
+        fn->source = src_.substr(begin, prev_end_ - begin);
         return fn;
     }
 
@@ -1130,7 +1143,7 @@ private:
             const uint32_t mbegin = cur_.begin;
             if (isIdent(u"static")) {
                 const Token t = peek();
-                if (!(t.type == Tok::Punct && (t.value == u"(" || t.value == u"="))) {
+                if (!(t.type == Tok::Punct && (eq(t.value, u"(") || eq(t.value, u"=")))) {
                     advance();
                     m->flags |= kStatic;
                     if (is(u"{")) {
@@ -1145,7 +1158,7 @@ private:
             bool is_async = false, generator = false;
             if (isIdent(u"async")) {
                 const Token t = peek();
-                if (!(t.type == Tok::Punct && (t.value == u"(" || t.value == u"=")) && !t.newline_before) {
+                if (!(t.type == Tok::Punct && (eq(t.value, u"(") || eq(t.value, u"="))) && !t.newline_before) {
                     is_async = true;
                     advance();
                 }
@@ -1153,14 +1166,14 @@ private:
             if (eat(u"*")) generator = true;
             if ((isIdent(u"get") || isIdent(u"set")) && !is_async && !generator) {
                 const Token t = peek();
-                if (!(t.type == Tok::Punct && (t.value == u"(" || t.value == u"=" || t.value == u";" || t.value == u"}"))) {
+                if (!(t.type == Tok::Punct && (eq(t.value, u"(") || eq(t.value, u"=") || eq(t.value, u";") || eq(t.value, u"}")))) {
                     m->flags |= isIdent(u"get") ? kGetter : kSetter;
                     advance();
                 }
             }
             propertyName(m);
             if (is(u"(")) {
-                const bool is_ctor = !(m->flags & (kStatic | kComputed)) && m->str == u"constructor" && m->a == nullptr;
+                const bool is_ctor = !(m->flags & (kStatic | kComputed)) && eq(m->str, u"constructor") && m->a == nullptr;
                 derived_ctor_next_ = is_ctor && n->a != nullptr;
                 FunctionInfo* f = functionRest(m->str, true, false, mbegin, is_async, generator);
                 f->is_async = is_async;
@@ -1220,7 +1233,7 @@ private:
         ctor->derived = n->a != nullptr;
         for (Node* m : n->kids)
             if ((m->flags & kField) && !(m->flags & kStatic)) ctor->fields.push_back(m);
-        ctor->source = std::u16string(src_.substr(begin, prev_end_ - begin));
+        ctor->source = src_.substr(begin, prev_end_ - begin);
         n->fn = ctor;
         strict_ = saved_strict;
     }
@@ -1250,7 +1263,7 @@ private:
     Node* bindingTarget() {
         Depth guard(*this);
         const uint32_t line = cur_.line;
-        if (cur_.type == Tok::Identifier || (cur_.type == Tok::Keyword && (cur_.value == u"yield" || cur_.value == u"await"))) {
+        if (cur_.type == Tok::Identifier || (cur_.type == Tok::Keyword && (eq(cur_.value, u"yield") || eq(cur_.value, u"await")))) {
             Node* n = p_.make(N::Identifier, line);
             n->str = cur_.value;
             checkName(n->str, true);
@@ -1334,7 +1347,7 @@ private:
         if (!e) fail("invalid assignment target");
         switch (e->kind) {
             case N::Identifier:
-                if (strict_ && (e->str == u"eval" || e->str == u"arguments")) fail("can't assign to eval or arguments in strict code");
+                if (strict_ && (eq(e->str, u"eval") || eq(e->str, u"arguments"))) fail("can't assign to eval or arguments in strict code");
                 return e;
             case N::Member:
                 if (binding) fail("invalid destructuring target");
@@ -1409,22 +1422,22 @@ private:
     }
 
     static Op assignOp(const std::u16string& v) {
-        if (v == u"=") return Op::None;
-        if (v == u"+=") return Op::Add;
-        if (v == u"-=") return Op::Sub;
-        if (v == u"*=") return Op::Mul;
-        if (v == u"/=") return Op::Div;
-        if (v == u"%=") return Op::Mod;
-        if (v == u"**=") return Op::Exp;
-        if (v == u"<<=") return Op::Shl;
-        if (v == u">>=") return Op::Shr;
-        if (v == u">>>=") return Op::UShr;
-        if (v == u"&=") return Op::BitAnd;
-        if (v == u"|=") return Op::BitOr;
-        if (v == u"^=") return Op::BitXor;
-        if (v == u"&&=") return Op::And;
-        if (v == u"||=") return Op::Or;
-        if (v == u"?\?=") return Op::Nullish;
+        if (eq(v, u"=")) return Op::None;
+        if (eq(v, u"+=")) return Op::Add;
+        if (eq(v, u"-=")) return Op::Sub;
+        if (eq(v, u"*=")) return Op::Mul;
+        if (eq(v, u"/=")) return Op::Div;
+        if (eq(v, u"%=")) return Op::Mod;
+        if (eq(v, u"**=")) return Op::Exp;
+        if (eq(v, u"<<=")) return Op::Shl;
+        if (eq(v, u">>=")) return Op::Shr;
+        if (eq(v, u">>>=")) return Op::UShr;
+        if (eq(v, u"&=")) return Op::BitAnd;
+        if (eq(v, u"|=")) return Op::BitOr;
+        if (eq(v, u"^=")) return Op::BitXor;
+        if (eq(v, u"&&=")) return Op::And;
+        if (eq(v, u"||=")) return Op::Or;
+        if (eq(v, u"?\?=")) return Op::Nullish;
         return Op::Eq;   // not an assignment
     }
 
@@ -1455,20 +1468,20 @@ private:
             const std::u16string& v = t.value;
             const bool punct = t.type == Tok::Punct;
             if (closed >= 0) {
-                if (!(punct && v == u"=>" && !t.newline_before)) not_arrow_.insert(static_cast<uint32_t>(closed));
+                if (!(punct && eq(v, u"=>") && !t.newline_before)) not_arrow_.insert(static_cast<uint32_t>(closed));
                 closed = -1;
             }
-            if (punct && v == u"/") break;   // division or a regex: lexed without knowing which
-            if (punct && v == u"/=") break;
+            if (punct && eq(v, u"/")) break;   // division or a regex: lexed without knowing which
+            if (punct && eq(v, u"/=")) break;
             if (n >= kLook) {
                 // Only the brackets, now, to the ")".
-                if (punct && (v == u"(" || v == u"[" || v == u"{")) {
+                if (punct && (eq(v, u"(") || eq(v, u"[") || eq(v, u"{"))) {
                     ++depth;
-                    opens.push_back(v == u"(" ? static_cast<int64_t>(t.begin) : -1);
-                } else if (punct && (v == u")" || v == u"]" || v == u"}")) {
+                    opens.push_back(eq(v, u"(") ? static_cast<int64_t>(t.begin) : -1);
+                } else if (punct && (eq(v, u")") || eq(v, u"]") || eq(v, u"}"))) {
                     if (--depth == 0) {
                         const Token after = lex_.next(false);
-                        answer = lex_.error.empty() && after.type == Tok::Punct && after.value == u"=>" && !after.newline_before;
+                        answer = lex_.error.empty() && after.type == Tok::Punct && eq(after.value, u"=>") && !after.newline_before;
                         break;
                     }
                     if (!opens.empty()) {
@@ -1480,28 +1493,28 @@ private:
             }
             if (depth == 1 && !in_default) {
                 // Straight inside: names, patterns, rest, defaults, commas.
-                const bool ok = t.type == Tok::Identifier || (punct && (v == u"," || v == u"..." || v == u"[" || v == u"{" || v == u"=" || v == u")"));
+                const bool ok = t.type == Tok::Identifier || (punct && (eq(v, u",") || eq(v, u"...") || eq(v, u"[") || eq(v, u"{") || eq(v, u"=") || eq(v, u")")));
                 if (!ok) {
                     answer = false;
                     break;
                 }
             }
-            if (punct && (v == u"(" || v == u"[" || v == u"{")) {
+            if (punct && (eq(v, u"(") || eq(v, u"[") || eq(v, u"{"))) {
                 ++depth;
-                opens.push_back(v == u"(" ? static_cast<int64_t>(t.begin) : -1);
-            } else if (punct && (v == u")" || v == u"]" || v == u"}")) {
+                opens.push_back(eq(v, u"(") ? static_cast<int64_t>(t.begin) : -1);
+            } else if (punct && (eq(v, u")") || eq(v, u"]") || eq(v, u"}"))) {
                 if (--depth == 0) {
                     const Token after = lex_.next(false);
-                    answer = lex_.error.empty() && after.type == Tok::Punct && after.value == u"=>" && !after.newline_before;
+                    answer = lex_.error.empty() && after.type == Tok::Punct && eq(after.value, u"=>") && !after.newline_before;
                     break;
                 }
                 if (!opens.empty()) {
                     closed = opens.back();
                     opens.pop_back();
                 }
-            } else if (depth == 1 && punct && v == u"=") {
+            } else if (depth == 1 && punct && eq(v, u"=")) {
                 in_default = true;
-            } else if (depth == 1 && punct && v == u",") {
+            } else if (depth == 1 && punct && eq(v, u",")) {
                 in_default = false;
             }
         }
@@ -1586,7 +1599,7 @@ private:
         strict_ = outer_strict;
         // An arrow's `arguments` and `this` are its enclosing function's.
         if (fn->uses_arguments) outer->uses_arguments = true;
-        fn->source = std::u16string(src_.substr(begin, prev_end_ - begin));
+        fn->source = src_.substr(begin, prev_end_ - begin);
         n->fn = fn;
         return n;
     }
@@ -1596,9 +1609,12 @@ private:
         const uint32_t line = cur_.line;
         const uint32_t begin = cur_.begin;
         // Arrows: `x =>`, `(…) =>`, `async x =>`, `async (…) =>`.
-        if (cur_.type == Tok::Identifier || (cur_.type == Tok::Keyword && (cur_.value == u"yield" || cur_.value == u"await"))) {
-            const Token t = peek();
-            if (t.type == Tok::Punct && t.value == u"=>" && !t.newline_before) {
+        if (cur_.type == Tok::Identifier || (cur_.type == Tok::Keyword && (eq(cur_.value, u"yield") || eq(cur_.value, u"await")))) {
+            // (The token after only when it may matter: read again after it, it's work
+            // for every name there is.)
+            const char16_t next = lex_.nextChar();
+            const Token t = next == u'=' || next == u'/' || isIdent(u"async") ? peek() : Token();
+            if (t.type == Tok::Punct && eq(t.value, u"=>") && !t.newline_before) {
                 FunctionInfo* fn = newFunction();
                 fn->arrow = true;
                 fn->strict = strict_;
@@ -1624,7 +1640,7 @@ private:
                     if (!is(u"=>")) fail("expected =>");
                     return arrowBody(fn, begin);
                 }
-                if (t.type == Tok::Punct && t.value == u"(") {
+                if (t.type == Tok::Punct && eq(t.value, u"(")) {
                     const size_t pos = lex_.pos();
                     const uint32_t lline = lex_.line();
                     const Token saved = cur_;
@@ -1640,7 +1656,7 @@ private:
         if (is(u"(")) {
             if (Node* arrow = tryArrowParams(false, begin)) return arrow;
         }
-        if ((cur_.type == Tok::Identifier && cur_.value == u"yield") && fn_->is_generator) {
+        if ((cur_.type == Tok::Identifier && eq(cur_.value, u"yield")) && fn_->is_generator) {
             if (cur_.escaped) fail("yield can't be written with escapes");
             if (in_params_) fail("yield isn't allowed in parameters");
             Node* y = p_.make(N::Yield, line);
@@ -1687,35 +1703,39 @@ private:
     int precedence(Op& op, N& kind) const {
         kind = N::Binary;
         if (cur_.type == Tok::Keyword) {
-            if (cur_.value == u"instanceof") { op = Op::InstanceOf; return 10; }
-            if (cur_.value == u"in" && !no_in_) { op = Op::In; return 10; }
+            if (eq(cur_.value, u"instanceof")) { op = Op::InstanceOf; return 10; }
+            if (eq(cur_.value, u"in") && !no_in_) { op = Op::In; return 10; }
             return -1;
         }
         if (cur_.type != Tok::Punct) return -1;
         const std::u16string& v = cur_.value;
-        if (v == u"??") { op = Op::Nullish; kind = N::Logical; return 1; }
-        if (v == u"||") { op = Op::Or; kind = N::Logical; return 2; }
-        if (v == u"&&") { op = Op::And; kind = N::Logical; return 3; }
-        if (v == u"|") { op = Op::BitOr; return 4; }
-        if (v == u"^") { op = Op::BitXor; return 5; }
-        if (v == u"&") { op = Op::BitAnd; return 6; }
-        if (v == u"==") { op = Op::Eq; return 7; }
-        if (v == u"!=") { op = Op::Ne; return 7; }
-        if (v == u"===") { op = Op::StrictEq; return 7; }
-        if (v == u"!==") { op = Op::StrictNe; return 7; }
-        if (v == u"<") { op = Op::Lt; return 10; }
-        if (v == u">") { op = Op::Gt; return 10; }
-        if (v == u"<=") { op = Op::Le; return 10; }
-        if (v == u">=") { op = Op::Ge; return 10; }
-        if (v == u"<<") { op = Op::Shl; return 11; }
-        if (v == u">>") { op = Op::Shr; return 11; }
-        if (v == u">>>") { op = Op::UShr; return 11; }
-        if (v == u"+") { op = Op::Add; return 12; }
-        if (v == u"-") { op = Op::Sub; return 12; }
-        if (v == u"*") { op = Op::Mul; return 13; }
-        if (v == u"/") { op = Op::Div; return 13; }
-        if (v == u"%") { op = Op::Mod; return 13; }
-        if (v == u"**") { op = Op::Exp; return 14; }
+        switch (v[0]) {   // (what mostly ends an expression)
+            case u')': case u',': case u';': case u'}': case u']': case u':': return -1;
+            default: break;
+        }
+        if (eq(v, u"??")) { op = Op::Nullish; kind = N::Logical; return 1; }
+        if (eq(v, u"||")) { op = Op::Or; kind = N::Logical; return 2; }
+        if (eq(v, u"&&")) { op = Op::And; kind = N::Logical; return 3; }
+        if (eq(v, u"|")) { op = Op::BitOr; return 4; }
+        if (eq(v, u"^")) { op = Op::BitXor; return 5; }
+        if (eq(v, u"&")) { op = Op::BitAnd; return 6; }
+        if (eq(v, u"==")) { op = Op::Eq; return 7; }
+        if (eq(v, u"!=")) { op = Op::Ne; return 7; }
+        if (eq(v, u"===")) { op = Op::StrictEq; return 7; }
+        if (eq(v, u"!==")) { op = Op::StrictNe; return 7; }
+        if (eq(v, u"<")) { op = Op::Lt; return 10; }
+        if (eq(v, u">")) { op = Op::Gt; return 10; }
+        if (eq(v, u"<=")) { op = Op::Le; return 10; }
+        if (eq(v, u">=")) { op = Op::Ge; return 10; }
+        if (eq(v, u"<<")) { op = Op::Shl; return 11; }
+        if (eq(v, u">>")) { op = Op::Shr; return 11; }
+        if (eq(v, u">>>")) { op = Op::UShr; return 11; }
+        if (eq(v, u"+")) { op = Op::Add; return 12; }
+        if (eq(v, u"-")) { op = Op::Sub; return 12; }
+        if (eq(v, u"*")) { op = Op::Mul; return 13; }
+        if (eq(v, u"/")) { op = Op::Div; return 13; }
+        if (eq(v, u"%")) { op = Op::Mod; return 13; }
+        if (eq(v, u"**")) { op = Op::Exp; return 14; }
         return -1;
     }
 
@@ -1754,12 +1774,12 @@ private:
         Op op = Op::None;
         if (cur_.type == Tok::Punct) {
             const std::u16string& v = cur_.value;
-            if (v == u"!") op = Op::Not;
-            else if (v == u"-") op = Op::Neg;
-            else if (v == u"+") op = Op::Plus;
-            else if (v == u"~") op = Op::BitNot;
-            else if (v == u"++" || v == u"--") {
-                const Op u = v == u"++" ? Op::Inc : Op::Dec;
+            if (eq(v, u"!")) op = Op::Not;
+            else if (eq(v, u"-")) op = Op::Neg;
+            else if (eq(v, u"+")) op = Op::Plus;
+            else if (eq(v, u"~")) op = Op::BitNot;
+            else if (eq(v, u"++") || eq(v, u"--")) {
+                const Op u = eq(v, u"++") ? Op::Inc : Op::Dec;
                 advance();
                 Node* n = p_.make(N::Update, line);
                 n->op = u;
@@ -1770,10 +1790,10 @@ private:
                 return n;
             }
         } else if (cur_.type == Tok::Keyword) {
-            if (cur_.value == u"typeof") op = Op::TypeOf;
-            else if (cur_.value == u"void") op = Op::Void;
-            else if (cur_.value == u"delete") op = Op::Delete;
-        } else if (cur_.type == Tok::Identifier && cur_.value == u"await" && fn_->is_async) {
+            if (eq(cur_.value, u"typeof")) op = Op::TypeOf;
+            else if (eq(cur_.value, u"void")) op = Op::Void;
+            else if (eq(cur_.value, u"delete")) op = Op::Delete;
+        } else if (cur_.type == Tok::Identifier && eq(cur_.value, u"await") && fn_->is_async) {
             if (cur_.escaped) fail("await can't be written with escapes");
             if (in_params_) fail("await isn't allowed in parameters");
             advance();
@@ -1791,11 +1811,11 @@ private:
         }
         Node* e = leftHandSide();
         // Postfix ++ and --, on the same line.
-        if (cur_.type == Tok::Punct && (cur_.value == u"++" || cur_.value == u"--") && !cur_.newline_before) {
+        if (cur_.type == Tok::Punct && (eq(cur_.value, u"++") || eq(cur_.value, u"--")) && !cur_.newline_before) {
             if (e->kind != N::Identifier && e->kind != N::Member) fail("invalid operand for ++ or --");
             toPattern(e, false);
             Node* n = p_.make(N::Update, line);
-            n->op = cur_.value == u"++" ? Op::Inc : Op::Dec;
+            n->op = eq(cur_.value, u"++") ? Op::Inc : Op::Dec;
             n->a = e;
             advance();
             return n;
@@ -1907,7 +1927,7 @@ private:
                 else fail("expected a property name after .");
                 // A function reading its own `name.arguments` (old cookie helpers do):
                 // its calls make an arguments object, and give it that while they run.
-                if (m->str == u"arguments" && e->kind == N::Identifier && fn_ && !fn_->arrow && !fn_->name.empty() && e->str == fn_->name) {
+                if (eq(m->str, u"arguments") && e->kind == N::Identifier && fn_ && !fn_->arrow && !fn_->name.empty() && e->str == fn_->name) {
                     fn_->own_arguments = true;
                     fn_->uses_arguments = true;
                 }
@@ -2040,29 +2060,29 @@ private:
                 checkName(cur_.value, false);
                 Node* n = p_.make(N::Identifier, line);
                 n->str = cur_.value;
-                if (n->str == u"arguments") markArguments();
-                if (n->str == u"eval") fn_->scope_escapes = true;   // a direct eval can declare and capture
+                if (eq(n->str, u"arguments")) markArguments();
+                if (eq(n->str, u"eval")) fn_->scope_escapes = true;   // a direct eval can declare and capture
                 advance();
                 return n;
             }
             case Tok::Keyword: {
                 const std::u16string& k = cur_.value;
-                if (k == u"this") {
+                if (eq(k, u"this")) {
                     advance();
                     return p_.make(N::This, line);
                 }
-                if (k == u"null") {
+                if (eq(k, u"null")) {
                     advance();
                     return p_.make(N::Null, line);
                 }
-                if (k == u"true" || k == u"false") {
+                if (eq(k, u"true") || eq(k, u"false")) {
                     Node* n = p_.make(N::Boolean, line);
-                    n->flags = k == u"true";
+                    n->flags = eq(k, u"true");
                     advance();
                     return n;
                 }
-                if (k == u"function") return functionExpression();
-                if (k == u"class") {
+                if (eq(k, u"function")) return functionExpression();
+                if (eq(k, u"class")) {
                     advance();
                     Node* n = p_.make(N::ClassExpr, line);
                     if (cur_.type == Tok::Identifier) {
@@ -2124,13 +2144,13 @@ private:
         advance();   // function
         const bool generator = eat(u"*");
         Node* n = p_.make(N::FunctionExpr, line);
-        if (cur_.type == Tok::Identifier || (cur_.type == Tok::Keyword && (cur_.value == u"yield" || cur_.value == u"await"))) {
+        if (cur_.type == Tok::Identifier || (cur_.type == Tok::Keyword && (eq(cur_.value, u"yield") || eq(cur_.value, u"await")))) {
             // An expression's own name follows its own rules for yield and await.
-            if (generator && cur_.value == u"yield") fail("yield can't name a generator expression");
-            if (is_async && cur_.value == u"await") fail("await can't name an async function expression");
-            if (cur_.value == u"yield" && strict_) fail("yield can't be a name here");
-            if (strict_ && (cur_.value == u"eval" || cur_.value == u"arguments" || strictReserved(cur_.value))) fail("'" + utf8(cur_.value) + "' can't be a name here");
-            if (cur_.value == u"await" && p_.module) fail("await can't be a name here");
+            if (generator && eq(cur_.value, u"yield")) fail("yield can't name a generator expression");
+            if (is_async && eq(cur_.value, u"await")) fail("await can't name an async function expression");
+            if (eq(cur_.value, u"yield") && strict_) fail("yield can't be a name here");
+            if (strict_ && (eq(cur_.value, u"eval") || eq(cur_.value, u"arguments") || strictReserved(cur_.value))) fail("'" + utf8(cur_.value) + "' can't be a name here");
+            if (eq(cur_.value, u"await") && p_.module) fail("await can't be a name here");
             n->str = cur_.value;
             advance();
         }
@@ -2179,7 +2199,7 @@ private:
             bool is_async = false, generator = false;
             if (isIdent(u"async")) {
                 const Token t = peek();
-                if (!(t.type == Tok::Punct && (t.value == u"(" || t.value == u":" || t.value == u"," || t.value == u"}" || t.value == u"=")) && !t.newline_before) {
+                if (!(t.type == Tok::Punct && (eq(t.value, u"(") || eq(t.value, u":") || eq(t.value, u",") || eq(t.value, u"}") || eq(t.value, u"="))) && !t.newline_before) {
                     is_async = true;
                     advance();
                 }
@@ -2187,12 +2207,12 @@ private:
             if (eat(u"*")) generator = true;
             if ((isIdent(u"get") || isIdent(u"set")) && !is_async && !generator) {
                 const Token t = peek();
-                if (!(t.type == Tok::Punct && (t.value == u"(" || t.value == u":" || t.value == u"," || t.value == u"}" || t.value == u"="))) {
+                if (!(t.type == Tok::Punct && (eq(t.value, u"(") || eq(t.value, u":") || eq(t.value, u",") || eq(t.value, u"}") || eq(t.value, u"=")))) {
                     prop->flags |= isIdent(u"get") ? kGetter : kSetter;
                     advance();
                 }
             }
-            const bool plain_name = cur_.type == Tok::Identifier || (cur_.type == Tok::Keyword && (cur_.value == u"yield" || cur_.value == u"await"));
+            const bool plain_name = cur_.type == Tok::Identifier || (cur_.type == Tok::Keyword && (eq(cur_.value, u"yield") || eq(cur_.value, u"await")));
             propertyName(prop);
             if (is(u"(")) {
                 prop->flags |= kMethodProp;
@@ -2217,7 +2237,7 @@ private:
                 checkName(prop->str, false);
                 Node* id = p_.make(N::Identifier, prop->line);
                 id->str = prop->str;
-                if (id->str == u"arguments") markArguments();
+                if (eq(id->str, u"arguments")) markArguments();
                 if (is(u"=")) {
                     advance();
                     Node* as = p_.make(N::Assign, prop->line);
@@ -2280,7 +2300,8 @@ private:
 std::unique_ptr<Program> parse(std::u16string_view source, std::string& error, bool strict, bool module, const EvalContext* eval) {
     auto prog = std::make_unique<Program>();
     prog->module = module;
-    Parser parser(source, *prog, strict);
+    prog->text.assign(source);
+    Parser parser(prog->text, *prog, strict);
     if (module) parser.setModule();
     if (eval) parser.setEvalContext(*eval);
     // Where each line starts, for the columns errors report.
