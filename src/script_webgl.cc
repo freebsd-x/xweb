@@ -481,6 +481,26 @@ void clearTexture(GlCanvas& c, GLenum target, GLenum format, GLsizei levels, GLs
     });
 }
 
+// One level of the bound texture, made by a copy with this internal format, zeros.
+void clearLevel(GlCanvas& c, GLenum target, GLint level, GLenum format, GLsizei w, GLsizei h) {
+    if (format == GL_ALPHA || format == GL_LUMINANCE || format == GL_LUMINANCE_ALPHA || format == GL_RGB || format == GL_RGBA) {
+        constexpr GLsizei kRows = 64;   // at a time
+        const std::vector<uint8_t> zeros(static_cast<size_t>(w) * static_cast<size_t>(std::min(h, kRows)) * 4);
+        const OwnTransfer own(false);
+        for (GLsizei y = 0; y < h; y += kRows) gl.glTexSubImage2D(target, level, 0, y, w, std::min(kRows, h - y), format, GL_UNSIGNED_BYTE, zeros.data());
+    } else {
+        GLint name = 0;
+        gl.glGetIntegerv(target == GL_TEXTURE_2D ? GL_TEXTURE_BINDING_2D : GL_TEXTURE_BINDING_CUBE_MAP, &name);
+        const GLenum at = attachmentOf(format);
+        clearingInto(c, [&] {
+            gl.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, at, target, static_cast<GLuint>(name), level);
+            clearAttached(at);
+            gl.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, at, GL_TEXTURE_2D, 0, 0);
+        });
+    }
+    settle();
+}
+
 // The drawing buffer made (again) at this size, cleared.
 bool allocate(GlCanvas& c, uint32_t w, uint32_t h) {
     keepErrors(c);
@@ -1693,7 +1713,18 @@ void PageScript::Impl::installWebGL() {
     GL_FN("deleteShader", 1, gl.glDeleteShader(U(0)));
     GL_FN("deleteTexture", 1, { const GLuint n = U(0); gl.glDeleteTextures(1, &n); });
     GL_FN("deleteVertexArray", 1, { const GLuint n = U(0); gl.glDeleteVertexArrays(1, &n); });
-    GL_FN("copyTexImage2D", 8, readingDefault(*c, [&] { gl.glCopyTexImage2D(U(0), I(1), U(2), I(3), I(4), I(5), I(6), I(7)); }));
+    GL_FN("copyTexImage2D", 8, {
+        keepErrors(*c);
+        readingDefault(*c, [&] { gl.glCopyTexImage2D(U(0), I(1), U(2), I(3), I(4), I(5), I(6), I(7)); });
+        // What's outside what's copied from is zeros (not whatever was there): all of it
+        // made so, then copied again, which leaves those be.
+        const int64_t x = I(3), y = I(4), w = I(5), h = I(6);
+        const bool inside = !c->read_fbo && x >= 0 && y >= 0 && x + w <= static_cast<int64_t>(c->width) && y + h <= static_cast<int64_t>(c->height);
+        if (!inside && w > 0 && h > 0 && storageMade(*c)) {
+            clearLevel(*c, U(0), I(1), U(2), I(5), I(6));
+            readingDefault(*c, [&] { gl.glCopyTexSubImage2D(U(0), I(1), 0, 0, I(3), I(4), I(5), I(6)); });
+        }
+    });
     GL_FN("copyTexSubImage2D", 8, readingDefault(*c, [&] { gl.glCopyTexSubImage2D(U(0), I(1), I(2), I(3), I(4), I(5), I(6), I(7)); }));
     GL_FN("pixelStorei", 2, {
         const GLenum pname = U(0);
@@ -1718,6 +1749,9 @@ void PageScript::Impl::installWebGL() {
 
     // Draws: each attribute the program may read has a buffer, or nothing is drawn.
     const auto attribsBacked = [](GlCanvas& c) {
+        GLint program = 0;
+        gl.glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+        if (!program) return c.fail(GL_INVALID_OPERATION), false;
         for (GLint i = 0; i < c.max_attribs; ++i) {
             GLint enabled = 0, buffer = 0;
             gl.glGetVertexAttribiv(static_cast<GLuint>(i), GL_VERTEX_ATTRIB_ARRAY_ENABLED, &enabled);
@@ -2432,6 +2466,16 @@ void PageScript::Impl::installWebGL() {
         std::span<uint8_t> bytes;
         GlCanvas* c = self->glUse(v[0]);
         if (!c) return Value::undefined();
+        // (Out of a pixel buffer: so many bytes, from an offset in it.)
+        if (arg(a, 7).isNumber()) {
+            const double size = r.toNumber(arg(a, 7)), from = r.toNumber(arg(a, 8));
+            if (!compressedAllowed(*c, U(2))) return c->fail(GL_INVALID_ENUM), Value::undefined();
+            if (!pixelBuffer(false)) return c->fail(GL_INVALID_OPERATION), Value::undefined();
+            if (!(size >= 0 && size <= 0x7FFFFFFF) || !(from >= 0 && from <= 0x7FFFFFFF)) return c->fail(GL_INVALID_VALUE), Value::undefined();
+            if (!textureBound(*c, U(0)) || !blocksWhole(*c, U(2), I(1), I(3), I(4))) return Value::undefined();
+            gl.glCompressedTexImage2D(U(0), I(1), U(2), I(3), I(4), I(5), static_cast<GLsizei>(size), reinterpret_cast<const void*>(static_cast<uintptr_t>(from)));
+            return Value::undefined();
+        }
         if (!r.bufferSpan(arg(a, 7), bytes) || pixelBuffer(false)) return c->fail(GL_INVALID_OPERATION), Value::undefined();
         if (!compressedAllowed(*c, U(2))) return c->fail(GL_INVALID_ENUM), Value::undefined();
         if (!textureBound(*c, U(0)) || !blocksWhole(*c, U(2), I(1), I(3), I(4))) return Value::undefined();
@@ -2444,6 +2488,15 @@ void PageScript::Impl::installWebGL() {
         std::span<uint8_t> bytes;
         GlCanvas* c = self->glUse(v[0]);
         if (!c) return Value::undefined();
+        // (Out of a pixel buffer: so many bytes, from an offset in it.)
+        if (arg(a, 8).isNumber()) {
+            const double size = r.toNumber(arg(a, 8)), from = r.toNumber(arg(a, 9));
+            if (!compressedAllowed(*c, U(6))) return c->fail(GL_INVALID_ENUM), Value::undefined();
+            if (!pixelBuffer(false)) return c->fail(GL_INVALID_OPERATION), Value::undefined();
+            if (!(size >= 0 && size <= 0x7FFFFFFF) || !(from >= 0 && from <= 0x7FFFFFFF)) return c->fail(GL_INVALID_VALUE), Value::undefined();
+            gl.glCompressedTexSubImage2D(U(0), I(1), I(2), I(3), I(4), I(5), U(6), static_cast<GLsizei>(size), reinterpret_cast<const void*>(static_cast<uintptr_t>(from)));
+            return Value::undefined();
+        }
         if (!r.bufferSpan(arg(a, 8), bytes) || pixelBuffer(false)) return c->fail(GL_INVALID_OPERATION), Value::undefined();
         if (!compressedAllowed(*c, U(6))) return c->fail(GL_INVALID_ENUM), Value::undefined();
         gl.glCompressedTexSubImage2D(U(0), I(1), I(2), I(3), I(4), I(5), U(6), static_cast<GLsizei>(bytes.size()), bytes.data());
@@ -2483,6 +2536,15 @@ void PageScript::Impl::installWebGL() {
         std::span<uint8_t> bytes;
         GlCanvas* c = self->glUse(v[0]);
         if (!c) return Value::undefined();
+        // (Out of a pixel buffer: so many bytes, from an offset in it.)
+        if (arg(a, 8).isNumber()) {
+            const double size = r.toNumber(arg(a, 8)), from = r.toNumber(arg(a, 9));
+            if (!compressedAllowed(*c, U(2))) return c->fail(GL_INVALID_ENUM), Value::undefined();
+            if (!pixelBuffer(false)) return c->fail(GL_INVALID_OPERATION), Value::undefined();
+            if (!(size >= 0 && size <= 0x7FFFFFFF) || !(from >= 0 && from <= 0x7FFFFFFF)) return c->fail(GL_INVALID_VALUE), Value::undefined();
+            gl.glCompressedTexImage3D(U(0), I(1), U(2), I(3), I(4), I(5), I(6), static_cast<GLsizei>(size), reinterpret_cast<const void*>(static_cast<uintptr_t>(from)));
+            return Value::undefined();
+        }
         if (!r.bufferSpan(arg(a, 8), bytes) || pixelBuffer(false)) return c->fail(GL_INVALID_OPERATION), Value::undefined();
         if (!compressedAllowed(*c, U(2))) return c->fail(GL_INVALID_ENUM), Value::undefined();
         gl.glCompressedTexImage3D(U(0), I(1), U(2), I(3), I(4), I(5), I(6), static_cast<GLsizei>(bytes.size()), bytes.data());
@@ -2494,6 +2556,15 @@ void PageScript::Impl::installWebGL() {
         std::span<uint8_t> bytes;
         GlCanvas* c = self->glUse(v[0]);
         if (!c) return Value::undefined();
+        // (Out of a pixel buffer: so many bytes, from an offset in it.)
+        if (arg(a, 10).isNumber()) {
+            const double size = r.toNumber(arg(a, 10)), from = r.toNumber(arg(a, 11));
+            if (!compressedAllowed(*c, U(8))) return c->fail(GL_INVALID_ENUM), Value::undefined();
+            if (!pixelBuffer(false)) return c->fail(GL_INVALID_OPERATION), Value::undefined();
+            if (!(size >= 0 && size <= 0x7FFFFFFF) || !(from >= 0 && from <= 0x7FFFFFFF)) return c->fail(GL_INVALID_VALUE), Value::undefined();
+            gl.glCompressedTexSubImage3D(U(0), I(1), I(2), I(3), I(4), I(5), I(6), I(7), U(8), static_cast<GLsizei>(size), reinterpret_cast<const void*>(static_cast<uintptr_t>(from)));
+            return Value::undefined();
+        }
         if (!r.bufferSpan(arg(a, 10), bytes) || pixelBuffer(false)) return c->fail(GL_INVALID_OPERATION), Value::undefined();
         if (!compressedAllowed(*c, U(8))) return c->fail(GL_INVALID_ENUM), Value::undefined();
         gl.glCompressedTexSubImage3D(U(0), I(1), I(2), I(3), I(4), I(5), I(6), I(7), U(8), static_cast<GLsizei>(bytes.size()), bytes.data());

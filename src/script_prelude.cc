@@ -4548,7 +4548,7 @@ const char* const kScriptPrelude = R"JS(
             this._fail(0x500);
             return false;
           }
-          const kind = t === 0x8893 ? 2 : t === 0x8F36 || t === 0x8F37 ? 0 : 1;
+          const kind = t === 0x8893 ? 2 : (t === 0x8F36 || t === 0x8F37) && o._kind ? 0 : 1;   // (one for elements may be copied, too)
           if (kind && o._kind && kind !== o._kind) { this._fail(INVALID_OPERATION); return false; }
           o._kind = o._kind || kind;
           o._bound = true;
@@ -4974,7 +4974,17 @@ const char* const kScriptPrelude = R"JS(
           }
           G.bufferSubData(this._id, t, offset, data);
         }
-        copyBufferSubData(rt, wt, ro, wo, size) { G.copyBufferSubData(this._id, rt, wt, ro, wo, size); }
+        copyBufferSubData(rt, wt, ro, wo, size) {
+          // (Not between one for elements and one that isn't.)
+          const kind = t => {
+            const p = { 0x8892: 0x8894, 0x8893: 0x8895, 0x8F36: 0x8F36, 0x8F37: 0x8F37, 0x88EB: 0x88ED, 0x88EC: 0x88EF, 0x8C8E: 0x8C8F, 0x8A11: 0x8A28 }[t];
+            const o = p && this._of('b', G.getParameter(this._id, p));
+            return o ? o._kind : 0;
+          };
+          const from = kind(rt), to = kind(wt);
+          if (from && to && from !== to) return this._fail(INVALID_OPERATION);
+          G.copyBufferSubData(this._id, rt, wt, ro, wo, size);
+        }
         getBufferSubData(t, offset, dst, dstOffset, length) {
           if (!ArrayBuffer.isView(dst)) throw new TypeError('getBufferSubData needs an ArrayBufferView');
           if (!within(dst, dstOffset, length)) return this._fail(INVALID_VALUE);
@@ -5042,7 +5052,7 @@ const char* const kScriptPrelude = R"JS(
             if (!within(data, o, n)) return this._fail(INVALID_VALUE);
             data = part(data, o, n);
           }
-          G.compressedTexImage2D(this._id, t, level, format, w, h, border, data);
+          G.compressedTexImage2D(this._id, t, level, format, w, h, border, data, +o || 0);
         }
         compressedTexSubImage2D(t, level, x, y, w, h, format, data, o, n) {
           few(arguments, 8, 'compressedTexSubImage2D');
@@ -5051,15 +5061,15 @@ const char* const kScriptPrelude = R"JS(
             if (!within(data, o, n)) return this._fail(INVALID_VALUE);
             data = part(data, o, n);
           }
-          G.compressedTexSubImage2D(this._id, t, level, x, y, w, h, format, data);
+          G.compressedTexSubImage2D(this._id, t, level, x, y, w, h, format, data, +o || 0);
         }
         compressedTexImage3D(t, level, format, w, h, d, border, data, o, n) {
           if (ArrayBuffer.isView(data) && !within(data, o, n)) return this._fail(INVALID_VALUE);
-          G.compressedTexImage3D(this._id, t, level, format, w, h, d, border, part(data, o, n));
+          G.compressedTexImage3D(this._id, t, level, format, w, h, d, border, ...(typeof data === 'number' ? [data, +o || 0] : [part(data, o, n)]));
         }
         compressedTexSubImage3D(t, level, x, y, z, w, h, d, format, data, o, n) {
           if (ArrayBuffer.isView(data) && !within(data, o, n)) return this._fail(INVALID_VALUE);
-          G.compressedTexSubImage3D(this._id, t, level, x, y, z, w, h, d, format, part(data, o, n));
+          G.compressedTexSubImage3D(this._id, t, level, x, y, z, w, h, d, format, ...(typeof data === 'number' ? [data, +o || 0] : [part(data, o, n)]));
         }
         readPixels(x, y, w, h, format, type, dst, dstOffset) {
           if (typeof dst === 'number') return G.readPixelsOffset(this._id, x, y, w, h, format, type, dst);
