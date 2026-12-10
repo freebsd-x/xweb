@@ -94,5 +94,6 @@ foreach unit : [['css', 'css_parser_test.cc'], ['style', 'style_test.cc'], ['lay
   test('xweb ' + unit[0],
     executable('xweb_' + unit[0] + '_test', 'tests/unit' / unit[1], dependencies : [xweb_dep, gtest_dep]),
     suite : 'unit',
+    timeout : 120,   # (js: about 20 s, more on a busy machine)
   )
 endforeach

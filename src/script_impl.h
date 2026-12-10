@@ -407,6 +407,19 @@ struct PageScript::Impl {
         }
     } dirty;
     std::string ready_state = "loading";
+    // The window's "load", once the scripts have run: waits for the pictures on their way
+    // (by URL), until a time when it comes anyway.
+    bool load_waits = false, load_said = false;
+    double load_by = 0;
+    std::unordered_set<std::string> load_images;
+    void sayLoaded() {
+        load_waits = false;
+        load_said = true;
+        load_images.clear();
+        ready_state = "complete";
+        fire(doc.root(), u"readystatechange", false, false);
+        fire(nullptr, u"load", false, false);
+    }
     Node* current_script = nullptr;
     std::string write_buffer;   // what the running script has document.write()n, not yet parsed
 

@@ -2191,9 +2191,21 @@ bool PageScript::runSome(double ms) {
     s.ready_state = "interactive";
     s.fire(s.doc.root(), u"readystatechange", false, false);
     s.fire(s.doc.root(), u"DOMContentLoaded", true, false);
-    s.ready_state = "complete";
-    s.fire(s.doc.root(), u"readystatechange", false, false);
-    s.fire(nullptr, u"load", false, false);
+    if (s.host.image_pending) {
+        // When its pictures are here (tick()), however they turn out; not for ever, though.
+        std::vector<Node*> todo{s.doc.root()};
+        while (!todo.empty()) {
+            Node* n = todo.back();
+            todo.pop_back();
+            if (n->isHtml("img") && !loadsLazily(n))
+                if (const auto src = imageSourceOf(n, {s.host.viewport_w, s.host.viewport_h})) s.load_images.insert(resolveUrl(s.host.base, *src));
+            todo.insert(todo.end(), n->children.begin(), n->children.end());
+        }
+        s.load_waits = true;
+        s.load_by = s.now() + 3000;
+    } else {
+        s.sayLoaded();
+    }
     s.collect();
     return true;
 }
@@ -2415,6 +2427,7 @@ std::optional<double> PageScript::dueIn() const {
     const double now = impl_->now();
     for (const Impl::Timer& t : s.timers) in = std::min(in.value_or(1e9), t.due - now);
     if (!s.frames.empty()) in = std::min(in.value_or(1e9), s.last_frames + 16 - now);
+    if (s.load_waits) in = std::min(in.value_or(1e9), s.load_images.empty() ? 0.0 : s.load_by - now);
     // XWEB_PROBE's time (see tick), on a page with nothing else to do.
     static const bool probing = std::getenv("XWEB_PROBE") != nullptr;
     if (probing && !s.probe_done) in = std::min(in.value_or(1e9), s.probe_at == 0 ? 0.0 : s.probe_at - now);
@@ -2505,6 +2518,13 @@ void PageScript::tick(bool draw) {
         s.timer_level = 0;
         s.drainMicrotasks();
     }
+    if (s.load_waits) {
+        std::erase_if(s.load_images, [&](const std::string& url) { return !s.host.image_pending(url); });
+        if (s.load_images.empty() || s.now() >= s.load_by) {
+            s.sayLoaded();
+            s.drainMicrotasks();
+        }
+    }
     if (!s.frames.empty() && draw) {
         s.last_frames = s.now();
         s.running_frames.clear();
@@ -2523,7 +2543,7 @@ void PageScript::tick(bool draw) {
 
 bool PageScript::busy() const {
     static const bool probing = std::getenv("XWEB_PROBE") != nullptr;
-    return !impl_->timers.empty() || !impl_->tasks.empty() || !impl_->frames.empty() || !impl_->sheet_events.empty() || impl_->inbox->count.load() > 0 ||
+    return !impl_->timers.empty() || !impl_->tasks.empty() || !impl_->frames.empty() || impl_->load_waits || !impl_->sheet_events.empty() || impl_->inbox->count.load() > 0 ||
            (probing && !impl_->probe_done);
 }
 

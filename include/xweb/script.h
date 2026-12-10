@@ -60,6 +60,9 @@ public:
         // `cors`: with a crossorigin attribute (so a canvas it's drawn on can be read, if
         // its server lets the page).
         std::function<void(const std::string& url, bool cors)> load_image;
+        // Whether this image (its absolute URL) is on its way: the window's "load" waits for
+        // it. Without this, it waits for none.
+        std::function<bool(const std::string& url)> image_pending;
         // A loaded image's pixels, by its URL (null if it isn't loaded): `tainted` if it's
         // another site's, which didn't let the page read it.
         std::function<std::shared_ptr<const Raster>(const std::string& url)> image_pixels;

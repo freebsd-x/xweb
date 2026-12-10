@@ -293,7 +293,11 @@ void PageScript::Impl::afterAttr(Node* n, const std::string& name, const std::st
         if (const std::optional<std::string> src = imageSourceOf(n, {host.viewport_w, host.viewport_h})) {
             if (std::find(script_images.begin(), script_images.end(), n) == script_images.end() && script_images.size() < 10000)
                 script_images.push_back(n);
-            if (!loadsLazily(n)) host.load_image(resolveUrl(host.base, *src), n->attr("crossorigin") != nullptr);
+            if (!loadsLazily(n)) {
+                const std::string url = resolveUrl(host.base, *src);
+                host.load_image(url, n->attr("crossorigin") != nullptr);
+                if (!load_said && host.image_pending) load_images.insert(url);
+            }
         }
     if (n->custom_state != 2) return;
     const CustomDefinition* def = definitionFor(n);

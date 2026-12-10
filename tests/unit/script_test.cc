@@ -2890,3 +2890,35 @@ TEST(Script, AnothersPictureTaintsACanvas) {
     EXPECT_EQ(console, "read,read,read\nSecurityError,SecurityError,SecurityError\nSecurityError,SecurityError,SecurityError\nread,read,read\n");
     EXPECT_EQ(asked, "https://example.org/own.png\nhttps://other.example/x.png cors\n");
 }
+
+// The window's "load" comes once the pictures are here, after their own; readyState says so.
+TEST(Script, LoadWaitsForPictures) {
+    const auto doc = parseHtml("<img src=a.png onload=\"console.log('a')\"><img src=lazy.png loading=lazy><script>"
+        "addEventListener('DOMContentLoaded', () => console.log('dom', document.readyState));"
+        "addEventListener('load', () => console.log('load', document.readyState));"
+        "const i = new Image(); i.onload = () => console.log('b'); i.src = 'b.png';</script>");
+    std::string console;
+    std::set<std::string> pending{"https://example.org/a.png", "https://example.org/b.png", "https://example.org/lazy.png"};
+    PageScript::Host host;
+    host.url = host.base = "https://example.org/page.html";
+    host.console = [&console](std::string_view, const std::string& text) { console += text + "\n"; };
+    host.load_image = [](const std::string&, bool) {};
+    host.image_pending = [&pending](const std::string& url) { return pending.count(url) > 0; };
+    PageScript script(*doc, host);
+    script.run([](const std::string&) { return std::nullopt; });
+    const auto came = [&](const std::string& url) {
+        pending.erase(url);
+        script.imageLoaded(url, true);
+        script.tick(true);
+    };
+    script.tick(true);
+    EXPECT_TRUE(script.busy());
+    EXPECT_EQ(console, "dom interactive\n");
+    came("https://example.org/a.png");
+    EXPECT_EQ(console, "dom interactive\na\n");
+    came("https://example.org/b.png");
+    EXPECT_EQ(console, "dom interactive\na\nb\nload complete\n");
+    script.tick(true);
+    EXPECT_FALSE(script.busy());
+    EXPECT_EQ(console, "dom interactive\na\nb\nload complete\n");
+}

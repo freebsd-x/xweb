@@ -441,6 +441,7 @@ struct Page {
     std::map<std::string, std::string> sheets;   // by absolute URL
     std::map<std::string, std::shared_ptr<LoadedImage>> images;   // by absolute URL, UI thread only
     std::set<std::string> requested;   // images asked for, loaded or not; UI thread only
+    std::multiset<std::string> images_asked;   // by its scripts, about to be requested; UI thread only
     std::set<std::string> cors_images;   // those asked for with a crossorigin attribute; UI thread only
     // Images shown where the page is now, by the last layout: fetched before the rest
     // (hanatour.com's first picture waited 7 s behind 80 the page had further down).
@@ -4371,9 +4372,12 @@ private:
         Page* raw = page.get();
         host.activate = [this](const web::Node* n) { activateNode(n); };
         host.load_image = [this, page_weak = std::weak_ptr<Page>(page)](const std::string& url, bool cors) {
+            if (std::shared_ptr<Page> p = page_weak.lock()) p->images_asked.insert(url);
             XApplication::post([this, page_weak, url, cors] {
                 std::shared_ptr<Page> p = page_weak.lock();
-                if (!p || !p->script) return;
+                if (!p) return;
+                if (const auto it = p->images_asked.find(url); it != p->images_asked.end()) p->images_asked.erase(it);
+                if (!p->script) return;
                 // To be read, and it was got without asking if it may be: got again.
                 if (cors && !sameOrigin(p->url, url) && p->cors_images.insert(url).second) {
                     p->requested.erase(url);
@@ -4449,6 +4453,9 @@ private:
             const auto it = page->sheets.find(url);
             if (it == page->sheets.end()) return std::nullopt;
             return it->second;
+        };
+        host.image_pending = [page = page.get()](const std::string& url) {
+            return page->images_asked.count(url) || (page->requested.count(url) && !page->images.count(url) && !page->failed_images.count(url));
         };
         host.image_state = [page = page.get()](const std::string& url) {
             web::PageScript::Host::ImageState st;
