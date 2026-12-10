@@ -1146,3 +1146,86 @@ TEST(Js, MachineCodeCallsOutAsTheInterpreterWould) {
                   "})()\n"),
               "19962028,five,5992|5993|5994|5995|5996|5997|5998|5999,9,6001,five,42000,2999.5,0:1000:2000:3000:4000:5000,15000");
 }
+
+// Calls from and into machine code: what they throw, where its guards leave off to the
+// interpreter midway, `this`, new objects, a collection while they run.
+TEST(Js, CallsInMachineCode) {
+    EXPECT_EQ(run(R"X(// Calls from and into machine code: what they throw, where guards leave off, this, new.
+(function () {
+  var bad = [];
+  function eq(a, b, what) { if (a !== b) bad.push(what + ': ' + String(a) + ' not ' + String(b)); }
+  var N = 300, i;
+  function add(a, b) { return a + b; }
+  var s = 0; for (i = 0; i < N; i++) s = add(s, i); eq(s, 44850, 'add');
+  eq(add('x', 1), 'x1', 'strings after numbers');
+  eq(add({ valueOf: function () { return 4; } }, 1), 5, 'valueOf');
+  if (!isNaN(add(1))) bad.push('missing argument');
+  eq(add(1, 2, 3), 3, 'extra argument');
+  // thrown through machine code, caught outside, and inside
+  function thrower(x) { if (x === 250) throw new Error('at ' + x); return x; }
+  function mid(x) { return thrower(x) + 1; }
+  function outer(x) { try { return mid(x); } catch (e) { return e.message; } }
+  for (i = 0; i < N; i++) eq(outer(i), i === 250 ? 'at 250' : i + 1, 'throw ' + i);
+  function viaGetter(o) { return o.g; }
+  var go = { get g() { throw 7; } };
+  for (i = 0; i < N; i++) viaGetter({ g: i });
+  try { viaGetter(go); bad.push('getter'); } catch (e) { eq(e, 7, 'getter'); }
+  function notFn(f) { return f(); }
+  for (i = 0; i < N; i++) notFn(Math.random);
+  try { notFn(5); bad.push('no TypeError'); } catch (e) { eq(e instanceof TypeError, true, 'TypeError'); }
+  // finally, with a return over a throw
+  var fin = 0;
+  function withFinally(x) { try { return mid(x); } finally { fin++; } }
+  for (i = 0; i < 200; i++) withFinally(i);
+  try { withFinally(250); } catch (e) { fin += 1000; }
+  eq(fin, 1201, 'finally');
+  // too deep, caught, and again
+  function deep(n) { return deep(n + 1) + 1; }
+  for (i = 0; i < 3; i++) { var name = ''; try { deep(0); } catch (e) { name = e.name; } eq(name, 'RangeError', 'deep'); }
+  function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
+  eq(fib(18), 2584, 'fib');
+  // this
+  function sloppy() { return this; }
+  function strict() { 'use strict'; return this; }
+  for (i = 0; i < N; i++) { sloppy(); strict(); }
+  eq(sloppy(), globalThis, 'sloppy this'); eq(typeof sloppy.call(5), 'object', 'boxed this');
+  eq(strict(), undefined, 'strict this'); eq(strict.call(5), 5, 'strict 5');
+  var o = { v: 3, get: function () { return this.v; }, arrow: function () { return (() => this.v)(); } };
+  for (i = 0; i < N; i++) { eq(o.get(), 3, 'method'); eq(o.arrow(), 3, 'arrow'); }
+  // new
+  function P(x) { this.x = x; }
+  function Q(x) { this.x = x; return { y: x }; }
+  function R(x) { this.x = x; return 5; }
+  for (i = 0; i < N; i++) { eq(new P(i).x, i, 'new'); eq(new Q(i).y, i, 'new object'); eq(new R(i).x, i, 'new number'); }
+  eq(Object.getPrototypeOf(new P(1)), P.prototype, 'prototype');
+  class A { constructor(x) { this.x = x; } } class B extends A { constructor(x) { super(x); this.z = (() => this.x)(); } }
+  class F { f = 9; constructor() { this.g = this.f; } }
+  for (i = 0; i < N; i++) { eq(new B(i).z, i, 'derived'); eq(new F().g, 9, 'fields'); }
+  var threw = 0; for (i = 0; i < N; i++) { try { A(); } catch (e) { threw++; } } eq(threw, N, 'class called');
+  // collections while machine code calls
+  function mk(k) { return { k: k, a: [k, k + 1] }; }
+  function keep(k) { var m = mk(k); for (var j = 0; j < 20; j++) mk(j); return m.a[1]; }
+  for (i = 0; i < 6000; i++) if (keep(i) !== i + 1) { bad.push('collected'); break; }
+  // strings as results and arguments
+  function id(x) { return x; }
+  var str = ''; for (i = 0; i < N; i++) str = id(str) + id('a'); eq(str.length, N, 'strings');
+  // a generator and an async function called from it
+  function* g() { yield 1; yield 2; } function sum() { var t = 0; for (var v of g()) t += v; return t; }
+  for (i = 0; i < N; i++) eq(sum(), 3, 'generator');
+  function viaApply() { return add.apply(null, [1, 2]) + add.call(null, 3, 4); }
+  for (i = 0; i < N; i++) eq(viaApply(), 10, 'apply');
+  // made again (and then not worth having) while calls further out are still in it
+  function again(a, n) { if (n > 0) again(a, n - 1); return a + a; }
+  for (i = 0; i < N; i++) again(1, 2);
+  eq(again('s', 150), 'ss', 'made again');
+  // the place an error is from
+  function where(n) {
+    var q = add(n, 1);
+    return q.nothing.at;
+  }
+  for (i = 0; i < N; i++) { try { where(i); } catch (e) { var st = e.stack; } }
+  eq(/where/.test(st), true, 'stack');
+  return bad.length ? bad.slice(0, 5).join(' | ') : 'ok';
+})();)X"),
+              "ok");
+}

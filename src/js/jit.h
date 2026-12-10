@@ -40,11 +40,13 @@ struct Frame {
 // instruction (`o`, its words) whose values the machine code doesn't know (an array's
 // element, a global, a property by the shapes, a string moved). Done: true. Not that
 // case: false, having changed nothing, and the interpreter runs the instruction. They
-// never throw.
+// never throw: what a call they make threw is kept by them (vm.cc's `thrown`), and the
+// false that stops the machine code there lets it go on once out of it.
 struct Helpers {
     using Fn = bool (*)(void* ctx, const uint32_t* o) noexcept;
     Fn get_elem = nullptr, set_elem = nullptr, load_free = nullptr, get_named = nullptr, set_named = nullptr;
     Fn load_cap = nullptr, store_cap = nullptr, init_cap = nullptr, mov = nullptr;
+    Fn call = nullptr, make = nullptr, load_callee = nullptr, load_this = nullptr;
 };
 
 class Code {
@@ -57,6 +59,9 @@ public:
     [[nodiscard]] bool has(uint32_t pc) const noexcept { return pc < entry_.size() && entry_[pc] >= 0; }
     // Whether pc is done here (stopping there: its fast path's guard said no).
     [[nodiscard]] bool fast(uint32_t pc) const noexcept { return pc < fast_.size() && fast_[pc]; }
+    // Whether all of it is done here, but the returns (where run stops): a call needs
+    // none of the interpreter unless a guard says no.
+    [[nodiscard]] bool whole() const noexcept { return whole_; }
     // Runs from pc (has(pc)) until an instruction the interpreter has to: its place.
     uint32_t run(Frame& f, uint32_t pc) const;
     [[nodiscard]] size_t bytes() const noexcept { return size_; }
@@ -67,6 +72,7 @@ private:
     Code() = default;
     void* mem_ = nullptr;
     size_t size_ = 0;
+    bool whole_ = false;
     std::vector<int32_t> entry_;   // per instruction word: its code's offset, or -1
     std::vector<uint8_t> fast_;    // per instruction word: done here
 };

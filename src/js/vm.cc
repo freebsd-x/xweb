@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
@@ -51,6 +52,7 @@ struct VmCode {
     std::unique_ptr<jit::Code> jit;
     uint32_t heat = 0;
     bool jit_tried = false;
+    bool light = false;   // machine code from end to end: called without runVm (runLight)
     // Where its fast paths said no, how often; those that keep saying it are left to the
     // interpreter next time it's compiled (a few times at most). Earlier code is kept:
     // calls further up may still be in it.
@@ -1997,6 +1999,7 @@ const jit::Code* compileJit(VmCode& code) {
     if (!bits.empty()) std::memcpy(bits.data(), static_cast<const void*>(code.consts.data()), bits.size() * sizeof(uint64_t));
     if (code.jit) code.jit_retired.push_back(std::move(code.jit));
     code.jit = jit::compile(code.ops, code.starts, bits, jitHelpers(), code.jit_avoid);
+    code.light = code.jit && code.jit->whole() && !code.needs_env;
     return code.jit.get();
 }
 
@@ -2023,10 +2026,15 @@ bool vmProfiling() {
 }
 }  // namespace
 
+// Whether a call can be machine code alone (runLight).
+bool Interpreter::light(const VmCode& code, const FunctionInfo* info, const Object* new_target) {
+    return code.light && (!new_target || (!info->derived && info->fields.empty()));
+}
+
 // A call from compiled code to compiled code, without Runtime::call's way round: no
 // dispatch on the kind of function, no roots to register (the arguments are the
 // caller's registers, on the stack), its frame on the call stack all the same.
-Value Interpreter::callCompiled(Object* f, VmCode& code, const Value& this_value, std::span<const Value> args, Object* new_target) {
+Value Interpreter::callCompiled(Object* f, VmCode& code, const Value& this_value, const std::span<const Value>& args, Object* new_target) {
     if (rt_.call_depth >= Runtime::kMaxCallDepth) rt_.throwError("RangeError", "too much recursion");
     ++rt_.call_depth;
     struct Down {
@@ -2047,6 +2055,7 @@ Value Interpreter::callCompiled(Object* f, VmCode& code, const Value& this_value
         }
     } frame(&info->name);
     rt_.safePoint();
+    if (light(code, info, new_target)) return callee.runLight(f, code, this_value, args, new_target);
     return callee.runVm(f, code, this_value, args, new_target);
 }
 
@@ -2121,10 +2130,42 @@ struct JitCtx {
     Object* global = nullptr;
     bool plain_global = false;
     Value* r = nullptr;
+    // `this`, if it's known (not a derived constructor's, nor one to be boxed yet); an
+    // arrow's is its closure's.
+    bool this_known = false, arrow = false;
+    bool thrown = false;   // a call from the machine code threw: t_thrown has it
+    Value this_value;
+    [[gnu::always_inline]] void setThis(const FunctionInfo* info, const Value& v) {
+        arrow = info->arrow;
+        if (arrow) return;
+        this_known = info->strict || v.isObject() || v.isNullish() || v.isEmpty();
+        if (this_known) this_value = info->strict || v.isObject() ? v : Value::object(rt->global());
+    }
 };
 
+namespace {
+// What a call from machine code threw, on its way through it (which nothing can be thrown
+// through): put here by the helper, thrown again by whoever ran the machine code. Nothing
+// runs in between.
+thread_local std::exception_ptr t_thrown;
+[[noreturn, gnu::noinline]] void throwAgain() {
+    const std::exception_ptr e = std::exchange(t_thrown, nullptr);
+    std::rethrow_exception(e);
+}
+
+// A constructor's new object, from new.target's prototype.
+Object* newThis(Runtime& rt, VmCode& code, Object* new_target) {
+    thread_local const PropertyKey key{u"prototype"};
+    const Property* own = new_target->ownLater() ? nullptr : new_target->own(key);
+    const Value proto = own && !(own->flags & kAccessor) ? own->value : rt.get(Value::object(new_target), key);
+    Object* obj = rt.newObject(proto.isObject() ? proto.asObject() : rt.object_prototype);
+    if (code.ctor_props) obj->reserveProps(code.ctor_props);
+    return obj;
+}
+}  // namespace
+
 // The JIT's calls out (jit::Helpers): each an instruction's fast path as runVm has it,
-// false (nothing done) otherwise. Nothing here throws, calls script or allocates.
+// false (nothing done) otherwise. Nothing here throws; only `call` and `make` call script.
 struct JitHelpers {
     static bool getElem(void* p, const uint32_t* o) noexcept {
         JitCtx& c = *static_cast<JitCtx*>(p);
@@ -2194,8 +2235,10 @@ struct JitHelpers {
                 return true;
             }
         }
-        if (!v.isObject() || o[3] >= c.code->get_cache.size()) return false;
-        const Property* prop = cachedGet(c.code->get_cache[o[3]], v.asObject());
+        if (o[3] >= c.code->get_cache.size()) return false;
+        Object* from = v.isObject() ? v.asObject() : v.isString() ? c.rt->string_prototype : nullptr;
+        if (!from) return false;
+        const Property* prop = cachedGet(c.code->get_cache[o[3]], from);
         if (!prop || (prop->flags & kAccessor)) return false;
         c.r[o[1]] = prop->value;
         return true;
@@ -2205,7 +2248,11 @@ struct JitHelpers {
         Object* obj = c.r[o[1]].isObject() ? c.r[o[1]].asObject() : nullptr;
         if (!obj || o[2] >= c.code->set_cache.size()) return false;
         const VmCode::PropCache& pc = c.code->set_cache[o[2]];
-        if (!pc.shape || obj->shape() != pc.shape || obj->ownLater()) return false;
+        if (!pc.shape || obj->shape() != pc.shape || obj->ownLater()) {
+            if (!cachedAdd(pc, obj)) return false;
+            obj->addShaped(const_cast<Shape*>(pc.added), Property{c.r[o[3]]});
+            return true;
+        }
         Property& prop = obj->slot(pc.slot);
         if ((prop.flags & (kAccessor | kWritable)) != kWritable) return false;
         prop.value = c.r[o[3]];
@@ -2238,6 +2285,90 @@ struct JitHelpers {
         b.initialized = true;
         return true;
     }
+    static bool loadCallee(void* p, const uint32_t* o) noexcept {
+        JitCtx& c = *static_cast<JitCtx*>(p);
+        const uint32_t as_free[] = {OpLoadFree, o[1], o[3]};
+        if (!loadFree(p, as_free)) return false;
+        c.r[o[2]] = Value::undefined();
+        return true;
+    }
+    static bool loadThis(void* p, const uint32_t* o) noexcept {
+        JitCtx& c = *static_cast<JitCtx*>(p);
+        if (c.this_known) {
+            c.r[o[1]] = c.this_value;
+            return true;
+        }
+        if (!c.arrow) return false;
+        const Env* e = c.in->functionEnv(c.closure);
+        if (!e || (!e->global_object && !e->this_initialized)) return false;
+        c.r[o[1]] = e->global_object ? Value::object(e->global_object) : e->this_value;
+        return true;
+    }
+    // A compiled function, as OpCall and OpNew go straight into one: its code, or null.
+    static VmCode* compiled(const Object* f) {
+        if (f->cls != ObjectClass::Function || !f->code || f->native || f->bound_target) return nullptr;
+        FunctionInfo* info = f->code->info;
+        return info->is_async || info->is_generator ? nullptr : vmCodeFor(info);
+    }
+    static bool call(void* p, const uint32_t* o) noexcept {
+        JitCtx& c = *static_cast<JitCtx*>(p);
+        Value* r = c.r;
+        const Value& fn = r[o[2]];
+        if (!fn.isObject()) return false;
+        Object* f = fn.asObject();
+        try {
+            c.in->here(c.code->nodes[o[6]]);
+            const std::span<const Value> args(r + o[4], o[5]);
+            if (VmCode* code = f->class_constructor ? nullptr : compiled(f)) {
+                r[o[1]] = c.in->callCompiled(f, *code, r[o[3]], args);
+                return true;
+            }
+            if (f->cls != ObjectClass::Function || !f->native || f->bound_target || c.rt->call_depth >= Runtime::kMaxCallDepth) return false;
+            Runtime& rt = *c.rt;
+            ++rt.call_depth;
+            struct Down {
+                Runtime& rt;
+                Object* saved;
+                ~Down() {
+                    --rt.call_depth;
+                    rt.construct_target = saved;
+                }
+            } down{rt, rt.construct_target};
+            rt.construct_target = nullptr;   // (called, not constructed)
+            if (f->gc_safe) {
+                r[o[1]] = f->native(rt, r[o[3]], args);
+            } else {
+                Runtime::NoGc no_gc(rt);
+                r[o[1]] = f->native(rt, r[o[3]], args);
+            }
+            return true;
+        } catch (...) {
+            t_thrown = std::current_exception();
+            c.thrown = true;
+            return false;
+        }
+    }
+    static bool make(void* p, const uint32_t* o) noexcept {
+        JitCtx& c = *static_cast<JitCtx*>(p);
+        Value* r = c.r;
+        const Value& fn = r[o[2]];
+        if (!fn.isObject() || !c.rt->isConstructor(fn)) return false;
+        Object* f = fn.asObject();
+        try {
+            c.in->here(c.code->nodes[o[5]]);
+            VmCode* code = compiled(f);
+            if (!code) return false;
+            Value v = c.in->callCompiled(f, *code, Value::undefined(), std::span<const Value>(r + o[3], o[4]), f);
+            if (v.isObject())
+                code->ctor_props = std::max<uint32_t>(code->ctor_props, std::min<uint32_t>(static_cast<uint32_t>(v.asObject()->shapedCount()), 32));
+            r[o[1]] = std::move(v);
+            return true;
+        } catch (...) {
+            t_thrown = std::current_exception();
+            c.thrown = true;
+            return false;
+        }
+    }
     static bool mov(void* p, const uint32_t* o) noexcept {
         JitCtx& c = *static_cast<JitCtx*>(p);
         c.r[o[1]] = c.r[o[2]];
@@ -2261,7 +2392,18 @@ struct JitEntry {
     Value* r;
     ThrowSite* site;
     Program* prog;
+    const FunctionInfo* info;
+    const Value* this_value;   // (null: not known yet)
 
+    // Where errors are reported from: the statement machine code ran last, if any.
+    static void siteAt(const jit::Frame& jf, const VmCode& code, const Program* prog, ThrowSite& site) {
+        if (jf.site == kNone) return;
+        const Node* n = code.nodes[code.ops[jf.site + 1]];
+        site.url = &prog->url;
+        site.line_starts = &prog->line_starts;
+        site.line = n->line;
+        site.offset = n->offset;
+    }
     // Into the machine code at pc, and back: where it stopped (the interpreter's to run).
     [[gnu::noinline]] static uint32_t enter(const JitEntry& e, uint32_t pc);
 };
@@ -2276,23 +2418,19 @@ uint32_t JitEntry::enter(const JitEntry& e, uint32_t pc) {
         st->f.budget = e.in->rt_.stepBudget();
         st->f.fuel = kJitFuel;
         st->c = JitCtx{e.in, &e.in->rt_, &code, e.closure, e.global, e.plain_global, e.r};
+        if (e.this_value) st->c.setThis(e.info, *e.this_value);
         st->f.ctx = &st->c;
     }
     jit::Frame& jf = st->f;
     jf.site = kNone;
     if (jit::stats()) jit::noteExit(256 + code.ops[pc]);
-    pc = code.jit->run(jf, pc);   // (the function's code now: a call further in may have made it again)
-    // The last statement it ran: where errors are reported from now.
-    if (jf.site != kNone) {
-        const Node* n = code.nodes[code.ops[jf.site + 1]];
-        e.site->url = &e.prog->url;
-        e.site->line_starts = &e.prog->line_starts;
-        e.site->line = n->line;
-        e.site->offset = n->offset;
-    }
+    const jit::Code* const jit = code.jit.get();   // (a call further in may make it again, or none)
+    pc = jit->run(jf, pc);
+    siteAt(jf, code, e.prog, *e.site);   // (the last statement it ran)
+    if (st->c.thrown) return pc;         // (goIn throws it again)
     if (jit::stats()) jit::noteExit(code.ops[pc]);
-    if (code.jit->fast(pc)) [[unlikely]] {
-        jitMissed(code, pc, static_cast<Opc>(code.ops[pc]));
+    if (jit->fast(pc)) [[unlikely]] {
+        if (jit == code.jit.get()) jitMissed(code, pc, static_cast<Opc>(code.ops[pc]));
         jf.fuel = kJitFuel;
     }
     return pc;
@@ -2311,13 +2449,76 @@ const jit::Helpers& jitHelpers() {
         x.store_cap = &JitHelpers::storeCap;
         x.init_cap = &JitHelpers::initCap;
         x.mov = &JitHelpers::mov;
+        x.call = &JitHelpers::call;
+        x.make = &JitHelpers::make;
+        x.load_callee = &JitHelpers::loadCallee;
+        x.load_this = &JitHelpers::loadThis;
         return x;
     }();
     return h;
 }
 }  // namespace
 
-Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::span<const Value> args, Object* new_target) {
+// What a call costs beyond its work, kept small: the function's scope and registers, the
+// machine code, its result. When that stops short of a return, runVm goes on from there.
+Value Interpreter::runLight(Object* f, VmCode& code, const Value& this_in, const std::span<const Value>& args, Object* new_target) {
+    if (stackTooDeep(rt_, static_cast<char*>(__builtin_frame_address(0)))) rt_.throwError("RangeError", "too much recursion");
+    // (Kept: a call further in may make it again, or find it isn't worth making.)
+    const jit::Code* const jit = code.jit.get();
+    Env* const closure = f->code->closure;
+    rt_.env_stack.push_back(closure);
+    const uint32_t n = code.nregs;
+    Value* const r = static_cast<Value*>(alloca(sizeof(Value) * n));
+    const size_t na = std::min<size_t>(args.size(), code.nparams);
+    for (size_t i = 0; i < na; ++i) new (&r[i]) Value(args[i]);
+    for (size_t i = na; i < n; ++i) new (&r[i]) Value();
+    struct Leave {
+        Runtime& rt;
+        Value* r;
+        uint32_t n;
+        ~Leave() {
+            rt.env_stack.pop_back();
+            for (uint32_t i = 0; i < n; ++i) r[i].~Value();
+        }
+    } leave{rt_, r, n};
+    Value made;
+    if (new_target) made = Value::object(newThis(rt_, code, new_target));
+    Object* const global = rt_.global();
+    JitState st;
+    st.f.r = r;
+    st.f.steps = rt_.stepCounter();
+    st.f.budget = rt_.stepBudget();
+    st.f.fuel = kJitFuel;
+    st.f.ctx = &st.c;
+    st.c.in = this;
+    st.c.rt = &rt_;
+    st.c.code = &code;
+    st.c.closure = closure;
+    st.c.global = global;
+    st.c.plain_global = global->cls == ObjectClass::Ordinary || global->cls == ObjectClass::Function;
+    st.c.r = r;
+    st.c.setThis(f->code->info, new_target ? made : this_in);
+    const uint32_t pc = jit->run(st.f, 0);
+    if (!st.c.thrown) {
+        const uint32_t op = code.ops[pc];
+        if (op == OpReturn) {
+            Value& v = r[code.ops[pc + 1]];
+            if (new_target && !v.isObject()) return made;
+            return std::move(v);
+        }
+        if (op == OpReturnUndef) return made;   // (undefined, unless it's a constructor)
+    }
+    JitEntry::siteAt(st.f, code, prog_.get(), throwSite());
+    if (st.c.thrown) {
+        if (code.handlers.empty()) throwAgain();
+    } else if (jit == code.jit.get() && jit->fast(pc)) {
+        jitMissed(code, pc, static_cast<Opc>(code.ops[pc]));
+    }
+    const VmResume from{r, pc, st.c.thrown, made};
+    return runVm(f, code, this_in, args, new_target, &from);
+}
+
+Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::span<const Value> args, Object* new_target, const VmResume* from) {
     // As deep as the tree-walker lets calls go, and no deeper than the stack.
     struct Depth {
         Runtime& rt;
@@ -2339,8 +2540,9 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
     } env_pop{rt_};
     const bool strict = info->strict;
     // The registers, on this stack: a collection mid-script finds what they hold there.
-    const uint32_t n = code.nregs;
-    Value* const r = static_cast<Value*>(alloca(sizeof(Value) * n));
+    // (Going on from machine code: they're the caller's, as it left them.)
+    const uint32_t n = from ? 0 : code.nregs;
+    Value* const r = from ? from->r : static_cast<Value*>(alloca(sizeof(Value) * n));
     for (uint32_t i = 0; i < n; ++i) new (&r[i]) Value();
     struct Regs {
         Value* r;
@@ -2349,7 +2551,7 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
             for (uint32_t i = 0; i < n; ++i) r[i].~Value();
         }
     } regs_guard{r, n};
-    const size_t na = std::min<size_t>(args.size(), code.nparams);
+    const size_t na = std::min<size_t>({args.size(), code.nparams, n});
     for (size_t i = 0; i < na; ++i) r[i] = args[i];
 
     // this: worked out the first time it's asked for. A derived class's constructor has
@@ -2374,12 +2576,7 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
         return this_value;
     };
     if (new_target && !derived_ctor) {
-        thread_local const PropertyKey key{u"prototype"};
-        const Property* own = new_target->ownLater() ? nullptr : new_target->own(key);
-        const Value proto = own && !(own->flags & kAccessor) ? own->value : rt_.get(Value::object(new_target), key);
-        Object* obj = rt_.newObject(proto.isObject() ? proto.asObject() : rt_.object_prototype);
-        if (code.ctor_props) obj->reserveProps(code.ctor_props);
-        this_value = Value::object(obj);
+        this_value = from ? from->made : Value::object(newThis(rt_, code, new_target));
         this_ready = true;
     }
     // A class's instance fields, on its new object (now, or at super() in a derived one).
@@ -2392,7 +2589,7 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
             obj->define(key, {v});
         }
     };
-    if (new_target && !derived_ctor && info->is_class_constructor) initFields(this_value);
+    if (new_target && !derived_ctor && info->is_class_constructor && !from) initFields(this_value);
     // Its own scope, when nested functions may see into it: what they see of `this`,
     // new.target and super (as the tree-walker's function scope), and the variables they
     // may read, in their dead zone if they're let or const.
@@ -2482,7 +2679,7 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
     const uint32_t* const ops = code.ops.data();
     Node* const* const nodes = code.nodes.data();
     const Value* const consts = code.consts.data();
-    uint32_t pc = 0;
+    uint32_t pc = from ? from->pc : 0;
     uint32_t at = 0;   // where the instruction running now starts (for its handler)
     ThrowSite& site = throwSite();   // (this thread's: looked up once)
 
@@ -2497,7 +2694,14 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
     // code's own or this loop's: nowhere else, so the interpreter's loop tests nothing
     // for it (a test at each instruction cost calls a twentieth, a call there a tenth).
     const auto goIn = [&](uint32_t at_pc) -> uint32_t {
-        return JitEntry::enter(JitEntry{this, &jst, &code, closure, global, plain_global, r, &site, prog_.get()}, at_pc);
+        const Value* known = derived_ctor ? nullptr : this_ready ? &this_value : &this_in;
+        const uint32_t to = JitEntry::enter(JitEntry{this, &jst, &code, closure, global, plain_global, r, &site, prog_.get(), info, known}, at_pc);
+        if (jst->c.thrown) [[unlikely]] {
+            jst->c.thrown = false;
+            at = to;   // (for its handler)
+            throwAgain();
+        }
+        return to;
     };
 
     const auto nameError = [&](Node* nm) {
@@ -2532,11 +2736,17 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
     };
 
     Value result;
-    for (;;) {
-        if (code.jit && code.jit->has(pc)) [[unlikely]] pc = goIn(pc);   // (then that one here)
+    bool thrown = from && from->thrown;   // (what it threw there first)
+    for (bool in = !from;; in = true) {
         bool caught = false;
         Value exception;
         try {
+            if (thrown) [[unlikely]] {
+                thrown = false;
+                at = pc;
+                throwAgain();
+            }
+            if (in && code.jit && code.jit->has(pc)) [[unlikely]] pc = goIn(pc);   // (then that one here)
             for (;;) {
                 // (All of it out of line: kept here, it cost the interpreter's loop a tenth.)
                 at = pc;

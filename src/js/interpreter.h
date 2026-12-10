@@ -174,8 +174,18 @@ public:
 
     Value callScript(Object* f, const Value& this_value, std::span<const Value> args, Object* new_target);
     // A call run by the bytecode VM (vm.cc), its frame already on the call stack.
-    Value runVm(Object* f, VmCode& code, const Value& this_value, std::span<const Value> args, Object* new_target);
-    Value callCompiled(Object* f, VmCode& code, const Value& this_value, std::span<const Value> args, Object* new_target = nullptr);
+    // (`from`: where machine code (runLight) left it, to go on from there.)
+    struct VmResume {
+        Value* r;           // the registers, the caller's
+        uint32_t pc;
+        bool thrown;        // what a call there threw is waiting (vm.cc's t_thrown)
+        const Value& made;  // as a constructor: the new object
+    };
+    Value runVm(Object* f, VmCode& code, const Value& this_value, std::span<const Value> args, Object* new_target, const VmResume* from = nullptr);
+    // The same by machine code alone, when the function's all that (VmCode::light).
+    Value runLight(Object* f, VmCode& code, const Value& this_value, const std::span<const Value>& args, Object* new_target);
+    static bool light(const VmCode& code, const FunctionInfo* info, const Object* new_target);
+    Value callCompiled(Object* f, VmCode& code, const Value& this_value, const std::span<const Value>& args, Object* new_target = nullptr);
 
 private:
     struct EnvScope {

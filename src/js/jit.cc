@@ -178,7 +178,8 @@ public:
              const std::vector<uint32_t>& avoid)
         : ops_(ops), starts_(starts), consts_(consts), helpers_(helpers), avoid_(avoid.begin(), avoid.end()) {}
 
-    bool run(std::vector<uint8_t>& out, std::vector<int32_t>& entry, std::vector<uint8_t>& is_fast) {
+    bool run(std::vector<uint8_t>& out, std::vector<int32_t>& entry, std::vector<uint8_t>& is_fast, bool& whole) {
+        whole = true;
         entry.assign(ops_.size(), -1);
         is_fast.assign(ops_.size(), 0);
         std::vector<int32_t> at(ops_.size(), -1);   // every instruction's code (an exit at least)
@@ -241,6 +242,7 @@ public:
                 }
             } else {
                 exitTo(pc);
+                if (const Opc k = static_cast<Opc>(ops_[pc]); k != OpReturn && k != OpReturnUndef) whole = false;
             }
         }
         // Falling off the end (never, as compiled: a return ends each function).
@@ -279,6 +281,8 @@ public:
                 if (run[pc] >= kRun) entry[pc] = at[pc];
             }
         }
+        if (whole && at[0] >= 0) entry[0] = at[0];   // (called straight into, however short)
+        else whole = false;
         if (std::none_of(entry.begin(), entry.end(), [](int32_t e) { return e >= 0; })) return false;   // (nowhere worth coming in)
         for (const auto& [operand, target] : jumps_) {
             if (target >= at.size() || at[target] < 0) return false;
@@ -503,6 +507,10 @@ private:
             case OpLoadCap: return callOut(helpers_.load_cap, pc);
             case OpStoreCap: return callOut(helpers_.store_cap, pc);
             case OpInitCap: return callOut(helpers_.init_cap, pc);
+            case OpCall: return callOut(helpers_.call, pc);
+            case OpNew: return callOut(helpers_.make, pc);
+            case OpLoadCallee: return callOut(helpers_.load_callee, pc);
+            case OpLoadThis: return callOut(helpers_.load_this, pc);
             case OpMov: case OpLoadLex: {
                 // A string's (counted): moved by the helper; else here.
                 a_.load(RAX, RBX, reg(o[2]));
@@ -685,7 +693,7 @@ std::unique_ptr<Code> compile(const std::vector<uint32_t>& ops, const std::vecto
     std::vector<uint8_t> bytes;
     std::unique_ptr<Code> code(new Code);
     Compiler c(ops, starts, consts, helpers, avoid);
-    if (!c.run(bytes, code->entry_, code->fast_)) return nullptr;
+    if (!c.run(bytes, code->entry_, code->fast_, code->whole_)) return nullptr;
     const size_t page = 4096;
     const size_t size = (bytes.size() + page - 1) / page * page;
     void* m = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);

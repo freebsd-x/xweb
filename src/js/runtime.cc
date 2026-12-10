@@ -2171,6 +2171,7 @@ Value Interpreter::callScript(Object* f, const Value& this_value, std::span<cons
     if (VmCode* code = vmCodeFor(info)) {
         rt_.safePoint();
         const JsProfiled profiled(info);
+        if (light(*code, info, new_target)) return runLight(f, *code, this_value, args, new_target);
         return runVm(f, *code, this_value, args, new_target);
     }
     Env* env = prepareCall(f, this_value, args, new_target);
