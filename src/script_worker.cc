@@ -251,11 +251,129 @@ void PageScript::Impl::runWorker(std::shared_ptr<Inbox> parent, std::shared_ptr<
     // Its own workers stop with it (the Impl's going does that), then it.
 }
 
+namespace {
+
+// Port ends' ids, to and from a script's array of numbers.
+Value idsTo(Runtime& rt, const std::vector<uint64_t>& ids) {
+    std::vector<Value> out;
+    for (const uint64_t id : ids) out.push_back(Value::number(static_cast<double>(id)));
+    return Value::object(rt.newArray(std::move(out)));
+}
+uint64_t idFrom(const Value& v) {
+    return v.isNumber() && v.asNumber() >= 1 && v.asNumber() < 9e15 ? static_cast<uint64_t>(v.asNumber()) : 0;
+}
+std::vector<uint64_t> idsFrom(Runtime& rt, const Value& v) {
+    std::vector<uint64_t> ids;
+    if (!v.isObject()) return ids;
+    const uint64_t n = std::min<uint64_t>(rt.lengthOf(v.asObject()), 64);
+    for (uint64_t i = 0; i < n; ++i) ids.push_back(idFrom(rt.get(v, indexKey(i))));
+    return ids;
+}
+
+}  // namespace
+
+PageScript::Impl::PortHub& PageScript::Impl::PortHub::get() {
+    static auto* hub = new PortHub;   // (never destroyed: messages may outlive main)
+    return *hub;
+}
+
+bool PageScript::Impl::PortHub::owns(uint64_t id, const std::shared_ptr<Inbox>& by) {
+    std::lock_guard lock(mu);
+    const auto it = ends.find(id);
+    return it != ends.end() && !it->second.transit && it->second.owner.lock() == by;
+}
+
+std::pair<uint64_t, uint64_t> PageScript::Impl::PortHub::pair(const std::shared_ptr<Inbox>& by) {
+    std::lock_guard lock(mu);
+    if (ends.size() >= 1024) {
+        // Those of pages that have gone.
+        std::vector<uint64_t> gone;
+        for (const auto& [id, e] : ends)
+            if (!e.transit && e.owner.expired()) gone.push_back(id);
+        for (const uint64_t id : gone) close(id);
+        if (ends.size() >= 16384) return {0, 0};
+    }
+    const uint64_t a = ++last, b = ++last;
+    ends[a].peer = b;
+    ends[b].peer = a;
+    ends[a].owner = ends[b].owner = by;
+    return {a, b};
+}
+
+// To end `id`: its engine's inbox, or kept for where it's going.
+void PageScript::Impl::PortHub::deliver(uint64_t id, std::shared_ptr<const CrossMessage> m) {
+    std::lock_guard lock(mu);
+    const auto it = ends.find(id);
+    if (it == ends.end()) return;
+    if (it->second.transit) {
+        if (it->second.pending.size() < 10'000) it->second.pending.push_back(std::move(m));
+    } else if (const std::shared_ptr<Inbox> to = it->second.owner.lock()) {
+        to->post([id, m = std::move(m)](Impl& s) { arrive(s, id, m); });
+    }
+}
+
+// Ends put in a message: no engine's, until it arrives.
+void PageScript::Impl::PortHub::release(const std::vector<uint64_t>& ids, const std::shared_ptr<Inbox>& by, CrossMessage& m) {
+    std::lock_guard lock(mu);
+    for (const uint64_t id : ids) {
+        m.ports.push_back(id);   // (each in its place, though it's not one to send)
+        if (!owns(id, by)) continue;
+        End& e = ends[id];
+        e.transit = &m;
+        e.owner.reset();
+    }
+}
+
+// The ends in a message that has arrived: that engine's. What waited for them comes
+// after it (by its inbox), when the script has the ports.
+void PageScript::Impl::PortHub::claim(const CrossMessage& m, const std::shared_ptr<Inbox>& by) {
+    std::lock_guard lock(mu);
+    for (const uint64_t id : m.ports) {
+        const auto it = ends.find(id);
+        if (it == ends.end() || it->second.transit != &m) continue;
+        it->second.transit = nullptr;
+        it->second.owner = by;
+        auto waited = std::move(it->second.pending);
+        it->second.pending.clear();
+        for (auto& w : waited) by->post([id, w = std::move(w)](Impl& s) { arrive(s, id, w); });
+    }
+}
+
+void PageScript::Impl::PortHub::close(uint64_t id) {
+    std::lock_guard lock(mu);
+    auto end = ends.extract(id);   // (out of the map before it goes: its messages may close others)
+    if (end.empty()) return;
+    if (const auto peer = ends.find(end.mapped().peer); peer != ends.end()) peer->second.peer = 0;
+}
+
+void PageScript::Impl::PortHub::arrive(Impl& s, uint64_t id, const std::shared_ptr<const CrossMessage>& m) {
+    PortHub& hub = get();
+    if (!hub.owns(id, s.inbox)) {
+        hub.deliver(id, m);   // sent on since: after it
+        return;
+    }
+    hub.claim(*m, s.inbox);
+    s.callGlobal(u"__xwebPortMessage", {Value::number(static_cast<double>(id)), wireTo(s.rt, m->items), idsTo(s.rt, m->ports)});
+}
+
+CrossMessage::~CrossMessage() {
+    if (!ports.empty()) PageScript::dropPorts(*this);
+}
+
+void PageScript::dropPorts(const CrossMessage& m) {
+    Impl::PortHub& hub = Impl::PortHub::get();
+    std::lock_guard lock(hub.mu);
+    for (const uint64_t id : m.ports)
+        if (const auto it = hub.ends.find(id); it != hub.ends.end() && it->second.transit == &m) hub.close(id);
+}
+
 void PageScript::receiveMessage(std::shared_ptr<const CrossMessage> message, const std::string& origin, const Node* from_frame) {
     Impl& s = *impl_;
     if (!message) return;
+    Impl::PortHub::get().claim(*message, s.inbox);
     s.task([&] {
-        s.callGlobal(u"__xwebFrameMessage", {wireTo(s.rt, message->items), Value::string(js::utf16(origin)), from_frame ? s.wrap(from_frame) : Value::null()});
+        s.callGlobal(u"__xwebFrameMessage", {wireTo(s.rt, message->items), Value::string(js::utf16(origin)), from_frame ? s.wrap(from_frame) : Value::null(),
+                                             idsTo(s.rt, message->ports)});
     });
     s.drainMicrotasks();
 }
@@ -276,28 +394,61 @@ void PageScript::Impl::installWorkers() {
         self->dirty = true;
         return Value::undefined();
     });
-    // __xwebFrameScope(document, window): a blank frame's document and its window, the
-    // global its scripts run with.
-    method(rt.global(), u"__xwebFrameScope", 2, [self](Runtime&, const Value&, Args a) {
+    // __xwebFrameScope(document, window, iframe): a blank frame's document and its window,
+    // the global its scripts run with. Never, for a frame sandboxed when it's made.
+    method(rt.global(), u"__xwebFrameScope", 3, [self](Runtime&, const Value&, Args a) {
         Node* d = self->node(arg(a, 0));
         if (!d || d->type != NodeType::Document || !arg(a, 1).isObject() || self->frame_scopes.size() >= 256) return Value::undefined();
-        self->frame_scopes[d] = arg(a, 1).asObject();
+        const Node* iframe = arg(a, 2).isObject() ? self->thisElement(arg(a, 2)) : nullptr;
+        if (!iframe || !sandboxRuns(iframe)) return Value::undefined();
+        self->frame_scopes[d] = {arg(a, 1).asObject(), iframe};
         return Value::undefined();
     });
-    // __xwebFramePost(iframe, wire, targetOrigin): to a frame of this page.
-    method(rt.global(), u"__xwebFramePost", 3, [self](Runtime& rt, const Value&, Args a) {
+    // MessagePorts with an end in another engine (PortHub): __xwebPortPair() makes two
+    // ends; __xwebPortPost(id, wire, ports) posts from one, to its peer;
+    // __xwebPortKeep(id, wire, ports) puts a message that had come to one back, to go
+    // with it where it's sent; __xwebPortClose(id).
+    method(rt.global(), u"__xwebPortPair", 0, [self](Runtime& rt, const Value&, Args) {
+        const auto [a, b] = PortHub::get().pair(self->inbox);
+        return idsTo(rt, {a, b});
+    });
+    for (const bool keep : {false, true})
+        method(rt.global(), keep ? u"__xwebPortKeep" : u"__xwebPortPost", 3, [self, keep](Runtime& rt, const Value&, Args a) {
+            const uint64_t id = idFrom(arg(a, 0));
+            PortHub& hub = PortHub::get();
+            if (!hub.owns(id, self->inbox)) return Value::undefined();
+            std::optional<Wire> w = wireFrom(rt, arg(a, 1));
+            if (!w) rt.throwError("TypeError", "a message that couldn't be sent");
+            const std::vector<uint64_t> ids = idsFrom(rt, arg(a, 2));
+            auto m = std::make_shared<CrossMessage>();
+            m->items = std::move(*w);
+            std::lock_guard lock(hub.mu);
+            const auto it = hub.ends.find(id);
+            if (it == hub.ends.end()) return Value::undefined();
+            hub.release(ids, self->inbox, *m);
+            if (!keep) hub.deliver(it->second.peer, std::move(m));
+            else if (it->second.pending.size() < 10'000) it->second.pending.push_back(std::move(m));
+            return Value::undefined();
+        });
+    method(rt.global(), u"__xwebPortClose", 1, [self](Runtime&, const Value&, Args a) {
+        if (PortHub::get().owns(idFrom(arg(a, 0)), self->inbox)) PortHub::get().close(idFrom(arg(a, 0)));
+        return Value::undefined();
+    });
+    // __xwebFramePost(iframe, wire, targetOrigin, ports): to a frame of this page.
+    method(rt.global(), u"__xwebFramePost", 4, [self](Runtime& rt, const Value&, Args a) {
         if (!self->host.post_to_frame || !arg(a, 0).isObject()) return Value::undefined();
         const Node* frame = self->thisElement(arg(a, 0));
         std::optional<Wire> w = wireFrom(rt, arg(a, 1));
         if (!w) rt.throwError("TypeError", "a message that couldn't be sent");
         auto m = std::make_shared<CrossMessage>();
         m->items = std::move(*w);
+        PortHub::get().release(idsFrom(rt, arg(a, 3)), self->inbox, *m);
         self->host.post_to_frame(frame, std::move(m), js::utf8(rt.toStringValue(arg(a, 2))));
         return Value::undefined();
     });
     // __xwebParentPost(wire, targetOrigin, toTop): from this frame to its page (or, toTop,
     // to the page at the top, when that's another).
-    method(rt.global(), u"__xwebParentPost", 3, [self](Runtime& rt, const Value&, Args a) {
+    method(rt.global(), u"__xwebParentPost", 4, [self](Runtime& rt, const Value&, Args a) {
         const bool to_top = rt.toBoolean(arg(a, 2));
         const auto& post = to_top ? self->host.post_to_top : self->host.post_to_parent;
         if (!post) return Value::undefined();
@@ -305,6 +456,7 @@ void PageScript::Impl::installWorkers() {
         if (!w) rt.throwError("TypeError", "a message that couldn't be sent");
         auto m = std::make_shared<CrossMessage>();
         m->items = std::move(*w);
+        PortHub::get().release(idsFrom(rt, arg(a, 3)), self->inbox, *m);
         post(std::move(m), js::utf8(rt.toStringValue(arg(a, 1))));
         return Value::undefined();
     });

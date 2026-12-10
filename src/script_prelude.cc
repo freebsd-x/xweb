@@ -788,7 +788,13 @@ const char* const kScriptPrelude = R"JS(
 
   // structuredClone: the structured clone algorithm's common cases, cycles included.
   function structuredClone(value, options) {
+    const ports = portsOf(options);
+    return cloneWith(value, ports, ports.map(movePort));
+  }
+  // A copy of a value, the ports in it those they've become.
+  const cloneWith = (value, ports, now) => {
     const seen = new Map();
+    ports.forEach((p, i) => seen.set(p, now[i]));
     const fail = what => { throw domException(what + ' could not be cloned.', 'DataCloneError'); };
     function clone(v) {
       if (v === null || (typeof v !== 'object' && typeof v !== 'function')) {
@@ -809,13 +815,13 @@ const char* const kScriptPrelude = R"JS(
       else if (v instanceof Blob) out = v.slice(0, v.size, v.type);
       else if (v instanceof Boolean || v instanceof Number || v instanceof String) out = Object(v.valueOf());
       else if (typeof Node !== 'undefined' && v instanceof Node) fail('A DOM node');
-      else if (v instanceof Promise || v instanceof WeakMap || v instanceof WeakSet) fail('This object');
+      else if (v instanceof Promise || v instanceof WeakMap || v instanceof WeakSet || v instanceof MessagePort) fail('This object');
       else { out = {}; seen.set(v, out); for (const k of Object.keys(v)) out[k] = clone(v[k]); return out; }
       seen.set(v, out);
       return out;
     }
     return clone(value);
-  }
+  };
 
   // requestIdleCallback: soon, with time to spare.
   let idleId = 0;
@@ -2071,15 +2077,30 @@ const char* const kScriptPrelude = R"JS(
           // What it doesn't have of its own comes from this window: scripts take
           // constructors from a frame's (rrweb's contentWindow.Element.prototype, a clean
           // Array or fetch), and there's only the one realm to give them.
+          const events = new EventTarget();   // (a blank frame's window's listeners)
           const own = {
             postMessage(data, targetOrigin, transfer) {
-              if (typeof framePost !== 'function') return;
               let target = targetOrigin && typeof targetOrigin === 'object' ? targetOrigin.targetOrigin : targetOrigin;
               target = target === undefined ? '/' : String(target);
-              framePost(frame, wire.encode(data), target === '/' ? location.origin : target);
+              const ports = portsOf(transfer || targetOrigin);
+              if (blank(frame)) {
+                // Its scripts run here, and it's of this page's origin.
+                if (target !== '*' && target !== '/' && new URL(target).origin !== location.origin) return;
+                const now = ports.map(movePort), copy = cloneWith(data, ports, now);
+                queueTask(() => {
+                  const e = new MessageEvent('message', { data: copy, origin: location.origin, source: global, lastEventId: '', ports: now });
+                  events.dispatchEvent(e);
+                  const on = Object.getOwnPropertyDescriptor(w, 'onmessage');
+                  if (on && typeof on.value === 'function') try { on.value.call(w, e); } catch (x) { reportError(x); }
+                });
+                return;
+              }
+              if (typeof framePost !== 'function') return;
+              framePost(frame, wire.encode(data, ports), target === '/' ? location.origin : target, ports.map(sendPort));
             },
             focus() {}, blur() {}, close() {},
-            addEventListener() {}, removeEventListener() {}, dispatchEvent() { return true; },
+            addEventListener(...a) { events.addEventListener(...a); }, removeEventListener(...a) { events.removeEventListener(...a); },
+            dispatchEvent(e) { return events.dispatchEvent(e); },
             get closed() { return !frame.isConnected; },
             get parent() { return global; }, get top() { return global; }, get opener() { return null; },
             get frames() { return w; }, get self() { return w; }, get window() { return w; }, get globalThis() { return w; }, length: 0,
@@ -2146,7 +2167,7 @@ const char* const kScriptPrelude = R"JS(
           writeln(...parts) { this.write(...parts, '\n'); },
         };
         for (const k of Object.keys(methods)) Object.defineProperty(d, k, { value: methods[k], writable: true, configurable: true });
-        if (blank(frame) && typeof frameScope === 'function') frameScope(d, frame.contentWindow);
+        if (blank(frame) && typeof frameScope === 'function') frameScope(d, frame.contentWindow, frame);
         if (typeof MutationObserver === 'function')
           new MutationObserver(later).observe(d, { subtree: true, childList: true, attributes: true, characterData: true });
         docs.set(frame, d);
@@ -3627,15 +3648,22 @@ const char* const kScriptPrelude = R"JS(
     }
     get onmessage() { return this._onmessage; }
     set onmessage(f) { this._onmessage = typeof f === 'function' ? f : null; this.start(); }
-    postMessage(data) {
-      const to = this._other;
+    postMessage(data, transfer) {
+      const ports = portsOf(transfer);
+      if (ports.includes(this)) throw domException('A port could not be sent through itself.', 'DataCloneError');
+      const id = portIds.get(this), to = this._other;
+      if (id) { portPost(id, wire.encode(data, ports), ports.map(sendPort)); return; }
       if (this._closed || !to || to._closed) return;
-      const copy = structuredClone(data);
-      to._queue.push(copy);
-      if (to._started) to._flush();
+      const now = ports.map(movePort);
+      to._take(cloneWith(data, ports, now), now);
     }
     start() { if (this._started) return; this._started = true; this._flush(); }
-    close() { this._closed = true; this._queue.length = 0; }
+    close() {
+      const id = portIds.get(this);
+      if (id) { portIds.delete(this); portsById.delete(id); portClose(id); }
+      this._closed = true; this._queue.length = 0;
+    }
+    _take(data, ports) { this._queue.push({ data, ports }); if (this._started) this._flush(); }
     // Each message its own task. (One task for the queue and whatever its handlers
     // posted meanwhile never ended for a scheduler that yields by posting a message,
     // React's: 11st.co.kr's page held the window for 32 seconds.)
@@ -3645,8 +3673,8 @@ const char* const kScriptPrelude = R"JS(
         queueTask(() => {
           this._pending--;
           if (!this._queue.length || this._closed) return;
-          const data = this._queue.shift();
-          const e = new MessageEvent('message', { data, origin: '', ports: [] });
+          const { data, ports } = this._queue.shift();
+          const e = new MessageEvent('message', { data, origin: '', ports });
           this.dispatchEvent(e);
           if (this._onmessage) try { this._onmessage.call(this, e); } catch (x) { reportError(x); }
         });
@@ -3654,6 +3682,53 @@ const char* const kScriptPrelude = R"JS(
     }
   }
   const portKey = {};
+  // A port sent in a message: here, another port in its place (movePort); to another
+  // engine (a frame's), one end of a pair the browser carries messages between, its id
+  // (sendPort). A port whose other end went is known by the id of the end it has.
+  const portIds = new WeakMap(), portsById = new Map(), sentPorts = new WeakSet();
+  const portPair = global.__xwebPortPair, portPost = global.__xwebPortPost, portKeep = global.__xwebPortKeep, portClose = global.__xwebPortClose;
+  for (const k of ['__xwebPortPair', '__xwebPortPost', '__xwebPortKeep', '__xwebPortClose']) delete global[k];
+  const bindPort = (p, id) => { portIds.set(p, id); portsById.set(id, p); return p; };
+  const takePort = (id) => bindPort(new MessagePort(portKey), id);
+  // The ports in a transfer list (or an options object's).
+  const portsOf = (transfer) => {
+    const list = Array.isArray(transfer) ? transfer : transfer && typeof transfer === 'object' && Array.isArray(transfer.transfer) ? transfer.transfer : [];
+    const ports = list.filter((p) => p instanceof MessagePort);
+    if (new Set(ports).size !== ports.length || ports.some((p) => sentPorts.has(p))) throw domException('A port could not be sent twice.', 'DataCloneError');
+    return ports;
+  };
+  const leavePort = (p) => { sentPorts.add(p); p._closed = true; p._other = null; p._queue = []; };
+  const movePort = (p) => {
+    const q = new MessagePort(portKey), id = portIds.get(p);
+    q._queue = p._queue; q._closed = p._closed; q._other = p._other;
+    if (q._other) q._other._other = q;
+    if (id) { portIds.delete(p); bindPort(q, id); }
+    leavePort(p);
+    return q;
+  };
+  const sendPort = (p) => {
+    const queue = p._queue, other = p._other;
+    let id = portIds.get(p);
+    if (id) {
+      portIds.delete(p);
+      portsById.delete(id);
+    } else {
+      const pair = portPair();
+      id = pair[0];
+      if (other && !other._closed && !p._closed) { other._other = null; bindPort(other, pair[1]); }
+      else portClose(pair[1]);
+    }
+    for (const m of queue) portKeep(id, wire.encode(m.data, m.ports), m.ports.map(sendPort));
+    leavePort(p);
+    return id;
+  };
+  Object.defineProperty(global, '__xwebPortMessage', { value: (id, items, ids) => {
+    const p = portsById.get(id), ports = ids.map(takePort);
+    if (!p) return;
+    let data;
+    try { data = wire.decode(items, ports); } catch (e) { p.dispatchEvent(new MessageEvent('messageerror', {})); return; }
+    p._take(data, ports);
+  }, configurable: true });
   class MessageChannel {
     constructor() {
       this.port1 = new MessagePort(portKey);
@@ -5034,9 +5109,9 @@ const char* const kScriptPrelude = R"JS(
         try { wanted = new URL(target).origin; } catch (e) { throw new DOMException('the target origin is not a valid URL', 'SyntaxError'); }
         if (wanted !== origin) return;
       }
-      const copy = structuredClone(data);
+      const ports = portsOf(transfer || targetOrigin), now = ports.map(movePort), copy = cloneWith(data, ports, now);
       queueTask(() => {
-        const e = new MessageEvent('message', { data: copy, origin, source: global, lastEventId: '', ports: [] });
+        const e = new MessageEvent('message', { data: copy, origin, source: global, lastEventId: '', ports: now });
         global.dispatchEvent(e);
       });
     };
@@ -5066,7 +5141,7 @@ const char* const kScriptPrelude = R"JS(
   // decode() makes into the value again. Structured clone's types, cycles kept.
   const wire = (() => {
     const fail = (what) => { throw domException(what + ' could not be cloned.', 'DataCloneError'); };
-    const encode = (value) => {
+    const encode = (value, ports = []) => {
       const out = [], refs = new Map();
       const put = (v) => {
         if (v === null || (typeof v !== 'object' && typeof v !== 'function')) {
@@ -5075,6 +5150,7 @@ const char* const kScriptPrelude = R"JS(
           return;
         }
         if (typeof v === 'function') fail('A function');
+        if (v instanceof MessagePort && ports.includes(v)) { out.push('T', ports.indexOf(v)); return; }
         if (refs.has(v)) { out.push('X', refs.get(v)); return; }
         refs.set(v, refs.size);
         if (Array.isArray(v)) {
@@ -5106,7 +5182,7 @@ const char* const kScriptPrelude = R"JS(
       put(value);
       return out;
     };
-    const decode = (items) => {
+    const decode = (items, ports = []) => {
       let i = 0;
       const refs = [];
       const take = () => {
@@ -5115,6 +5191,7 @@ const char* const kScriptPrelude = R"JS(
           case 'p': return items[i++];
           case 'n': return BigInt(items[i++]);
           case 'X': return refs[items[i++]];
+          case 'T': return ports[items[i++]];
           case 'A': {
             const a = new Array(items[i++]), n = items[i++];
             refs.push(a);
@@ -5173,7 +5250,8 @@ const char* const kScriptPrelude = R"JS(
       postMessage(data, targetOrigin, transfer) {
         let target = targetOrigin && typeof targetOrigin === 'object' ? targetOrigin.targetOrigin : targetOrigin;
         target = target === undefined ? '/' : String(target);
-        if (typeof parentPost === 'function') parentPost(wire.encode(data), target === '/' ? location.origin : target, toTop);
+        const ports = portsOf(transfer || targetOrigin);
+        if (typeof parentPost === 'function') parentPost(wire.encode(data, ports), target === '/' ? location.origin : target, toTop, ports.map(sendPort));
       },
       focus() {}, blur() {}, close() {},
       get closed() { return false; }, get length() { return 1; }, get opener() { return null; },
@@ -5193,12 +5271,13 @@ const char* const kScriptPrelude = R"JS(
     Object.defineProperty(global, 'frameElement', { value: null, writable: true, configurable: true, enumerable: true });
   }
   // A message from the page this one's framed in, or from a frame of this one: a task.
-  Object.defineProperty(global, '__xwebFrameMessage', { value: (items, origin, iframe) => {
+  Object.defineProperty(global, '__xwebFrameMessage', { value: (items, origin, iframe, ids = []) => {
+    const ports = ids.map(takePort);
     let data;
-    try { data = wire.decode(items); } catch (e) { return; }
+    try { data = wire.decode(items, ports); } catch (e) { return; }
     queueTask(() => {
       const source = iframe ? iframe.contentWindow : parentWindow;
-      global.dispatchEvent(new MessageEvent('message', { data, origin, source, lastEventId: '', ports: [] }));
+      global.dispatchEvent(new MessageEvent('message', { data, origin, source, lastEventId: '', ports }));
     });
   }, configurable: true });
 

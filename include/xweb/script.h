@@ -226,6 +226,7 @@ public:
 
     // A message posted to this page's window: from the page it's framed in (from_frame null,
     // `origin` the page's), or from its frame `from_frame` (an <iframe> of this page).
+    static void dropPorts(const CrossMessage& m);   // (CrossMessage's own: its ports that never arrived)
     void receiveMessage(std::shared_ptr<const CrossMessage> message, const std::string& origin, const Node* from_frame);
 
 private:

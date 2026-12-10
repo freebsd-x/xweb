@@ -1094,6 +1094,29 @@ TEST(Script, AnEventIsKeptThroughItsMicrotasks) {
     unsetenv("XWEB_GC_STRESS");
 }
 
+// A sandboxed frame's scripts don't run, unless it allows them and its origin both: not
+// those written, put in, or fetched; whenever it was sandboxed.
+TEST(Script, SandboxedBlankFramesRunNothing) {
+    Page p(R"(<body><iframe sandbox></iframe><iframe sandbox="allow-same-origin"></iframe><iframe sandbox="allow-scripts"></iframe>
+        <iframe sandbox="Allow-Scripts allow-forms ALLOW-SAME-ORIGIN"></iframe><iframe></iframe><iframe sandbox></iframe><script>
+        const frames = [...document.querySelectorAll("iframe")], ran = window.ran = [];
+        frames.forEach((f, i) => {
+          window['i' + i] = i;
+          const d = f.contentDocument;
+          if (i === 4) f.setAttribute('sandbox', '');          // since it was made
+          if (i === 5) f.removeAttribute('sandbox');           // (what it was made with stays)
+          d.write('<script>parent.ran.push("written ' + i + '")<\/script><script src="chunk.js"><\/script>');
+          d.close();
+          const s = d.createElement('script');
+          s.textContent = 'ran.push("put ' + i + '")';
+          d.body.appendChild(s);
+        });
+        console.log(ran.join());
+        </script>)");
+    p.deliver();
+    EXPECT_EQ(p.console, "log:written 3,put 3\nlog:chunk ran undefined\n") << p.console;
+}
+
 // Scripts written into a blank frame together run in order, an external one waited for;
 // its location is the page's, its document having been opened.
 TEST(Script, BlankFramesScriptsRunInOrder) {
@@ -1107,6 +1130,97 @@ TEST(Script, BlankFramesScriptsRunInOrder) {
         </script>)");
     p.deliver();
     EXPECT_EQ(p.console, "log:about:blank 1\nlog:page undefined undefined\nlog:chunk ran undefined\nlog:inline after true true true 0\n") << p.console;
+}
+
+// Ports sent in messages, within a page: they arrive in e.ports (and in the data), with
+// what was waiting for them; and a blank frame's window hears messages.
+TEST(Script, PortsAreSentInMessages) {
+    Page p(R"(<body><iframe id=a></iframe><script>
+        const out = [], a = new MessageChannel(), b = new MessageChannel();
+        a.port1.postMessage('early');   // waits in port2, and goes with it
+        addEventListener('message', (e) => {
+          out.push(e.data.n, e.ports.length, e.data.port === e.ports[0], e.ports[0] instanceof MessagePort);
+          e.ports[0].onmessage = (m) => {
+            out.push(m.data, m.ports.length);
+            if (m.ports[0]) m.ports[0].postMessage('by the second');
+          };
+        });
+        postMessage({ n: 1, port: a.port2 }, '*', [a.port2]);
+        a.port1.postMessage('late', [b.port2]);
+        b.port1.onmessage = (m) => { out.push(m.data); console.log(out.join(' ')); };
+        for (const f of [() => postMessage(1, '*', [a.port2]), () => structuredClone(b.port1), () => a.port1.postMessage(1, [a.port1])])
+          try { f(); out.push('no'); } catch (e) { out.push(e.name); }
+        const w = document.getElementById('a').contentWindow;
+        w.document.write('<script>addEventListener("message", (e) => console.log("frame", e.data, e.ports.length)); onmessage = (e) => console.log("on", e.data);<\/script>');
+        w.document.close();
+        w.postMessage('hello', '*', [new MessageChannel().port1]);
+        </script>)");
+    for (int i = 0; i < 20; ++i) p.script->tick();
+    EXPECT_EQ(p.console, "log:frame hello 1\nlog:on hello\n"
+                         "log:DataCloneError DataCloneError DataCloneError 1 1 true true early 0 late 1 by the second\n") << p.console;
+}
+
+// And between a page and its frame, each in an engine of its own: the ends in the two
+// talk, one sent on again (back to the page) as well; an engine's numbers for another's
+// ends do nothing.
+TEST(Script, PortsCrossBetweenAPageAndItsFrame) {
+    auto outer_doc = parseHtml(R"(<body><iframe id=f></iframe><script>
+        document.getElementById('f').src = 'https://frame.example/w.html';
+        const f = document.getElementById('f'), c = new MessageChannel(), log = [];
+        c.port1.onmessage = (e) => {
+          log.push('port1: ' + e.data + ' ' + e.ports.length);
+          if (e.ports[0]) { e.ports[0].onmessage = (m) => { log.push('back: ' + m.data); console.log(log.join('; ')); }; c.port1.postMessage('got it'); }
+        };
+        c.port1.postMessage('early');
+        f.contentWindow.postMessage({ take: c.port2 }, '*', [c.port2]);
+        c.port1.postMessage('later');
+        </script>)");
+    auto inner_doc = parseHtml(R"(<body><script>
+        addEventListener('message', (e) => {
+          const p = e.ports[0], mine = new MessageChannel();
+          // Ports claiming to be ends that aren't this frame's: closing one does nothing.
+          const all = [], known = MessagePort.prototype._take;
+          MessagePort.prototype._take = function (d, ports) { all.push(...ports); };
+          for (let i = 1; i < 400; i++) { __xwebPortMessage(i, ['p', 0], [i % 2 ? i + 1 : i]); }
+          MessagePort.prototype._take = known;
+          console.log('forged ' + (all.length > 0));
+          for (const x of all) { x.postMessage('forged'); x.close(); }
+          console.log('frame: ' + (p === e.data.take) + ' ' + e.ports.length);
+          p.onmessage = (m) => {
+            if (m.data === 'got it') { mine.port1.postMessage('through'); return; }
+            p.postMessage('re ' + m.data, m.data === 'later' ? [mine.port2] : []);
+          };
+        });
+        </script>)");
+    std::string console;
+    std::unique_ptr<PageScript> outer, inner;
+    std::vector<std::function<void()>> posted;
+    PageScript::Host oh;
+    oh.url = oh.base = "https://example.org/page.html";
+    oh.console = [&console](std::string_view, const std::string& text) { console += text + "\n"; };
+    oh.post_to_frame = [&](const Node*, std::shared_ptr<const CrossMessage> m, const std::string&) {
+        posted.push_back([&, m] { inner->receiveMessage(m, "https://example.org", nullptr); });
+    };
+    PageScript::Host ih;
+    ih.url = ih.base = "https://frame.example/w.html";
+    ih.framed = true;
+    ih.console = oh.console;
+    outer = std::make_unique<PageScript>(*outer_doc, oh);
+    outer->run([](const std::string&) { return std::nullopt; });
+    inner = std::make_unique<PageScript>(*inner_doc, ih);
+    inner->run([](const std::string&) { return std::nullopt; });
+    for (int i = 0; i < 100; ++i) {
+        std::vector<std::function<void()>> now;
+        now.swap(posted);
+        for (auto& f : now) f();
+        outer->tick();
+        inner->tick();
+    }
+    EXPECT_EQ(console, "forged true\nframe: true 1\nport1: re early 0; port1: re later 1; back: through\n");
+    // A message that's never delivered, its port with it; and one whose frame goes.
+    posted.clear();
+    inner.reset();
+    for (int i = 0; i < 5; ++i) outer->tick();
 }
 
 TEST(Script, ImageBitmapsAndBlobOrigins) {

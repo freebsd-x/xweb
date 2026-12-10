@@ -13,6 +13,8 @@
 #include <condition_variable>
 #include <deque>
 #include <mutex>
+#include <sstream>
+#include <string>
 #include <thread>
 #include <cstdio>
 #include <cstdlib>
@@ -249,6 +251,11 @@ struct WireItem {
 using Wire = std::vector<WireItem>;
 struct CrossMessage {
     Wire items;
+    std::vector<uint64_t> ports;   // the MessagePorts that go with it: their ends (PortHub)
+    CrossMessage() = default;
+    ~CrossMessage();               // those that never arrived are closed
+    CrossMessage(const CrossMessage&) = delete;
+    CrossMessage& operator=(const CrossMessage&) = delete;
 };
 std::optional<Wire> wireFrom(Runtime& rt, const Value& v);
 Value wireTo(Runtime& rt, const Wire& w);
@@ -283,7 +290,7 @@ struct PageScript::Impl {
                           proto_html_element, proto_svg_element, proto_unknown, proto_fragment, proto_shadow_root})
             if (p) roots.push_back(Value::object(p));
         for (auto& [name, p] : interface_protos) roots.push_back(Value::object(p));
-        for (auto& [d, w] : frame_scopes) roots.push_back(Value::object(w));
+        for (auto& [d, f] : frame_scopes) roots.push_back(Value::object(f.window));
     }
 
     Runtime rt;
@@ -1165,9 +1172,9 @@ struct PageScript::Impl {
         host.fetch_script(url, cs ? *cs : std::string{}, false, [this, s, url, root, then = std::move(then)](std::optional<std::string> body) {
             --pending_script_fetches;
             rt.setStepBudget(kTaskBudget);
-            const auto it = frame_scopes.find(root);
-            if (!body || it == frame_scopes.end()) task([&] { fire(s, u"error", false, false); });
-            else runScriptCode(s, std::move(*body), url, it->second);
+            Object* scope = frameScopeOf(root);
+            if (!body || !scope) task([&] { fire(s, u"error", false, false); });
+            else runScriptCode(s, std::move(*body), url, scope);
             drainMicrotasks();
             if (then) then();
             dirty = true;
@@ -1179,8 +1186,8 @@ struct PageScript::Impl {
     void runFrameScripts(std::shared_ptr<const std::vector<Node*>> list, size_t i, const Node* root) {
         for (; i < list->size(); ++i) {
             Node* s = (*list)[i];
-            const auto it = frame_scopes.find(root);
-            if (it == frame_scopes.end()) return;
+            Object* scope = frameScopeOf(root);
+            if (!scope) return;
             const std::string* src = s->attr("src");
             if (src && !s->attr("async") && !s->attr("defer") && !isModule(s) && runnable(s) &&
                 std::find(ran.begin(), ran.end(), s) == ran.end()) {
@@ -1188,7 +1195,7 @@ struct PageScript::Impl {
                 fetchFrameScript(s, resolveUrl(host.base, *src), [this, list, i, root] { runFrameScripts(list, i + 1, root); });
                 return;
             }
-            runScript(s, it->second);
+            runScript(s, scope);
         }
     }
 
@@ -1362,12 +1369,30 @@ struct PageScript::Impl {
     std::unordered_map<const Node*, std::string> frame_html;   // blank frames' documents, as HTML (__xwebFrameHtml)
     // Blank frames' documents (their nodes) and their windows: scripts that come into one
     // run with that window as their global (__xwebFrameScope).
-    std::unordered_map<const Node*, Object*> frame_scopes;
+    struct FrameScope {
+        Object* window;
+        const Node* iframe;
+    };
+    std::unordered_map<const Node*, FrameScope> frame_scopes;
+    // Whether a frame's scripts may run as this page's: they reach all of it, so a
+    // sandbox has to allow both scripts and its origin (else a page's way of showing
+    // HTML it doesn't trust would run it).
+    static bool sandboxRuns(const Node* iframe) {
+        const std::string* sb = iframe->attr("sandbox");
+        if (!sb) return true;
+        bool scripts = false, origin = false;
+        std::istringstream words(lower(*sb));
+        for (std::string w; words >> w;) {
+            scripts |= w == "allow-scripts";
+            origin |= w == "allow-same-origin";
+        }
+        return scripts && origin;
+    }
     Object* frameScopeOf(const Node* n) const {
         if (frame_scopes.empty() || !n) return nullptr;
         while (n->parent) n = n->parent;
         const auto it = frame_scopes.find(n);
-        return it == frame_scopes.end() ? nullptr : it->second;
+        return it == frame_scopes.end() || !sandboxRuns(it->second.iframe) ? nullptr : it->second.window;
     }
     // A canvas's pixels as they'd be shown, whichever its context.
     std::shared_ptr<const Raster> canvasPixels(Node* canvas);
@@ -1457,6 +1482,28 @@ struct PageScript::Impl {
         ~WorkerThread();   // stops it, and waits for it to end
     };
     std::shared_ptr<Inbox> inbox = std::make_shared<Inbox>();
+    // MessagePorts whose two ends are in different engines. An end is an engine's (its
+    // inbox's), or on its way in a message (what's posted to it meanwhile waits). Which
+    // engine has an end is checked here: an engine can name any id, and may use its own.
+    struct PortHub {
+        struct End {
+            uint64_t peer = 0;   // (0: closed)
+            std::weak_ptr<Inbox> owner;
+            const CrossMessage* transit = nullptr;   // the message it's on its way in
+            std::deque<std::shared_ptr<const CrossMessage>> pending;
+        };
+        std::recursive_mutex mu;   // (a message dropped closes the ends in it)
+        std::unordered_map<uint64_t, End> ends;
+        uint64_t last = 0;
+        static PortHub& get();
+        bool owns(uint64_t id, const std::shared_ptr<Inbox>& by);
+        std::pair<uint64_t, uint64_t> pair(const std::shared_ptr<Inbox>& by);
+        void deliver(uint64_t id, std::shared_ptr<const CrossMessage> m);
+        void release(const std::vector<uint64_t>& ids, const std::shared_ptr<Inbox>& by, CrossMessage& m);
+        void claim(const CrossMessage& m, const std::shared_ptr<Inbox>& by);
+        void close(uint64_t id);
+        static void arrive(Impl& s, uint64_t id, const std::shared_ptr<const CrossMessage>& m);
+    };
     std::shared_ptr<Inbox> parent;   // a worker's: its page's
     int worker_id = 0;
     bool worker_closing = false;      // a worker's: it called close()
