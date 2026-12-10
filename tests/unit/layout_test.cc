@@ -1499,6 +1499,35 @@ TEST(Keep, RepaintOnlyWhatItCan) {
     EXPECT_FALSE(repaintPage(*doc, s4, text, nullptr, 500, 300, nullptr, state).has_value());
 }
 
+// A box painted again has another style than it was laid out with. One made later where
+// that one was (memory used again) isn't it: the box isn't kept, with the style it had
+// meanwhile, gone by now (naver.com's rolling lines: a crash).
+TEST(Keep, StylesWhereAnotherWas) {
+    auto doc = parseHtml("<!doctype html><body><section><div id=a style='width:20px;height:20px;background:rgb(1,0,0)'></div></section></body>");
+    FixedText text;
+    LayoutState state;
+    const Node* a = doc->body()->children[0]->children[0];
+    StyledDocument s(*doc, css::MediaContext{400, 300});
+    ComputedStyle place[2] = {*s.styleOf(a), *s.styleOf(a)};
+    const auto lay = [&](int i, uint8_t red) {
+        place[i].background = Color{red, 0, 0, 255};
+        s.lay(a, 0, std::shared_ptr<const ComputedStyle>(&place[i], [](const ComputedStyle*) {}));
+    };
+    const auto red = [](const PageLayout& page) {
+        for (const PaintOp& op : page.ops)
+            if (op.w == 20 && op.h == 20) return static_cast<int>(op.color.r);
+        return -1;
+    };
+    lay(0, 10);
+    EXPECT_EQ(red(layoutPage(*doc, s, text, nullptr, 400, 300, nullptr, &state)), 10);
+    lay(1, 20);
+    const auto again = repaintPage(*doc, s, text, nullptr, 400, 300, nullptr, state);
+    ASSERT_TRUE(again.has_value());
+    EXPECT_EQ(red(*again), 20);
+    lay(0, 30);   // (the first's place)
+    EXPECT_EQ(red(layoutPage(*doc, s, text, nullptr, 400, 300, nullptr, &state)), 30);
+}
+
 // A masked element whose custom property changes (Daum's countdown ring, --progress in a
 // conic-gradient, ~20 times a second): its mask is made anew with each styling, but it
 // only paints, so the element is painted again, not laid out.

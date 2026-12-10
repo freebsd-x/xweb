@@ -6053,6 +6053,7 @@ std::optional<PageLayout> Layouter::repaint(const Document& doc, PageLayout* pre
     bool patchable = previous && previous->state_painted != 0 && previous->state_painted == st.painted;
     std::vector<Box*> others;
     std::vector<Box*> todo{st.root.get()};
+    std::unordered_set<const Box*> changed;   // those with another style now
     while (!todo.empty()) {
         Box* b = todo.back();
         todo.pop_back();
@@ -6082,6 +6083,7 @@ std::optional<PageLayout> Layouter::repaint(const Document& doc, PageLayout* pre
         }
         now.emplace(b->style, s);
         restyled.insert(el);
+        changed.insert(b);
         b->style = s;
     }
     // (Another's style, made from one that's changed: an anonymous box's, from its parent's.)
@@ -6105,6 +6107,31 @@ std::optional<PageLayout> Layouter::repaint(const Document& doc, PageLayout* pre
         }
     }
     for (auto& [f, style] : moves) f->style = style;
+    // What the boxes were made from isn't what they have now, and their old styles are about
+    // to go: one made later in the place of an old one would be taken for it, and the box
+    // kept with a style gone since. So those, what they're in and what's right in them are
+    // made afresh when the page is next laid out.
+    if (!changed.empty()) {
+        constexpr uint64_t kStalePrint = 2;   // (printFor's are odd, or 0)
+        struct Seen {
+            Box* b;
+            size_t parent;
+            bool stale;
+        };
+        std::vector<Seen> order{{st.root.get(), 0, changed.count(st.root.get()) > 0}};
+        for (size_t i = 0; i < order.size(); ++i) {
+            Box* const b = order[i].b;
+            const bool pass = changed.count(b) || (order[i].stale && !b->print);
+            if (order[i].stale && b->print) b->print = kStalePrint;
+            for (const auto& k : b->kids) order.push_back({k.get(), i, pass || changed.count(k.get())});
+        }
+        for (size_t i = order.size(); i-- > 1;)
+            if (order[i].stale) {
+                Seen& in = order[order[i].parent];
+                in.stale = true;
+                if (in.b->print) in.b->print = kStalePrint;
+            }
+    }
     if (dbg && previous && !patchable && previous->state_painted != st.painted)
         std::fprintf(stderr, "[layout] not just decoration: the last page isn't this state's (%llu, %llu)\n",
                      static_cast<unsigned long long>(previous->state_painted), static_cast<unsigned long long>(st.painted));
