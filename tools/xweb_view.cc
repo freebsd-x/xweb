@@ -364,6 +364,8 @@ struct LoadedImage {
     uint32_t id = 0;
     std::shared_ptr<const web::SvgImage> svg;   // drawn at whatever size it's shown, instead
     bool readable = false;   // a page's scripts may read its pixels (from a canvas it's drawn on)
+    std::shared_ptr<const web::Raster> raster;   // a canvas's pixels, shared with it, rather than these
+    [[nodiscard]] const std::vector<uint8_t>& shownPixels() const noexcept { return raster ? raster->rgba : pixels; }
 };
 
 // A <video>'s playing: fetched whole, decoded off the UI thread, its frames shown as the
@@ -2910,7 +2912,8 @@ private:
         auto& [shown_version, image] = canvas_images_[canvas];
         if (shown_version != version || image.width == 0) {
             shown_version = version;
-            image.pixels = raster->rgba;
+            retireImageId(image.id);
+            image.raster = raster;
             image.width = raster->width;
             image.height = raster->height;
             image.id = nextImageId();
@@ -2979,7 +2982,7 @@ private:
                 } else {
                     out.width = loaded->width;
                     out.height = loaded->height;
-                    out.rgba = loaded->pixels;
+                    out.rgba = loaded->shownPixels();
                     out = croppedTo(std::move(out), op);
                     if (!own_size && (out.width != pw || out.height != ph)) out = web::resampled(out, pw, ph);
                 }
@@ -3002,7 +3005,7 @@ private:
             web::Raster r;
             r.width = loaded->width;
             r.height = loaded->height;
-            r.rgba = loaded->pixels;
+            r.rgba = loaded->shownPixels();
             groupRaster(r, x, y, op.w, op.h, opacity);
             return;
         }
@@ -3012,7 +3015,7 @@ private:
         d.width_ = op.w;
         d.height_ = op.h;
         d.texture_id_ = loaded->id;
-        d.pixel_ptr_ = loaded->pixels.data();
+        d.pixel_ptr_ = loaded->shownPixels().data();
         d.pixel_width_ = loaded->width;
         d.pixel_height_ = loaded->height;
         d.uv_x0_ = op.u0;
@@ -5078,7 +5081,9 @@ private:
         v->shown_h = image->height;
         image->id = nextImageId();
         Page* shown = node_->picturesOf(p.get());
-        shown->images[web::videoSource(n)] = std::move(image);
+        std::shared_ptr<LoadedImage>& last = shown->images[web::videoSource(n)];
+        if (last) retireImageId(last->id);
+        last = std::move(image);
         if (shown == node_->page()) {
             node_->repaint();
             XApplication::post([] {});   // (the loop comes round to draw it)

@@ -5315,6 +5315,7 @@ const char* const kScriptPrelude = R"JS(
             this.dispatchEvent(new WebGLContextEvent('webglcontextcreationerror', { statusMessage: 'no WebGL context could be made' }));
             return null;
           }
+          a.antialias = G.antialiased(id);
           const ctx = new GLContext(glKey, this, id, a);
           Object.setPrototypeOf(ctx, two ? Context2.prototype : WebGLRenderingContext.prototype);
           glContexts.set(this, ctx);

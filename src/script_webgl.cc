@@ -91,6 +91,7 @@ struct Gl {
 
 struct Egl {
     bool ready = false;
+    bool software = false;   // the CPU draws (llvmpipe)
     EGLDisplay display = EGL_NO_DISPLAY;
     decltype(&::eglGetProcAddress) getProcAddress = nullptr;
     decltype(&::eglBindAPI) bindAPI = nullptr;
@@ -167,6 +168,9 @@ void prepare() {
         egl.extensions = " ";
         for (GLint i = 0; i < n; ++i)
             if (const auto* e = reinterpret_cast<const char*>(gl.glGetStringi(GL_EXTENSIONS, static_cast<GLuint>(i)))) egl.extensions += std::string(e) + " ";
+        // (XWEB_WEBGL_AS_GPU: read back as from a GPU all the same, to test that.)
+        const auto* renderer = reinterpret_cast<const char*>(gl.glGetString(GL_RENDERER));
+        egl.software = renderer && !std::getenv("XWEB_WEBGL_AS_GPU") && (std::strstr(renderer, "llvmpipe") || std::strstr(renderer, "softpipe"));
         egl.makeCurrent(egl.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         egl.ready = true;
     }
@@ -611,6 +615,28 @@ void finishShown(GlCanvas& c, const ShownState& st) {
     settle();
 }
 
+// What the CPU drew, straight into `out`, and turned over there: a blit to turn it is all
+// of it drawn again, and there's nothing to wait for.
+void readDrawn(GlCanvas& c, Raster& out) {
+    keepErrors(c);
+    resolve(c);
+    gl.glBindFramebuffer(GL_READ_FRAMEBUFFER, c.samples ? c.resolve_fbo : c.fbo);
+    GLint read_buffer = GL_COLOR_ATTACHMENT0;
+    gl.glGetIntegerv(GL_READ_BUFFER, &read_buffer);
+    gl.glReadBuffer(GL_COLOR_ATTACHMENT0);
+    {
+        const OwnTransfer own(true);
+        gl.glReadPixels(0, 0, static_cast<GLsizei>(c.width), static_cast<GLsizei>(c.height), GL_RGBA, GL_UNSIGNED_BYTE, out.rgba.data());
+    }
+    gl.glReadBuffer(static_cast<GLenum>(read_buffer));
+    rebind(c);
+    settle();
+    const size_t row = static_cast<size_t>(c.width) * 4;
+    uint8_t* top = out.rgba.data();
+    uint8_t* bottom = top + row * (c.height - 1);
+    for (; top < bottom; top += row, bottom -= row) std::swap_ranges(top, top + row, bottom);
+}
+
 // A frame's pixels to fill: the spare one, if nothing else holds it now.
 std::shared_ptr<Raster> newFrame(GlCanvas& c, uint32_t w, uint32_t h) {
     if (c.spare && c.spare.use_count() == 1 && c.spare->width == w && c.spare->height == h) return std::move(c.spare);
@@ -652,12 +678,16 @@ std::shared_ptr<const Raster> present(GlCanvas& c) {
     c.drawn = false;
     const auto t0 = std::chrono::steady_clock::now();
     std::shared_ptr<Raster> out = newFrame(c, c.width, c.height);
-    const ShownState st = blitShown(c);
-    {
-        const OwnTransfer own(true);
-        gl.glReadPixels(0, 0, static_cast<GLsizei>(c.width), static_cast<GLsizei>(c.height), GL_RGBA, GL_UNSIGNED_BYTE, out->rgba.data());
+    if (egl.software) {
+        readDrawn(c, *out);
+    } else {
+        const ShownState st = blitShown(c);
+        {
+            const OwnTransfer own(true);
+            gl.glReadPixels(0, 0, static_cast<GLsizei>(c.width), static_cast<GLsizei>(c.height), GL_RGBA, GL_UNSIGNED_BYTE, out->rgba.data());
+        }
+        finishShown(c, st);
     }
-    finishShown(c, st);
     const auto t1 = std::chrono::steady_clock::now();
     installFrame(c, std::move(out), c.seq);
     countFrame(t0, t1);
@@ -669,7 +699,12 @@ std::shared_ptr<const Raster> present(GlCanvas& c) {
 std::shared_ptr<const Raster> presentLater(GlCanvas& c, bool& more) {
     static const bool at_once = std::getenv("XWEB_WEBGL_READ_AT_ONCE") != nullptr;
     more = false;
-    if (at_once) return present(c);
+    if (at_once || egl.software) {
+        const bool drew = c.drawn;
+        std::shared_ptr<const Raster> frame = present(c);
+        if (drew && !c.drawn) c.stale = !c.preserve;
+        return frame;
+    }
     if ((!c.pending && !c.drawn) || !makeCurrent(c)) return c.frame;
     const size_t size = static_cast<size_t>(c.width) * c.height * 4;
     if (c.pending) {
@@ -1418,7 +1453,7 @@ void PageScript::Impl::installWebGL() {
         c->alpha = r.toBoolean(arg(a, 1));
         c->depth = r.toBoolean(arg(a, 2));
         c->stencil = r.toBoolean(arg(a, 3));
-        c->antialias = r.toBoolean(arg(a, 4));
+        c->antialias = r.toBoolean(arg(a, 4)) && !egl.software;   // (four times the drawing, on the CPU)
         c->premultiplied = r.toBoolean(arg(a, 5));
         c->webgl2 = r.toBoolean(arg(a, 6));
         c->preserve = r.toBoolean(arg(a, 7));
@@ -1447,6 +1482,11 @@ void PageScript::Impl::installWebGL() {
         return Value::number(c->id);
     });
     // lose(id): the context gone, as WEBGL_lose_context's loseContext() asks.
+    // Whether it's antialiased, as asked or not.
+    rt.method(g, u"antialiased", 1, [self](Runtime& r, const Value&, Args a) {
+        const auto it = self->gl_contexts.find(static_cast<int>(r.toNumber(arg(a, 0))));
+        return Value::boolean(it != self->gl_contexts.end() && it->second->samples > 1);
+    });
     rt.method(g, u"lose", 1, [self](Runtime& r, const Value&, Args a) {
         const auto it = self->gl_contexts.find(static_cast<int>(r.toNumber(arg(a, 0))));
         if (it == self->gl_contexts.end() || it->second->lost) return Value::undefined();
