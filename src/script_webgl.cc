@@ -1453,7 +1453,7 @@ void PageScript::Impl::installWebGL() {
         c->alpha = r.toBoolean(arg(a, 1));
         c->depth = r.toBoolean(arg(a, 2));
         c->stencil = r.toBoolean(arg(a, 3));
-        c->antialias = r.toBoolean(arg(a, 4)) && !egl.software;   // (four times the drawing, on the CPU)
+        c->antialias = r.toBoolean(arg(a, 4));
         c->premultiplied = r.toBoolean(arg(a, 5));
         c->webgl2 = r.toBoolean(arg(a, 6));
         c->preserve = r.toBoolean(arg(a, 7));
