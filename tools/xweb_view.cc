@@ -471,6 +471,9 @@ struct Page {
     web::FormState own_forms;
     web::FormState& forms;      // what its controls hold; UI thread only
     std::map<std::string, std::string> scripts;   // external scripts' text, by absolute URL
+    // Its async scripts' (nothing: not had), being fetched as the rest are: not waited for.
+    // UI thread only, once it's shown.
+    std::map<std::string, std::shared_future<std::optional<std::string>>> async_scripts;
     std::string charset;   // what the page itself was in (empty: UTF-8, as nothing said otherwise)
     std::set<std::string> sheets_requested;   // stylesheets asked for after it was shown; UI thread only
     std::shared_ptr<web::PageScript> script;      // its scripts' world; UI thread only. After doc, which it refers to
@@ -562,11 +565,11 @@ void loadScripts(Page& page, const std::atomic<uint64_t>& generation, uint64_t m
     constexpr size_t kMaxScriptBytes = 16 << 20;   // YouTube's app is 10.8 MB (parsing takes ~50x its size in memory)
     constexpr size_t kMaxTotalBytes = 64 << 20;
     std::vector<const web::Node*> todo{page.doc->root()};
-    std::vector<std::string> urls;
+    std::vector<std::string> urls, async_urls;
     std::map<std::string, std::string> charsets;   // a script's charset attribute, by URL
     std::deque<std::pair<std::string, std::string>> modules;   // (its URL, its source if inline)
     web::js::ImportMap import_map;
-    while (!todo.empty() && urls.size() < kMaxScripts) {
+    while (!todo.empty() && urls.size() + async_urls.size() < kMaxScripts) {
         const web::Node* n = todo.back();
         todo.pop_back();
         if (n->isHtml("script")) {
@@ -579,8 +582,9 @@ void loadScripts(Page& page, const std::atomic<uint64_t>& generation, uint64_t m
                 if (src) modules.emplace_back(web::resolveUrl(page.base, *src), std::string{});
                 else modules.emplace_back(std::string{}, n->textContent());
             } else if (src && !n->attr("nomodule") && (t.empty() || t.find("javascript") != std::string::npos || t == "text/ecmascript")) {
-                urls.push_back(web::resolveUrl(page.base, *src));
-                if (const std::string* cs = n->attr("charset")) charsets[urls.back()] = *cs;
+                const std::string url = web::resolveUrl(page.base, *src);
+                (n->attr("async") ? async_urls : urls).push_back(url);
+                if (const std::string* cs = n->attr("charset")) charsets[url] = *cs;
             }
         }
         todo.insert(todo.end(), n->children.rbegin(), n->children.rend());
@@ -590,6 +594,39 @@ void loadScripts(Page& page, const std::atomic<uint64_t>& generation, uint64_t m
     std::map<std::string, Resource> ahead;
     std::vector<std::string> classic = urls;
     std::sort(classic.begin(), classic.end());
+    // The async ones: each a promise its page has, from threads nobody waits for.
+    {
+        struct Job {
+            std::string url, charset;
+            std::promise<std::optional<std::string>> got;
+        };
+        struct Jobs {
+            std::vector<Job> list;
+            std::atomic<size_t> next{0};
+        };
+        auto jobs = std::make_shared<Jobs>();
+        for (const std::string& url : async_urls) {
+            if (std::binary_search(classic.begin(), classic.end(), url) || page.async_scripts.count(url)) continue;
+            const auto cs = charsets.find(url);
+            Job& j = jobs->list.emplace_back(url, cs != charsets.end() ? cs->second : page.charset);
+            page.async_scripts[url] = j.got.get_future().share();
+        }
+        for (size_t i = 0; i < std::min(kFetchWorkers, jobs->list.size()); ++i)
+            std::thread([jobs, page_url = page.url, &generation, mine] {
+                for (size_t k; (k = jobs->next.fetch_add(1)) < jobs->list.size();) {
+                    Job& j = jobs->list[k];
+                    std::optional<std::string> body;
+                    if (generation.load() == mine) {
+                        Resource r = load(j.url, web::sameSite(page_url, j.url), referrerFor(page_url, j.url));
+                        std::string type = r.content_type;
+                        if (web::detectCharset({}, type).empty()) type = "text/javascript; charset=" + (j.charset.empty() ? std::string("utf-8") : j.charset);
+                        if (r.ok && r.http_status < 400 && r.body.size() <= kMaxScriptBytes) body = web::decodeToUtf8(r.body, type);
+                        if (body) web::js::parseAhead(*body, false);
+                    }
+                    j.got.set_value(std::move(body));
+                }
+            }).detach();
+    }
     // A script that doesn't say is in its charset attribute's encoding, else the page's
     // (yes24's EUC-KR scripts).
     const auto decode = [&](const std::string& url, Resource& r) {
@@ -4508,6 +4545,22 @@ private:
         const std::string page_url = page->url, page_charset = page->charset;
         host.fetch_script = [this, weak, page_url, page_charset](const std::string& url, const std::string& charset, bool module,
                                                                   std::function<void(std::optional<std::string>)> done) {
+            // One of the page's async ones: coming already.
+            if (const std::shared_ptr<Page> p = weak.lock(); p && !module)
+                if (const auto it = p->async_scripts.find(url); it != p->async_scripts.end()) {
+                    std::thread([this, weak, url, done = std::move(done), coming = it->second] {
+                        std::optional<std::string> body = coming.get();
+                        XApplication::post([this, weak, url, done, body = std::move(body)] {
+                            std::shared_ptr<Page> p = weak.lock();
+                            if (!p || !p->script) return;   // the page is gone
+                            if (body) p->scripts[url] = *body;
+                            p->async_scripts.erase(url);
+                            done(body);
+                            if (dirtied(p)) node_->invalidate(true);
+                        });
+                    }).detach();
+                    return;
+                }
             std::thread([this, weak, page_url, page_charset, url, charset, module, done = std::move(done)] {
                 Resource got = load(url, web::sameSite(page_url, url), referrerFor(page_url, url));
                 std::optional<std::string> body;

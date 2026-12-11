@@ -1272,3 +1272,29 @@ TEST(Js, NewerBuiltins) {
 })())X"),
               "1232133193782312 45345 12 1234 3 12 124 false true 10,30 2 false true \\x61\\.b AQL/ 10,255 0 key0");
 }
+
+// Loops hot enough to be compiled: variables a closure shares, and remainders.
+TEST(Js, HotSharedVariables) {
+    EXPECT_EQ(run(R"X((function () {
+  var n = 0, text = '', mixed = 0, out = [];
+  function add(k) { for (var i = 0; i < k; i++) { n += i; n = n % 1000003; mixed = i; } }
+  function say(k) { for (var i = 0; i < k; i++) text += i % 3; }
+  function kinds(v, k) { for (var i = 0; i < k; i++) mixed += v; }
+  function rest(a, b, k) { var r; for (var i = 0; i < k; i++) r = a % b; return r; }
+  add(20000); out.push(n);
+  say(3000); out.push(text.length, text.slice(-4));
+  mixed = 1; kinds(0.5, 3000); out.push(mixed);
+  kinds('x', 3); out.push(mixed);
+  mixed = 1n; kinds(2n, 3000); out.push(String(mixed));
+  out.push(rest(7, 3, 5000), rest(-7, 3, 5000), Object.is(rest(-6, 3, 5000), -0), rest(5.5, 2, 5000), rest(7, 0, 5000),
+           rest(-2147483648, -1, 5000) === 0, rest(5, Infinity, 5000), rest('9', 4, 5000), String(rest(9n, 4n, 5000)));
+  const fixed = 1;
+  function bad(k) { for (var i = 0; i < k; i++) if (i === 2999) fixed += 1; }
+  try { bad(3000); } catch (e) { out.push(e.name); }
+  function early(k) { for (var i = 0; i < k; i++) late += i; }
+  try { early(1); } catch (e) { out.push(e.name); }
+  let late = 0; early(3000); out.push(late);
+  return out.join();
+})())X"),
+              "989403,3000,2012,1501,1501xxx,6001,1,-1,true,1.5,NaN,true,5,1,1,TypeError,ReferenceError,4498500");
+}

@@ -147,6 +147,13 @@ enum : uint32_t {
     kCaptureKnown = 1u << 19, kCaptures = 1u << 20,   // For: whether its parts make functions or eval
 };
 
+// Names used in a function and those inside it (the nodes' own strings), and whether
+// there's a direct eval there.
+struct FunctionNames {
+    std::vector<std::u16string_view> names;
+    bool eval = false;
+};
+
 struct FunctionInfo {
     std::u16string name;
     std::vector<Node*> params;        // patterns
@@ -177,6 +184,7 @@ struct FunctionInfo {
     // something the VM runs (the tree-walker does).
     std::shared_ptr<VmCode> vm;
     uint8_t vm_state = 0;
+    std::shared_ptr<const FunctionNames> names;   // (vm.cc's, once a function it's in is compiled)
     JSString name_value;   // `name` as a string value, made once (each function made from it shares it)
 };
 

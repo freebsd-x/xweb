@@ -2922,3 +2922,34 @@ TEST(Script, LoadWaitsForPictures) {
     EXPECT_FALSE(script.busy());
     EXPECT_EQ(console, "dom interactive\na\nb\nload complete\n");
 }
+
+// An async script comes when it comes: after the page's own, which don't wait for it, though
+// "load" does. What it writes goes nowhere; `async` says which scripts are.
+TEST(Script, AsyncScriptsAreNotWaitedFor) {
+    const auto doc = parseHtml("<script async src=ad.js></script><script>console.log('inline', document.scripts[0].async, document.scripts[1].async);"
+        "const s = document.createElement('script'); console.log(s.async, s.defer, s.hasAttribute('async'));"
+        "s.async = false; console.log(s.async); s.async = s.defer = true; console.log(s.async, s.defer, s.hasAttribute('async'), s.hasAttribute('defer'));"
+        "addEventListener('DOMContentLoaded', () => console.log('dom')); addEventListener('load', () => console.log('load'));"
+        "</script><script defer src=own.js></script><script async src=none.js onerror=\"console.log('none')\"></script>");
+    std::string console;
+    std::map<std::string, std::function<void(std::optional<std::string>)>> asked;
+    PageScript::Host host;
+    host.url = host.base = "https://example.org/page.html";
+    host.console = [&console](std::string_view, const std::string& text) { console += text + "\n"; };
+    host.fetch_script = [&asked](const std::string& url, const std::string&, bool, std::function<void(std::optional<std::string>)> done) { asked[url] = std::move(done); };
+    PageScript script(*doc, host);
+    script.run([](const std::string& url) -> std::optional<std::string> {
+        if (url.ends_with("own.js")) return "console.log('own')";
+        return std::nullopt;
+    });
+    script.tick(true);
+    const std::string before = "inline true false\ntrue false false\nfalse\ntrue true true true\nown\ndom\n";
+    EXPECT_EQ(console, before);
+    ASSERT_EQ(asked.size(), 2u);
+    asked["https://example.org/ad.js"]("console.log('ad'); document.write('<p id=written>'); console.log(document.getElementById('written'))");
+    script.tick(true);
+    EXPECT_EQ(console, before + "ad\nnull\n");
+    asked["https://example.org/none.js"](std::nullopt);
+    script.tick(true);
+    EXPECT_EQ(console, before + "ad\nnull\nnone\nload\n");
+}

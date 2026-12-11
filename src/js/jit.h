@@ -46,6 +46,7 @@ struct Helpers {
     using Fn = bool (*)(void* ctx, const uint32_t* o) noexcept;
     Fn get_elem = nullptr, set_elem = nullptr, load_free = nullptr, get_named = nullptr, set_named = nullptr;
     Fn load_cap = nullptr, store_cap = nullptr, init_cap = nullptr, mov = nullptr;
+    Fn store_free = nullptr, append_free = nullptr, mod = nullptr, imod = nullptr;
     Fn call = nullptr, make = nullptr, load_callee = nullptr, load_this = nullptr;
 };
 

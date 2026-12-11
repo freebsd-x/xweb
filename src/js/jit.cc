@@ -502,6 +502,10 @@ private:
             case OpGetElem: return callOut(helpers_.get_elem, pc);
             case OpSetElem: return callOut(helpers_.set_elem, pc);
             case OpLoadFree: return callOut(helpers_.load_free, pc);
+            case OpStoreFree: return callOut(helpers_.store_free, pc);
+            case OpAppendFree: return callOut(helpers_.append_free, pc);
+            case OpBMod: return callOut(helpers_.mod, pc);
+            case OpIMod: return callOut(helpers_.imod, pc);
             case OpGetNamed: return callOut(helpers_.get_named, pc);
             case OpSetNamed: return callOut(helpers_.set_named, pc);
             case OpLoadCap: return callOut(helpers_.load_cap, pc);

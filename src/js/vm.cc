@@ -305,23 +305,42 @@ private:
         const bool fn_like = n->fn || n->kind == N::ClassExpr || n->kind == N::ClassDecl;
         if (fn_like) makes_functions_ = true;
         const bool in = inside || fn_like;
-        if (in && (n->kind == N::Identifier)) seen_inside_.insert(n->str);
+        if (in && (n->kind == N::Identifier)) seen_inside_.insert(std::u16string_view(n->str));
         if (n->kind == N::Call && n->a && n->a->kind == N::Identifier && n->a->str == u"eval") direct_eval_ = true;
         // (A shorthand property's value is its name.)
-        if (in && n->kind == N::Property && (n->flags & kShorthand)) seen_inside_.insert(n->str);
+        if (in && n->kind == N::Property && (n->flags & kShorthand)) seen_inside_.insert(std::u16string_view(n->str));
         survey(n->a, in);
         survey(n->b, in);
         survey(n->c, in);
         survey(n->d, in);
         for (Node* k : n->kids) survey(k, in);
         if (n->fn) {
-            for (Node* p : n->fn->params) survey(p, true);
-            if (n->fn->body) survey(n->fn->body, true);
-            for (Node* fld : n->fn->fields) survey(fld, true);
-            // A nested function that uses `arguments` or `this`: they're found in this
-            // function's scope by name (arguments) or as its function scope (this).
-            if (n->fn->uses_arguments) seen_inside_.insert(u"arguments");
+            const FunctionNames& inner = namesIn(n->fn);
+            if (inner.eval) direct_eval_ = true;
+            seen_inside_.insert(inner.names.begin(), inner.names.end());
         }
+    }
+    // Every name used in a function or inside it: worked out once, for the functions it's
+    // in to have when each is compiled. (Read again for each, one in a module in a bundle
+    // was read as deep as it was in: daum.net's took a fifth of its scripts' time.)
+    const FunctionNames& namesIn(FunctionInfo* fn) {
+        if (fn->names) return *fn->names;
+        std::unordered_set<std::u16string_view> outer;
+        outer.swap(seen_inside_);
+        const bool eval = std::exchange(direct_eval_, false);
+        for (Node* p : fn->params) survey(p, true);
+        if (fn->body) survey(fn->body, true);
+        for (Node* fld : fn->fields) survey(fld, true);
+        // A nested function that uses `arguments` or `this`: they're found in this
+        // function's scope by name (arguments) or as its function scope (this).
+        if (fn->uses_arguments) seen_inside_.insert(u"arguments");
+        auto made = std::make_shared<FunctionNames>();
+        made->names.assign(seen_inside_.begin(), seen_inside_.end());
+        made->eval = direct_eval_;
+        fn->names = std::move(made);
+        seen_inside_.swap(outer);
+        direct_eval_ = eval;
+        return *fn->names;
     }
     using Scope = std::unordered_map<std::u16string, Local>;
 
@@ -1926,7 +1945,7 @@ private:
     std::vector<Stub> stubs_;
     std::vector<Target> targets_;
     Label* short_ = nullptr;
-    std::unordered_set<std::u16string> seen_inside_;
+    std::unordered_set<std::u16string_view> seen_inside_;   // (the nodes' own strings)
     std::vector<int> scope_env_;   // each scope's block scope (block_envs), or -1
     uint32_t env_depth_ = 0;
     bool makes_functions_ = false;
@@ -2225,6 +2244,40 @@ struct JitHelpers {
         }
         return false;
     }
+    // A closure's variable set. (A global's, or one that mayn't be: the interpreter's.)
+    static bool storeFree(void* p, const uint32_t* o) noexcept {
+        JitCtx& c = *static_cast<JitCtx*>(p);
+        Binding* b = c.in->cachedBinding(c.closure, c.code->nodes[o[1]]);
+        if (!b || !b->initialized || !b->is_mutable) return false;
+        b->value = c.r[o[2]];
+        return true;
+    }
+    // name += number. (A string's is the interpreter's.)
+    static bool appendFree(void* p, const uint32_t* o) noexcept {
+        JitCtx& c = *static_cast<JitCtx*>(p);
+        const Value &a = c.r[o[3]], &b = c.r[o[4]];
+        if (!a.isNumber() || !b.isNumber()) return false;
+        Binding* to = c.in->cachedBinding(c.closure, c.code->nodes[o[2]]);
+        if (!to || !to->initialized || !to->is_mutable) return false;
+        const Value sum = Value::number(a.asNumber() + b.asNumber());
+        to->value = sum;
+        c.r[o[1]] = sum;
+        return true;
+    }
+    static bool mod(void* p, const uint32_t* o) noexcept {
+        Value* r = static_cast<JitCtx*>(p)->r;
+        const Value &a = r[o[2]], &b = r[o[3]];
+        if (!a.isNumber() || !b.isNumber()) return false;
+        r[o[1]] = Value::number(numberMod(a.asNumber(), b.asNumber()));
+        return true;
+    }
+    static bool imod(void* p, const uint32_t* o) noexcept {
+        Value* r = static_cast<JitCtx*>(p)->r;
+        const Value& a = r[o[2]];
+        if (!a.isNumber()) return false;
+        r[o[1]] = Value::number(numberMod(a.asNumber(), static_cast<double>(static_cast<int32_t>(o[3]))));
+        return true;
+    }
     static bool getNamed(void* p, const uint32_t* o) noexcept {
         JitCtx& c = *static_cast<JitCtx*>(p);
         const Value& v = c.r[o[2]];
@@ -2453,6 +2506,10 @@ const jit::Helpers& jitHelpers() {
         x.make = &JitHelpers::make;
         x.load_callee = &JitHelpers::loadCallee;
         x.load_this = &JitHelpers::loadThis;
+        x.store_free = &JitHelpers::storeFree;
+        x.append_free = &JitHelpers::appendFree;
+        x.mod = &JitHelpers::mod;
+        x.imod = &JitHelpers::imod;
         return x;
     }();
     return h;

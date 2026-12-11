@@ -412,10 +412,13 @@ struct PageScript::Impl {
     bool load_waits = false, load_said = false;
     double load_by = 0;
     std::unordered_set<std::string> load_images;
+    std::unordered_set<const Node*> load_scripts;   // the page's async scripts, on their way (as the pictures)
+    std::unordered_set<const Node*> in_order;       // scripts that aren't async unless they say so (see `async`)
     void sayLoaded() {
         load_waits = false;
         load_said = true;
         load_images.clear();
+        load_scripts.clear();
         ready_state = "complete";
         fire(doc.root(), u"readystatechange", false, false);
         fire(nullptr, u"load", false, false);
@@ -1218,12 +1221,18 @@ struct PageScript::Impl {
         return s->attr("src") && (s->attr("defer") || s->attr("async"));
     }
 
+    // An external classic script run whenever it comes.
+    static bool isAsync(const Node* s) { return !isModule(s) && s->attr("src") && s->attr("async"); }
+
     std::function<std::optional<std::string>(const std::string&)> source;
     std::vector<const Node*> ran;   // each script runs once
 
     // `scope`: a blank frame's window, for a script in its document.
     void runScript(Node* s, Object* scope = nullptr) {
-        if (std::find(ran.begin(), ran.end(), s) != ran.end() || !runnable(s)) return;
+        if (std::find(ran.begin(), ran.end(), s) != ran.end() || !runnable(s)) {
+            load_scripts.erase(s);
+            return;
+        }
         ran.push_back(s);
         if (scope && isModule(s)) return;   // (not in frames yet)
         if (const std::string* src = s->attr("src")) {
@@ -1241,6 +1250,7 @@ struct PageScript::Impl {
             }
             std::optional<std::string> got = source ? source(url) : std::nullopt;
             if (got) {
+                load_scripts.erase(s);
                 runScriptCode(s, std::move(*got), url);
                 return;
             }
@@ -1260,9 +1270,11 @@ struct PageScript::Impl {
                         late_script = was;
                     }
                     drainMicrotasks();   // (what it changed, it's said so itself)
+                    load_scripts.erase(s);
                 });
                 return;
             }
+            load_scripts.erase(s);
             fire(s, u"error", false, false);
             return;
         }

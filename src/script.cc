@@ -505,7 +505,7 @@ void PageScript::Impl::installElement() {
              });
     // (noModule: what pages ask to tell whether modules run; without it, 11st.co.kr took
     // its SystemJS fallback and was a blank page.)
-    for (const char16_t* name : {u"hidden", u"disabled", u"required", u"readOnly", u"multiple", u"autofocus", u"noModule"}) {
+    for (const char16_t* name : {u"hidden", u"disabled", u"required", u"readOnly", u"multiple", u"autofocus", u"noModule", u"defer"}) {
         const std::string a = lower(js::utf8(name));
         accessor(p, name, [self, a](Runtime&, const Value& t, Args) { return Value::boolean(self->thisElement(t)->attr(a) != nullptr); },
                  [self, a](Runtime& rt, const Value& t, Args v) {
@@ -514,6 +514,18 @@ void PageScript::Impl::installElement() {
                      return Value::undefined();
                  });
     }
+    // async: one a script makes is, until it says otherwise. (What Google's gpt.js asks of
+    // its own element: undefined, it wrote the next script into the page, which waited.)
+    accessor(p, u"async", [self](Runtime&, const Value& t, Args) {
+        const Node* n = self->thisElement(t);
+        return Value::boolean(n->attr("async") || (n->isHtml("script") && !self->in_order.count(n)));
+    }, [self](Runtime& rt, const Value& t, Args v) {
+        Node* n = self->thisElement(t);
+        self->in_order.insert(n);
+        if (rt.toBoolean(arg(v, 0))) self->setAttr(n, "async", "");
+        else self->removeAttr(n, "async");
+        return Value::undefined();
+    });
     for (const char16_t* name : {u"href", u"src", u"action"}) {
         const std::string a = js::utf8(name);
         accessor(p, name, [self, a](Runtime&, const Value& t, Args) {
@@ -1468,6 +1480,8 @@ void PageScript::Impl::installDocument() {
             std::string html;
             for (const Value& v : a) html += js::utf8(rt.toStringValue(v));
             if (newline) html += "\n";
+            // From a script the page didn't wait for, there's no place in it to write to.
+            if (const Node* s = self->current_script; s && s->attr("src") && Impl::deferred(s)) return Value::undefined();
             // While a script runs, what it writes is one stream, parsed when it's done: a
             // tag may come in pieces (yes24's ad server writes '<script type=', then "'",
             // then 'text/javascript'...).
@@ -2144,11 +2158,19 @@ void PageScript::begin(const std::function<std::optional<std::string>(const std:
         if (type && lower(Impl::trimmed(*type)) == "importmap" && !s.rt.import_map.add(n->textContent(), s.host.base))
             s.report("an import map that isn't valid JSON was ignored");
     }
-    // Parser-blocking scripts in order, then the deferred ones (modules, defer, async).
+    s.in_order.insert(scripts.begin(), scripts.end());   // (the parser's)
+    // Parser-blocking scripts in order, then the deferred ones (modules, defer), then the
+    // async ones: whenever they come, so never before the page's own (Hani's waited 2 s
+    // for an ad's).
     for (Node* n : scripts)
         if (!Impl::deferred(n)) s.to_run.push_back(n);
     for (Node* n : scripts)
-        if (Impl::deferred(n)) s.to_run.push_back(n);
+        if (Impl::deferred(n) && !Impl::isAsync(n)) s.to_run.push_back(n);
+    for (Node* n : scripts)
+        if (Impl::isAsync(n)) {
+            s.to_run.push_back(n);
+            if (s.host.fetch_script) s.load_scripts.insert(n);
+        }
 }
 
 bool PageScript::runSome(double ms) {
@@ -2191,13 +2213,14 @@ bool PageScript::runSome(double ms) {
     s.ready_state = "interactive";
     s.fire(s.doc.root(), u"readystatechange", false, false);
     s.fire(s.doc.root(), u"DOMContentLoaded", true, false);
-    if (s.host.image_pending) {
-        // When its pictures are here (tick()), however they turn out; not for ever, though.
+    if (s.host.image_pending || !s.load_scripts.empty()) {
+        // When its pictures and async scripts are here (tick()), however they turn out; not
+        // for ever, though.
         std::vector<Node*> todo{s.doc.root()};
         while (!todo.empty()) {
             Node* n = todo.back();
             todo.pop_back();
-            if (n->isHtml("img") && !loadsLazily(n))
+            if (s.host.image_pending && n->isHtml("img") && !loadsLazily(n))
                 if (const auto src = imageSourceOf(n, {s.host.viewport_w, s.host.viewport_h})) s.load_images.insert(resolveUrl(s.host.base, *src));
             todo.insert(todo.end(), n->children.begin(), n->children.end());
         }
@@ -2427,7 +2450,7 @@ std::optional<double> PageScript::dueIn() const {
     const double now = impl_->now();
     for (const Impl::Timer& t : s.timers) in = std::min(in.value_or(1e9), t.due - now);
     if (!s.frames.empty()) in = std::min(in.value_or(1e9), s.last_frames + 16 - now);
-    if (s.load_waits) in = std::min(in.value_or(1e9), s.load_images.empty() ? 0.0 : s.load_by - now);
+    if (s.load_waits) in = std::min(in.value_or(1e9), s.load_images.empty() && s.load_scripts.empty() ? 0.0 : s.load_by - now);
     // XWEB_PROBE's time (see tick), on a page with nothing else to do.
     static const bool probing = std::getenv("XWEB_PROBE") != nullptr;
     if (probing && !s.probe_done) in = std::min(in.value_or(1e9), s.probe_at == 0 ? 0.0 : s.probe_at - now);
@@ -2520,7 +2543,7 @@ void PageScript::tick(bool draw) {
     }
     if (s.load_waits) {
         std::erase_if(s.load_images, [&](const std::string& url) { return !s.host.image_pending(url); });
-        if (s.load_images.empty() || s.now() >= s.load_by) {
+        if ((s.load_images.empty() && s.load_scripts.empty()) || s.now() >= s.load_by) {
             s.sayLoaded();
             s.drainMicrotasks();
         }
