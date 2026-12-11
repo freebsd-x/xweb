@@ -1237,11 +1237,14 @@ public:
         invalidate();
         states_only_ = only;
     }
-    // A web font has come: styles measured in ch are measured again, not kept.
+    // Web fonts have come: styles measured in ch are measured again, not kept. With none
+    // such, the styles are as they are (each font had all of bbc.com's 2400 elements looked
+    // at, and kept).
     void fontsChanged() {
         fonts_changed_ = true;
         ++fonts_epoch_;
-        invalidate();
+        const bool asked = !styles_ || styles_->asksFonts() || (restyled_ && restyled_->asksFonts());
+        invalidate(/*by_script=*/!asked);
     }
     [[nodiscard]] Page* page() const { return page_.get(); }
     [[nodiscard]] std::shared_ptr<Page> sharedPage() const { return page_; }
@@ -4116,13 +4119,21 @@ public:
             if (const auto due = page->script->dueIn())
                 XApplication::wakeIn(std::max(*due, page->script->framesDue() ? std::max(0.0, node_->drawIn() - lead) : 0.0));
         }
-        if (!relayout_wanted_ && !content_wanted_) return;
+        if (!relayout_wanted_ && !content_wanted_ && fonts_here_.empty()) return;
         const auto now = std::chrono::steady_clock::now();
-        if (now - last_relayout_ < kRelayoutEvery) return;
+        if (const auto since = now - last_relayout_; since < kRelayoutEvery) {
+            XApplication::wakeIn(std::chrono::duration<double, std::milli>(kRelayoutEvery - since).count());
+            return;
+        }
         last_relayout_ = now;
-        content_wanted_ = false;
+        // The fonts come since, together: text's laid out again for them once, not for each.
+        bool fonts = false;
+        for (const auto& [url, bytes, whose] : std::exchange(fonts_here_, {}))
+            if (web::addWebFontData(url, bytes) && generation_.load() == whose) fonts = true;
+        if (fonts) node_->fontsChanged();
+        const bool content = std::exchange(content_wanted_, false);
         if (std::exchange(relayout_wanted_, false)) node_->invalidate();
-        else node_->contentCame();
+        else if (content) node_->contentCame();
     }
 
     [[nodiscard]] RenderWebPage& node() { return *node_; }
@@ -5422,10 +5433,7 @@ private:
                         auto bytes = std::make_shared<const std::string>(std::move(got.body));
                         if (!web::webFontUsable(bytes)) continue;
                         XApplication::post([this, url, bytes, mine] {
-                            if (!web::addWebFontData(url, bytes)) return;
-                            if (generation_.load() != mine) return;
-                            relayout_wanted_ = true;
-                            node_->fontsChanged();
+                            fonts_here_.push_back({url, bytes, mine});
                         });
                         break;
                     }
@@ -5444,6 +5452,12 @@ private:
     bool keep_bounces_ = false;       // the next navigate() is the one handed over
     std::atomic<uint64_t> generation_{0};
     std::string pending_fragment_;
+    struct Font {
+        std::string url;
+        std::shared_ptr<const std::string> bytes;
+        uint64_t whose;   // the page it's for (generation_)
+    };
+    std::vector<Font> fonts_here_;   // web fonts come, not in use yet
     bool relayout_wanted_ = false, content_wanted_ = false;   // (the latter: with the styles as they are)
     std::chrono::steady_clock::time_point last_relayout_{};
 };
