@@ -34,6 +34,8 @@ struct Frame {
     uint32_t site = 0xFFFFFFFFu;      // the last statement's instruction run here (OpSite), if any
     int32_t fuel = 0;                 // back edges left before one goes by the interpreter (its safe point)
     void* ctx = nullptr;              // what the helpers work with (vm.cc's)
+    const void* closure = nullptr;    // the running function's scopes
+    const uint64_t* places = nullptr; // Runtime::place_gen
 };
 
 // Instructions done by a call out (vm.cc): each the interpreter's fast path alone, for an
@@ -48,6 +50,22 @@ struct Helpers {
     Fn load_cap = nullptr, store_cap = nullptr, init_cap = nullptr, mov = nullptr;
     Fn store_free = nullptr, append_free = nullptr, mod = nullptr, imod = nullptr;
     Fn call = nullptr, make = nullptr, load_callee = nullptr, load_this = nullptr;
+};
+
+// A name's variable in a closure's scopes, as load_free last found it: there still while
+// the closure and Runtime::place_gen are these.
+struct Place {
+    const void* closure = nullptr;
+    const void* binding = nullptr;
+    uint64_t gen = 0;
+};
+
+// Where the machine code finds things (vm.cc's to say). `known` false: it doesn't look.
+struct Layout {
+    bool known = false;
+    int32_t cls = 0, extensible = 0, elements = 0;   // in an Object (elements: its vector's begin, then its end)
+    uint8_t array = 0;                               // an array's cls
+    int32_t value = 0, initialized = 0;              // in a Binding
 };
 
 class Code {
@@ -71,7 +89,7 @@ public:
 
 private:
     friend std::unique_ptr<Code> compile(const std::vector<uint32_t>& ops, const std::vector<uint32_t>& starts, const std::vector<uint64_t>& consts,
-                                         const Helpers& helpers, const std::vector<uint32_t>& avoid);
+                                         const Helpers& helpers, const Layout& layout, const Place* places, const std::vector<uint32_t>& avoid);
     Code() = default;
     void* mem_ = nullptr;
     size_t size_ = 0;
@@ -82,10 +100,10 @@ private:
 
 // Machine code for a compiled function's instructions (`starts`: where each begins;
 // `consts`: its constants' bits, as Values; `avoid`: instructions left to the interpreter,
-// whose fast paths kept saying no), or null (not on this machine, nothing worth it, no
+// whose fast paths kept saying no; `places`: one per name, where load_free keeps them), or null (not on this machine, nothing worth it, no
 // executable memory).
 std::unique_ptr<Code> compile(const std::vector<uint32_t>& ops, const std::vector<uint32_t>& starts, const std::vector<uint64_t>& consts,
-                              const Helpers& helpers, const std::vector<uint32_t>& avoid = {});
+                              const Helpers& helpers, const Layout& layout, const Place* places, const std::vector<uint32_t>& avoid = {});
 
 bool enabled();
 bool eager();

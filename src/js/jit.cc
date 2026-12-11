@@ -5,6 +5,7 @@
 #include <sys/mman.h>
 
 #include <algorithm>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <cstdio>
@@ -73,6 +74,7 @@ namespace {
 // a reference held) from kCounted up.
 constexpr uint64_t kTagBase = 0xFFF8ull << 48;
 constexpr uint64_t kCounted = 0xFFFEull << 48;
+constexpr uint32_t kTagObject = 0xFFFC;
 constexpr uint64_t kUndefined = 0xFFF8ull << 48, kNull = 0xFFF9ull << 48, kFalse = 0xFFFAull << 48, kTrue = kFalse | 1,
                    kEmpty = 0xFFFBull << 48;
 constexpr uint64_t kNaN = 0x7FF8000000000000ull;
@@ -92,8 +94,9 @@ enum Cc : int { O = 0, B = 2, AE = 3, E = 4, NE = 5, BE = 6, A = 7, P = 0xA, NP 
 constexpr int XMM0 = 0, XMM1 = 1;
 
 // Frame's fields (jit.h).
-constexpr int32_t kFrameR = 0, kFrameSteps = 8, kFrameBudget = 16, kFrameSite = 24, kFrameFuel = 28, kFrameCtx = 32;
-static_assert(offsetof(Frame, fuel) == kFrameFuel && offsetof(Frame, ctx) == kFrameCtx && offsetof(Frame, site) == kFrameSite);
+constexpr int32_t kFrameR = 0, kFrameSteps = 8, kFrameBudget = 16, kFrameSite = 24, kFrameFuel = 28, kFrameCtx = 32, kFrameClosure = 40, kFramePlaces = 48;
+static_assert(offsetof(Frame, fuel) == kFrameFuel && offsetof(Frame, ctx) == kFrameCtx && offsetof(Frame, site) == kFrameSite &&
+              offsetof(Frame, closure) == kFrameClosure && offsetof(Frame, places) == kFramePlaces);
 
 struct Asm {
     std::vector<uint8_t> b;
@@ -137,6 +140,14 @@ struct Asm {
     void addImm8(int r, int8_t imm) { rex(true, 0, r); u8(0x83); modrr(0, r); u8(static_cast<uint8_t>(imm)); }
     void testImm32(int r, uint32_t imm) { rex(false, 0, r); u8(0xF7); modrr(0, r); u32(imm); }
     void subMem32Imm8(int base, int32_t disp, int8_t imm) { rex(false, 0, base); u8(0x83); mem(5, base, disp); u8(static_cast<uint8_t>(imm)); }
+    void cmpByte(int base, int32_t disp, uint8_t imm) { rex(false, 0, base); u8(0x80); mem(7, base, disp); u8(imm); }
+    void cmp32Imm(int r, uint32_t imm) { rex(false, 0, r); u8(0x81); modrr(7, r); u32(imm); }
+    void sub64(int dst, int src) { rex(true, src, dst); u8(0x29); modrr(src, dst); }
+    // shl 4, shr 5 of all 64 bits, by an immediate
+    void shift64Imm(int ext, int r, uint8_t n) { rex(true, 0, r); u8(0xC1); modrr(ext, r); u8(n); }
+    // [base + index * 8] (none of them past rdi)
+    void loadAt(int dst, int base, int index) { u8(0x48); u8(0x8B); u8(static_cast<uint8_t>(0x04 | (dst << 3))); u8(static_cast<uint8_t>(0xC0 | (index << 3) | base)); }
+    void storeAt(int base, int index, int src) { u8(0x48); u8(0x89); u8(static_cast<uint8_t>(0x04 | (src << 3))); u8(static_cast<uint8_t>(0xC0 | (index << 3) | base)); }
     // 32-bit and/or/xor dst, src
     void alu32(uint8_t op, int dst, int src) { rex(false, src, dst); u8(op); modrr(src, dst); }
     // and 4, or 1, xor 6: dst op= imm
@@ -175,8 +186,8 @@ struct Asm {
 class Compiler {
 public:
     Compiler(const std::vector<uint32_t>& ops, const std::vector<uint32_t>& starts, const std::vector<uint64_t>& consts, const Helpers& helpers,
-             const std::vector<uint32_t>& avoid)
-        : ops_(ops), starts_(starts), consts_(consts), helpers_(helpers), avoid_(avoid.begin(), avoid.end()) {}
+             const Layout& layout, const Place* places, const std::vector<uint32_t>& avoid)
+        : ops_(ops), starts_(starts), consts_(consts), helpers_(helpers), layout_(layout), places_(places), avoid_(avoid.begin(), avoid.end()) {}
 
     bool run(std::vector<uint8_t>& out, std::vector<int32_t>& entry, std::vector<uint8_t>& is_fast, bool& whole) {
         whole = true;
@@ -300,6 +311,8 @@ private:
     const std::vector<uint32_t>& starts_;
     const std::vector<uint64_t>& consts_;
     const Helpers& helpers_;
+    const Layout& layout_;
+    const Place* places_;
     std::unordered_set<uint32_t> avoid_;
     Asm a_;
     size_t epilogue_ = 0;
@@ -331,8 +344,6 @@ private:
         a_.movImm(RCX, doubleBits(static_cast<double>(v)));
         a_.movqToX(x, RCX);
     }
-    // The register written mustn't hold a reference (a string's) to let go of.
-    // (It does: let go of it, then the instruction again from its start.)
     // The instruction by a helper (helpers_): out when it says it isn't its case.
     bool callOut(Helpers::Fn fn, uint32_t pc) {
         if (!fn) return false;
@@ -347,6 +358,108 @@ private:
         guard(E);
         return true;
     }
+    // Where an array's element is: rsi its elements, rcx its place there, rax the array.
+    // Anything else (the jumps added to `slow`): the helper's.
+    void element(uint32_t base, uint32_t key, std::vector<size_t>& slow) {
+        a_.load(RAX, RBX, reg(base));
+        a_.mov(RCX, RAX);
+        a_.shift64Imm(5, RCX, 48);
+        a_.cmp32Imm(RCX, kTagObject);
+        slow.push_back(a_.jcc(NE));
+        a_.shift64Imm(4, RAX, 16);
+        a_.shift64Imm(5, RAX, 16);
+        a_.cmpByte(RAX, layout_.cls, layout_.array);
+        slow.push_back(a_.jcc(NE));
+        a_.load(RCX, RBX, reg(key));
+        a_.cmp(RCX, R13);
+        slow.push_back(a_.jcc(AE));
+        a_.movqToX(XMM0, RCX);
+        a_.cvttsd2si64(RCX, XMM0);
+        a_.cvtsi2sd64(XMM1, RCX);
+        a_.ucomisd(XMM0, XMM1);   // (a whole number?)
+        slow.push_back(a_.jcc(P));
+        slow.push_back(a_.jcc(NE));
+        a_.load(RSI, RAX, layout_.elements);
+        a_.load(RDX, RAX, layout_.elements + 8);
+        a_.sub64(RDX, RSI);
+        a_.shift64Imm(5, RDX, 3);
+        a_.cmp(RCX, RDX);   // (unsigned: a negative one is past the end too)
+        slow.push_back(a_.jcc(AE));
+    }
+    // Register g mustn't hold a string or a hole. (`by`: a register to use.)
+    void plainElement(int g, int by, std::vector<size_t>& slow) {
+        a_.cmp(g, R14);
+        slow.push_back(a_.jcc(AE));
+        a_.movImm(by, kEmpty);
+        a_.cmp(g, by);
+        slow.push_back(a_.jcc(E));
+    }
+    void plainRegister(uint32_t d, std::vector<size_t>& slow) {
+        a_.load(RDX, RBX, reg(d));
+        a_.cmp(RDX, R14);
+        slow.push_back(a_.jcc(AE));
+    }
+    // The rest of an instruction done here but where it isn't its simplest case.
+    bool orOut(const std::vector<size_t>& slow, Helpers::Fn fn, uint32_t pc) {
+        const size_t done = a_.jmp();
+        for (size_t j : slow) a_.bind(j, a_.pos());
+        if (!callOut(fn, pc)) return false;
+        a_.bind(done, a_.pos());
+        return true;
+    }
+    bool getElem(const uint32_t* o, uint32_t pc) {
+        if (!layout_.known || !helpers_.get_elem) return callOut(helpers_.get_elem, pc);
+        std::vector<size_t> slow;
+        element(o[2], o[3], slow);
+        a_.loadAt(RAX, RSI, RCX);
+        plainElement(RAX, RDX, slow);
+        plainRegister(o[1], slow);
+        a_.store(RBX, reg(o[1]), RAX);
+        return orOut(slow, helpers_.get_elem, pc);
+    }
+    bool setElem(const uint32_t* o, uint32_t pc) {
+        if (!layout_.known || !helpers_.set_elem) return callOut(helpers_.set_elem, pc);
+        std::vector<size_t> slow;
+        element(o[1], o[2], slow);
+        a_.cmpByte(RAX, layout_.extensible, 0);
+        slow.push_back(a_.jcc(E));
+        a_.loadAt(RAX, RSI, RCX);   // (what's there: not a string to let go of, nor a hole)
+        plainElement(RAX, RDX, slow);
+        a_.load(RAX, RBX, reg(o[3]));
+        a_.cmp(RAX, R14);
+        slow.push_back(a_.jcc(AE));
+        a_.storeAt(RSI, RCX, RAX);
+        return orOut(slow, helpers_.set_elem, pc);
+    }
+    // A name's value, where load_free last found it; as a callee's, `self` undefined.
+    bool loadFree(Helpers::Fn fn, uint32_t d, std::optional<uint32_t> self, uint32_t name, uint32_t pc) {
+        if (!layout_.known || !places_ || !fn) return callOut(fn, pc);
+        std::vector<size_t> slow;
+        a_.movImm(RSI, reinterpret_cast<uint64_t>(places_ + name));
+        a_.load(RAX, RSI, offsetof(Place, closure));
+        a_.cmpMem(RAX, R12, kFrameClosure);
+        slow.push_back(a_.jcc(NE));
+        a_.load(RAX, RSI, offsetof(Place, gen));
+        a_.load(RCX, R12, kFramePlaces);
+        a_.cmpMem(RAX, RCX, 0);
+        slow.push_back(a_.jcc(NE));
+        a_.load(RSI, RSI, offsetof(Place, binding));
+        a_.cmpByte(RSI, layout_.initialized, 0);
+        slow.push_back(a_.jcc(E));
+        a_.load(RAX, RSI, layout_.value);
+        a_.cmp(RAX, R14);
+        slow.push_back(a_.jcc(AE));
+        plainRegister(d, slow);
+        if (self) {
+            plainRegister(*self, slow);
+            a_.movImm(RCX, kUndefined);
+        }
+        a_.store(RBX, reg(d), RAX);
+        if (self) a_.store(RBX, reg(*self), RCX);
+        return orOut(slow, fn, pc);
+    }
+    // The register written mustn't hold a reference (a string's) to let go of.
+    // (It does: let go of it, then the instruction again from its start.)
     void plainDest(uint32_t d) {
         a_.load(RDX, RBX, reg(d));
         a_.cmp(RDX, R14);
@@ -503,9 +616,9 @@ private:
                 storeDouble(o[1], XMM0);
                 return true;
             }
-            case OpGetElem: return callOut(helpers_.get_elem, pc);
-            case OpSetElem: return callOut(helpers_.set_elem, pc);
-            case OpLoadFree: return callOut(helpers_.load_free, pc);
+            case OpGetElem: return getElem(o, pc);
+            case OpSetElem: return setElem(o, pc);
+            case OpLoadFree: return loadFree(helpers_.load_free, o[1], std::nullopt, o[2], pc);
             case OpStoreFree: return callOut(helpers_.store_free, pc);
             case OpAppendFree: return callOut(helpers_.append_free, pc);
             case OpBMod: return callOut(helpers_.mod, pc);
@@ -517,7 +630,7 @@ private:
             case OpInitCap: return callOut(helpers_.init_cap, pc);
             case OpCall: return callOut(helpers_.call, pc);
             case OpNew: return callOut(helpers_.make, pc);
-            case OpLoadCallee: return callOut(helpers_.load_callee, pc);
+            case OpLoadCallee: return loadFree(helpers_.load_callee, o[1], o[2], o[3], pc);
             case OpLoadThis: return callOut(helpers_.load_this, pc);
             case OpMov: case OpLoadLex: {
                 // A string's (counted): moved by the helper; else here.
@@ -696,11 +809,11 @@ private:
 }  // namespace
 
 std::unique_ptr<Code> compile(const std::vector<uint32_t>& ops, const std::vector<uint32_t>& starts, const std::vector<uint64_t>& consts,
-                              const Helpers& helpers, const std::vector<uint32_t>& avoid) {
+                              const Helpers& helpers, const Layout& layout, const Place* places, const std::vector<uint32_t>& avoid) {
     if (!enabled() || starts.empty()) return nullptr;
     std::vector<uint8_t> bytes;
     std::unique_ptr<Code> code(new Code);
-    Compiler c(ops, starts, consts, helpers, avoid);
+    Compiler c(ops, starts, consts, helpers, layout, places, avoid);
     if (!c.run(bytes, code->entry_, code->fast_, code->whole_)) return nullptr;
     code->pure_ = !c.callsOut();
     const size_t page = 4096;
@@ -720,7 +833,7 @@ std::unique_ptr<Code> compile(const std::vector<uint32_t>& ops, const std::vecto
 #else
 
 std::unique_ptr<Code> compile(const std::vector<uint32_t>&, const std::vector<uint32_t>&, const std::vector<uint64_t>&, const Helpers&,
-                              const std::vector<uint32_t>&) {
+                              const Layout&, const Place*, const std::vector<uint32_t>&) {
     return nullptr;
 }
 

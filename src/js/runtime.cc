@@ -1284,6 +1284,7 @@ void Runtime::collectMidScript() {
 }
 
 void Runtime::collect(bool mid_script) {
+    ++place_gen;
     // XWEB_DEBUG_GC=1: each collection's heap before and after, the ArrayBuffer bytes
     // since the last, and its time (for telling what a page's memory is).
     static const bool debug = std::getenv("XWEB_DEBUG_GC") != nullptr;
@@ -2260,6 +2261,7 @@ Value evalCode(Runtime& rt, const std::u16string& source, Env* env, bool strict,
     }
     if (direct) {
         var_env->eval_vars = true;
+        ++rt.place_gen;
         ++rt.scope_gen;
     }   // a cached place a name was found is checked past it
     return interp.runEval(lex, var_env, var_object, false);

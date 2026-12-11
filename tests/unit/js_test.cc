@@ -1322,3 +1322,32 @@ TEST(Js, HotLeaves) {
 })())X"),
               "333665051,5000,xy,kept,,b,NaN,3,6,300,-2147483646,900,TypeError,true,2,deep");
 }
+
+// Array elements and closures' variables, as machine code finds them itself.
+TEST(Js, HotPlaces) {
+    EXPECT_EQ(run(R"X((function () {
+  const bad=[];function eq(a,b,m){if(!Object.is(a,b))bad.push(m+': '+String(a)+' not '+String(b))}
+  function get(a,i){let x=1,y=2,z=3;x=x+y;y=y+z;z=x*y;x=x-1;y=y-2;z=z|0;x=x+z;y=y+x;z=z+y;x=x&255;y=y&255;return a[i]}
+  function set(a,i,v){let x=1,y=2,z=3;x=x+y;y=y+z;z=x*y;x=x-1;y=y-2;z=z|0;x=x+z;y=y+x;z=z+y;x=x&255;y=y&255;a[i]=v;return a[i]}
+  for(let k=0;k<3000;k++){get([1,2,3],k%3);set([1,2,3],k%3,k)}
+  const h=[1,,3];eq(get(h,1),undefined,'hole');Array.prototype[1]='p';eq(get(h,1),'p','hole proto');delete Array.prototype[1];
+  eq(get([1,2],-1),undefined,'neg');eq(get([7,2],-0),7,'-0');eq(get([1,2],.5),undefined,'frac');eq(get([1,2],NaN),undefined,'nan');eq(get([1,2],Infinity),undefined,'inf');eq(get([1,2],2),undefined,'end');eq(get([1,2],2**32),undefined,'2^32');eq(get([1,2],1e300),undefined,'big');eq(get(['a','b'],1),'b','str');eq(get('xyz',1),'y','string');eq(get({1:5},1),5,'obj');eq(get([4],'0'),4,'strkey');eq(get(new Uint8Array([9,8]),1),8,'ta');eq(get([1,10n],1),10n,'big');
+  const o=[];o['-1']='m';eq(get(o,-1),'m','neg prop');
+  const f=Object.freeze([1,2]);eq(set(f,0,9),1,'frozen');const ne=Object.preventExtensions([1,2]);eq(set(ne,0,9),9,'ne');eq(set(ne,2,9),undefined,'ne add');const se=Object.seal([1,2]);eq(set(se,1,5),5,'sealed');
+  const a=[1];eq(set(a,3,'x'),'x','grow');eq(a.length,4,'len');eq(set(a,0,'s'),'s','str in');eq(set(a,0,1),1,'num over str');const g=[,1];eq(set(g,0,3),3,'fill');
+  const pr=new Proxy([1,2],{get(t,k){return k==='0'?'P':t[k]}});eq(get(pr,0),'P','proxy');class A extends Array{};const sub=A.from([5,6]);eq(get(sub,1),6,'sub');
+  const df=[1,2];Object.defineProperty(df,0,{get(){return 'G'},configurable:true});eq(get(df,0),'G','getter');Object.defineProperty(df,1,{value:3,writable:false});eq(set(df,1,8),3,'ro');
+  try{(function(){'use strict';set.call(null,f,0,1)})()}catch(e){}
+  // One function's code in several closures; scopes collected; names an eval puts before others.
+  function mk(n){let v=n,w='s'+n;return{get:()=>{let t=0;for(let i=0;i<40;i++){t+=v;t-=1;t=t*1;t=t+1;t=t-0}return t},set(x){v=x},str:()=>{let t='';for(let i=0;i<3;i++){t=w}return t},fn:(q)=>{let t=0;for(let i=0;i<40;i++){t+=add(v,i)}return t}};function add(a,b){return a+b}}
+  const ms=[];for(let i=0;i<50;i++)ms.push(mk(i));for(let r=0;r<200;r++)for(let i=0;i<50;i++){const m=ms[i];eq(m.get(),i*40,'cl');eq(m.fn(),i*40+780,'fn');eq(m.str(),'s'+i,'str')}
+  ms[3].set(100);eq(ms[3].get(),4000,'set');ms[4].set('z');eq(typeof ms[4].get(),'number','num');
+  for(let r=0;r<300;r++){const m=mk(r);let junk=[];for(let j=0;j<400;j++)junk.push({j,k:[j]});eq(m.get(),r*40,'gc');eq(m.fn(),r*40+780,'gcfn')}
+  var ev=1;function outer(src){let in_=0;function inner(){let t=0;for(let i=0;i<60;i++){t=ev;t=t+1;t=t-1}return t}const b=inner();eval(src);return[b,inner()]}
+  eq(String(outer('')),'1,1','ev0');eq(String(outer('var ev=7')),'1,7','ev1');eq(String(outer('')),'1,1','ev2');
+  function tdz(go){const f=()=>{let t=0;for(let i=0;i<60;i++){t=q;t=t+0}return t};if(go){let e='';try{f()}catch(x){e=x.name}eq(e,'ReferenceError','tdz')}let q=5;eq(f(),5,'tdz2');return f}
+  for(let i=0;i<100;i++)tdz(i%2==0);
+  return bad.slice(0,5).join('; ')||'all right';
+})())X"),
+              "all right");
+}

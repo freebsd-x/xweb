@@ -60,6 +60,7 @@ struct VmCode {
     std::unordered_map<uint32_t, uint32_t> jit_misses;
     std::vector<uint32_t> jit_avoid;
     std::vector<std::unique_ptr<jit::Code>> jit_retired;
+    std::vector<jit::Place> places;   // per node: a name's variable, for machine code (made once)
     std::vector<Value> consts;
     std::vector<Node*> nodes;
     struct Handler {
@@ -2022,14 +2023,41 @@ bool vmProfiling();
 
 const jit::Helpers& jitHelpers();
 
+// Where machine code finds an array's elements and a variable's value.
+const jit::Layout& jitLayout() {
+    static const jit::Layout l = [] {
+        jit::Layout x;
+        if (std::getenv("XWEB_JIT_CALLS")) return x;   // (none: each by a call out, to compare)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Winvalid-offsetof"
+        x.cls = offsetof(Object, cls);
+        x.extensible = offsetof(Object, extensible);
+        x.elements = offsetof(Object, elements);
+        x.value = offsetof(Binding, value);
+        x.initialized = offsetof(Binding, initialized);
+#pragma clang diagnostic pop
+        x.array = static_cast<uint8_t>(ObjectClass::Array);
+        // (A vector begins with where its elements are, then where they end.)
+        std::vector<Value> probe(3);
+        probe.reserve(8);
+        const Value* ends[2];
+        static_assert(sizeof probe >= sizeof ends && sizeof(Value) == 8 && sizeof(bool) == 1 && sizeof(ObjectClass) == 1);
+        std::memcpy(ends, static_cast<const void*>(&probe), sizeof ends);
+        x.known = ends[0] == probe.data() && ends[1] == probe.data() + 3;
+        return x;
+    }();
+    return l;
+}
+
 // Warmer by so much; compiled to machine code once hot enough (the code, if any).
 const jit::Code* compileJit(VmCode& code) {
     if (!jit::enabled() || vmProfiling()) return nullptr;
     std::vector<uint64_t> bits(code.consts.size());
     static_assert(sizeof(Value) == sizeof(uint64_t));
     if (!bits.empty()) std::memcpy(bits.data(), static_cast<const void*>(code.consts.data()), bits.size() * sizeof(uint64_t));
+    if (code.places.empty()) code.places.resize(code.nodes.size());
     if (code.jit) code.jit_retired.push_back(std::move(code.jit));
-    code.jit = jit::compile(code.ops, code.starts, bits, jitHelpers(), code.jit_avoid);
+    code.jit = jit::compile(code.ops, code.starts, bits, jitHelpers(), jitLayout(), code.places.data(), code.jit_avoid);
     code.light = code.jit && code.jit->whole() && !code.needs_env;
     code.pure = code.light && code.jit->pure() && code.nregs <= kPureRegs;
     return code.jit.get();
@@ -2276,6 +2304,7 @@ struct JitHelpers {
             }
         }
         if (Binding* b = c.in->cachedBinding(c.closure, nm); b && b->initialized) {
+            c.code->places[ni] = {c.closure, b, c.rt->place_gen};
             c.r[o[1]] = b->value;
             return true;
         }
@@ -2407,10 +2436,12 @@ struct JitHelpers {
         if (!fn.isObject()) return false;
         Object* f = fn.asObject();
         try {
-            c.in->here(c.code->nodes[o[6]]);
             const std::span<const Value> args(r + o[4], o[5]);
-            if (VmCode* code = f->class_constructor ? nullptr : compiled(f)) {
-                if (code->pure && Interpreter::light(*code, f->code->info, nullptr) && callPure(*c.rt, *code, args, r[o[1]])) return true;
+            VmCode* const code = f->class_constructor ? nullptr : compiled(f);
+            // (One that's pure throws nothing: no place to report is kept for it.)
+            if (code && code->pure && callPure(*c.rt, *code, args, r[o[1]])) return true;
+            c.in->here(c.code->nodes[o[6]]);
+            if (code) {
                 r[o[1]] = c.in->callCompiled(f, *code, r[o[3]], args);
                 return true;
             }
@@ -2511,6 +2542,8 @@ uint32_t JitEntry::enter(const JitEntry& e, uint32_t pc) {
         st->c = JitCtx{e.in, &e.in->rt_, &code, e.closure, e.global, e.plain_global, e.r};
         if (e.this_value) st->c.setThis(e.info, *e.this_value);
         st->f.ctx = &st->c;
+        st->f.closure = e.closure;
+        st->f.places = &e.in->rt_.place_gen;
     }
     jit::Frame& jf = st->f;
     jf.site = kNone;
@@ -2585,6 +2618,8 @@ Value Interpreter::runLight(Object* f, VmCode& code, const Value& this_in, const
     st.f.budget = rt_.stepBudget();
     st.f.fuel = kJitFuel;
     st.f.ctx = &st.c;
+    st.f.closure = closure;
+    st.f.places = &rt_.place_gen;
     st.c.in = this;
     st.c.rt = &rt_;
     st.c.code = &code;
