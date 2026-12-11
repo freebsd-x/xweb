@@ -6193,10 +6193,9 @@ int webViewMain(int argc, char** argv) {
         return image;
     });
     std::thread webgl_driver([] { (void)web::prepareWebGL(); });
-    const int status = XApplication::Run(root, "/tmp/freebsdx.sock", false, false, [start, &webgl_driver](XBusClient& xbus) {
-        g_xbus = &xbus;
-        if (webgl_driver.joinable()) webgl_driver.join();
-        // The last chance to open font files: the sandbox closes right after this.
+    // And the fonts, each found among all there are (over a millisecond): while the window's
+    // asked for, not after.
+    std::thread fonts([] {
         using fbx::xrender::FontManager;
         using fbx::xrender::FontStyle;
         using fbx::xrender::FontWeight;
@@ -6204,6 +6203,17 @@ int webViewMain(int argc, char** argv) {
             for (const int weight : {100, 200, 300, 400, 500, 600, 700, 800, 900})
                 for (const FontStyle style : {FontStyle::Normal, FontStyle::Italic})
                     (void)FontManager::getFace(family, static_cast<FontWeight>(weight), style);
+        (void)FontManager::getCjkFace();
+        (void)FontManager::getHangulFace();
+        (void)FontManager::getHangulFace(true);
+        (void)FontManager::getCjkFace(true);
+        (void)FontManager::getLastResortFace();
+    });
+    const int status = XApplication::Run(root, "/tmp/freebsdx.sock", false, false, [start, &webgl_driver, &fonts](XBusClient& xbus) {
+        g_xbus = &xbus;
+        if (webgl_driver.joinable()) webgl_driver.join();
+        // The last chance to open font files: the sandbox closes right after this.
+        if (fonts.joinable()) fonts.join();
         if (start.starts_with("xweb-handoff:")) XApplication::post([token = start.substr(13)] { browser.takeOver(token); });
         else if (!start.empty()) XApplication::post([start] { browser.go(start); });
     });
