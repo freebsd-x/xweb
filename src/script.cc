@@ -2197,8 +2197,9 @@ bool PageScript::runSome(double ms) {
                     s.host.fetch_script(url, cs ? *cs : std::string{}, false, [self, alive, url](std::optional<std::string> body) {
                         if (alive.expired()) return;
                         self->waited[url] = std::move(body);
+                        // (Nothing of the page has changed: marked so, all of it was styled and
+                        // laid out for each of bbc.com's 23 scripts as it came.)
                         if (self->waiting_for == url) self->waiting_for.clear();
-                        self->dirty = true;
                     });
                     return false;
                 }

@@ -2350,32 +2350,54 @@ public:
     // that can't be told, or it's more than rules of elements that's in the sheet.
     bool subjectsOf(const SheetUse& use, std::vector<uint32_t>& out) const {
         const css::Stylesheet& sheet = *use.sheet;
-        if (use.to_ua || !sheet.properties.empty() || !sheet.keyframes.empty() || !sheet.font_faces.empty() || !sheet.layer_names.empty()) return false;
-        for (const css::Rule& rule : sheet.rules) {
-            if (rule.declarations.empty()) continue;
-            if (!std::all_of(rule.media.begin(), rule.media.end(), [&](const Tokens& q) { return css::mediaMatches(q, out_.media_); })) continue;
-            for (const ComplexSelector& sel : rule.selectors) {
-                if (sel.parts.empty()) continue;
-                uint32_t type = 0, cls = 0, id = 0, attr = 0;
-                for (const SimpleSelector& s : sel.parts.back().simple) {
-                    if (s.kind == SimpleKind::PseudoElement && (s.name == "part" || s.name == "slotted")) return false;
-                    if (s.kind == SimpleKind::Id) id = featureHash('i', s.name);
-                    else if (s.kind == SimpleKind::Class) cls = featureHash('c', s.name);
-                    else if (s.kind == SimpleKind::Type) type = featureHash('t', lower(s.name));
-                    else if (s.kind == SimpleKind::Attribute) attr = featureHash('a', lower(s.name));
-                }
-                const uint32_t f = id ? id : cls ? cls : attr ? attr : type;
-                if (!f || out.size() >= kMaxSalts) return false;
-                out.push_back(f);
-            }
+        // (Its @keyframes are setLineage's to tell: it's the rules naming them that matter.)
+        if (use.to_ua || !sheet.properties.empty() || !sheet.font_faces.empty() || !sheet.layer_names.empty()) return false;
+        for (const css::Rule& rule : sheet.rules)
+            if (!rule.declarations.empty() && !subjectsOf(rule, out)) return false;
+        return true;
+    }
+    bool subjectsOf(const css::Rule& rule, std::vector<uint32_t>& out) const {
+        if (!std::all_of(rule.media.begin(), rule.media.end(), [&](const Tokens& q) { return css::mediaMatches(q, out_.media_); })) return true;
+        for (const ComplexSelector& sel : rule.selectors) {
+            if (sel.parts.empty()) continue;
+            for (const SimpleSelector& s : sel.parts.back().simple)
+                if (s.kind == SimpleKind::PseudoElement && (s.name == "part" || s.name == "slotted")) return false;
+            uint32_t f = compoundFeature(sel.parts.back());
+            // Nothing to tell the element itself by (`.list > :first-child`): then one it's
+            // in, whose key is in the keys of all that's in it.
+            for (size_t i = sel.parts.size(); !f && i-- > 1;)
+                if (sel.parts[i].combinator == Combinator::Descendant || sel.parts[i].combinator == Combinator::Child) f = compoundFeature(sel.parts[i - 1]);
+            if (!f || out.size() >= kMaxSalts) return false;
+            out.push_back(f);
         }
         return true;
+    }
+    // What an element must have to be one of these (as featureHash); 0: can't be told.
+    static uint32_t compoundFeature(const CompoundSelector& c) {
+        uint32_t type = 0, cls = 0, id = 0, attr = 0;
+        for (const SimpleSelector& s : c.simple) {
+            if (s.kind == SimpleKind::Id) id = featureHash('i', s.name);
+            else if (s.kind == SimpleKind::Class) cls = featureHash('c', s.name);
+            else if (s.kind == SimpleKind::Type) type = featureHash('t', lower(s.name));
+            else if (s.kind == SimpleKind::Attribute) attr = featureHash('a', lower(s.name));
+        }
+        return id ? id : cls ? cls : attr ? attr : type;
+    }
+    // Whether a rule's animations may be among those named (a var() may be of any).
+    static bool animatesBy(const css::Rule& rule, const std::unordered_set<std::string>& names) {
+        for (const Declaration& d : rule.declarations) {
+            if (d.name != "animation" && d.name != "animation-name" && d.name != "-webkit-animation" && d.name != "-webkit-animation-name") continue;
+            for (const Token& t : d.value)
+                if (((t.type == TokenType::Ident || t.type == TokenType::String) && names.count(t.text)) || (t.type == TokenType::Function && lower(t.text) == "var"))
+                    return true;
+        }
+        return false;
     }
     static constexpr size_t kMaxSalts = 4000;
 
     // Whose lineage a new index is of: the last one's if all that's changed between them
     // can be told by the elements it could be about; else its own.
-    void setLineage(Cached& made, const Cached* before) const {
+    void setLineage(Cached& made, const Cached* before, bool hosts) const {
         static std::atomic<uint64_t> last{0};
         made.lineage = ++last;
         if (before && before->width == made.width && before->height == made.height) {
@@ -2390,6 +2412,21 @@ public:
             bool told = true;
             for (size_t i = front; told && i + back < a.size(); ++i) told = subjectsOf(a[i], subjects);
             for (size_t i = front; told && i + back < b.size(); ++i) told = subjectsOf(b[i], subjects);
+            // @keyframes put in or taken out: elements some rule, of any sheet, gives an
+            // animation of that name; or whose style attribute gives one (daum.net's scripts'
+            // sheets, each with a spinner's, had all its 1800 elements styled afresh).
+            std::unordered_set<std::string> frames;
+            for (size_t i = front; i + back < a.size(); ++i)
+                for (const css::KeyframesRule& k : a[i].sheet->keyframes) frames.insert(k.name);
+            for (size_t i = front; i + back < b.size(); ++i)
+                for (const css::KeyframesRule& k : b[i].sheet->keyframes) frames.insert(k.name);
+            if (!frames.empty()) {
+                if (hosts) told = false;   // (a shadow tree's rules may name them too)
+                for (const SheetUse& use : b)
+                    for (const css::Rule& rule : use.sheet->rules)
+                        if (told && animatesBy(rule, frames)) told = subjectsOf(rule, subjects);
+                subjects.push_back(featureHash('k', "animation"));
+            }
             if (told && before->salts.size() + subjects.size() <= kMaxSalts) {
                 made.salts = before->salts;
                 for (const uint32_t f : subjects) made.salts[f] = made.lineage;   // (new to all before it)
@@ -2410,6 +2447,7 @@ public:
         for (const Attribute& a : el->attrs) {
             add('a', lower(a.name));
             if (a.name == "id") add('i', a.value);
+            if (a.name == "style" && a.value.find("animation") != std::string::npos) add('k', "animation");
             if (a.name != "class") continue;
             const std::string_view list = a.value;
             for (size_t i = 0; i < list.size();) {
@@ -2482,7 +2520,7 @@ public:
         made->sheets = sheets_;
         made->uses = std::move(uses_);
         uses_.clear();
-        setLineage(*made, before);
+        setLineage(*made, before, previous && previous->has_hosts_);
         ua_p_ = made->ua.get();
         doc_p_ = made->doc.get();
         index_kept_ = made;

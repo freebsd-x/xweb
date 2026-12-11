@@ -746,6 +746,15 @@ void expectSameAsFresh(const Document& doc, const StyledDocument& kept, const ch
         EXPECT_EQ(a->color, b->color) << step << " #" << (id ? *id : n->name);
         EXPECT_EQ(a->display, b->display) << step << " #" << (id ? *id : n->name);
         EXPECT_EQ(a->font_size, b->font_size) << step << " #" << (id ? *id : n->name);
+        ASSERT_EQ(!a->animations, !b->animations) << step << " #" << (id ? *id : n->name);
+        if (!a->animations) continue;
+        ASSERT_EQ(a->animations->size(), b->animations->size()) << step << " #" << (id ? *id : n->name);
+        for (size_t i = 0; i < a->animations->size(); ++i) {
+            const AnimationSpec &p = (*a->animations)[i], &q = (*b->animations)[i];
+            EXPECT_EQ(p.name, q.name) << step << " #" << (id ? *id : n->name);
+            ASSERT_EQ(p.frames->size(), q.frames->size()) << step << " #" << (id ? *id : n->name);
+            for (size_t f = 0; f < p.frames->size(); ++f) EXPECT_EQ((*p.frames)[f].style->opacity, (*q.frames)[f].style->opacity) << step << " #" << (id ? *id : n->name);
+        }
     }
 }
 
@@ -1615,6 +1624,22 @@ TEST(Restyle, RulesPutInAndTakenOut) {
     sheet->adopted_css.pop_back();
     again("taken out");
     EXPECT_EQ(styles->styleOf(elementById(*doc, "q")), q);
+    // A spinner's rules: its keyframes, and one with nothing to tell its element itself by.
+    sheet->adopted_css.push_back(rule("@keyframes turn{to{rotate:1turn}} .wait{animation:turn 1s} .wait>:first-child{color:blue} .a>:first-child{color:blue}"));
+    again("a spinner's");
+    EXPECT_EQ(styles->styleOf(elementById(*doc, "q")), q);
+    EXPECT_EQ(styles->styleOf(elementById(*doc, "p"))->color.b, 0xFF);
+    // Keyframes a rule there already names.
+    sheet->adopted_css.push_back(rule(".a{animation:later 1s}"));
+    again("an animation of keyframes not there");
+    EXPECT_FALSE(styles->styleOf(elementById(*doc, "d"))->animations);
+    sheet->adopted_css.push_back(rule("@keyframes later{to{opacity:0}}"));
+    again("the keyframes");
+    EXPECT_TRUE(styles->styleOf(elementById(*doc, "d"))->animations);
+    EXPECT_EQ(styles->styleOf(elementById(*doc, "q")), q);
+    sheet->adopted_css.pop_back();
+    again("and not");
+    EXPECT_FALSE(styles->styleOf(elementById(*doc, "d"))->animations);
     sheet->adopted_css.push_back(rule("*{color:blue}"));
     again("of everything");
     EXPECT_NE(styles->styleOf(elementById(*doc, "q")), q);
@@ -1627,7 +1652,7 @@ TEST(Restyle, RulesPutInAndTakenOut) {
     };
     const std::string classes[] = {"a", "b", "c", "d"}, tags[] = {"div", "p", "span"};
     const auto simple = [&]() -> std::string {
-        switch (rnd(9)) {
+        switch (rnd(11)) {
             case 0: return tags[rnd(3)];
             case 1: return "#n" + std::to_string(rnd(40));
             case 2: return "[data-x]";
@@ -1636,6 +1661,7 @@ TEST(Restyle, RulesPutInAndTakenOut) {
             case 5: return tags[rnd(3)] + ":has(." + classes[rnd(4)] + ")";
             case 6: return "." + classes[rnd(4)] + ":not(." + classes[rnd(4)] + ")";
             case 7: return "." + classes[rnd(4)] + (rnd(2) ? ":first-child" : ":last-child");
+            case 8: return rnd(2) ? ":first-child" : ":not(." + classes[rnd(4)] + ")";
             default: return "." + classes[rnd(4)];
         }
     };
@@ -1643,6 +1669,8 @@ TEST(Restyle, RulesPutInAndTakenOut) {
         std::string css = simple();
         for (uint32_t n = rnd(3); n; --n) css += std::string(rnd(2) ? " " : rnd(2) ? ">" : rnd(2) ? "+" : "~") + simple();
         if (rnd(12) == 0) css = "*";
+        if (rnd(6) == 0) return std::make_shared<const std::string>("@keyframes " + std::string(rnd(2) ? "f1" : "f2") + "{to{opacity:." + std::to_string(rnd(9)) + "}}" + (rnd(2) ? css + "{color:red}" : ""));
+        if (rnd(5) == 0) css += std::string("{animation:") + (rnd(3) ? (rnd(2) ? "f1" : "f2") : "var(--n)") + " 1s;--n:f1}." + classes[rnd(4)];
         css += "{" + (rnd(3) ? "color:rgb(" + std::to_string(rnd(200)) + ",0,0)" : rnd(2) ? "font-size:" + std::to_string(rnd(40) + 5) + "px" : std::string(rnd(2) ? "font-size:inherit" : "display:none")) + "}";
         if (rnd(8) == 0) css = std::string("@media (min-width:") + (rnd(2) ? "100px" : "2000px") + "){" + css + "}";
         return std::make_shared<const std::string>(css);
@@ -1660,7 +1688,7 @@ TEST(Restyle, RulesPutInAndTakenOut) {
                 case 2: if (!css.empty()) css.erase(css.begin() + rnd(static_cast<uint32_t>(css.size()))); break;
                 case 3: if (css.size() > 1) std::swap(css[0], css[rnd(static_cast<uint32_t>(css.size()))]); break;
                 case 4: if (n) setAttribute(n, "class", classes[rnd(4)] + " " + classes[rnd(4)]); break;
-                default: if (n) setAttribute(n, rnd(2) ? "data-x" : "style", rnd(2) ? "1" : "font-size:9px"); break;
+                default: if (n) setAttribute(n, rnd(2) ? "data-x" : "style", rnd(2) ? "1" : rnd(2) ? "font-size:9px" : "animation:f2 1s"); break;
             }
             again("at random");
             if (::testing::Test::HasFailure()) return;
