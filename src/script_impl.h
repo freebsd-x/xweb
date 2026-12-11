@@ -690,7 +690,8 @@ struct PageScript::Impl {
     }
 
     void collect() {
-        if (rt.heapSize() < live_after_gc * 2 + 200'000) return;
+        // (A page's start makes 250,000 before it's first shown, and most are kept: no time for it.)
+        if (rt.heapSize() < live_after_gc * 2 + 500'000) return;
         rt.collectGarbage();   // the page's own values come from host_roots
         live_after_gc = rt.heapSize();
     }

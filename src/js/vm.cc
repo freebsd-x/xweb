@@ -53,6 +53,7 @@ struct VmCode {
     uint32_t heat = 0;
     bool jit_tried = false;
     bool light = false;   // machine code from end to end: called without runVm (runLight)
+    bool pure = false;        // light, and works on nothing but its registers
     // Where its fast paths said no, how often; those that keep saying it are left to the
     // interpreter next time it's compiled (a few times at most). Earlier code is kept:
     // calls further up may still be in it.
@@ -117,6 +118,7 @@ struct Unsupported {
 class Compiler {
 public:
     explicit Compiler(FunctionInfo* info) : info_(info), code_(std::make_shared<VmCode>()) {}
+    void surveyAll(Node* root) { survey(root, false); }
 
     std::shared_ptr<VmCode> run() {
         FunctionInfo& f = *info_;
@@ -1964,6 +1966,15 @@ bool vmStats() {
 
 }  // namespace
 
+void surveyNames(Program& prog) {
+    if (vmOff() || !prog.root) return;
+    try {
+        FunctionInfo none;
+        Compiler(&none).surveyAll(prog.root);
+    } catch (const Unsupported&) {   // (nested too deeply: each says so when it's compiled)
+    }
+}
+
 VmCode* vmCodeForSlow(FunctionInfo* info) {
     if (info->vm_state == 1) return info->vm.get();
     if (info->vm_state == 2) return nullptr;
@@ -2005,6 +2016,7 @@ inline int32_t toI32(double d) { return static_cast<int32_t>(static_cast<uint32_
 constexpr uint32_t kJitHeat = 2000, kJitCallHeat = 20;
 constexpr uint32_t kJitMisses = 64, kJitRecompiles = 4;   // (jitMissed)
 constexpr int32_t kJitFuel = 1000;
+constexpr uint32_t kPureRegs = 16;   // (VmCode::pure)
 
 bool vmProfiling();
 
@@ -2019,6 +2031,7 @@ const jit::Code* compileJit(VmCode& code) {
     if (code.jit) code.jit_retired.push_back(std::move(code.jit));
     code.jit = jit::compile(code.ops, code.starts, bits, jitHelpers(), code.jit_avoid);
     code.light = code.jit && code.jit->whole() && !code.needs_env;
+    code.pure = code.light && code.jit->pure() && code.nregs <= kPureRegs;
     return code.jit.get();
 }
 
@@ -2182,6 +2195,30 @@ Object* newThis(Runtime& rt, VmCode& code, Object* new_target) {
     return obj;
 }
 }  // namespace
+
+// A call of a function that only works on its registers (VmCode::pure: minified code's
+// rotates and clamps, called by the million): its machine code, with none of a call's
+// trappings. False: it stopped on the way, having changed nothing, to be called properly.
+[[gnu::always_inline]] inline bool callPure(Runtime& rt, VmCode& code, const std::span<const Value>& args, Value& out) {
+    const uint32_t n = code.nregs;
+    alignas(Value) unsigned char room[sizeof(Value) * kPureRegs];
+    Value* const r = reinterpret_cast<Value*>(room);
+    const size_t na = std::min<size_t>(args.size(), code.nparams);
+    for (size_t i = 0; i < na; ++i) new (&r[i]) Value(args[i]);
+    for (size_t i = na; i < n; ++i) new (&r[i]) Value();
+    jit::Frame f;
+    f.r = r;
+    f.steps = rt.stepCounter();
+    f.budget = rt.stepBudget();
+    f.fuel = kJitFuel;
+    const uint32_t pc = code.jit->run(f, 0);
+    const uint32_t op = code.ops[pc];
+    const bool done = op == OpReturn || op == OpReturnUndef;
+    if (op == OpReturn) out = std::move(r[code.ops[pc + 1]]);
+    else if (done) out = Value::undefined();
+    for (uint32_t i = 0; i < n; ++i) r[i].~Value();
+    return done;
+}
 
 // The JIT's calls out (jit::Helpers): each an instruction's fast path as runVm has it,
 // false (nothing done) otherwise. Nothing here throws; only `call` and `make` call script.
@@ -2373,6 +2410,7 @@ struct JitHelpers {
             c.in->here(c.code->nodes[o[6]]);
             const std::span<const Value> args(r + o[4], o[5]);
             if (VmCode* code = f->class_constructor ? nullptr : compiled(f)) {
+                if (code->pure && Interpreter::light(*code, f->code->info, nullptr) && callPure(*c.rt, *code, args, r[o[1]])) return true;
                 r[o[1]] = c.in->callCompiled(f, *code, r[o[3]], args);
                 return true;
             }
@@ -3456,7 +3494,9 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                                 FunctionInfo* ci = fo->code->info;
                                 if (!ci->is_async && !ci->is_generator)
                                     if (VmCode* cc = vmCodeFor(ci)) {
-                                        Value v = callCompiled(fo, *cc, r[o[3]], std::span<const Value>(r + o[4], o[5]));
+                                        const std::span<const Value> av(r + o[4], o[5]);
+                                        Value v;
+                                        if (!(cc->pure && light(*cc, ci, nullptr) && callPure(rt_, *cc, av, v))) v = callCompiled(fo, *cc, r[o[3]], av);
                                         r[o[1]] = std::move(v);
                                         pc += 7;
                                         break;

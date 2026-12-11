@@ -471,9 +471,8 @@ struct Page {
     web::FormState own_forms;
     web::FormState& forms;      // what its controls hold; UI thread only
     std::map<std::string, std::string> scripts;   // external scripts' text, by absolute URL
-    // Its async scripts' (nothing: not had), being fetched as the rest are: not waited for.
-    // UI thread only, once it's shown.
-    std::map<std::string, std::shared_future<std::optional<std::string>>> async_scripts;
+    // Those on their way (nothing: not had). UI thread only, once it's shown.
+    std::map<std::string, std::shared_future<std::optional<std::string>>> coming_scripts;
     std::string charset;   // what the page itself was in (empty: UTF-8, as nothing said otherwise)
     std::set<std::string> sheets_requested;   // stylesheets asked for after it was shown; UI thread only
     std::shared_ptr<web::PageScript> script;      // its scripts' world; UI thread only. After doc, which it refers to
@@ -592,9 +591,8 @@ void loadScripts(Page& page, const std::atomic<uint64_t>& generation, uint64_t m
     size_t total = 0;
     // What's been fetched ahead, all at once, to be taken in order below.
     std::map<std::string, Resource> ahead;
-    std::vector<std::string> classic = urls;
-    std::sort(classic.begin(), classic.end());
-    // The async ones: each a promise its page has, from threads nobody waits for.
+    // The classic ones: each a promise its page has, from threads nobody waits for: each runs
+    // when it's here and its turn has come, whatever comes after it. (Async ones last.)
     {
         struct Job {
             std::string url, charset;
@@ -605,11 +603,13 @@ void loadScripts(Page& page, const std::atomic<uint64_t>& generation, uint64_t m
             std::atomic<size_t> next{0};
         };
         auto jobs = std::make_shared<Jobs>();
-        for (const std::string& url : async_urls) {
-            if (std::binary_search(classic.begin(), classic.end(), url) || page.async_scripts.count(url)) continue;
+        std::vector<std::string> all = urls;
+        all.insert(all.end(), async_urls.begin(), async_urls.end());
+        for (const std::string& url : all) {
+            if (page.coming_scripts.count(url)) continue;
             const auto cs = charsets.find(url);
             Job& j = jobs->list.emplace_back(url, cs != charsets.end() ? cs->second : page.charset);
-            page.async_scripts[url] = j.got.get_future().share();
+            page.coming_scripts[url] = j.got.get_future().share();
         }
         for (size_t i = 0; i < std::min(kFetchWorkers, jobs->list.size()); ++i)
             std::thread([jobs, page_url = page.url, &generation, mine] {
@@ -646,7 +646,7 @@ void loadScripts(Page& page, const std::atomic<uint64_t>& generation, uint64_t m
         std::vector<Resource> got = loadAll(wanted, page.url, generation, mine, [&](const std::string& url, Resource& r) {
             if (!r.ok || r.http_status >= 400 || r.body.size() > kMaxScriptBytes) return;
             decode(url, r);
-            web::js::parseAhead(r.body, !std::binary_search(classic.begin(), classic.end(), url));
+            web::js::parseAhead(r.body, true);
         });
         for (size_t i = 0; i < wanted.size(); ++i) ahead[wanted[i]] = std::move(got[i]);
     };
@@ -668,14 +668,10 @@ void loadScripts(Page& page, const std::atomic<uint64_t>& generation, uint64_t m
         return &(page.scripts[url] = std::move(got.body));
     };
     {
-        std::vector<std::string> wanted = urls;
+        std::vector<std::string> wanted;
         for (const auto& [url, inline_source] : modules)
             if (!url.empty()) wanted.push_back(url);
         fetchAhead(std::move(wanted));
-    }
-    for (const std::string& url : urls) {
-        if (generation.load() != mine) return;
-        fetch(url);
     }
     // Breadth first through the module graph, each level's imports fetched together.
     std::set<std::string> seen;
@@ -3879,7 +3875,7 @@ public:
         const bool done = page->script->runSome(50);
         if (dirtied(page)) node_->invalidate(true);
         if (!done) {
-            XApplication::wakeIn(0);
+            XApplication::wakeIn(page->script->waitingForScript() ? 16 : 0);   // (it wakes us when it comes)
             return;
         }
         scripts_running_.reset();
@@ -4045,7 +4041,7 @@ public:
             if (const auto it = std::find_if(frame_scripts_running_.begin(), frame_scripts_running_.end(), [&](const auto& w) { return w.lock() == child; });
                 it != frame_scripts_running_.end()) {
                 if (child->script->runSome(20)) frame_scripts_running_.erase(it);
-                else XApplication::wakeIn(0);
+                else XApplication::wakeIn(child->script->waitingForScript() ? 16 : 0);
             } else if (child->script->busy()) {
                 child->script->tick(child->script->framesDue() && node_->mayDraw());
             }
@@ -4282,9 +4278,9 @@ private:
             page->base = findBase(*page->doc, page->url);
             mark("parsed");
             // Its scripts are fetched while it's shown: it can be looked at once its
-            // stylesheets are here (bbc.com: 0.2 s, its scripts 1 s), and they run when
-            // they've all come. (Only this thread fills page->scripts; nothing else reads
-            // them until they run.)
+            // stylesheets are here (bbc.com: 0.2 s, its scripts 1 s), and they run after
+            // that, as they come. (Modules are all waited for. Only this thread fills
+            // page->scripts; nothing else reads them until they run.)
             std::thread scripts([&] {
                 loadScripts(*page, generation_, mine);
                 mark("scripts fetched");
@@ -4511,6 +4507,7 @@ private:
         host.image_pending = [page = page.get()](const std::string& url) {
             return page->images_asked.count(url) || (page->requested.count(url) && !page->images.count(url) && !page->failed_images.count(url));
         };
+        host.script_coming = [page = page.get()](const std::string& url) { return page->coming_scripts.count(url) > 0; };
         host.image_state = [page = page.get()](const std::string& url) {
             web::PageScript::Host::ImageState st;
             if (const auto it = page->images.find(url); it != page->images.end()) {
@@ -4545,16 +4542,16 @@ private:
         const std::string page_url = page->url, page_charset = page->charset;
         host.fetch_script = [this, weak, page_url, page_charset](const std::string& url, const std::string& charset, bool module,
                                                                   std::function<void(std::optional<std::string>)> done) {
-            // One of the page's async ones: coming already.
+            // One of the page's own: coming already.
             if (const std::shared_ptr<Page> p = weak.lock(); p && !module)
-                if (const auto it = p->async_scripts.find(url); it != p->async_scripts.end()) {
+                if (const auto it = p->coming_scripts.find(url); it != p->coming_scripts.end()) {
                     std::thread([this, weak, url, done = std::move(done), coming = it->second] {
                         std::optional<std::string> body = coming.get();
                         XApplication::post([this, weak, url, done, body = std::move(body)] {
                             std::shared_ptr<Page> p = weak.lock();
                             if (!p || !p->script) return;   // the page is gone
                             if (body) p->scripts[url] = *body;
-                            p->async_scripts.erase(url);
+                            p->coming_scripts.erase(url);
                             done(body);
                             if (dirtied(p)) node_->invalidate(true);
                         });
@@ -4814,6 +4811,12 @@ private:
         }
         page->script = std::make_shared<web::PageScript>(*page->doc, std::move(host));
         page->script->begin([raw](const std::string& url) -> std::optional<std::string> {
+            // One that has come since (not waited round the event loop for: Hani's ten in a
+            // row each let a quarter of a second of other work in).
+            if (const auto c = raw->coming_scripts.find(url); c != raw->coming_scripts.end() && c->second.wait_for(std::chrono::seconds(0)) == std::future_status::ready && c->second.get()) {
+                raw->scripts[url] = *c->second.get();
+                raw->coming_scripts.erase(c);
+            }
             const auto it = raw->scripts.find(url);
             if (it == raw->scripts.end()) return std::nullopt;
             return it->second;

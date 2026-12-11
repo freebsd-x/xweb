@@ -63,6 +63,8 @@ public:
     // Whether all of it is done here, but the returns (where run stops): a call needs
     // none of the interpreter unless a guard says no.
     [[nodiscard]] bool whole() const noexcept { return whole_; }
+    // Whether it never calls out: what it does is in its registers alone.
+    [[nodiscard]] bool pure() const noexcept { return pure_; }
     // Runs from pc (has(pc)) until an instruction the interpreter has to: its place.
     uint32_t run(Frame& f, uint32_t pc) const;
     [[nodiscard]] size_t bytes() const noexcept { return size_; }
@@ -73,7 +75,7 @@ private:
     Code() = default;
     void* mem_ = nullptr;
     size_t size_ = 0;
-    bool whole_ = false;
+    bool whole_ = false, pure_ = false;
     std::vector<int32_t> entry_;   // per instruction word: its code's offset, or -1
     std::vector<uint8_t> fast_;    // per instruction word: done here
 };

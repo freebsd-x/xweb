@@ -925,6 +925,7 @@ void parseAhead(const std::string& source, bool module) {
     std::string error;
     std::unique_ptr<Program> prog = module ? parse(utf16(source), error, true, true) : parse(utf16(source), error);
     if (!prog) return;   // reported when it's run
+    surveyNames(*prog);
     ParsedAhead& p = parsedAhead();
     std::lock_guard<std::mutex> lock(p.mutex);
     for (const ParsedAhead::Entry& e : p.entries)

@@ -292,7 +292,10 @@ public:
         return true;
     }
 
+    [[nodiscard]] bool callsOut() const { return calls_out_; }
+
 private:
+    bool calls_out_ = false;
     const std::vector<uint32_t>& ops_;
     const std::vector<uint32_t>& starts_;
     const std::vector<uint64_t>& consts_;
@@ -333,6 +336,7 @@ private:
     // The instruction by a helper (helpers_): out when it says it isn't its case.
     bool callOut(Helpers::Fn fn, uint32_t pc) {
         if (!fn) return false;
+        calls_out_ = true;
         a_.load(RDI, R12, kFrameCtx);
         a_.movImm(RSI, reinterpret_cast<uint64_t>(ops_.data() + pc));
         a_.movImm(RAX, reinterpret_cast<uint64_t>(fn));
@@ -698,6 +702,7 @@ std::unique_ptr<Code> compile(const std::vector<uint32_t>& ops, const std::vecto
     std::unique_ptr<Code> code(new Code);
     Compiler c(ops, starts, consts, helpers, avoid);
     if (!c.run(bytes, code->entry_, code->fast_, code->whole_)) return nullptr;
+    code->pure_ = !c.callsOut();
     const size_t page = 4096;
     const size_t size = (bytes.size() + page - 1) / page * page;
     void* m = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);

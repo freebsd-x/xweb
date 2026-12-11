@@ -2179,11 +2179,13 @@ bool PageScript::runSome(double ms) {
     s.parsing = true;
     while (!s.to_run.empty()) {
         Node* n = s.to_run.front();
-        // One with a src that wasn't fetched ahead (one a script wrote): waited for, as a
-        // parser waits, before what follows it runs (for 10 s at most).
-        if (const std::string* src = n->attr("src"); src && s.host.fetch_script && s.written_while_parsing.count(n) && Impl::runnable(n) && !Impl::deferred(n) &&
-                                                       std::find(s.ran.begin(), s.ran.end(), n) == s.ran.end()) {
-            const std::string url = resolveUrl(s.host.base, *src);
+        // One with a src that isn't here (one a script wrote, or still on its way): waited
+        // for, as a parser waits, before what follows it runs (for so long at most).
+        const std::string* src = s.host.fetch_script && !Impl::isModule(n) && !Impl::isAsync(n) && Impl::runnable(n) ? n->attr("src") : nullptr;
+        const std::string url = src ? resolveUrl(s.host.base, *src) : std::string{};
+        const bool written = src && s.written_while_parsing.count(n) && !Impl::deferred(n);
+        const bool coming = src && !written && s.host.script_coming && (s.waiting_for == url || s.host.script_coming(url));
+        if ((written || coming) && std::find(s.ran.begin(), s.ran.end(), n) == s.ran.end()) {
             const bool have = s.waited.count(url) || (s.source && s.source(url));
             if (!have) {
                 if (s.waiting_for != url) {
@@ -2200,7 +2202,7 @@ bool PageScript::runSome(double ms) {
                     });
                     return false;
                 }
-                if (s.now() - s.waiting_since < 10000) return false;
+                if (s.now() - s.waiting_since < (written ? 10000 : 30000)) return false;
                 s.waiting_for.clear();
                 s.waited[url] = std::nullopt;   // (gave up: as if it failed)
             }
@@ -2563,6 +2565,8 @@ void PageScript::tick(bool draw) {
     }
     s.collect();
 }
+
+bool PageScript::waitingForScript() const { return !impl_->waiting_for.empty(); }
 
 bool PageScript::busy() const {
     static const bool probing = std::getenv("XWEB_PROBE") != nullptr;

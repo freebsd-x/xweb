@@ -2953,3 +2953,47 @@ TEST(Script, AsyncScriptsAreNotWaitedFor) {
     script.tick(true);
     EXPECT_EQ(console, before + "ad\nnull\nnone\nload\n");
 }
+
+// The page's scripts run in order as they come: one that hasn't come holds up those after
+// it, not those before; those that are here run one after another.
+TEST(Script, ScriptsRunAsTheyCome) {
+    const auto doc = parseHtml("<script src=a.js></script><script>console.log('inline')</script><script src=b.js onerror=\"console.log('no b')\"></script>"
+        "<script defer src=d.js></script><script src=c.js></script>");
+    std::string console;
+    std::map<std::string, std::string> here{{"a", "console.log('a')"}};
+    std::set<std::string> coming{"b", "c", "d"};
+    std::map<std::string, std::function<void(std::optional<std::string>)>> asked;
+    const auto name = [](const std::string& url) { return url.substr(url.size() - 4, 1); };
+    PageScript::Host host;
+    host.url = host.base = "https://example.org/page.html";
+    host.console = [&console](std::string_view, const std::string& text) { console += text + "\n"; };
+    host.script_coming = [&](const std::string& url) { return coming.count(name(url)) > 0; };
+    host.fetch_script = [&](const std::string& url, const std::string&, bool, std::function<void(std::optional<std::string>)> done) { asked[name(url)] = std::move(done); };
+    PageScript script(*doc, host);
+    script.begin([&](const std::string& url) -> std::optional<std::string> {
+        const auto it = here.find(name(url));
+        return it == here.end() ? std::nullopt : std::optional<std::string>(it->second);
+    });
+    const auto run = [&script] {
+        for (int i = 0; i < 20; ++i)
+            if (script.runSome(1000)) return true;
+        return false;
+    };
+    EXPECT_FALSE(run());
+    EXPECT_EQ(console, "a\ninline\n");
+    EXPECT_TRUE(script.waitingForScript());
+    // The last one first: it isn't its turn.
+    here["d"] = "console.log('d')";
+    EXPECT_FALSE(run());
+    EXPECT_EQ(console, "a\ninline\n");
+    ASSERT_EQ(asked.size(), 1u);
+    coming.erase("b");
+    asked["b"](std::nullopt);
+    EXPECT_FALSE(script.waitingForScript());
+    EXPECT_FALSE(run());
+    EXPECT_EQ(console, "a\ninline\nno b\n");
+    coming.erase("c");
+    asked["c"]("console.log('c')");
+    EXPECT_TRUE(run());
+    EXPECT_EQ(console, "a\ninline\nno b\nc\nd\n");
+}

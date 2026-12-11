@@ -63,6 +63,9 @@ public:
         // Whether this image (its absolute URL) is on its way: the window's "load" waits for
         // it. Without this, it waits for none.
         std::function<bool(const std::string& url)> image_pending;
+        // Whether one of the page's scripts (its absolute URL) is on its way: waited for, in
+        // its turn, by fetch_script.
+        std::function<bool(const std::string& url)> script_coming;
         // A loaded image's pixels, by its URL (null if it isn't loaded): `tainted` if it's
         // another site's, which didn't let the page read it.
         std::function<std::shared_ptr<const Raster>(const std::string& url)> image_pixels;
@@ -203,6 +206,8 @@ public:
     // How long until something's due, in ms (none: nothing is).
     [[nodiscard]] std::optional<double> dueIn() const;
     [[nodiscard]] bool framesDue() const;
+    // While its own scripts run (runSome): one that hasn't come is waited for.
+    [[nodiscard]] bool waitingForScript() const;
     [[nodiscard]] bool busy() const;   // timers or frames waiting
     // Whether the tree or a control changed since last asked: time to lay out again.
     bool takeDirty();

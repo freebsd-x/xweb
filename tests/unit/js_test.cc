@@ -1298,3 +1298,27 @@ TEST(Js, HotSharedVariables) {
 })())X"),
               "989403,3000,2012,1501,1501xxx,6001,1,-1,true,1.5,NaN,true,5,1,1,TypeError,ReferenceError,4498500");
 }
+
+// Small functions that work on their arguments alone, called often enough for the short way.
+TEST(Js, HotLeaves) {
+    EXPECT_EQ(run(R"X((function () {
+  function rot(t, e) { return t >>> e | t << 32 - e; }
+  function first(a) { return a; }
+  function none(a) { a = 1; }
+  function add(a, b) { return a + b; }
+  function max(a, b) { if (a > b) return a; return b; }
+  var out = [], x = 1, s = 0;
+  for (var i = 0; i < 5000; i++) { x = rot(x, 7) + i | 0; first(i); none(i); s = max(add(s, 1), i); }
+  out.push(x, s);
+  function go(f, a, b, n) { var r; for (var i = 0; i < n; i++) r = f(a, b); return r; }
+  // Other kinds of value, and fewer arguments, or more.
+  out.push(go(add, 'x', 'y', 3000), go(first, 'kept', 0, 3000), go(none, 'lost', 0, 3000), go(max, 'b', 'a', 3000), add(1), add(1, 2, 3));
+  var n = 0, o = {valueOf() { n++; return 5; }};
+  out.push(go(add, o, 1, 300), n, go(rot, o, 1, 300), n);
+  try { go(add, Symbol(), 1, 3000); } catch (e) { out.push(e.name); }
+  const big = {a: [1, 2]};
+  out.push(go(first, big, 0, 3000) === big, rot.length, (function f(d) { return d ? f(d - 1) : "deep"; })(100));
+  return out.join();
+})())X"),
+              "333665051,5000,xy,kept,,b,NaN,3,6,300,-2147483646,900,TypeError,true,2,deep");
+}
