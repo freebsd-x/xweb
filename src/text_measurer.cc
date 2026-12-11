@@ -49,7 +49,6 @@ std::unordered_map<std::string, FontData> g_font_data;   // by URL; across pages
 uint64_t g_font_bytes = 0;
 uint32_t g_next_font_data = 1;
 uint64_t g_fonts_generation = 1;                         // moves when what text looks like may have
-std::unordered_map<std::string, std::string> g_run_cache;
 
 std::string lowerAscii(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
@@ -182,15 +181,39 @@ std::optional<std::string> ordinaryFamily(const std::string& name) {
     return out;
 }
 
+// The families text is drawn with, by number: compared and hashed for every character and
+// word measured.
+std::vector<std::string> g_drawn_families;
+std::unordered_map<std::string, uint32_t> g_drawn_ids;
+
+uint32_t drawnId(const std::string& family) {
+    const auto [it, added] = g_drawn_ids.try_emplace(family, static_cast<uint32_t>(g_drawn_families.size()));
+    if (added) g_drawn_families.push_back(family);
+    return it->second;
+}
+
+// What draws each character asked about so far, in one font as CSS has it.
+struct SpecRuns {
+    std::string family;
+    int weight = 0;
+    bool italic = false;
+    std::unordered_map<uint32_t, uint32_t> drawn;   // by code point
+};
+std::unordered_map<std::string, std::unique_ptr<SpecRuns>> g_spec_runs;
+SpecRuns* g_last_spec = nullptr;
+
+SpecRuns& specRuns(const FontSpec& spec) {
+    if (g_last_spec && g_last_spec->weight == spec.weight && g_last_spec->italic == spec.italic && g_last_spec->family == spec.family) return *g_last_spec;
+    std::unique_ptr<SpecRuns>& at = g_spec_runs[spec.family + '\x01' + std::to_string(spec.weight) + (spec.italic ? 'i' : 'n')];
+    if (!at) at = std::make_unique<SpecRuns>(SpecRuns{spec.family, spec.weight, spec.italic, {}});
+    g_last_spec = at.get();
+    return *at;
+}
+
 // What draws this character: the first family in the list that can.
-std::string familyForCodePoint(const FontSpec& spec, uint32_t cp) {
-    std::string key = spec.family;
-    key += '\x01';
-    key += std::to_string(spec.weight);
-    key += spec.italic ? 'i' : 'n';
-    key += std::to_string(cp);
-    const auto cached = g_run_cache.find(key);
-    if (cached != g_run_cache.end()) return cached->second;
+uint32_t drawnForCodePoint(const FontSpec& spec, SpecRuns& runs, uint32_t cp) {
+    const auto cached = runs.drawn.find(cp);
+    if (cached != runs.drawn.end()) return cached->second;
 
     std::string found;
     for (const std::string& name : familyNames(spec.family)) {
@@ -212,8 +235,44 @@ std::string familyForCodePoint(const FontSpec& spec, uint32_t cp) {
         }
     }
     if (found.empty()) found = "sans-serif";
-    g_run_cache.emplace(std::move(key), found);
-    return found;
+    const uint32_t id = drawnId(found);
+    runs.drawn.emplace(cp, id);
+    return id;
+}
+
+const std::string& familyForCodePoint(const FontSpec& spec, uint32_t cp) { return g_drawn_families[drawnForCodePoint(spec, specRuns(spec), cp)]; }
+
+void forgetRuns() {
+    g_last_spec = nullptr;
+    g_spec_runs.clear();
+}
+
+struct DrawnRun {
+    size_t begin = 0, end = 0;
+    uint32_t family = 0;
+};
+
+void drawnRuns(std::string_view utf8, const FontSpec& font, std::vector<DrawnRun>& out) {
+    out.clear();
+    if (g_faces.empty()) {
+        out.push_back({0, utf8.size(), drawnId(fontFamilyFor(font.family))});
+        return;
+    }
+    SpecRuns& runs = specRuns(font);
+    for (size_t i = 0; i < utf8.size();) {
+        const size_t at = i;
+        const uint32_t cp = nextCodePoint(utf8, i);
+        // Spaces go with what's around them, unless nothing is yet.
+        const bool blank = cp == ' ' || cp == '\t' || cp == '\n' || cp == 0xA0;
+        if (blank && !out.empty()) {
+            out.back().end = i;
+            continue;
+        }
+        const uint32_t family = drawnForCodePoint(font, runs, cp);
+        if (!out.empty() && out.back().family == family) out.back().end = i;
+        else out.push_back({at, i, family});
+    }
+    if (out.empty()) out.push_back({0, utf8.size(), drawnForCodePoint(font, runs, ' ')});
 }
 
 FT_Face faceFor(const FontSpec& f) {
@@ -262,11 +321,11 @@ std::string fontFamilyFor(const std::string& css_list) {
 }
 
 void setPageWebFonts(std::vector<WebFontFace> faces) {
-    if (faces.empty() && g_faces.empty()) return;
+    if (faces == g_faces) return;   // (a sheet's come with none of its own)
     g_faces = std::move(faces);
     g_families.clear();
     for (size_t i = 0; i < g_faces.size(); ++i) g_families[g_faces[i].family].push_back(i);
-    g_run_cache.clear();
+    forgetRuns();
     ++g_fonts_generation;
 }
 
@@ -341,37 +400,50 @@ bool addWebFontData(const std::string& url, std::shared_ptr<const std::string> b
     if (g_font_bytes + bytes->size() > kMaxFontBytes) return false;
     g_font_bytes += bytes->size();
     g_font_data[url] = FontData{g_next_font_data++, std::move(bytes)};
-    g_run_cache.clear();
+    // What it may draw is looked for again; the rest is drawn as it was.
+    std::vector<const WebFontFace*> its;
+    for (const WebFontFace& f : g_faces)
+        if (std::find(f.sources.begin(), f.sources.end(), url) != f.sources.end()) its.push_back(&f);
+    for (const auto& [key, runs] : g_spec_runs)
+        std::erase_if(runs->drawn, [&](const auto& d) { return std::any_of(its.begin(), its.end(), [&](const WebFontFace* f) { return coversCodePoint(*f, d.first); }); });
     ++g_fonts_generation;
     return true;
 }
 
 std::vector<FontRun> fontRuns(std::string_view utf8, const FontSpec& font) {
+    std::vector<DrawnRun> runs;
+    drawnRuns(utf8, font, runs);
     std::vector<FontRun> out;
-    if (g_faces.empty()) {
-        out.push_back({0, utf8.size(), fontFamilyFor(font.family)});
-        return out;
-    }
-    size_t i = 0;
-    while (i < utf8.size()) {
-        const size_t at = i;
-        const uint32_t cp = nextCodePoint(utf8, i);
-        // Spaces go with what's around them, unless nothing is yet.
-        const bool blank = cp == ' ' || cp == '\t' || cp == '\n' || cp == 0xA0;
-        if (blank && !out.empty()) {
-            out.back().end = i;
-            continue;
-        }
-        std::string family = familyForCodePoint(font, cp);
-        if (!out.empty() && out.back().family == family) {
-            out.back().end = i;
-        } else {
-            out.push_back({at, i, std::move(family)});
-        }
-    }
-    if (out.empty()) out.push_back({0, utf8.size(), familyForCodePoint(font, ' ')});
+    out.reserve(runs.size());
+    for (const DrawnRun& r : runs) out.push_back({r.begin, r.end, g_drawn_families[r.family]});
     return out;
 }
+
+namespace {
+
+constexpr uint64_t kHashSeed = 1469598103934665603ull;
+void hashIn(uint64_t& key, uint64_t v) { key = (key ^ v) * 1099511628211ull; }
+
+// This text in this font (its family hashed already, `key`). Never 0, an empty place's.
+uint64_t textKey(uint64_t key, std::string_view utf8, const FontSpec& font) {
+    hashIn(key, 0x100 + static_cast<uint64_t>(static_cast<int64_t>(font.size * 64)));
+    hashIn(key, 0x200 + static_cast<uint64_t>(font.weight));
+    hashIn(key, font.italic ? 0x301 : 0x300);
+    // The text eight bytes at a time.
+    size_t i = 0;
+    for (; i + 8 <= utf8.size(); i += 8) {
+        uint64_t chunk;
+        std::memcpy(&chunk, utf8.data() + i, 8);
+        hashIn(key, chunk);
+        key ^= key >> 29;
+    }
+    for (; i < utf8.size(); ++i) hashIn(key, static_cast<uint8_t>(utf8[i]));
+    hashIn(key, 0x400 + utf8.size());
+    key ^= key >> 32;
+    return key ? key : 1;
+}
+
+}  // namespace
 
 float XrenderTextMeasurer::runWidth(std::string_view utf8, const std::string& family, const FontSpec& font) {
     return FontManager::measureText(std::string(utf8), font.size, family, weightOf(font.weight), styleOf(font.italic));
@@ -386,57 +458,66 @@ float XrenderTextMeasurer::width(std::string_view utf8, const FontSpec& font) {
 float XrenderTextMeasurer::plainWidth(std::string_view utf8, const FontSpec& font) {
     if (fonts_generation_ != g_fonts_generation) {
         cache_.clear();
-        cache_used_ = 0;
         fonts_generation_ = g_fonts_generation;
     }
-    uint64_t key = 1469598103934665603ull;
-    const auto add = [&key](uint64_t v) { key = (key ^ v) * 1099511628211ull; };
+    uint64_t key = kHashSeed;
     // The family's part, as last time when it's the same one (a page's long font stacks,
     // hashed a byte at a time for every word, were most of measuring).
     if (font.family != last_family_) {
         last_family_ = font.family;
-        for (const char c : font.family) add(static_cast<uint8_t>(c));
+        for (const char c : font.family) hashIn(key, static_cast<uint8_t>(c));
         last_family_hash_ = key;
     }
-    key = last_family_hash_;
-    add(0x100 + static_cast<uint64_t>(static_cast<int64_t>(font.size * 64)));
-    add(0x200 + static_cast<uint64_t>(font.weight));
-    add(font.italic ? 0x301 : 0x300);
-    // The text eight bytes at a time.
-    size_t i = 0;
-    for (; i + 8 <= utf8.size(); i += 8) {
-        uint64_t chunk;
-        std::memcpy(&chunk, utf8.data() + i, 8);
-        add(chunk);
-        key ^= key >> 29;
-    }
-    for (; i < utf8.size(); ++i) add(static_cast<uint8_t>(utf8[i]));
-    add(0x400 + utf8.size());
-    key ^= key >> 32;
-    if (key == 0) key = 1;   // (0 is an empty place)
-    // Open addressing, a power of two places: a word's width found in a probe or two.
-    if (cache_used_ * 2 >= cache_.size()) {
-        std::vector<std::pair<uint64_t, float>> old(std::max<size_t>(4096, cache_.size() * 2));
-        old.swap(cache_);
-        cache_used_ = 0;
-        for (const auto& [k, v] : old)
-            if (k) {
-                size_t j = k & (cache_.size() - 1);
-                while (cache_[j].first) j = (j + 1) & (cache_.size() - 1);
-                cache_[j] = {k, v};
-                ++cache_used_;
-            }
-    }
-    size_t j = key & (cache_.size() - 1);
-    while (cache_[j].first) {
-        if (cache_[j].first == key) return cache_[j].second;
-        j = (j + 1) & (cache_.size() - 1);
-    }
+    key = textKey(last_family_hash_, utf8, font);
+    if (const float* known = cache_.find(key)) return *known;
+    // Each run by what draws it: a web font come changes what draws some of them, and the
+    // rest are as wide as they were (hani.co.kr's page was measured whole for each of five).
+    thread_local std::vector<DrawnRun> runs;
+    drawnRuns(utf8, font, runs);
     float w = 0;
-    for (const FontRun& run : fontRuns(utf8, font)) w += runWidth(utf8.substr(run.begin, run.end - run.begin), run.family, font);
-    cache_[j] = {key, w};
-    ++cache_used_;
+    for (const DrawnRun& run : runs) {
+        const std::string_view text = utf8.substr(run.begin, run.end - run.begin);
+        uint64_t seed = kHashSeed;
+        hashIn(seed, run.family);
+        const uint64_t run_key = textKey(seed, text, font);
+        if (const float* known = run_cache_.find(run_key)) {
+            w += *known;
+            continue;
+        }
+        const float run_w = runWidth(text, g_drawn_families[run.family], font);
+        if (run_cache_.used > 500000) run_cache_.clear();
+        run_cache_.add(run_key, run_w);
+        w += run_w;
+    }
+    cache_.add(key, w);
     return w;
+}
+
+// Open addressing, a power of two places: a word's width found in a probe or two.
+const float* XrenderTextMeasurer::Widths::find(uint64_t key) const {
+    if (places.empty()) return nullptr;
+    for (size_t j = key & (places.size() - 1); places[j].first; j = (j + 1) & (places.size() - 1))
+        if (places[j].first == key) return &places[j].second;
+    return nullptr;
+}
+
+void XrenderTextMeasurer::Widths::add(uint64_t key, float w) {
+    if (used * 2 >= places.size()) {
+        std::vector<std::pair<uint64_t, float>> old(std::max<size_t>(4096, places.size() * 2));
+        old.swap(places);
+        used = 0;
+        for (const auto& [k, v] : old)
+            if (k) add(k, v);
+    }
+    size_t j = key & (places.size() - 1);
+    while (places[j].first) j = (j + 1) & (places.size() - 1);
+    places[j] = {key, w};
+    ++used;
+}
+
+void XrenderTextMeasurer::Widths::clear() {
+    places.clear();
+    used = 0;
 }
 
 // Whole pixels, as browsers use them: pages' line heights come out the same, and

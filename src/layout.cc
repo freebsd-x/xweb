@@ -116,7 +116,9 @@ struct Box {
         const ComputedStyle* style = nullptr;
         Box* atomic = nullptr;
         Color background{0, 0, 0, 0};
-        const std::string* link = nullptr;
+        // The link it's in: the element, its href read when painted. (A run is kept from one
+        // layout to the next, and an attribute's text isn't: any set on it may move them.)
+        const Node* link = nullptr;
         const Box* deco = nullptr;      // the innermost inline it's in
         const Node* source = nullptr;   // the text node it's of (text only)
         float baseline = 0;             // its line's
@@ -390,6 +392,12 @@ public:
     bool patchDecorations(PageLayout& page, const std::vector<const Box*>& boxes);
     void stampPainted(PageLayout& page);
 
+    // What's drawn isn't worked out, only where things are (PageLayout::places_only).
+    Layouter& placesOnly(bool on) {
+        places_only_ = on;
+        return *this;
+    }
+
     static std::string titleOf(const Document& doc) {
         if (const Node* head = doc.head())
             for (const Node* c : head->children)
@@ -442,11 +450,12 @@ public:
         paintContents(*root, root->x, root_y, viewport, 1.0f);
         flushPositioned();
         placeBelowContent();
-        roundClippedCorners(page.ops);
+        page.places_only = places_only_;
+        if (!places_only_) roundClippedCorners(page.ops);
         stampPainted(page);
         page.height = std::max({vh_, max_bottom_, root_y + root->outerHeight() + root->margin_bottom_outer});
         // The canvas's images, under everything: placed for their element, drawn everywhere.
-        if (skip_bg && skip_bg->style->background_layers) {
+        if (!places_only_ && skip_bg && skip_bg->style->background_layers) {
             std::vector<PaintOp> painted = std::move(page.ops);
             page.ops.clear();
             float bx = root->x, by = root_y;
@@ -461,6 +470,7 @@ public:
     }
 
 private:
+    bool places_only_ = false;
     struct Rect {
         float x, y, w, h;
         float rx = 0, ry = 0;   // an overflow clip's rounded corners (all four alike)
@@ -3398,14 +3408,14 @@ private:
         float width = 0;
         Box* atomic = nullptr;
         Color background{0, 0, 0, 0};
-        const std::string* link = nullptr;
+        const Node* link = nullptr;
         const Box* deco = nullptr;
         const Node* source = nullptr;   // a text item's text node
     };
 
     struct InlineContext {
         Color background{0, 0, 0, 0};
-        const std::string* link = nullptr;
+        const Node* link = nullptr;
         const Box* deco = nullptr;
     };
 
@@ -3436,7 +3446,7 @@ private:
                     InlineContext inner = ctx;
                     const ComputedStyle& s = *k.style;
                     if (k.node && k.node->isHtml("a"))
-                        if (const std::string* href = k.node->attr("href")) inner.link = href;
+                        if (k.node->attr("href")) inner.link = k.node;
                     resolveSpacing(k, cb_width);
                     // Its background and borders are painted around its fragments, line by line.
                     // (And its place is known by them: a script measures text by a <span>.)
@@ -3473,7 +3483,7 @@ private:
                     it.link = ctx.link;
                     it.deco = ctx.deco;
                     if (k.node && k.node->isHtml("a"))
-                        if (const std::string* href = k.node->attr("href")) it.link = href;
+                        if (k.node->attr("href")) it.link = k.node;
                     items.push_back(std::move(it));
                     break;
                 }
@@ -3676,7 +3686,7 @@ private:
         // An inline-block counts its own <a> for what it contains.
         InlineContext ctx;
         if (b.node && b.node->isHtml("a"))
-            if (const std::string* href = b.node->attr("href")) ctx.link = href;
+            if (b.node->attr("href")) ctx.link = b.node;
         if (b.kids.size() == 1 && b.kids[0]->kind == BoxKind::Replaced && b.kind == BoxKind::Block && b.kids[0]->node == b.node) {
             // A display:block replaced element is exactly its one box.
             Box& r = *b.kids[0];
@@ -3779,7 +3789,7 @@ private:
             float width = 0;
             const ComputedStyle* style = nullptr;
             Color background{0, 0, 0, 0};
-            const std::string* link = nullptr;
+            const Node* link = nullptr;
             Box* atomic = nullptr;
             const Box* deco = nullptr;
             const Node* source = nullptr;
@@ -4215,7 +4225,7 @@ private:
         const Box* space_deco_ = nullptr;
         float tail_spacer_ = -1;   // where a closing spacer after the line's last fragment ends
         uint32_t line_index_ = 0;
-        const std::string* space_link_ = nullptr;
+        const Node* space_link_ = nullptr;
     };
 
     // ── Painting ──────────────────────────────────────────────────────────────
@@ -4536,10 +4546,15 @@ private:
         addRect(ox + ow - t, oy + t, t, oh - 2 * t, c);
     }
 
+    void addLink(const Node& a, float x, float y, float w, float h) {
+        if (const std::string* href = a.attr("href")) out_->links.push_back({x, y, w, h, *href, currentPin()});
+    }
+
     // A box of the tree's own decoration: its ops marked as its, and where they were painted
     // kept, so a change to its decoration alone can paint just them again. (Not with colour
     // filters from what it's in, nor for the canvas's background or a native control.)
     void paintFrame(const Box& b, float x, float y, float opacity) {
+        if (places_only_) return;
         const size_t from = out_->ops.size();
         paintFrameOps(b, x, y, opacity);
         b.deco_x = x;
@@ -4761,6 +4776,7 @@ private:
     }
 
     void paintReplaced(const Box& b, float x, float y, float opacity) {
+        if (places_only_) return;
         const ComputedStyle& s = *b.style;
         paintFrame(b, x, y, opacity);
         if (s.hidden) {
@@ -5157,7 +5173,7 @@ private:
             const Point moved = decoShift(f.deco, cb, lifted_style);
             if (opacity <= 0 && !f.atomic && !f.link) continue;
             if (lifted_atomic(f)) {
-                if (f.link) out_->links.push_back({cx + f.atomic->x, cy + f.atomic->y, f.atomic->outerWidth(), f.atomic->outerHeight(), *f.link, currentPin()});
+                if (f.link) addLink(*f.link, cx + f.atomic->x, cy + f.atomic->y, f.atomic->outerWidth(), f.atomic->outerHeight());
                 Positioned later{f.atomic, cx, cy, cb, opacity, order_++, clip_stack_, ctx_ops_, ctx_boxes_};
                 later.in_flow = true;
                 later.parent_w = b.width;
@@ -5180,7 +5196,7 @@ private:
                     recordRect(b.node, ax - b.padding[Left] - b.border[Left], ay - b.padding[Top] - b.border[Top],
                                f.atomic->outerWidth() + b.frameWidth(), f.atomic->outerHeight() + b.frameHeight());
                 }
-                if (f.link) out_->links.push_back({ax, ay, f.atomic->outerWidth(), f.atomic->outerHeight(), *f.link, currentPin()});
+                if (f.link) addLink(*f.link, ax, ay, f.atomic->outerWidth(), f.atomic->outerHeight());
                 if (f.atomic->kind == BoxKind::Replaced) {
                     // (Its own, unless it's the picture in a block of its own, which has it.)
                     paintReplaced(*f.atomic, ax, ay, f.atomic->node != b.node ? opacity * f.atomic->style->opacity : opacity);
@@ -5192,8 +5208,8 @@ private:
             }
             const ComputedStyle& s = *f.style;
             const float fy = cy + moved.y + f.box_top;
-            if (f.link) out_->links.push_back({fx, fy, f.w, f.box_h, *f.link, currentPin()});
-            if (s.hidden) continue;
+            if (f.link) addLink(*f.link, fx, fy, f.w, f.box_h);
+            if (s.hidden || places_only_) continue;
             if (f.background.visible()) addRect(fx, fy, f.w, f.box_h, faded(f.background, opacity));
             if (!f.text.empty()) addText(fx, fy, f.text, s, opacity, f.source);
             const float thickness = std::max(1.0f, s.font_size / 14.0f);
@@ -5261,7 +5277,7 @@ private:
 
     void paintMarker(const Box& b, float cx, float cy, float opacity) {
         const ComputedStyle& s = *b.style;
-        if (s.display != Display::ListItem || s.hidden) return;
+        if (s.display != Display::ListItem || s.hidden || places_only_) return;
         if (isDisclosure(s.list_style)) return;   // inside, as text
         const std::string marker = markerText(s.list_style, b.list_number);
         if (marker.empty()) return;
@@ -5336,7 +5352,7 @@ private:
         max_bottom_ = std::max(max_bottom_, y + b.outerHeight());
         // A link that's a box: all of it can be clicked.
         if (b.node && b.node->isHtml("a"))
-            if (const std::string* href = b.node->attr("href")) out_->links.push_back({x, y, b.outerWidth(), b.outerHeight(), *href, currentPin()});
+            addLink(*b.node, x, y, b.outerWidth(), b.outerHeight());
         const float cx = x + b.border[Left] + b.padding[Left];
         const float cy = y + b.border[Top] + b.padding[Top];
         // Positioned descendants measure from this box's padding box, if it's positioned.
@@ -6161,7 +6177,9 @@ std::optional<PageLayout> Layouter::repaint(const Document& doc, PageLayout* pre
 }
 
 void Layouter::stampPainted(PageLayout& page) {
-    if (state_) page.state_painted = ++state_->impl->painted;
+    if (!state_) return;
+    const uint64_t n = ++state_->impl->painted;
+    page.state_painted = places_only_ ? 0 : n;
 }
 
 // Each box's own decoration painted again where it was, its ops put in place of its old
@@ -6324,27 +6342,27 @@ void checkLayout(const PageLayout& a, const PageLayout& b) {
 }  // namespace
 
 PageLayout layoutPage(const Document& doc, const StyledDocument& styles, TextMeasurer& text, ImageSizes* images,
-                      float viewport_width, float viewport_height, const FormState* forms, LayoutState* state) {
+                      float viewport_width, float viewport_height, const FormState* forms, LayoutState* state, bool places_only) {
     // XWEB_NO_LAYOUT_STATE=1: each layout afresh.
     static const bool off = std::getenv("XWEB_NO_LAYOUT_STATE") != nullptr;
     static const bool check = std::getenv("XWEB_CHECK_LAYOUT") != nullptr;
     if (off) state = nullptr;
-    PageLayout page = Layouter(styles, text, images, viewport_width, viewport_height, forms, state).run(doc);
-    if (check && state) checkLayout(page, Layouter(styles, text, images, viewport_width, viewport_height, forms).run(doc));
+    PageLayout page = Layouter(styles, text, images, viewport_width, viewport_height, forms, state).placesOnly(places_only && state).run(doc);
+    if (check && state) checkLayout(page, Layouter(styles, text, images, viewport_width, viewport_height, forms).placesOnly(places_only).run(doc));
     return page;
 }
 
 std::optional<PageLayout> repaintPage(const Document& doc, const StyledDocument& styles, TextMeasurer& text, ImageSizes* images,
                                       float viewport_width, float viewport_height, const FormState* forms, LayoutState& state,
-                                      PageLayout* previous) {
+                                      PageLayout* previous, bool places_only) {
     // XWEB_NO_REPAINT=1: laid out again for every change. XWEB_NO_PATCH=1: all painted again.
     static const bool no_patch = std::getenv("XWEB_NO_PATCH") != nullptr;
     if (no_patch) previous = nullptr;
     static const bool off = std::getenv("XWEB_NO_REPAINT") != nullptr || std::getenv("XWEB_NO_LAYOUT_STATE") != nullptr;
     static const bool check = std::getenv("XWEB_CHECK_LAYOUT") != nullptr;
     if (off) return std::nullopt;
-    auto page = Layouter(styles, text, images, viewport_width, viewport_height, forms, &state).repaint(doc, previous);
-    if (check && page) checkLayout(*page, Layouter(styles, text, images, viewport_width, viewport_height, forms).run(doc));
+    auto page = Layouter(styles, text, images, viewport_width, viewport_height, forms, &state).placesOnly(places_only).repaint(doc, previous);
+    if (check && page) checkLayout(*page, Layouter(styles, text, images, viewport_width, viewport_height, forms).placesOnly(page->places_only).run(doc));
     return page;
 }
 

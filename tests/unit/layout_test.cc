@@ -1374,8 +1374,8 @@ TEST(Keep, PaintOnlyChangesPaintAsAfresh) {
         "overflow:hidden;border-radius:9px", "display:table", "display:table-cell;height:40px", "display:inline", "position:absolute;width:50%;height:50%;z-index:-1",
         "position:sticky;top:0", "opacity:.5;z-index:0;position:relative", "transform:translateX(5px)", "display:list-item",
         "display:contents", "display:contents;color:red", "display:inline-block;padding:3px"};
-    static const char* const kTags[] = {"div", "span", "p", "button", "li", "b", "table", "td", "section", "img"};
-    size_t repainted = 0, patched = 0;
+    static const char* const kTags[] = {"div", "span", "p", "button", "li", "b", "table", "td", "section", "img", "a"};
+    size_t repainted = 0, patched = 0, places = 0, painted = 0;
     for (int round = 0; round < rounds; ++round) {
         auto doc = parseHtml("<!doctype html><style>b::before{content:'q'} [data-m='1']{transform:translate(7px,3px)} [data-m='2']{transform:rotate(15deg) scale(1.2)}"
                              " [data-m='3']{opacity:.5} [data-m='4']{background:#0a0} [data-m='5']{translate:10% 5px} [data-m='6']{filter:blur(1px)}"
@@ -1398,6 +1398,7 @@ TEST(Keep, PaintOnlyChangesPaintAsAfresh) {
             Node* n = doc->make(NodeType::Element);
             n->name = kTags[rnd(std::size(kTags))];
             n->ns = Namespace::Html;
+            if (n->name == "a") n->attrs.push_back(Attribute{"href", "#x"});
             if (rnd(2)) n->attrs.push_back(Attribute{"style", kStyles[rnd(std::size(kStyles))]});
             parent->insertBefore(n, nullptr);
             all.push_back(n);
@@ -1428,7 +1429,26 @@ TEST(Keep, PaintOnlyChangesPaintAsAfresh) {
             if (paint_only || (styles && showsAsBefore({n}, *styles, *next)))
                 a = repaintPage(*doc, *next, text, nullptr, 400, 300, nullptr, state, give ? &previous : nullptr);
             if (a) ++repainted;
-            else a = layoutPage(*doc, *next, text, nullptr, 400, 300, nullptr, &state);
+            else a = layoutPage(*doc, *next, text, nullptr, 400, 300, nullptr, &state, /*places_only=*/rnd(2) != 0);
+            // (Only where things are, as for a script's question: as the whole would have
+            // them, and the rest then painted from there.)
+            if (a->places_only) {
+                ++places;
+                auto whole = repaintPage(*doc, *next, text, nullptr, 400, 300, nullptr, state);
+                if (whole) ++painted;
+                else whole = layoutPage(*doc, *next, text, nullptr, 400, 300, nullptr, &state);   // (a box's style not known)
+                ASSERT_FALSE(whole->places_only);
+                ASSERT_EQ(a->height, whole->height) << round << " " << step;
+                ASSERT_EQ(a->pins.size(), whole->pins.size()) << round << " " << step;
+                ASSERT_EQ(a->links.size(), whole->links.size()) << round << " " << step;
+                for (size_t i = 0; i < a->links.size(); ++i) {
+                    ASSERT_EQ(a->links[i].x, whole->links[i].x) << round << " " << step;
+                    ASSERT_EQ(a->links[i].y, whole->links[i].y) << round << " " << step;
+                }
+                a->ops = std::move(whole->ops);
+                a->state_painted = whole->state_painted;
+                a->places_only = false;
+            }
             if (give && a && previous.ops.empty() && !a->ops.empty()) ++patched;
             last = *a;
             styles = std::move(next);
@@ -1469,6 +1489,8 @@ TEST(Keep, PaintOnlyChangesPaintAsAfresh) {
         }
     }
     EXPECT_GT(repainted, static_cast<size_t>(rounds * 5));   // (most paint-only changes were painted again)
+    EXPECT_GT(places, static_cast<size_t>(rounds * 2));
+    EXPECT_GT(painted, places * 3 / 4);   // (most from the boxes kept)
     EXPECT_GT(patched, static_cast<size_t>(rounds / 2));      // (and some only their decoration)
 }
 
@@ -1497,6 +1519,23 @@ TEST(Keep, RepaintOnlyWhatItCan) {
     // Another viewport: neither.
     StyledDocument s4(*doc, css::MediaContext{500, 300});
     EXPECT_FALSE(repaintPage(*doc, s4, text, nullptr, 500, 300, nullptr, state).has_value());
+}
+
+// A link's attributes may move in memory when a script sets another: its kept text's link is
+// its element's still, with the address it has now (it was the old text's place: a crash).
+TEST(Keep, LinksWhoseAttributesMoved) {
+    auto doc = parseHtml("<!doctype html><body><p>see <a href='https://example.org/a-long-enough-address'>this one</a></p></body>");
+    FixedText text;
+    LayoutState state;
+    Node* a = doc->body()->children[0]->children[1];
+    StyledDocument s(*doc, css::MediaContext{400, 300});
+    (void)layoutPage(*doc, s, text, nullptr, 400, 300, nullptr, &state, /*places_only=*/true);
+    for (int i = 0; i < 50; ++i) a->attrs.push_back({"data-n" + std::to_string(i), "something"});
+    a->attrs[0].value = "https://example.org/another-long-enough-address";
+    const auto again = repaintPage(*doc, s, text, nullptr, 400, 300, nullptr, state);
+    ASSERT_TRUE(again.has_value());
+    ASSERT_EQ(again->links.size(), 1u);
+    EXPECT_EQ(again->links[0].href, "https://example.org/another-long-enough-address");
 }
 
 // A box painted again has another style than it was laid out with. One made later where

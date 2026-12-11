@@ -155,6 +155,9 @@ struct PageLayout {
         float x = 0, w = 0;   // (where across: whether it's on the screen, not just near it)
     };
     std::vector<LazyImage> lazy_images;       // <img loading=lazy>s not loaded yet: wanted when they come near
+    // Only where things are (its boxes; see layoutPage's `places_only`): the rest is what's
+    // drawn, in repaintPage's.
+    bool places_only = false;
     uint64_t state_painted = 0;   // which painting of its LayoutState it is (0: none kept)
 };
 
@@ -190,10 +193,12 @@ public:
 // taken from there. (Otherwise it's left as it was.)
 [[nodiscard]] std::optional<PageLayout> repaintPage(const Document& doc, const StyledDocument& styles, TextMeasurer& text, ImageSizes* images,
                                                     float viewport_width, float viewport_height, const FormState* forms, LayoutState& state,
-                                                    PageLayout* previous = nullptr);
+                                                    PageLayout* previous = nullptr, bool places_only = false);
 
+// `places_only`: for a script that asks where something is, which needn't wait for what's
+// drawn to be worked out. (Painted from `state` before it's shown: repaintPage.)
 [[nodiscard]] PageLayout layoutPage(const Document& doc, const StyledDocument& styles, TextMeasurer& text,
                                     ImageSizes* images, float viewport_width, float viewport_height,
-                                    const class FormState* forms = nullptr, LayoutState* state = nullptr);
+                                    const class FormState* forms = nullptr, LayoutState* state = nullptr, bool places_only = false);
 
 }  // namespace fbx::xweb

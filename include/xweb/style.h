@@ -437,6 +437,7 @@ struct WebFontFace {
     bool italic = false;
     std::vector<std::string> sources;   // in order of preference, of formats we can read
     std::vector<std::pair<uint32_t, uint32_t>> ranges;   // empty is everything
+    bool operator==(const WebFontFace&) const = default;
 };
 
 // Limits what one page can make us do. Past them things stop matching or nesting.

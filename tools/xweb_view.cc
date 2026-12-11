@@ -1153,6 +1153,7 @@ public:
         raster_pixels_ = 0;   // (kept counting, it went past the budget in a few pages, and each was drawn again every paint)
         canvas_images_.clear();   // another page's nodes
         dirty_ = true;
+        unpainted_ = false;
         ++change_gen_;
         restyled_.reset();
         fonts_changed_ = page_changed_ = true;   // nothing kept from another page's styles
@@ -1263,6 +1264,7 @@ public:
             relayout(width, height);
             last_layout_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         }
+        finishPainting();
         if (frames_dirty_) spliceAgain();
         return c.clamp({width, layout_.height});
     }
@@ -1344,6 +1346,7 @@ public:
             const bool changed = takeUnasked();
             if (changed || layoutStale() || stale()) refreshForScript();
         }
+        finishPainting();
         if (frames_dirty_) spliceAgain();
         std::shared_ptr<Page> frame = frameOwning(n);
         return frame && frame->live_in ? frame : nullptr;
@@ -1421,6 +1424,7 @@ public:
     }
 
     void paintSelf(fbx::xrender::DisplayList& dl, Offset at) noexcept override {
+        finishPainting();
         wantNearImages(at);
         // (Not by a draw before the next may be, for a video's new frame: one after another,
         // they'd put off the scripts' animation frames for ever.)
@@ -1569,6 +1573,9 @@ public:
         if (laid_out_width_ > 0) relayout(laid_out_width_, laid_out_height_);
     }
 
+    // For a script's question about what's drawn (after refreshForScript): that's known.
+    void paintForScript() { finishPainting(); }
+
     // The window's another size: laid out at it, for the next frame or the first question
     // of a script told of it.
     void resizeTo(float width, float height) {
@@ -1613,7 +1620,7 @@ public:
             dirty_ = true;
             return;
         }
-        relayout(laid_out_width_, laid_out_height_);
+        relayout(laid_out_width_, laid_out_height_, /*for_script=*/true);
         dirty_ = true;
         fresh_gen_ = change_gen_;
         stale_ = false;
@@ -2408,7 +2415,7 @@ private:
         return true;
     }
 
-    void relayout(float width, float height) {
+    void relayout(float width, float height, bool for_script = false) {
         asked_gen_ = change_gen_;
         ++perf_.layouts;
         Timed timed{perf_.on, perf_.layout_ms};
@@ -2466,6 +2473,10 @@ private:
             if (on_fonts_) on_fonts_(page_, web::wantedWebFonts(*page.doc, styles));
         }
         if (fonts_changed_before || !same_size) layout_state_.reset();
+        // Asked by a script, what's drawn waits for the next frame (finishPainting), unless
+        // it's been a while: what it draws is what has pictures fetched.
+        static const bool whole = std::getenv("XWEB_NO_PLACES_ONLY") != nullptr;
+        const bool places_only = for_script && !whole && keepsLayouts() && std::chrono::steady_clock::now() - painted_at_ < std::chrono::milliseconds(100);
         std::optional<web::PageLayout> again;
         if (paint_only && !fonts_changed_before && keepsLayouts()) {
             // The page as last painted (its frames' ops not in it): a change to some boxes'
@@ -2477,20 +2488,20 @@ private:
                 previous.images_wanted_at.resize(std::min(previous.images_wanted_at.size(), own_images_));
                 own_ops_.reset();
             }
-            again = web::repaintPage(*page.doc, styles, measurer_, &images_, width, height, &page_->forms, layout_state_, &previous);
+            again = web::repaintPage(*page.doc, styles, measurer_, &images_, width, height, &page_->forms, layout_state_, &previous, places_only);
         }
         if (again) {
             layout_ = std::move(*again);
             ++perf_.repaints;
         } else {
-            layout_ = web::layoutPage(*page.doc, styles, measurer_, &images_, width, height, &page_->forms, &layout_state_);
+            layout_ = web::layoutPage(*page.doc, styles, measurer_, &images_, width, height, &page_->forms, &layout_state_, places_only);
         }
         styles_unbroken_ = true;
         // Containers laid out otherwise than they were styled by: again, by their sizes now
         // (and by those that come of it, but not for ever).
         if (container_rounds_ < 3 && containersChanged()) {
             ++container_rounds_;
-            relayout(width, height);
+            relayout(width, height, for_script);
             container_rounds_ = 0;
             return;
         }
@@ -2499,10 +2510,47 @@ private:
         std::tie(laid_out_print_, laid_out_full_print_) = contentPrints(true);
         shown_changed_ = false;
         content_as_laid_out_ = true;
-        spliceFrames();
         ++layout_gen_;
         computed_cache_.clear();
         computed_values_.clear();
+        if (!missing_sheets.empty() && on_sheets_) {
+            for (const std::string& url : missing_sheets) page_->sheets_requested.insert(url);
+            on_sheets_(page_, std::move(missing_sheets));
+        }
+        unpainted_ = layout_.places_only;
+        if (unpainted_) own_ops_.reset();
+        else painted();
+    }
+    // The layout made for a script's question, what's drawn of it worked out: before it's
+    // drawn, or something in what's drawn is asked for. (The page as it was then: a change
+    // since has it laid out again first.)
+    void finishPainting() {
+        if (!unpainted_ || !page_ || !page_->doc || !styles_) return;
+        unpainted_ = false;
+        Timed timed{perf_.on, perf_.layout_ms};
+        std::optional<web::PageLayout> whole = web::repaintPage(*page_->doc, *styles_, measurer_, &images_, laid_out_for_w_, laid_out_for_h_, &page_->forms, layout_state_);
+        static const bool check = std::getenv("XWEB_CHECK_LAYOUT") != nullptr;
+        if (check && whole) {
+            size_t differ = whole->boxes.size() != layout_.boxes.size() || whole->height != layout_.height;
+            for (size_t i = 0; i < std::min(whole->boxes.size(), layout_.boxes.size()); ++i) {
+                const web::ElementBox &a = whole->boxes[i], &b = layout_.boxes[i];
+                differ += a.node != b.node || a.x != b.x || a.y != b.y || a.w != b.w || a.h != b.h || a.pin != b.pin || a.lw != b.lw;
+            }
+            std::fprintf(stderr, "[keep] places: %zu of %zu differ\n", differ, whole->boxes.size());
+        }
+        if (whole) layout_ = std::move(*whole);
+        else layout_ = web::layoutPage(*page_->doc, *styles_, measurer_, &images_, laid_out_for_w_, laid_out_for_h_, &page_->forms, &layout_state_);
+        ++layout_gen_;
+        painted();
+    }
+    bool unpainted_ = false;
+    std::chrono::steady_clock::time_point painted_at_{};
+    // What's drawn has been worked out (layout_.ops): its frames' put in, its pictures
+    // asked for.
+    void painted() {
+        painted_at_ = std::chrono::steady_clock::now();
+        const Page& page = *page_;
+        spliceFrames();
         // Those shown first, then the nearest (a carousel's 96 slides, its two shown the 35th
         // and 36th: 11st.co.kr's were asked for in order, four at a time, seconds apart).
         std::vector<std::pair<float, std::string>> by_distance;
@@ -2541,10 +2589,6 @@ private:
             wanted.push_back(std::move(url));
         }
         if (!wanted.empty() && on_images_) on_images_(page_, std::move(wanted));
-        if (!missing_sheets.empty() && on_sheets_) {
-            for (const std::string& url : missing_sheets) page_->sheets_requested.insert(url);
-            on_sheets_(page_, std::move(missing_sheets));
-        }
         textBaselines();
     }
 
@@ -2562,6 +2606,7 @@ private:
     // The page's own ops as last laid out, with its frames' put in again (a frame's page
     // lays out nothing of its owner's).
     void spliceAgain() {
+        if (unpainted_) return finishPainting();
         frames_dirty_ = false;
         if (!own_ops_) return;
         layout_.ops = *own_ops_;
@@ -4393,6 +4438,7 @@ private:
             if (raw->script && dirtied(raw)) node_->invalidate(true);
             const bool changed = node_->takeUnasked();
             if (changed || node_->layoutStale() || node_->stale()) node_->refreshForScript();
+            node_->paintForScript();
             return node_->textRectsOf(n);
         };
         host.computed_style = [this, raw = page.get()](const web::Node* n) -> std::shared_ptr<const std::unordered_map<std::string, std::string>> {

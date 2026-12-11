@@ -53,8 +53,15 @@ private:
     [[nodiscard]] float runWidth(std::string_view utf8, const std::string& family, const FontSpec& font);
     // Pages repeat their words: by a 64-bit hash of the font and the text (a key string
     // made and hashed for each word was half of measuring them).
-    std::vector<std::pair<uint64_t, float>> cache_;   // (key 0: empty)
-    size_t cache_used_ = 0;
+    struct Widths {
+        std::vector<std::pair<uint64_t, float>> places;   // (key 0: empty)
+        size_t used = 0;
+        [[nodiscard]] const float* find(uint64_t key) const;
+        void add(uint64_t key, float w);   // (one not there yet)
+        void clear();
+    };
+    Widths cache_;       // by the fonts asked for, while those come out as they do now
+    Widths run_cache_;   // by the font that draws it: for good
     std::string last_family_ = std::string(1, '\0');   // (no family's)
     uint64_t last_family_hash_ = 0;
     uint64_t fonts_generation_ = 0;
