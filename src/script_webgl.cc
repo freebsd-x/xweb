@@ -1,6 +1,6 @@
 // WebGL: each canvas's context is an OpenGL ES 3 context of its own (EGL, no window),
-// drawing into a framebuffer object the canvas's size; what it drew is read back when the
-// page is painted. The context's JavaScript side (its objects, extensions, the checks
+// drawing into a framebuffer object the canvas's size; what it drew is copied, when the
+// page is painted, to an image the painter shows (GpuImage), or read back if it can't be. The context's JavaScript side (its objects, extensions, the checks
 // the specification asks for that are easier there) is in the prelude; here is what
 // reaches the driver.
 //
@@ -99,6 +99,14 @@ struct Egl {
     decltype(&::eglDestroyContext) destroyContext = nullptr;
     decltype(&::eglMakeCurrent) makeCurrent = nullptr;
     std::string extensions;   // the GL ones, spaces around each
+    // To draw in the painter's images; null if it can't be done.
+    PFNGLCREATEMEMORYOBJECTSEXTPROC createMemory = nullptr;
+    PFNGLDELETEMEMORYOBJECTSEXTPROC deleteMemory = nullptr;
+    PFNGLMEMORYOBJECTPARAMETERIVEXTPROC memoryParameter = nullptr;
+    PFNGLIMPORTMEMORYFDEXTPROC importMemory = nullptr;
+    PFNGLTEXSTORAGEMEM2DEXTPROC texStorageMemory = nullptr;
+    uint8_t device[16]{}, driver[16]{};   // UUIDs
+    bool shares = false;
 };
 
 Gl gl;
@@ -171,6 +179,20 @@ void prepare() {
         // (XWEB_WEBGL_AS_GPU: read back as from a GPU all the same, to test that.)
         const auto* renderer = reinterpret_cast<const char*>(gl.glGetString(GL_RENDERER));
         egl.software = renderer && !std::getenv("XWEB_WEBGL_AS_GPU") && (std::strstr(renderer, "llvmpipe") || std::strstr(renderer, "softpipe"));
+        // (XWEB_WEBGL_COPY: not shown from the GPU, but read back.)
+        if (!egl.software && !std::getenv("XWEB_WEBGL_COPY") && egl.extensions.find(" GL_EXT_memory_object ") != std::string::npos &&
+            egl.extensions.find(" GL_EXT_memory_object_fd ") != std::string::npos) {
+            const auto get = [](auto& fn, const char* name) { return (fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(egl.getProcAddress(name))) != nullptr; };
+            PFNGLGETUNSIGNEDBYTEVEXTPROC bytes = nullptr;
+            PFNGLGETUNSIGNEDBYTEI_VEXTPROC bytesOf = nullptr;
+            if (get(egl.createMemory, "glCreateMemoryObjectsEXT") && get(egl.deleteMemory, "glDeleteMemoryObjectsEXT") &&
+                get(egl.memoryParameter, "glMemoryObjectParameterivEXT") && get(egl.importMemory, "glImportMemoryFdEXT") &&
+                get(egl.texStorageMemory, "glTexStorageMem2DEXT") && get(bytes, "glGetUnsignedBytevEXT") && get(bytesOf, "glGetUnsignedBytei_vEXT")) {
+                bytesOf(GL_DEVICE_UUID_EXT, 0, egl.device);
+                bytes(GL_DRIVER_UUID_EXT, egl.driver);
+                egl.shares = gl.glGetError() == GL_NO_ERROR;
+            }
+        }
         egl.makeCurrent(egl.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         egl.ready = true;
     }
@@ -193,6 +215,8 @@ struct GlStats {
     }
 };
 GlStats g_stats;
+
+std::function<std::shared_ptr<GpuImage>(uint32_t, uint32_t)> g_gpu_images;   // the painter's
 
 bool hasGl(const char* name) { return egl.extensions.find(std::string(" ") + name + " ") != std::string::npos; }
 
@@ -242,6 +266,18 @@ struct GlCanvas {
     size_t pbo_size = 0;
     GLsync pending = nullptr;
     uint64_t seq = 1, frame_seq = 0, pending_seq = 0;
+    // Or shown from the GPU: two of the painter's images, one shown while the next frame
+    // is drawn in the other, behind a fence.
+    struct Shown {
+        std::shared_ptr<GpuImage> image;
+        GLuint memory = 0, texture = 0, fbo = 0;
+        uint64_t seq = 0;
+    };
+    Shown on_gpu[2];
+    int gpu_shown = -1, gpu_newest = -1;   // which is; which was drawn in last
+    GLsync gpu_fence = nullptr;            // the newest's, till it's finished
+    bool gpu_failed = false;
+    [[nodiscard]] uint64_t gpuSeq() const { return gpu_newest < 0 ? 0 : on_gpu[gpu_newest].seq; }
 
     ~GlCanvas() {
         if (ctx == EGL_NO_CONTEXT) return;
@@ -505,6 +541,18 @@ void clearLevel(GlCanvas& c, GLenum target, GLint level, GLenum format, GLsizei 
     settle();
 }
 
+void dropShown(GlCanvas& c) {
+    for (GlCanvas::Shown& s : c.on_gpu) {
+        if (s.fbo) gl.glDeleteFramebuffers(1, &s.fbo);
+        if (s.texture) gl.glDeleteTextures(1, &s.texture);
+        if (s.memory) egl.deleteMemory(1, &s.memory);
+        s = {};
+    }
+    if (c.gpu_fence) gl.glDeleteSync(c.gpu_fence);
+    c.gpu_fence = nullptr;
+    c.gpu_shown = c.gpu_newest = -1;
+}
+
 // The drawing buffer made (again) at this size, cleared.
 bool allocate(GlCanvas& c, uint32_t w, uint32_t h) {
     keepErrors(c);
@@ -565,12 +613,14 @@ bool allocate(GlCanvas& c, uint32_t w, uint32_t h) {
     gl.glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, c.shown_color);
     complete = complete && gl.glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
     c.spare.reset();
+    dropShown(c);
     if (c.pending) {
         gl.glDeleteSync(c.pending);
         c.pending = nullptr;
     }
     c.width = w;
     c.height = h;
+    c.gpu_failed = false;
     // Cleared, whatever the page has set its clearing to.
     gl.glBindFramebuffer(GL_FRAMEBUFFER, c.fbo);
     {
@@ -592,7 +642,7 @@ struct ShownState {
     GLboolean scissor, discard;
     GLint read_buffer;
 };
-ShownState blitShown(GlCanvas& c) {
+ShownState blitShown(GlCanvas& c, GLuint into) {
     ShownState st{gl.glIsEnabled(GL_SCISSOR_TEST), gl.glIsEnabled(GL_RASTERIZER_DISCARD), GL_COLOR_ATTACHMENT0};
     keepErrors(c);
     resolve(c);
@@ -601,11 +651,11 @@ ShownState blitShown(GlCanvas& c) {
     gl.glBindFramebuffer(GL_READ_FRAMEBUFFER, c.samples ? c.resolve_fbo : c.fbo);
     gl.glGetIntegerv(GL_READ_BUFFER, &st.read_buffer);
     gl.glReadBuffer(GL_COLOR_ATTACHMENT0);   // (whatever the page made it)
-    gl.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, c.shown_fbo);
+    gl.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, into);
     const auto w = static_cast<GLint>(c.width), h = static_cast<GLint>(c.height);
     gl.glBlitFramebuffer(0, 0, w, h, 0, h, w, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
     gl.glReadBuffer(static_cast<GLenum>(st.read_buffer));
-    gl.glBindFramebuffer(GL_READ_FRAMEBUFFER, c.shown_fbo);
+    gl.glBindFramebuffer(GL_READ_FRAMEBUFFER, into);
     return st;
 }
 void finishShown(GlCanvas& c, const ShownState& st) {
@@ -671,9 +721,105 @@ void countFrame(std::chrono::steady_clock::time_point t0, std::chrono::steady_cl
     g_stats.report();
 }
 
+// The newest frame shown from the GPU, if nothing's newer, as the canvas's frame: for
+// whatever needs its pixels.
+void readShown(GlCanvas& c) {
+    if (c.drawn || c.gpuSeq() <= std::max(c.frame_seq, c.pending ? c.pending_seq : 0) || !makeCurrent(c)) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    std::shared_ptr<Raster> out = newFrame(c, c.width, c.height);
+    keepErrors(c);
+    gl.glBindFramebuffer(GL_READ_FRAMEBUFFER, c.on_gpu[c.gpu_newest].fbo);
+    {
+        const OwnTransfer own(true);
+        gl.glReadPixels(0, 0, static_cast<GLsizei>(c.width), static_cast<GLsizei>(c.height), GL_RGBA, GL_UNSIGNED_BYTE, out->rgba.data());
+    }
+    rebind(c);
+    settle();
+    const auto t1 = std::chrono::steady_clock::now();
+    installFrame(c, std::move(out), c.gpuSeq());
+    countFrame(t0, t1);
+}
+
+// One of the painter's images, to draw in.
+bool openShown(GlCanvas& c, GlCanvas::Shown& s) {
+    if (s.fbo) return true;
+    s.image = g_gpu_images(c.width, c.height);
+    if (!s.image || s.image->fd < 0 || std::memcmp(s.image->device, egl.device, sizeof egl.device) != 0 ||
+        std::memcmp(s.image->driver, egl.driver, sizeof egl.driver) != 0) {
+        s.image.reset();
+        return false;
+    }
+    keepErrors(c);
+    GLint bound = 0;
+    gl.glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+    egl.createMemory(1, &s.memory);
+    const GLint dedicated = 1;
+    egl.memoryParameter(s.memory, GL_DEDICATED_MEMORY_OBJECT_EXT, &dedicated);
+    egl.importMemory(s.memory, s.image->bytes, GL_HANDLE_TYPE_OPAQUE_FD_EXT, s.image->fd);
+    bool ok = gl.glGetError() == GL_NO_ERROR;
+    if (ok) s.image->fd = -1;   // (the driver's now)
+    gl.glGenTextures(1, &s.texture);
+    gl.glBindTexture(GL_TEXTURE_2D, s.texture);
+    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_TILING_EXT, GL_OPTIMAL_TILING_EXT);
+    if (ok) egl.texStorageMemory(GL_TEXTURE_2D, 1, GL_RGBA8, static_cast<GLsizei>(c.width), static_cast<GLsizei>(c.height), s.memory, 0);
+    gl.glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(bound));
+    gl.glGenFramebuffers(1, &s.fbo);
+    gl.glBindFramebuffer(GL_FRAMEBUFFER, s.fbo);
+    gl.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s.texture, 0);
+    ok = ok && gl.glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE && gl.glGetError() == GL_NO_ERROR;
+    rebind(c);
+    settle();
+    return ok;
+}
+
+// The newest frame the GPU has finished, left there; what's been drawn since started on
+// its way. Null: not to be had so.
+std::shared_ptr<GpuImage> presentOnGpu(GlCanvas& c, bool& more) {
+    more = false;
+    if (!egl.shares || !g_gpu_images || c.gpu_failed) return nullptr;
+    // (Read back since it was drawn: what was read is what there is.)
+    if (!c.drawn && c.gpuSeq() < std::max(c.frame_seq, c.pending ? c.pending_seq : 0)) return nullptr;
+    if (!makeCurrent(c)) return nullptr;
+    const auto finished = [&](uint64_t wait_ns) {
+        const GLenum waited = gl.glClientWaitSync(c.gpu_fence, 0, wait_ns);
+        if (waited == GL_TIMEOUT_EXPIRED) return false;
+        gl.glDeleteSync(c.gpu_fence);
+        c.gpu_fence = nullptr;
+        c.gpu_shown = c.gpu_newest;
+        return true;
+    };
+    if (c.gpu_fence && !finished(0)) {
+        more = true;
+    } else if (c.drawn) {
+        const int into = c.gpu_shown == 0 ? 1 : 0;
+        GlCanvas::Shown& s = c.on_gpu[into];
+        if (!openShown(c, s)) {
+            // Read back, from now on (at this size, anyway: there may be room at another).
+            readShown(c);
+            dropShown(c);
+            c.gpu_failed = true;
+            return nullptr;
+        }
+        c.drawn = false;
+        const ShownState st = blitShown(c, s.fbo);
+        c.gpu_fence = gl.glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        gl.glFlush();
+        finishShown(c, st);
+        s.seq = c.seq;
+        c.gpu_newest = into;
+        c.stale = !c.preserve;
+        more = c.gpu_fence != nullptr;
+        if (!c.gpu_fence) c.gpu_shown = into;
+        // (The first has nothing to show meanwhile.)
+        else if (c.gpu_shown < 0 && finished(100'000'000)) more = false;
+    }
+    return c.gpu_shown < 0 ? nullptr : c.on_gpu[c.gpu_shown].image;
+}
+
 // What the drawing buffer holds, as the page would be painted with it: now (for the page's
 // own reading of it).
 std::shared_ptr<const Raster> present(GlCanvas& c) {
+    readShown(c);
     if ((!c.drawn && (c.stale || c.frame_seq >= c.seq)) || !makeCurrent(c)) return c.frame;
     c.drawn = false;
     const auto t0 = std::chrono::steady_clock::now();
@@ -681,7 +827,7 @@ std::shared_ptr<const Raster> present(GlCanvas& c) {
     if (egl.software) {
         readDrawn(c, *out);
     } else {
-        const ShownState st = blitShown(c);
+        const ShownState st = blitShown(c, c.shown_fbo);
         {
             const OwnTransfer own(true);
             gl.glReadPixels(0, 0, static_cast<GLsizei>(c.width), static_cast<GLsizei>(c.height), GL_RGBA, GL_UNSIGNED_BYTE, out->rgba.data());
@@ -705,6 +851,7 @@ std::shared_ptr<const Raster> presentLater(GlCanvas& c, bool& more) {
         if (drew && !c.drawn) c.stale = !c.preserve;
         return frame;
     }
+    readShown(c);
     if ((!c.pending && !c.drawn) || !makeCurrent(c)) return c.frame;
     const size_t size = static_cast<size_t>(c.width) * c.height * 4;
     if (c.pending) {
@@ -735,7 +882,7 @@ std::shared_ptr<const Raster> presentLater(GlCanvas& c, bool& more) {
     }
     if (c.drawn) {
         c.drawn = false;
-        const ShownState st = blitShown(c);
+        const ShownState st = blitShown(c, c.shown_fbo);
         {
             const OwnTransfer own(true);   // (the page's pack buffer set aside)
             if (!c.pbo) gl.glGenBuffers(1, &c.pbo);
@@ -1406,6 +1553,19 @@ std::shared_ptr<const Raster> PageScript::Impl::glShown(GlCanvas& c, uint64_t& v
     version = c.frame_seq;
     return frame;
 }
+
+std::optional<PageScript::GpuFrame> PageScript::Impl::glOnGpu(GlCanvas& c) {
+    bool more = false;
+    std::shared_ptr<GpuImage> image = presentOnGpu(c, more);
+    if (more) {   // (painted again when it's come)
+        dirty.set = true;
+        canvas_drawn = true;
+    }
+    if (!image) return std::nullopt;
+    return PageScript::GpuFrame{std::move(image), c.on_gpu[c.gpu_shown].seq, c.alpha && c.premultiplied};
+}
+
+void PageScript::setGpuImages(std::function<std::shared_ptr<GpuImage>(uint32_t, uint32_t)> make) { g_gpu_images = std::move(make); }
 
 void PageScript::Impl::glResize(GlCanvas& c, uint32_t w, uint32_t h) {
     // (The same size said again changes nothing, for WebGL.)

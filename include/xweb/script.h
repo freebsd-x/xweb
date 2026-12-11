@@ -3,6 +3,7 @@
 // A page's scripts: its <script>s run on our engine, with window, document, elements,
 // events and timers bound to the page's own tree. One per page, on one thread.
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -31,6 +32,15 @@ struct CrossMessage;
 // Opens the graphics driver WebGL contexts are made with (false if there's none): before
 // a sandbox closes, as it needs files. Done when the first context is wanted otherwise.
 bool prepareWebGL();
+
+// An image on the painter's GPU, for a canvas's WebGL to draw in (RGBA, optimal tiling,
+// its own allocation).
+struct GpuImage {
+    virtual ~GpuImage() = default;
+    int fd = -1;                          // its memory: taken (and -1) once imported
+    uint64_t bytes = 0;
+    uint8_t device[16]{}, driver[16]{};   // the GPU's and its driver's UUIDs
+};
 
 class PageScript {
 public:
@@ -239,6 +249,17 @@ public:
     // A <canvas>'s pixels as its scripts drew them, and a number that changes whenever
     // they do (null: nothing was drawn on it).
     [[nodiscard]] std::shared_ptr<const Raster> canvasImage(const Node* canvas, uint64_t& version) const;
+    // A WebGL canvas's, left on the GPU: the image its newest finished frame is in, and
+    // a number that changes with what's in it. None if it's not to be had so (canvasImage()
+    // then). Asked as the page is painted: that image isn't drawn in until the next time.
+    struct GpuFrame {
+        std::shared_ptr<GpuImage> image;
+        uint64_t version = 0;
+        bool premultiplied = false;
+    };
+    [[nodiscard]] std::optional<GpuFrame> canvasOnGpu(const Node* canvas) const;
+    // Where such images come from: the painter's (none till it's set).
+    static void setGpuImages(std::function<std::shared_ptr<GpuImage>(uint32_t width, uint32_t height)> make);
 
     // A message posted to this page's window: from the page it's framed in (from_frame null,
     // `origin` the page's), or from its frame `from_frame` (an <iframe> of this page).

@@ -1570,6 +1570,7 @@ struct PageScript::Impl {
     void glDrew(GlCanvas& c);
     std::shared_ptr<const Raster> glFrame(GlCanvas& c);
     std::shared_ptr<const Raster> glShown(GlCanvas& c, uint64_t& version);   // for painting: a frame late, the GPU not waited on
+    std::optional<PageScript::GpuFrame> glOnGpu(GlCanvas& c);
     void glResize(GlCanvas& c, uint32_t width, uint32_t height);
     std::vector<Node*> script_images;   // <img>s a script gave a src, waiting for their load event
     // The source each <img> has had its load or error event for: each gets one per source,

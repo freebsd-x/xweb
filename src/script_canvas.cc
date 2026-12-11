@@ -473,6 +473,12 @@ void PageScript::Impl::installCanvas() {
     })), js::kWritable | js::kConfigurable);
 }
 
+std::optional<PageScript::GpuFrame> PageScript::canvasOnGpu(const Node* canvas) const {
+    const auto it = impl_->canvases.find(canvas);
+    if (it == impl_->canvases.end() || !it->second->gl) return std::nullopt;
+    return impl_->glOnGpu(*it->second->gl);
+}
+
 std::shared_ptr<const Raster> PageScript::canvasImage(const Node* canvas, uint64_t& version) const {
     const auto it = impl_->canvases.find(canvas);
     if (it == impl_->canvases.end()) return nullptr;

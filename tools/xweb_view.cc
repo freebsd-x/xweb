@@ -20,6 +20,7 @@
 #include <xkit/fetch.h>
 #include <xkit/media_file.h>
 #include <xkit/render_node.h>
+#include <xkit/shared_image.h>
 #include <xkit/video_decoder.h>
 #include <xkit/widget.h>
 #include <xkit/xbus_client.h>
@@ -357,6 +358,13 @@ std::string utf8Of(char32_t cp) {
 }
 
 // ── A loaded page ─────────────────────────────────────────────────────────────
+
+// An image a WebGL canvas draws in and our window shows.
+struct CanvasOnGpu final : web::GpuImage {
+    std::shared_ptr<fbx::xkit::SharedImage> shared;
+    uint64_t shown = 0;   // the canvas's frame it's named for
+    ~CanvasOnGpu() override { if (shared) shared->fd = fd; }   // (never imported: closed there)
+};
 
 struct LoadedImage {
     std::vector<uint8_t> pixels;
@@ -3002,6 +3010,35 @@ private:
         return &image;
     }
 
+    // A WebGL canvas's frame, shown from the GPU it's on.
+    bool canvasOnGpu(fbx::xrender::DisplayList& dl, const web::PaintOp& op, float x, float y) {
+        web::PageScript* script = scriptOwning(op.node);
+        const auto frame = script ? script->canvasOnGpu(op.node) : std::nullopt;
+        if (!frame) return false;
+        auto& on_gpu = static_cast<CanvasOnGpu&>(*frame->image);
+        fbx::xkit::SharedImage& shared = *on_gpu.shared;
+        if (on_gpu.shown != frame->version || !shared.id) {
+            on_gpu.shown = frame->version;
+            shared.id = nextImageId();
+            shared.premultiplied = frame->premultiplied;
+        }
+        fbx::shared::ImageData d{};
+        d.x_ = x;
+        d.y_ = y;
+        d.width_ = op.w;
+        d.height_ = op.h;
+        d.texture_id_ = shared.id;
+        d.pixel_width_ = shared.width;
+        d.pixel_height_ = shared.height;
+        d.uv_x0_ = op.u0;
+        d.uv_y0_ = op.v0;
+        d.uv_x1_ = op.u1;
+        d.uv_y1_ = op.v1;
+        d.opacity_ = static_cast<float>(op.color.a) / 255;
+        if (d.opacity_ > 0) dl.addCommand(fbx::shared::CommandType::DrawImage, {reinterpret_cast<const uint8_t*>(&d), sizeof(d)});
+        return true;
+    }
+
     // The part of a picture's pixels an op shows (object-fit: cover crops).
     static web::Raster croppedTo(web::Raster in, const web::PaintOp& op) {
         if (op.u0 <= 0 && op.v0 <= 0 && op.u1 >= 1 && op.v1 >= 1) return in;
@@ -3020,7 +3057,9 @@ private:
     }
 
     void image(fbx::xrender::DisplayList& dl, const web::PaintOp& op, float x, float y) {
-        const LoadedImage* loaded = op.text == web::kCanvasSource ? canvasImage(op.node) : images_.find(op.text);
+        const bool on_canvas = op.text == web::kCanvasSource;
+        if (on_canvas && !op.tint && op.radius <= 0 && !group_ && !(op.filter && !op.filter->empty()) && op.node && canvasOnGpu(dl, op, x, y)) return;
+        const LoadedImage* loaded = on_canvas ? canvasImage(op.node) : images_.find(op.text);
         if (!loaded) return;
         const float opacity = op.tint ? 1.0f : static_cast<float>(op.color.a) / 255;   // (a tint's is in what's drawn)
         if (opacity <= 0) return;
@@ -6143,6 +6182,16 @@ int webViewMain(int argc, char** argv) {
     // not waiting on the UI thread while its scripts run.
     fbx::xkit::useFetchChannel();
     // The graphics driver for WebGL, opened meanwhile (it reads files: before the sandbox).
+    web::PageScript::setGpuImages([](uint32_t w, uint32_t h) -> std::shared_ptr<web::GpuImage> {
+        auto image = std::make_shared<CanvasOnGpu>();
+        image->shared = fbx::xkit::makeSharedImage(w, h);
+        if (!image->shared) return nullptr;
+        image->fd = std::exchange(image->shared->fd, -1);
+        image->bytes = image->shared->bytes;
+        std::memcpy(image->device, image->shared->device, sizeof image->device);
+        std::memcpy(image->driver, image->shared->driver, sizeof image->driver);
+        return image;
+    });
     std::thread webgl_driver([] { (void)web::prepareWebGL(); });
     const int status = XApplication::Run(root, "/tmp/freebsdx.sock", false, false, [start, &webgl_driver](XBusClient& xbus) {
         g_xbus = &xbus;
