@@ -927,6 +927,8 @@ public:
     // a script's top-level let/const/class, a direct eval's var. (The VM's global name
     // caches hold while it doesn't.)
     uint64_t scope_gen = 1;
+    // typeof's answers, made once each (minified code asks by the million).
+    Value typeof_names[8];
     // Changes whenever a variable found in a closure's scopes might not be where it was: a
     // collection (its scope may be gone), or a direct eval's names before it.
     uint64_t place_gen = 1;

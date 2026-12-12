@@ -1351,3 +1351,32 @@ TEST(Js, HotPlaces) {
 })())X"),
               "all right");
 }
+
+// What machine code compares, reads by name where shapes vary, and typeof (b422, b423):
+// answered as the interpreter would.
+TEST(Js, HotCompare) {
+    EXPECT_EQ(run(R"X((function () {
+  const bad=[];function eq(a,b,m){if(!Object.is(a,b))bad.push(m+': '+String(a)+' not '+String(b))}
+  const o1={},s1=Symbol('a');
+  const vals=[0,-0,1,NaN,'','0','1','a','ab','a'+'b',null,undefined,true,false,o1,{},s1,0n,1n,[],'function',{valueOf(){return 1}}];
+  function se(a,b){return a===b}function sn(a,b){return a!==b}function le(a,b){return a==b}function ln(a,b){return a!=b}
+  function je(a,b){if(a===b)return 1;return 0}function jn(a,b){if(a!==b)return 1;return 0}
+  const want=(f,a,b)=>[a===b,a!==b,a==b,a!=b,a===b?1:0,a!==b?1:0][f];const fs=[se,sn,le,ln,je,jn];
+  for(let round=0;round<40;round++)for(let f=0;f<6;f++)for(const a of vals)for(const b of vals)if(fs[f](a,b)!==want(f,a,b)){eq(fs[f](a,b),want(f,a,b),f+' '+String(a)+' '+String(b));round=99}
+  function get(t){return t.f}function put(t,v){t.f=t.f&3|v}function ty(t){return typeof t}function no(t){return !t}
+  const proto={f:7};class A{constructor(){this.f=1}}class B extends A{constructor(){super();this.b=2}}
+  const objs=[{f:1},{a:0,f:2},{b:0,c:0,f:3},new A(),new B(),Object.create(proto),{get f(){return 9}},{},'str'];
+  const wants=[1,2,3,1,1,7,9,undefined,undefined];
+  for(let i=0;i<9000;i++)if(get(objs[i%9])!==wants[i%9]){eq(get(objs[i%9]),wants[i%9],'get '+i%9);break}
+  proto.f=70;eq(get(objs[5]),70,'proto changed');const p2={f:5};for(let i=0;i<3000;i++)get(p2);delete p2.f;eq(get(p2),undefined,'deleted');
+  Object.defineProperty(p2,'f',{get(){return 42},configurable:true});eq(get(p2),42,'getter later');
+  const ws=[{f:1},{x:1,f:2},{y:1,z:2,f:3}];for(let i=0;i<9000;i++)put(ws[i%3],i&4);eq(ws[0].f,(8997&4)|1&3,'put');
+  const ro=Object.freeze({f:1});for(let i=0;i<3000;i++)put(ws[i%3],0);put(ro,4);eq(ro.f,1,'frozen');
+  const tv=[0,'',null,undefined,{},()=>1,Symbol(),1n,true],tw=['number','string','object','undefined','object','function','symbol','bigint','boolean'];
+  for(let i=0;i<9000;i++){const k=i%9;if(ty(tv[k])!==tw[k]){eq(ty(tv[k]),tw[k],'typeof '+k);break}if(no(tv[k])!==!tv[k]){eq(no(tv[k]),!tv[k],'not '+k);break}}
+  let s=ty(1);s+='x';eq(s,'numberx','typeof +=');eq(ty(2),'number','typeof after +=');
+  String.prototype.f=3;eq(get('x'),3,'string proto');delete String.prototype.f;
+  return bad.slice(0,5).join('; ')||'all right';
+})())X"),
+              "all right");
+}

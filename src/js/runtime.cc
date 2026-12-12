@@ -1074,18 +1074,21 @@ bool Runtime::looseEquals(const Value& a, const Value& b) {
 }
 
 Value Runtime::typeOf(const Value& v) {
-    const char16_t* t = u"undefined";
+    static constexpr const char16_t* kNames[] = {u"undefined", u"object", u"boolean", u"number", u"string", u"symbol", u"bigint", u"function"};
+    size_t i = 0;
     switch (v.type()) {
-        case Value::Type::Null: t = u"object"; break;
-        case Value::Type::Boolean: t = u"boolean"; break;
-        case Value::Type::Number: t = u"number"; break;
-        case Value::Type::String: t = u"string"; break;
-        case Value::Type::Symbol: t = u"symbol"; break;
-        case Value::Type::BigInt: t = u"bigint"; break;
-        case Value::Type::Object: t = v.asObject()->html_dda ? u"undefined" : isCallable(v) ? u"function" : u"object"; break;
+        case Value::Type::Null: i = 1; break;
+        case Value::Type::Boolean: i = 2; break;
+        case Value::Type::Number: i = 3; break;
+        case Value::Type::String: i = 4; break;
+        case Value::Type::Symbol: i = 5; break;
+        case Value::Type::BigInt: i = 6; break;
+        case Value::Type::Object: i = v.asObject()->html_dda ? 0 : isCallable(v) ? 7 : 1; break;
         default: break;
     }
-    return Value::string(t);
+    Value& name = typeof_names[i];
+    if (!name.isString()) name = Value::string(kNames[i]);
+    return name;
 }
 
 // ── Calls ──
