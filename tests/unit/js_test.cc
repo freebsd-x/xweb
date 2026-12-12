@@ -1421,6 +1421,35 @@ TEST(Js, HotInlineReads) {
               "all right");
 }
 
+// In machine code: truthiness and nullish tests, `in`, reads past an array's end or by
+// any key, primitives' methods, getters (b426); each agreeing with the interpreter.
+TEST(Js, HotLookups) {
+    EXPECT_EQ(run(R"X((function () {
+  const bad=[];function eq(a,b,m){if(!Object.is(a,b)&&bad.length<5)bad.push(m+': '+String(a)+' not '+String(b))}
+  const N=6000;let s,i,t;
+  function at(o,k){return o[k]}function has(o,k){return k in o}function truth(x){if(x)return 1;return 0}function nul(x){return x??5}
+  function getP(o){return o.p}function fix(n){return n.toFixed(1)}
+  const sym=Symbol('s'),o={a:1,b:'x',7:'seven'};o[sym]=9;const arr=[1,,3];
+  s=0;for(i=0;i<N;i++)s+=at(o,'a');eq(s,N,'by a string');
+  for(i=0;i<N;i++)t=at(o,7);eq(t,'seven','by a number');for(i=0;i<N;i++)t=at(o,sym);eq(t,9,'by a symbol');
+  for(i=0;i<N;i++)t=at(o,'toString');eq(t,Object.prototype.toString,'from the prototype');
+  for(i=0;i<N;i++)t=at(arr,5);eq(t,undefined,'past the end');for(i=0;i<N;i++)t=at(arr,1);eq(t,undefined,'a hole');
+  Array.prototype[1]='p1';eq(at(arr,1),'p1','a hole from the prototype');eq(has(arr,1),true,'in, from the prototype');delete Array.prototype[1];
+  const px=new Proxy({},{get(t,k){return 'p'+String(k)},has(){return true}});for(i=0;i<1000;i++)t=at(px,'q');eq(t,'pq','proxy');
+  for(i=0;i<1000;i++)t=has(px,'q');eq(t,true,'proxy in');
+  for(i=0;i<N;i++)t=at(new String('hey'),1);eq(t,'e','String object');
+  s=0;for(i=0;i<N;i++){if(has(o,'a'))s++;if(has(o,'zz'))s+=100;if(has(o,sym))s++;if(has(arr,'length'))s++;if(has(arr,1))s+=1000}eq(s,3*N,'in');
+  eq(has(o,{toString(){return 'a'}}),true,'in, a key converted');let threw=false;try{has(5,'a')}catch(e){threw=e instanceof TypeError}eq(threw,true,'in a number');
+  for(i=0;i<N;i++)t=fix(i+0.25);eq(t,(N-1+0.25).toFixed(1),'a number method');
+  let n=0;const g={get p(){return ++n}};s=0;for(i=0;i<N;i++)s+=getP(g);eq(s,N*(N+1)/2,'a getter each time');
+  const boom={get p(){throw new RangeError('boom')}};let caught=0;for(i=0;i<300;i++)try{getP(boom)}catch(e){if(e.message==='boom')caught++}eq(caught,300,'a getter throwing');
+  const vals=[0,1,'','a',null,undefined,{},[],NaN,-0,Symbol(),0n,1n,true,false];
+  s=0;for(i=0;i<N;i++){const v=vals[i%vals.length];if(truth(v)!==(v?1:0))s++;if(!Object.is(nul(v),v??5))s++}eq(s,0,'truthy and nullish');
+  return bad.join('; ')||'all right';
+})())X"),
+              "all right");
+}
+
 TEST(Js, HotCompare) {
     EXPECT_EQ(run(R"X((function () {
   const bad=[];function eq(a,b,m){if(!Object.is(a,b))bad.push(m+': '+String(a)+' not '+String(b))}

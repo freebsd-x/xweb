@@ -53,6 +53,8 @@ struct Helpers {
     Fn type_of = nullptr, logical_not = nullptr;
     // These given the registers (rdi), not the context: pure code may use them.
     Fn strict_eq = nullptr, loose_eq = nullptr, same = nullptr;
+    Fn truthy = nullptr;   // register o[1] as a boolean, 1 or 0 (a string's, a symbol's, a BigInt's)
+    Fn has = nullptr;      // `k in o` (OpBin's In) where that calls nothing: else false
     void (*constant)(void* to, uint64_t bits) noexcept = nullptr;
 };
 
@@ -77,6 +79,7 @@ struct Layout {
     // A property read by its cache (vm.cc's PropCache), as cachedGet does it. `props`: known.
     bool props = false;
     int32_t obj_shape = 0, obj_values = 0, obj_later = 0, obj_proto = 0;   // in an Object
+    int32_t obj_html_dda = -1;   // its byte saying it's document.all (false as a boolean), if known
     int32_t cache_shape = 0, cache_up1 = 0, cache_up2 = 0, cache_depth = 0, cache_slot = 0, cache_size = 0;
 };
 

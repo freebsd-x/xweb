@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstring>
 
+#include "ast.h"
 #include "vm_ops.h"
 #include "xweb/js.h"
 
@@ -145,6 +146,7 @@ struct Asm {
     void test64(int a, int b2) { rex(true, b2, a); u8(0x85); modrr(b2, a); }
     void load32(int dst, int base, int32_t disp) { rex(false, dst, base); u8(0x8B); mem(dst, base, disp); }
     void add64(int dst, int src) { rex(true, src, dst); u8(0x01); modrr(src, dst); }
+    void alu64Or(int dst, int src) { rex(true, src, dst); u8(0x09); modrr(src, dst); }
     void testByte(int base, int32_t disp, uint8_t imm) { rex(false, 0, base); u8(0xF6); mem(0, base, disp); u8(imm); }
     void testImm32(int r, uint32_t imm) { rex(false, 0, r); u8(0xF7); modrr(0, r); u32(imm); }
     void subMem32Imm8(int base, int32_t disp, int8_t imm) { rex(false, 0, base); u8(0x83); mem(5, base, disp); u8(static_cast<uint8_t>(imm)); }
@@ -538,6 +540,8 @@ private:
         given_registers.strict_eq = helpers_.strict_eq;
         given_registers.loose_eq = helpers_.loose_eq;
         given_registers.same = helpers_.same;
+        given_registers.truthy = helpers_.truthy;
+        given_registers.has = helpers_.has;
         Compiler callee(in, given_registers, layout_, a_);
         if (!callee.body(bail, back)) return false;
         // Returned (rax): the caller's registers again, and the value in place unless it's
@@ -913,6 +917,30 @@ private:
                 return true;
             }
             case OpJump: jumpTo(o[1]); return true;
+            case OpBin: {
+                // Of what the interpreter's binaryOp does, `in` by a helper given the registers.
+                if (o[4] != static_cast<uint32_t>(Op::In) || !helpers_.has) return false;
+                plainDest(o[1]);   // (the helper writes it as a Value would)
+                callRegs(helpers_.has, pc);
+                a_.testAl();
+                guard(E);
+                return true;
+            }
+            case OpJumpIfNullish: case OpJumpIfNotNullish: case OpJumpIfNull: case OpJumpIfNotNull: case OpJumpIfNotUndef: {
+                const Opc k = static_cast<Opc>(o[0]);
+                a_.load(RAX, RBX, reg(o[1]));
+                if (k == OpJumpIfNullish || k == OpJumpIfNotNullish) {
+                    // (undefined's and null's tags differ in that bit alone)
+                    a_.movImm(RCX, 1ull << 48);
+                    a_.alu64Or(RAX, RCX);
+                    a_.movImm(RCX, kNull);
+                } else {
+                    a_.movImm(RCX, k == OpJumpIfNotUndef ? kUndefined : kNull);
+                }
+                a_.cmp(RAX, RCX);
+                jumpTo(k == OpJumpIfNullish || k == OpJumpIfNull ? E : NE, o[2]);
+                return true;
+            }
             case OpJumpIfTrue: case OpJumpIfFalse: {
                 const bool on_true = o[0] == OpJumpIfTrue;
                 a_.load(RAX, RBX, reg(o[1]));
@@ -931,7 +959,28 @@ private:
                     if (truthy == on_true) jumpTo(E, o[2]);
                     else jumpTo(E, pc + 3);
                 }
-                exits_here_.push_back(a_.jmp());   // anything else (an object, a string): out
+                // An object: true, but for document.all.
+                if (layout_.obj_html_dda >= 0) {
+                    a_.mov(RCX, RAX);
+                    a_.shift64Imm(5, RCX, 48);
+                    a_.cmp32Imm(RCX, kTagObject);
+                    const size_t not_object = a_.jcc(NE);
+                    a_.shift64Imm(4, RAX, 16);
+                    a_.shift64Imm(5, RAX, 16);
+                    a_.cmpByte(RAX, layout_.obj_html_dda, 0);
+                    jumpTo(on_true ? E : NE, o[2]);
+                    jumpTo(pc + 3);
+                    a_.bind(not_object, a_.pos());
+                }
+                // Anything else (a string, a symbol, a BigInt): by the helper.
+                if (!helpers_.truthy) {
+                    exits_here_.push_back(a_.jmp());
+                    return true;
+                }
+                callRegs(helpers_.truthy, pc);
+                a_.testAl();
+                jumpTo(on_true ? NE : E, o[2]);
+                jumpTo(pc + 3);
                 return true;
             }
             case OpBAdd: case OpBSub: case OpBMul: case OpBDiv: {
@@ -965,9 +1014,11 @@ private:
                 const bool strict = o[0] == OpBStrictEq || o[0] == OpBStrictNe;
                 Helpers::Fn fn = strict ? helpers_.strict_eq : helpers_.loose_eq;
                 if (!fn) return false;
+                // (Before either way: the helper writes it as a Value would, letting go of
+                // a string there, which in a call done in place isn't held.)
+                plainDest(o[1]);
                 std::vector<size_t> other;
                 numbers(o[2], o[3], other);
-                plainDest(o[1]);
                 storeFlag(o[1], compare(static_cast<Opc>(o[0])));
                 const size_t done = a_.jmp();
                 for (size_t j : other) a_.bind(j, a_.pos());

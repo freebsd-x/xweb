@@ -2043,6 +2043,7 @@ struct ObjectLayout {
         x.obj_values = offsetof(Object, values_);
         x.obj_later = offsetof(Object, later_);
         x.obj_proto = offsetof(Object, prototype);
+        x.obj_html_dda = offsetof(Object, html_dda);
 #pragma clang diagnostic pop
     }
 };
@@ -2343,6 +2344,53 @@ Object* newThis(Runtime& rt, VmCode& code, Object* new_target) {
     return done;
 }
 
+// Runtime::get's and Runtime::has's walk up the chain (runtime.cc) where it calls nothing
+// and makes nothing: false where it would (a proxy, a getter, properties made later, a
+// String object's characters, a typed array's index, an arguments object), having found
+// nothing. `want_value`: a get (an accessor is the caller's), else a has.
+bool plainLookup(Object* o, const PropertyKey& key, bool want_value, Value* out, bool& found) {
+    int depth = 0;
+    for (Object* cur = o; cur; cur = cur->prototype) {
+        if (++depth > 64 || cur->cls == ObjectClass::Proxy || cur->ownLater() || cur->cls == ObjectClass::Arguments) return false;
+        if (!key.isSymbol()) {
+            if (cur->cls == ObjectClass::TypedArray || cur->cls == ObjectClass::String) return false;
+            if (cur->cls == ObjectClass::Array || !cur->elements.empty()) {
+                if (key.name == u"length" && cur->cls == ObjectClass::Array) {
+                    found = true;
+                    if (out) *out = Value::number(static_cast<double>(cur->elements.size()));
+                    return true;
+                }
+                const int64_t i = arrayIndex(key.name);
+                if (i >= 0 && static_cast<size_t>(i) < cur->elements.size() && !cur->elements[static_cast<size_t>(i)].isEmpty()) {
+                    found = true;
+                    if (out) *out = cur->elements[static_cast<size_t>(i)];
+                    return true;
+                }
+            }
+        }
+        if (const Property* p = static_cast<const Object*>(cur)->own(key)) {
+            if (want_value && (p->flags & kAccessor)) return false;
+            found = true;
+            if (out) *out = p->value;
+            return true;
+        }
+    }
+    found = false;
+    if (out) *out = Value::undefined();
+    return true;
+}
+
+// A key as toPropertyKey has it, where that converts nothing: a string, a symbol, a whole
+// number in an array's range.
+bool plainKey(const Value& k, PropertyKey& key) {
+    if (k.isString()) key = PropertyKey(k.stringRef());
+    else if (k.isSymbol()) key = PropertyKey(k.asSymbol());
+    else if (k.isNumber() && k.asNumber() >= 0 && k.asNumber() < 4294967295.0 && k.asNumber() == std::floor(k.asNumber()))
+        key = PropertyKey(indexKey(static_cast<uint64_t>(k.asNumber())));
+    else return false;
+    return true;
+}
+
 // The JIT's calls out (jit::Helpers): each an instruction's fast path as runVm has it,
 // false (nothing done) otherwise. Nothing here throws; only `call` and `make` call script.
 struct JitHelpers {
@@ -2351,13 +2399,14 @@ struct JitHelpers {
         Value* r = c.r;
         const Value& base = r[o[2]];
         const Value& k = r[o[3]];
-        if (!k.isNumber() || !base.isObject()) return false;
+        if (!base.isObject()) return false;
+        if (!k.isNumber()) return lookUp(r, o);
         const Object* a = base.asObject();
         const double d = k.asNumber();
         if (a->cls == ObjectClass::Array) {
-            if (!(d >= 0 && d < static_cast<double>(a->elements.size()))) return false;
+            if (!(d >= 0 && d < static_cast<double>(a->elements.size()))) return lookUp(r, o);
             const auto i = static_cast<size_t>(d);
-            if (static_cast<double>(i) != d || a->elements[i].isEmpty()) return false;
+            if (static_cast<double>(i) != d || a->elements[i].isEmpty()) return lookUp(r, o);
             r[o[1]] = a->elements[i];
             return true;
         }
@@ -2367,7 +2416,33 @@ struct JitHelpers {
             r[o[1]] = got;
             return true;
         }
-        return false;
+        return lookUp(r, o);
+    }
+    // o[k] by the walk up the chain (past an array's end, a hole, an object's key): what
+    // Runtime::get finds, where that calls nothing.
+    static bool lookUp(Value* r, const uint32_t* o) noexcept {
+        const Value& base = r[o[2]];
+        if (!base.isObject()) return false;
+        PropertyKey key;
+        if (!plainKey(r[o[3]], key)) return false;
+        Value got;
+        bool found;
+        if (!plainLookup(base.asObject(), key, true, &got, found)) return false;
+        r[o[1]] = got;
+        return true;
+    }
+    // `k in o` (OpBin's In), given the registers: o an object, k a string, a symbol or an
+    // index; else the interpreter's (which throws, or converts).
+    static bool has(void* p, const uint32_t* o) noexcept {
+        Value* r = static_cast<Value*>(p);
+        const Value& obj = r[o[3]];
+        if (!obj.isObject()) return false;
+        PropertyKey key;
+        if (!plainKey(r[o[2]], key)) return false;
+        bool found;
+        if (!plainLookup(obj.asObject(), key, false, nullptr, found)) return false;
+        r[o[1]].setBoolean(found);
+        return true;
     }
     static bool setElem(void* p, const uint32_t* o) noexcept {
         JitCtx& c = *static_cast<JitCtx*>(p);
@@ -2450,20 +2525,50 @@ struct JitHelpers {
             }
         }
         if (o[3] >= c.code->get_cache.size()) return false;
-        Object* from = v.isObject() ? v.asObject() : v.isString() ? c.rt->string_prototype : nullptr;
+        // A primitive's: its prototype's (the cache knows those as any object).
+        Object* from = v.isObject() ? v.asObject() : v.isString() ? c.rt->string_prototype : v.isNumber() ? c.rt->number_prototype
+                     : v.isBoolean() ? c.rt->boolean_prototype : nullptr;
         if (!from) return false;
         VmCode::PropCache& cache = c.code->get_cache[o[3]];
         const Property* prop = cachedGet(cache, from);
         // Another shape than the one remembered (a place that meets several): looked up
         // and remembered here, as the interpreter would, not left to it.
         if (!prop) {
-            const Node* m = c.code->nodes[o[3]];
-            if (!m->key || !shapeKey(*m->key) || !fillGet(cache, from, *m->key)) return false;
+            Node* m = c.code->nodes[o[3]];
+            if (!m->key) m->key = std::make_unique<PropertyKey>(m->str);
+            if (!shapeKey(*m->key) || !fillGet(cache, from, *m->key)) {
+                // Not where shapes can say (not there at all: undefined; a key they don't
+                // know): by the walk up the chain, where that calls nothing.
+                Value got;
+                bool found;
+                if (!plainLookup(from, *m->key, true, &got, found)) return false;
+                c.r[o[1]] = got;
+                return true;
+            }
             prop = cachedGet(cache, from);
         }
-        if (!prop || (prop->flags & kAccessor)) return false;
+        if (!prop) return false;
+        if (prop->flags & kAccessor) return callGetter(c, o, prop->getter);
         c.r[o[1]] = prop->value;
         return true;
+    }
+    // A property's getter called, as the interpreter's OpGetNamed does (`this` the value
+    // read from). What it throws is kept for the machine code's caller to throw again.
+    [[gnu::noinline]] static bool callGetter(JitCtx& c, const uint32_t* o, Object* getter) noexcept {
+        if (!getter) {
+            c.r[o[1]] = Value::undefined();
+            return true;
+        }
+        try {
+            c.in->here(c.code->nodes[o[3]]);
+            Value got = c.rt->call(Value::object(getter), c.r[o[2]], {});
+            c.r[o[1]] = std::move(got);
+            return true;
+        } catch (...) {
+            t_thrown = std::current_exception();
+            c.thrown = true;
+            return false;
+        }
     }
     // Given the registers, not a JitCtx: what a function that never calls out may use.
     // === and !== of what aren't both numbers (those are the machine code's).
@@ -2483,6 +2588,19 @@ struct JitHelpers {
         else return false;
         r[o[1]].setBoolean(eq == (o[0] == OpBEq));
         return true;
+    }
+    // A register as a boolean, what the machine code leaves (a string, a symbol, a BigInt): 1 or 0.
+    static bool truthy(void* p, const uint32_t* o) noexcept {
+        const Value& v = static_cast<Value*>(p)[o[1]];
+        switch (v.type()) {
+            case Value::Type::String: return !v.asString().empty();
+            case Value::Type::BigInt: return v.bigintDigits().size() > 1;   // (a sign and no limbs is 0n)
+            case Value::Type::Object: return !v.asObject()->html_dda;
+            case Value::Type::Boolean: return v.asBoolean();
+            case Value::Type::Number: return v.asNumber() != 0 && !std::isnan(v.asNumber());
+            case Value::Type::Symbol: return true;
+            default: return false;
+        }
     }
     // Whether two registers are ===: 1 or 0 (for a jump on it).
     static bool same(void* p, const uint32_t* o) noexcept {
@@ -2745,6 +2863,8 @@ const jit::Helpers& jitHelpers() {
         x.strict_eq = &JitHelpers::strictEq;
         x.loose_eq = &JitHelpers::looseEq;
         x.same = &JitHelpers::same;
+        x.truthy = &JitHelpers::truthy;
+        x.has = &JitHelpers::has;
         x.constant = &JitHelpers::constant;
         x.logical_not = &JitHelpers::logicalNot;
         x.store_free = &JitHelpers::storeFree;

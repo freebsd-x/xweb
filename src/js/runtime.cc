@@ -97,8 +97,6 @@ size_t ValueHash::operator()(const Value& v) const noexcept {
 
 bool ValueSameZero::operator()(const Value& a, const Value& b) const noexcept { return Runtime::sameValueZero(a, b); }
 
-namespace {
-
 // A canonical array index ("0", "17"; not "01" or "4294967295"), or -1.
 int64_t arrayIndex(const std::u16string& s) {
     if (s.empty() || s.size() > 10) return -1;
@@ -120,8 +118,6 @@ std::u16string indexKey(uint64_t i) {
     }
     return s;
 }
-
-}  // namespace
 
 // ── Objects ───────────────────────────────────────────────────────────────────
 

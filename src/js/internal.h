@@ -269,6 +269,9 @@ Value propertyToDescriptor(Runtime& rt, const Property& p);
 // Typed arrays' integer-indexed elements (typedarray.cc). A key that's a canonical
 // numeric string is the typed array's business, valid index or not.
 bool typedKey(const PropertyKey& key, double& index);
+// A canonical array index ("0", "17"; not "01" or "4294967295"), or -1; and an index's key.
+int64_t arrayIndex(const std::u16string& s);
+std::u16string indexKey(uint64_t i);
 size_t typedLength(const Object* ta);
 bool typedValidIndex(const Object* ta, double index);
 Value typedGet(const Object* ta, double index);
