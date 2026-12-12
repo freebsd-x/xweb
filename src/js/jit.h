@@ -70,7 +70,27 @@ struct Layout {
     int32_t cls = 0, extensible = 0, elements = 0;   // in an Object (elements: its vector's begin, then its end)
     uint8_t array = 0;                               // an array's cls
     int32_t value = 0, initialized = 0;              // in a Binding
+    // A function's code (in an Object: where its FunctionData is) and that's function (in
+    // it: its FunctionInfo). `calls`: known.
+    bool calls = false;
+    int32_t fn_code = 0, code_info = 0;
 };
+
+// A call whose function has always been the same small one that works on its registers
+// alone (VmCode::pure): its instructions done in place, in registers of its own on the
+// stack, while the function called is still that one (its FunctionInfo, `info`); where
+// they stop, the call is made as any other (the callee changed nothing but its registers).
+struct Inline {
+    uint32_t pc = 0;                     // the caller's OpCall
+    const void* info = nullptr;
+    const std::vector<uint32_t>* ops = nullptr;
+    const std::vector<uint32_t>* starts = nullptr;
+    std::vector<uint64_t> consts;
+    uint32_t nregs = 0, nparams = 0;
+};
+// The most instruction words a function done in place may have, and registers.
+inline constexpr size_t kInlineWords = 96;
+inline constexpr uint32_t kInlineRegs = 48;
 
 class Code {
 public:
@@ -93,7 +113,8 @@ public:
 
 private:
     friend std::unique_ptr<Code> compile(const std::vector<uint32_t>& ops, const std::vector<uint32_t>& starts, const std::vector<uint64_t>& consts,
-                                         const Helpers& helpers, const Layout& layout, const Place* places, const std::vector<uint32_t>& avoid);
+                                         const Helpers& helpers, const Layout& layout, const Place* places, const std::vector<uint32_t>& avoid,
+                                         const std::vector<Inline>& inlines);
     Code() = default;
     void* mem_ = nullptr;
     size_t size_ = 0;
@@ -104,16 +125,19 @@ private:
 
 // Machine code for a compiled function's instructions (`starts`: where each begins;
 // `consts`: its constants' bits, as Values; `avoid`: instructions left to the interpreter,
-// whose fast paths kept saying no; `places`: one per name, where load_free keeps them), or null (not on this machine, nothing worth it, no
+// whose fast paths kept saying no; `places`: one per name, where load_free keeps them;
+// `inlines`: calls done in place), or null (not on this machine, nothing worth it, no
 // executable memory).
 std::unique_ptr<Code> compile(const std::vector<uint32_t>& ops, const std::vector<uint32_t>& starts, const std::vector<uint64_t>& consts,
-                              const Helpers& helpers, const Layout& layout, const Place* places, const std::vector<uint32_t>& avoid = {});
+                              const Helpers& helpers, const Layout& layout, const Place* places, const std::vector<uint32_t>& avoid = {},
+                              const std::vector<Inline>& inlines = {});
 
 bool enabled();
 bool eager();
 // XWEB_JIT_STATS=1: which instructions the code stopped at, most first, at exit.
 bool stats();
 void noteExit(uint32_t op);
+void noteInlined();
 
 }  // namespace jit
 }  // namespace fbx::xweb::js

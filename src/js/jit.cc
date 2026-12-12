@@ -35,7 +35,9 @@ bool eager() {
 namespace {
 struct ExitCounts {
     uint64_t n[512] = {};
+    uint64_t inlined = 0;   // calls compiled in place
     ~ExitCounts() {
+        if (inlined) std::fprintf(stderr, "[jit] calls compiled in place: %llu\n", static_cast<unsigned long long>(inlined));
         std::vector<std::pair<uint64_t, uint32_t>> v;
         for (uint32_t i = 0; i < 512; ++i)
             if (n[i]) v.emplace_back(n[i], i);
@@ -55,6 +57,7 @@ bool stats() {
 }
 
 void noteExit(uint32_t op) { ++exitCounts().n[op & 511]; }
+void noteInlined() { ++exitCounts().inlined; }
 
 Code::~Code() {
     if (mem_) munmap(mem_, size_);
@@ -138,6 +141,8 @@ struct Asm {
     void cmp(int a, int b2) { rex(true, b2, a); u8(0x39); modrr(b2, a); }   // flags of a - b
     void cmpMem(int a, int base, int32_t disp) { rex(true, a, base); u8(0x3B); mem(a, base, disp); }
     void addImm8(int r, int8_t imm) { rex(true, 0, r); u8(0x83); modrr(0, r); u8(static_cast<uint8_t>(imm)); }
+    void addImm32(int r, int32_t imm) { rex(true, 0, r); u8(0x81); modrr(0, r); u32(static_cast<uint32_t>(imm)); }
+    void test64(int a, int b2) { rex(true, b2, a); u8(0x85); modrr(b2, a); }
     void testImm32(int r, uint32_t imm) { rex(false, 0, r); u8(0xF7); modrr(0, r); u32(imm); }
     void subMem32Imm8(int base, int32_t disp, int8_t imm) { rex(false, 0, base); u8(0x83); mem(5, base, disp); u8(static_cast<uint8_t>(imm)); }
     void cmpByte(int base, int32_t disp, uint8_t imm) { rex(false, 0, base); u8(0x80); mem(7, base, disp); u8(imm); }
@@ -186,8 +191,54 @@ struct Asm {
 class Compiler {
 public:
     Compiler(const std::vector<uint32_t>& ops, const std::vector<uint32_t>& starts, const std::vector<uint64_t>& consts, const Helpers& helpers,
-             const Layout& layout, const Place* places, const std::vector<uint32_t>& avoid)
-        : ops_(ops), starts_(starts), consts_(consts), helpers_(helpers), layout_(layout), places_(places), avoid_(avoid.begin(), avoid.end()) {}
+             const Layout& layout, const Place* places, const std::vector<uint32_t>& avoid, const std::vector<Inline>& inlines)
+        : ops_(ops), starts_(starts), consts_(consts), helpers_(helpers), layout_(layout), places_(places), avoid_(avoid.begin(), avoid.end()),
+          a_(own_) {
+        for (const Inline& in : inlines) inlines_[in.pc] = &in;
+    }
+    // A callee's, done in place (inlineCall): into the caller's code.
+    Compiler(const Inline& in, const Helpers& helpers, const Layout& layout, Asm& into)
+        : ops_(*in.ops), starts_(*in.starts), consts_(in.consts), helpers_(helpers), layout_(layout), places_(nullptr), a_(into) {}
+
+    // The callee's instructions (rbx its registers): where they stop to `bail`, their
+    // returns (rax the value) to `back`. False: something here it can't do in place.
+    bool body(std::vector<size_t>& bail, std::vector<size_t>& back) {
+        std::vector<int32_t> at(ops_.size() + 1, -1);
+        for (const uint32_t pc : starts_) {
+            at[pc] = static_cast<int32_t>(a_.pos());
+            const uint32_t* o = ops_.data() + pc;
+            switch (static_cast<Opc>(o[0])) {
+                case OpSite: continue;   // (it can't throw, nor run long: no statement's place kept, no step counted)
+                case OpReturn:
+                    a_.load(RAX, RBX, reg(o[1]));
+                    back.push_back(a_.jmp());
+                    continue;
+                case OpReturnUndef:
+                    a_.movImm(RAX, kUndefined);
+                    back.push_back(a_.jmp());
+                    continue;
+                case OpLoop: return false;
+                default: break;
+            }
+            exits_here_.clear();
+            releases_here_.clear();
+            const size_t jumps_before = jumps_.size();
+            if (!op(pc)) return false;
+            for (size_t j = jumps_before; j < jumps_.size(); ++j)
+                if (jumps_[j].second <= pc) return false;   // (no loops)
+            bail.insert(bail.end(), exits_here_.begin(), exits_here_.end());
+            // A string it has in a register isn't one it holds (the caller's argument, not
+            // counted again): never let go of here.
+            for (const auto& [j, d] : releases_here_) bail.push_back(j);
+        }
+        a_.movImm(RAX, kUndefined);   // (off the end: never, as compiled)
+        back.push_back(a_.jmp());
+        for (const auto& [operand, target] : jumps_) {
+            if (target >= at.size() || at[target] < 0) return false;
+            a_.bind(operand, static_cast<size_t>(at[target]));
+        }
+        return true;
+    }
 
     bool run(std::vector<uint8_t>& out, std::vector<int32_t>& entry, std::vector<uint8_t>& is_fast, bool& whole) {
         whole = true;
@@ -314,7 +365,9 @@ private:
     const Layout& layout_;
     const Place* places_;
     std::unordered_set<uint32_t> avoid_;
-    Asm a_;
+    std::unordered_map<uint32_t, const Inline*> inlines_;
+    Asm own_;
+    Asm& a_;
     size_t epilogue_ = 0;
     uint32_t pc_ = 0;
     std::vector<size_t> exits_here_;
@@ -425,6 +478,73 @@ private:
         for (size_t j : slow) a_.bind(j, a_.pos());
         if (!callOut(fn, pc)) return false;
         a_.bind(done, a_.pos());
+        return true;
+    }
+    // OpCall with its callee's instructions in place (jit::Inline), while the function is
+    // that one; otherwise, or where they stop, called (the call helper).
+    bool inlineCall(const uint32_t* o, uint32_t pc, const Inline& in) {
+        if (in.nregs == 0 || in.nregs > kInlineRegs || in.ops->size() > kInlineWords) return false;
+        std::vector<size_t> slow;
+        // The function: an object whose code is that function's.
+        a_.load(RAX, RBX, reg(o[2]));
+        a_.mov(RCX, RAX);
+        a_.shift64Imm(5, RCX, 48);
+        a_.cmp32Imm(RCX, kTagObject);
+        slow.push_back(a_.jcc(NE));
+        a_.shift64Imm(4, RAX, 16);
+        a_.shift64Imm(5, RAX, 16);
+        a_.load(RAX, RAX, layout_.fn_code);
+        a_.test64(RAX, RAX);
+        slow.push_back(a_.jcc(E));
+        a_.load(RAX, RAX, layout_.code_info);
+        a_.movImm(RCX, reinterpret_cast<uint64_t>(in.info));
+        a_.cmp(RAX, RCX);
+        slow.push_back(a_.jcc(NE));
+        // Where the result goes mustn't hold a string to let go of.
+        a_.load(RDX, RBX, reg(o[1]));
+        a_.cmp(RDX, R14);
+        slow.push_back(a_.jcc(AE));
+        // Its registers on the stack (16-aligned for the register helpers' calls, as
+        // they expect it on entry: 8 off), its arguments in them, the rest undefined.
+        const int32_t room = static_cast<int32_t>((in.nregs * 8 + 15) / 16 * 16 + 8);
+        a_.push(RBX);
+        a_.addImm32(RSP, -room);
+        const uint32_t given = std::min(o[5], in.nparams);
+        a_.movImm(RCX, kUndefined);
+        for (uint32_t i = 0; i < in.nregs; ++i) {
+            if (i < given) {
+                a_.load(RAX, RBX, reg(o[4] + i));
+                a_.store(RSP, reg(i), RAX);
+            } else {
+                a_.store(RSP, reg(i), RCX);
+            }
+        }
+        a_.mov(RBX, RSP);
+        std::vector<size_t> bail, back;
+        // Only the helpers given the registers: the rest work on the caller's (the frame's).
+        Helpers given_registers;
+        given_registers.strict_eq = helpers_.strict_eq;
+        given_registers.loose_eq = helpers_.loose_eq;
+        given_registers.same = helpers_.same;
+        Compiler callee(in, given_registers, layout_, a_);
+        if (!callee.body(bail, back)) return false;
+        // Returned (rax): the caller's registers again, and the value in place unless it's
+        // a string (which would need a count of its own: called instead).
+        for (size_t j : back) a_.bind(j, a_.pos());
+        a_.addImm32(RSP, room);
+        a_.pop(RBX);
+        a_.cmp(RAX, R14);
+        slow.push_back(a_.jcc(AE));
+        a_.store(RBX, reg(o[1]), RAX);
+        const size_t done = a_.jmp();
+        // Stopped on the way: back out of its registers, and called.
+        for (size_t j : bail) a_.bind(j, a_.pos());
+        a_.addImm32(RSP, room);
+        a_.pop(RBX);
+        for (size_t j : slow) a_.bind(j, a_.pos());
+        if (!callOut(helpers_.call, pc)) return false;
+        a_.bind(done, a_.pos());
+        if (stats()) noteInlined();
         return true;
     }
     bool getElem(const uint32_t* o, uint32_t pc) {
@@ -659,7 +779,17 @@ private:
             case OpLoadCap: return callOut(helpers_.load_cap, pc);
             case OpStoreCap: return callOut(helpers_.store_cap, pc);
             case OpInitCap: return callOut(helpers_.init_cap, pc);
-            case OpCall: return callOut(helpers_.call, pc);
+            case OpCall: {
+                const auto it = inlines_.find(pc);
+                if (it != inlines_.end() && layout_.calls && helpers_.call) {
+                    const size_t mark = a_.pos();
+                    if (inlineCall(o, pc, *it->second)) return true;
+                    a_.b.resize(mark);   // (it couldn't be: called)
+                    exits_here_.clear();
+                    releases_here_.clear();
+                }
+                return callOut(helpers_.call, pc);
+            }
             case OpNew: return callOut(helpers_.make, pc);
             case OpLoadCallee: return loadFree(helpers_.load_callee, o[1], o[2], o[3], pc);
             case OpLoadThis: return callOut(helpers_.load_this, pc);
@@ -875,11 +1005,12 @@ private:
 }  // namespace
 
 std::unique_ptr<Code> compile(const std::vector<uint32_t>& ops, const std::vector<uint32_t>& starts, const std::vector<uint64_t>& consts,
-                              const Helpers& helpers, const Layout& layout, const Place* places, const std::vector<uint32_t>& avoid) {
+                              const Helpers& helpers, const Layout& layout, const Place* places, const std::vector<uint32_t>& avoid,
+                              const std::vector<Inline>& inlines) {
     if (!enabled() || starts.empty()) return nullptr;
     std::vector<uint8_t> bytes;
     std::unique_ptr<Code> code(new Code);
-    Compiler c(ops, starts, consts, helpers, layout, places, avoid);
+    Compiler c(ops, starts, consts, helpers, layout, places, avoid, inlines);
     if (!c.run(bytes, code->entry_, code->fast_, code->whole_)) return nullptr;
     code->pure_ = !c.callsOut();
     const size_t page = 4096;
@@ -899,7 +1030,7 @@ std::unique_ptr<Code> compile(const std::vector<uint32_t>& ops, const std::vecto
 #else
 
 std::unique_ptr<Code> compile(const std::vector<uint32_t>&, const std::vector<uint32_t>&, const std::vector<uint64_t>&, const Helpers&,
-                              const Layout&, const Place*, const std::vector<uint32_t>&) {
+                              const Layout&, const Place*, const std::vector<uint32_t>&, const std::vector<Inline>&) {
     return nullptr;
 }
 

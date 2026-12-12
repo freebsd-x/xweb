@@ -1354,6 +1354,39 @@ TEST(Js, HotPlaces) {
 
 // What machine code compares, reads by name where shapes vary, and typeof (b422, b423):
 // answered as the interpreter would.
+// Small functions done in place at their calls (jit::Inline): the same answers whatever
+// comes to them, and whatever function the call meets later.
+TEST(Js, HotInline) {
+    EXPECT_EQ(run(R"X((function () {
+  const bad=[];function eq(a,b,m){if(!Object.is(a,b)&&bad.length<5)bad.push(m+': '+String(a)+' not '+String(b))}
+  function add1(x){return x+1}function sel(a,b){return a<b?a:b}function same(a,b){return a===b}
+  function two(a,b){var t=a*2;if(t>10)return t-b;return b}function seven(){return 7}
+  function half(x){if(x>3)return;return x}function neg(a){return -a}function rot(x,n){return (x>>>n)|(x<<(32-n))}
+  const N=6000;let s=0;
+  for(let i=0;i<N;i++)s=add1(s);eq(s,N,'add1');
+  for(let i=0;i<N;i++)eq(add1(i%3?i:'s'+i),i%3?i+1:'s'+i+'1','add1 string');
+  for(let i=0;i<N;i++)eq(sel(i,N-i),Math.min(i,N-i),'sel');
+  for(let i=0;i<N;i++){const a=i&1?'b'+i:'a'+i;eq(sel(a,'c'),a<'c'?a:'c','sel string')}
+  const o1={},o2={};for(let i=0;i<N;i++){const m=sel(o1,o2);eq(m===o1||m===o2,true,'sel object')}
+  for(let i=0;i<N;i++){eq(same(i,i&~1),(i&1)===0,'same');eq(same('x'+(i&1),'x0'),(i&1)===0,'same string');eq(same(NaN,NaN),false,'NaN')}
+  for(let i=0;i<N;i++){const k=i%20;eq(two(k,3),k*2>10?k*2-3:3,'two');eq(two(k),k*2>10?NaN:undefined,'two missing')}
+  for(let i=0;i<N;i++)eq(seven(1,2,3),7,'extra arguments');
+  for(let i=0;i<N;i++)eq(half(i%6),i%6>3?undefined:i%6,'undefined');
+  for(let i=0;i<N;i++)eq(neg(i%2?i:0),i%2?-i:-0,'neg');
+  for(let i=0;i<N;i++)eq(rot(i*7919,7),((i*7919)>>>7)|((i*7919)<<25),'rot');
+  function make(){return function(x){return x*2}}
+  const fs=[add1,make(),make(),add1.bind(null),Math.abs,function(x){return x-1}];
+  const ws=[x=>x+1,x=>x*2,x=>x*2,x=>x+1,Math.abs,x=>x-1];
+  for(let k=0;k<fs.length;k++){const f=fs[k];for(let i=0;i<N;i++)eq(f(i-5),ws[k](i-5),'site '+k)}
+  for(let i=0;i<N;i++){const f=fs[i%6];eq(f(i-5),ws[i%6](i-5),'mixed '+i%6)}
+  let r='str';for(let i=0;i<N;i++){r=add1(i);r='s'+r}eq(r,'s'+N,'over a string');
+  function outer(x){return add1(x)+add1(x)}s=0;for(let i=0;i<N;i++)s+=outer(i);eq(s,N*(N-1)+2*N,'outer');
+  let calls=0;const v={valueOf(){calls++;return 1}};for(let i=0;i<100;i++)add1(v);eq(calls,100,'valueOf');
+  return bad.join('; ')||'all right';
+})())X"),
+              "all right");
+}
+
 TEST(Js, HotCompare) {
     EXPECT_EQ(run(R"X((function () {
   const bad=[];function eq(a,b,m){if(!Object.is(a,b))bad.push(m+': '+String(a)+' not '+String(b))}
