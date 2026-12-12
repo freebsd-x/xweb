@@ -2578,7 +2578,7 @@ bool PageScript::busy() const {
 bool PageScript::dirty() const { return impl_->dirty; }
 
 const std::vector<const Node*>* PageScript::onlyStyleAttributes() const {
-    return impl_->dirty.other || !impl_->dirty.attributes.empty() ? nullptr : &impl_->dirty.style_attributes;
+    return impl_->dirty.other || impl_->dirty.sheets || !impl_->dirty.attributes.empty() ? nullptr : &impl_->dirty.style_attributes;
 }
 
 bool PageScript::blobBytes(const std::string& url, std::string& bytes, std::string& type) {
@@ -2607,12 +2607,15 @@ bool PageScript::inFrame(const Node* n) const { return impl_->frameHolding(n) !=
 bool PageScript::takeCanvasDrawn() { return std::exchange(impl_->canvas_drawn, false); }
 
 const std::vector<const Node*>* PageScript::onlyChangedIn() const {
-    return impl_->dirty.other || !impl_->dirty.style_attributes.empty() ? nullptr : &impl_->dirty.attributes;
+    return impl_->dirty.other || impl_->dirty.sheets || !impl_->dirty.style_attributes.empty() ? nullptr : &impl_->dirty.attributes;
 }
 
-bool PageScript::takeChanges(std::vector<const Node*>& style_attributes, std::vector<const Node*>& attributes) {
+bool PageScript::takeChanges(std::vector<const Node*>& style_attributes, std::vector<const Node*>& attributes, bool* sheets) {
     Impl& s = *impl_;
     const bool other = std::exchange(s.dirty.other, false);
+    const bool sheets_changed = std::exchange(s.dirty.sheets, false);
+    if (sheets) *sheets = sheets_changed;
+    else if (sheets_changed) return true;   // (as anything else, to one that can't tell)
     style_attributes = std::exchange(s.dirty.style_attributes, {});
     attributes = std::exchange(s.dirty.attributes, {});
     return other;

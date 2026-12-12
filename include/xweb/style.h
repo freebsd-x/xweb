@@ -466,6 +466,12 @@ public:
                                                                              const Document& doc, css::MediaContext media,
                                                                              const SheetLoader& loader, const ChMeasure& measure_ch, const class FormState* forms,
                                                                              const StyledDocument& previous);
+    // As withStyleAttributes, with style sheets' elements put in or taken out too: the
+    // elements their rules could be about styled again as well. Null if that can't be told.
+    [[nodiscard]] static std::unique_ptr<StyledDocument> withSheets(const std::vector<const Node*>& changed, const std::vector<const Node*>& attributes,
+                                                                    const Document& doc, css::MediaContext media,
+                                                                    const SheetLoader& loader, const ChMeasure& measure_ch, const class FormState* forms,
+                                                                    const StyledDocument& previous);
     // Only `target` and its ancestors styled, as a whole document's styling would (with
     // `previous` as that does): for one element's style, in a fraction of the time. It has
     // none if it isn't shown. `same_rules`: nothing but style attributes has changed since,

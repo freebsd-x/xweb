@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <functional>
 
 #include <string>
 #include <unordered_map>
@@ -1694,6 +1695,154 @@ TEST(Restyle, RulesPutInAndTakenOut) {
             if (::testing::Test::HasFailure()) return;
         }
     }
+}
+
+// A class put on that a :has() asks for, with a sheet put in at once: what the :has()
+// is about styled again too.
+TEST(Restyle, SheetsInPartWithHas) {
+    auto doc = parseHtml("<!doctype html><style id=s></style><body><span id=a><li id=b><span id=c class=a><p></p></span></li><p id=e class=b></p></span><span id=z class=d></span>");
+    Node* const sheet = elementById(*doc, "s");
+    sheet->adopted_css.push_back(std::make_shared<const std::string>("@media (min-width:100px){span:has(.d)>li{color:rgb(116,0,0)}}"));
+    auto styles = std::make_unique<StyledDocument>(*doc, css::MediaContext{800, 600});
+    EXPECT_EQ(styles->styleOf(elementById(*doc, "b"))->color.r, 0);
+    setAttribute(elementById(*doc, "c"), "class", "a d");
+    sheet->adopted_css.push_back(std::make_shared<const std::string>("li .d #z{color:rgb(137,0,0)}"));
+    auto part = StyledDocument::withSheets({}, {elementById(*doc, "c")}, *doc, css::MediaContext{800, 600}, StyledDocument::SheetLoader{},
+                                           StyledDocument::ChMeasure{}, nullptr, *styles);
+    if (part) styles = std::move(part);
+    else styles = std::make_unique<StyledDocument>(*doc, css::MediaContext{800, 600}, StyledDocument::SheetLoader{}, StyledDocument::ChMeasure{}, nullptr, styles.get());
+    expectSameAsFresh(*doc, *styles, "with :has()");
+    EXPECT_EQ(styles->styleOf(elementById(*doc, "b"))->color.r, 116);
+}
+
+// Sheets put in and taken out (adopted, and <style> elements), with elements changed
+// meanwhile, styled again with only what changed (withSheets: the elements the rules could
+// be about, matched): as styling it all gives.
+TEST(Restyle, SheetsInPart) {
+    uint32_t seed = std::getenv("FUZZ_SEED") ? static_cast<uint32_t>(std::atoi(std::getenv("FUZZ_SEED"))) : 17;
+    const int rounds = std::getenv("FUZZ_ROUNDS") ? std::atoi(std::getenv("FUZZ_ROUNDS")) : 30;
+    const auto rnd = [&seed](uint32_t n) {
+        seed = seed * 1664525 + 1013904223;
+        return (seed >> 8) % n;
+    };
+    const std::string classes[] = {"a", "b", "c", "d"}, tags[] = {"div", "p", "span", "li"};
+    const auto simple = [&]() -> std::string {
+        switch (rnd(12)) {
+            case 0: return tags[rnd(4)];
+            case 1: return "#n" + std::to_string(rnd(40));
+            case 2: return "[data-x]";
+            case 3: return "[data-x=\"" + std::to_string(rnd(2)) + "\"]";
+            case 4: return "." + classes[rnd(4)] + "." + classes[rnd(4)];
+            case 5: return tags[rnd(4)] + ":has(." + classes[rnd(4)] + ")";
+            case 6: return "." + classes[rnd(4)] + ":not(." + classes[rnd(4)] + ")";
+            case 7: return "." + classes[rnd(4)] + (rnd(2) ? ":first-child" : ":last-child");
+            case 8: return rnd(2) ? ":first-child" : ":not(." + classes[rnd(4)] + ")";
+            case 9: return "li" + std::string(rnd(2) ? ".a" : "");
+            default: return "." + classes[rnd(4)];
+        }
+    };
+    const auto made = [&] {
+        std::string css = simple();
+        for (uint32_t n = rnd(3); n; --n) css += std::string(rnd(2) ? " " : rnd(2) ? ">" : rnd(2) ? "+" : "~") + simple();
+        if (rnd(14) == 0) css = "*";
+        if (rnd(7) == 0) return "@keyframes " + std::string(rnd(2) ? "f1" : "f2") + "{to{opacity:." + std::to_string(rnd(9)) + "}}" + (rnd(2) ? css + "{color:red}" : "");
+        if (rnd(6) == 0) css += std::string("{animation:") + (rnd(2) ? "f1" : "f2") + " 1s}." + classes[rnd(4)];
+        if (rnd(9) == 0) css += "::before{content:'x';color:blue}." + classes[rnd(4)];
+        css += "{" + (rnd(3) ? "color:rgb(" + std::to_string(rnd(200)) + ",0,0)" : rnd(2) ? "font-size:" + std::to_string(rnd(40) + 5) + "px" : std::string(rnd(2) ? "font-size:inherit" : "display:none")) + "}";
+        if (rnd(8) == 0) css = std::string("@media (min-width:") + (rnd(2) ? "100px" : "2000px") + "){" + css + "}";
+        return css;
+    };
+    size_t in_part = 0, steps = 0;
+    for (int r = 0; r < rounds; ++r) {
+        std::string html = "<!doctype html><style id=s>.a{color:green}</style><style id=t></style><body id=body>";
+        for (int i = 0; i < 40; ++i) html += "<" + tags[rnd(4)] + " id=n" + std::to_string(i) + " class='" + classes[rnd(4)] + " " + classes[rnd(4)] + "'>" + (rnd(2) ? "</div></p></span></li>" : "");
+        auto doc = parseHtml(html);
+        auto styles = std::make_unique<StyledDocument>(*doc, css::MediaContext{800, 600});
+        std::vector<Node*> sheets;   // <style>s put in
+        for (int k = 0; k < 30; ++k) {
+            std::vector<const Node*> style_attributes, attributes;
+            // Some elements changed, as a script's would be, then the sheets.
+            for (uint32_t c = rnd(3); c; --c) {
+                Node* const n = elementById(*doc, "n" + std::to_string(rnd(40)));
+                if (!n) continue;
+                if (rnd(3) == 0) {
+                    setAttribute(n, "style", rnd(2) ? "font-size:9px" : "color:blue");
+                    style_attributes.push_back(n);
+                    if (std::getenv("FUZZ_TRACE")) std::fprintf(stderr, "step %d style attr of %s\n", k, n->attr("id")->c_str());
+                } else {
+                    setAttribute(n, rnd(2) ? "class" : "data-x", rnd(2) ? classes[rnd(4)] + " " + classes[rnd(4)] : "1");
+                    attributes.push_back(n);
+                    if (std::getenv("FUZZ_TRACE")) std::fprintf(stderr, "step %d attr of %s\n", k, n->attr("id")->c_str());
+                }
+            }
+            switch (rnd(5)) {
+                case 0: case 1: {
+                    auto& css = elementById(*doc, rnd(2) ? "s" : "t")->adopted_css;
+                    const auto at = css.begin() + rnd(static_cast<uint32_t>(css.size()) + 1);
+                    const std::string text = made();
+                    if (std::getenv("FUZZ_TRACE")) std::fprintf(stderr, "step %d adopt %s\n", k, text.c_str());
+                    css.insert(at, std::make_shared<const std::string>(text));
+                    break;
+                }
+                case 2: {
+                    auto& css = elementById(*doc, rnd(2) ? "s" : "t")->adopted_css;
+                    if (!css.empty()) css.erase(css.begin() + rnd(static_cast<uint32_t>(css.size())));
+                    break;
+                }
+                case 3: {   // a <style> put in somewhere
+                    Node* const parent = rnd(2) ? elementById(*doc, "body") : elementById(*doc, "n" + std::to_string(rnd(40)));
+                    if (!parent) break;
+                    Node* st = doc->make(NodeType::Element);
+                    st->name = "style";
+                    st->ns = Namespace::Html;
+                    Node* t = doc->make(NodeType::Text);
+                    t->data = made();
+                    if (std::getenv("FUZZ_TRACE")) std::fprintf(stderr, "step %d style in %s: %s\n", k, parent->name.c_str(), t->data.c_str());
+                    st->insertBefore(t, nullptr);
+                    parent->insertBefore(st, parent->children.empty() || rnd(2) ? nullptr : parent->children[0]);
+                    sheets.push_back(st);
+                    attributes.push_back(parent);
+                    break;
+                }
+                default: {   // and taken out
+                    if (sheets.empty()) break;
+                    const size_t i = rnd(static_cast<uint32_t>(sheets.size()));
+                    Node* st = sheets[i];
+                    sheets.erase(sheets.begin() + static_cast<ptrdiff_t>(i));
+                    Node* parent = st->parent;
+                    parent->remove(st);
+                    attributes.push_back(parent);
+                    attributes.push_back(st);
+                    break;
+                }
+            }
+            ++steps;
+            auto part = StyledDocument::withSheets(style_attributes, attributes, *doc, css::MediaContext{800, 600}, StyledDocument::SheetLoader{},
+                                                  StyledDocument::ChMeasure{}, nullptr, *styles);
+            if (part) {
+                ++in_part;
+                styles = std::move(part);
+            } else {
+                styles = std::make_unique<StyledDocument>(*doc, css::MediaContext{800, 600}, StyledDocument::SheetLoader{}, StyledDocument::ChMeasure{}, nullptr, styles.get());
+            }
+            expectSameAsFresh(*doc, *styles, "sheets in part");
+            if (::testing::Test::HasFailure()) {
+                std::fprintf(stderr, "round %d step %d\n", r, k);
+                if (std::getenv("FUZZ_TRACE")) {
+                    const std::function<void(const Node*, int)> dump = [&](const Node* n, int d) {
+                        if (n->isElement()) {
+                            const std::string* id = n->attr("id"); const std::string* c = n->attr("class"); const std::string* x = n->attr("data-x");
+                            std::fprintf(stderr, "%*s<%s%s%s%s%s%s%s>\n", d * 2, "", n->name.c_str(), id ? " #" : "", id ? id->c_str() : "", c ? " ." : "", c ? c->c_str() : "", x ? " x=" : "", x ? x->c_str() : "");
+                        }
+                        for (const Node* ch : n->children) dump(ch, d + 1);
+                    };
+                    dump(elementById(*doc, "body"), 0);
+                }
+                return;
+            }
+        }
+    }
+    EXPECT_GT(in_part, steps / 3);   // (most of them, not all falling back)
 }
 
 // Style attributes changed at random, styled again with only those: as styling it all gives.

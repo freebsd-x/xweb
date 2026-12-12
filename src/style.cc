@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <memory_resource>
 #include <mutex>
@@ -2362,6 +2363,15 @@ public:
             if (sel.parts.empty()) continue;
             for (const SimpleSelector& s : sel.parts.back().simple)
                 if (s.kind == SimpleKind::PseudoElement && (s.name == "part" || s.name == "slotted")) return false;
+            // A :has() above the element (`span:has(.d) > li`): its anchor's styled again too,
+            // or what it keeps of which such compounds it matched (has_prints_, made before
+            // the rule was there) would be its children's keys, and theirs kept wrongly.
+            for (size_t i = 0; i + 1 < sel.parts.size(); ++i)
+                if (asksHas(sel.parts[i])) {
+                    const uint32_t a = compoundFeature(sel.parts[i]);
+                    if (!a || out.size() >= kMaxSalts) return false;
+                    out.push_back(a);
+                }
             uint32_t f = compoundFeature(sel.parts.back());
             // Nothing to tell the element itself by (`.list > :first-child`): then one it's
             // in, whose key is in the keys of all that's in it.
@@ -2371,6 +2381,17 @@ public:
             out.push_back(f);
         }
         return true;
+    }
+    // Whether a :has() is in it (in an :is() or a :not() too).
+    static bool asksHas(const CompoundSelector& c) {
+        for (const SimpleSelector& x : c.simple) {
+            if (x.kind != SimpleKind::PseudoClass) continue;
+            if (x.name == "has") return true;
+            for (const ComplexSelector& a : x.args)
+                for (const CompoundSelector& p : a.parts)
+                    if (asksHas(p)) return true;
+        }
+        return false;
     }
     // What an element must have to be one of these (as featureHash); 0: can't be told.
     static uint32_t compoundFeature(const CompoundSelector& c) {
@@ -2732,6 +2753,165 @@ public:
             return st == out_.styles_.end() || !st->second->container_type || !seen.insert(c).second;
         });
         out_.all_kept_ = same;
+        return true;
+    }
+
+    // The sheets changed (with `changed` and `attributes`, as restyle's): if only by ones
+    // whose rules' subjects can be told (setLineage's salts), just the elements those rules
+    // could be about styled again as well, the rest kept as they were, without walking the
+    // whole page to find that out (a script putting in a <style> had all of daum.net's 3000
+    // elements visited, 14 ms). False if that can't be done.
+    bool restyleForSheets(const std::vector<const Node*>& changed, const std::vector<const Node*>& attributes) {
+        static const bool off = std::getenv("XWEB_NO_SHEET_RESTYLE") != nullptr;
+        if (off || !previous_ || copy_kept_ || out_.has_hosts_ || previous_->has_hosts_ || !previous_->index_kept_) return false;
+        const auto& now = static_cast<const Cached*>(index_kept_.get())->salts;
+        const auto& before = static_cast<const Cached*>(previous_->index_kept_.get())->salts;
+        std::unordered_set<uint32_t> fresh;
+        // (Both ways: the index may be one made before the last, its sheets back again.)
+        for (const auto& [f, salt] : now)
+            if (const auto it = before.find(f); it == before.end() || it->second != salt) fresh.insert(f);
+        for (const auto& [f, salt] : before)
+            if (!now.contains(f)) fresh.insert(f);
+        // The rules of the sheets put in or taken out, to tell which of the elements with
+        // what they ask for they really match (`.list li` salts every <li>: daum.net's
+        // ticker had all 155 styled again, and all in them, 1700 elements). Not where a
+        // rule's element can't be told by itself, nor for keyframes, a pseudo-element or a
+        // @container: then every element with what they ask for.
+        std::vector<const ComplexSelector*> rules;
+        std::deque<ComplexSelector> heads;   // (rules' heads, where their element can't be told)
+        bool precise = true;
+        const bool frames_changed = fresh.count(featureHash('k', "animation")) != 0;
+        {
+            const auto* a = static_cast<const Cached*>(previous_->index_kept_.get());
+            const auto* b = static_cast<const Cached*>(index_kept_.get());
+            const auto in = [](const Cached* c, const SheetUse& u) {
+                return std::any_of(c->uses.begin(), c->uses.end(), [&](const SheetUse& v) { return v.sheet == u.sheet; });
+            };
+            // @keyframes put in or taken out: the rules, of any sheet, naming them too.
+            std::unordered_set<std::string> frames;
+            for (const SheetUse& u : b->uses)
+                if (!in(a, u))
+                    for (const css::KeyframesRule& k : u.sheet->keyframes) frames.insert(k.name);
+            for (const SheetUse& u : a->uses)
+                if (!in(b, u))
+                    for (const css::KeyframesRule& k : u.sheet->keyframes) frames.insert(k.name);
+            if (frames_changed && frames.empty()) precise = false;   // (can't be told what salted them)
+            const auto take = [&](const SheetUse& u, bool naming) {
+                for (const css::Rule& rule : u.sheet->rules) {
+                    if (rule.declarations.empty() || (naming && !animatesBy(rule, frames))) continue;
+                    if (!std::all_of(rule.media.begin(), rule.media.end(), [&](const Tokens& q) { return css::mediaMatches(q, out_.media_); })) continue;
+                    if (!rule.containers.empty()) precise = false;
+                    for (const ComplexSelector& sel : rule.selectors) {
+                        if (sel.parts.empty()) continue;
+                        // (A pseudo-element's, or a :has() above the element: its anchor's
+                        // salted, and styled again with all in it.)
+                        for (size_t i = 0; i < sel.parts.size(); ++i) {
+                            if (i + 1 < sel.parts.size() && asksHas(sel.parts[i])) precise = false;
+                            for (const SimpleSelector& x : sel.parts[i].simple)
+                                if (x.kind == SimpleKind::PseudoElement) precise = false;
+                        }
+                        if (compoundFeature(sel.parts.back())) {
+                            rules.push_back(&sel);
+                            continue;
+                        }
+                        // Nothing to tell its element by (`.list > :first-child`): salted is
+                        // one it's in (subjectsOf), which must then match up to there, and all
+                        // in that is styled again.
+                        size_t head = 0;
+                        for (size_t i = sel.parts.size(); !head && i-- > 1;)
+                            if ((sel.parts[i].combinator == Combinator::Descendant || sel.parts[i].combinator == Combinator::Child) &&
+                                compoundFeature(sel.parts[i - 1]))
+                                head = i;
+                        if (!head) {
+                            precise = false;
+                            continue;
+                        }
+                        ComplexSelector& made = heads.emplace_back(sel);
+                        made.parts.resize(head);
+                        rules.push_back(&made);
+                    }
+                }
+            };
+            for (const SheetUse& u : b->uses)
+                if (!in(a, u)) take(u, false);
+                else if (!frames.empty()) take(u, true);
+            for (const SheetUse& u : a->uses)
+                if (!in(b, u)) take(u, false);
+            if (rules.size() > 2000) precise = false;
+        }
+        const auto matched = [&](const Node* el) {
+            if (!precise) return true;
+            if (frames_changed)   // (its style attribute may name them)
+                if (const std::string* st = el->attr("style"); st && st->find("animation") != std::string::npos) return true;
+            for (const ComplexSelector* sel : rules) {
+                fuel_ = kSelectorFuel;
+                if (matchComplex(el, *sel)) return true;
+            }
+            return false;
+        };
+        size_t candidates = 0;
+        std::vector<const Node*> seeds;
+        if (!fresh.empty()) {
+            const auto has = [&](char kind, std::string_view text) { return fresh.count(featureHash(kind, text)) != 0; };
+            const auto about = [&](const Node* el) {
+                if (has('t', lower(el->name))) return true;
+                for (const Attribute& a : el->attrs) {
+                    if (has('a', lower(a.name))) return true;
+                    if (a.name == "id" && has('i', a.value)) return true;
+                    if (a.name == "style" && a.value.find("animation") != std::string::npos && has('k', "animation")) return true;
+                    if (a.name != "class") continue;
+                    const std::string_view list = a.value;
+                    for (size_t i = 0; i < list.size();) {
+                        while (i < list.size() && isWsChar(list[i])) ++i;
+                        const size_t b = i;
+                        while (i < list.size() && !isWsChar(list[i])) ++i;
+                        if (i > b && has('c', list.substr(b, i - b))) return true;
+                    }
+                }
+                return false;
+            };
+            const Node* root = doc_.documentElement();
+            if (!root) return false;
+            std::vector<const Node*> todo{root};
+            while (!todo.empty()) {
+                const Node* e = todo.back();
+                todo.pop_back();
+                if (about(e)) {
+                    ++candidates;
+                    if (matched(e)) {
+                        seeds.push_back(e);
+                        if (seeds.size() > 20000) return false;
+                        continue;   // (what's in it is styled again with it)
+                    }
+                }
+                for (const Node* c : e->children)
+                    if (c->isElement()) todo.push_back(c);
+            }
+        }
+        const StyledDocument& previous = *previous_;
+        out_.styles_ = previous.styles_;
+        out_.font_users_ = previous.font_users_;
+        out_.before_ = previous.before_;
+        out_.after_ = previous.after_;
+        out_.placeholder_ = previous.placeholder_;
+        out_.backdrop_ = previous.backdrop_;
+        out_.keys_ = previous.keys_;
+        out_.has_prints_ = previous.has_prints_;
+        out_.uses_counters_ = previous.uses_counters_;
+        out_.containers_ = previous.containers_;
+        const auto t0 = std::chrono::steady_clock::now();
+        const size_t matches = seeds.size();
+        seeds.insert(seeds.end(), attributes.begin(), attributes.end());
+        if (!restyle(changed, seeds)) {
+            static const bool dbg = std::getenv("XWEB_DEBUG_RESTYLE") != nullptr;
+            if (dbg) std::fprintf(stderr, "[restyle] sheets not in part: %s\n", why_not_);
+            return false;
+        }
+        out_.states_matter_ = previous.states_matter_ || state_any_ || !state_anchors_.empty();
+        static const bool dbg = std::getenv("XWEB_DEBUG_RESTYLE") != nullptr;
+        if (dbg)
+            std::fprintf(stderr, "[restyle] sheets in part: %zu features, %zu of %zu matched%s, %zu styled, %zu kept, %.1f ms\n", fresh.size(), matches, candidates, precise ? "" : " (all)", dbg_visited_,
+                         dbg_kept_, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
         return true;
     }
 
@@ -7221,6 +7401,19 @@ std::unique_ptr<StyledDocument> StyledDocument::withStyleAttributes(const std::v
     if (dbg)
         std::fprintf(stderr, "[restyle] in part: %zu + %zu changed, %zu styled, %zu kept, %.1f ms\n", changed.size(), attributes.size(), resolver.dbg_visited_,
                      resolver.dbg_kept_, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    out->checkReuse(doc, loader);
+    return out;
+}
+
+std::unique_ptr<StyledDocument> StyledDocument::withSheets(const std::vector<const Node*>& changed, const std::vector<const Node*>& attributes,
+                                                           const Document& doc, css::MediaContext media,
+                                                           const SheetLoader& loader, const ChMeasure& measure_ch, const FormState* forms,
+                                                           const StyledDocument& previous) {
+    static const bool no_reuse = std::getenv("XWEB_NO_STYLE_REUSE") != nullptr;
+    if (no_reuse) return nullptr;
+    std::unique_ptr<StyledDocument> out(new StyledDocument(media, measure_ch, forms));
+    StyleResolver resolver(doc, *out, loader, &previous);
+    if (!resolver.restyleForSheets(changed, attributes)) return nullptr;
     out->checkReuse(doc, loader);
     return out;
 }

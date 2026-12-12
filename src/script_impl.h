@@ -332,6 +332,9 @@ struct PageScript::Impl {
     // anything but some elements' style attributes.
     struct Dirty {
         bool set = false, other = false;
+        // A style sheet's element put in or taken out (the rules changed), with what else is
+        // in the lists below: styling can work out which elements its rules could be about.
+        bool sheets = false;
         uint64_t changes = 0;   // every change counted (never reset): what's built from the page is stale when it moves
         std::vector<const Node*> style_attributes;
         // XWEB_DEBUG_DIRTY=1: what marks the page changed (for finding a page that's laid out
@@ -376,6 +379,30 @@ struct PageScript::Impl {
         }
         // An element put in or taken out of `parent`.
         void children(const Node* parent, const Node* child) {
+            // A <style> or a sheet's <link> itself: the rules changed, and which elements are in
+            // its parent (a script's CSS-in-JS, put in by the dozen, had the whole page styled
+            // again each time). One taken out has its styles dropped.
+            if (styles(child) && child->children.size() <= 1 && !child->template_content && !child->shadow_root &&
+                (child->children.empty() || child->children[0]->type == NodeType::Text)) {
+                if (debug()) std::fprintf(stderr, "[dirty] sheet <%s> in <%s>\n", child->name.c_str(), parent->name.c_str());
+                sheets = true;
+                // Into the <head>: nothing there's shown, so the sheet itself is what changed
+                // (a :has() above it is found from it); the head's, with a selector looking
+                // at siblings, had all the body after it styled again.
+                const bool head = parent->name == "head" && parent->parent && parent->parent->name == "html";
+                if (!head) attribute(parent);
+                else if (child->parent == parent && !other) {
+                    ++changes;
+                    set = true;
+                    if (attributes.size() >= 4096) other = true;
+                    else attributes.push_back(child);
+                }
+                if (child->parent != parent && !other) {
+                    if (attributes.size() >= 4096) other = true;
+                    else attributes.push_back(child);
+                }
+                return;
+            }
             if (holdsSheet(child)) {
                 *this = true;
                 return;

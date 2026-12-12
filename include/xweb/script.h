@@ -224,7 +224,9 @@ public:
     // Since it was last asked: the elements whose style attributes have changed, and whether
     // anything else has (for styling only those again).
     // (`attributes`: elements with other attributes changed, or the text right in them.)
-    bool takeChanges(std::vector<const Node*>& style_attributes, std::vector<const Node*>& attributes);
+    // (`sheets`: whether a style sheet's element was put in or taken out too; without it,
+    // that counts as anything else.)
+    bool takeChanges(std::vector<const Node*>& style_attributes, std::vector<const Node*>& attributes, bool* sheets = nullptr);
     // As takeChanges would, leaving them: null if anything else has.
     [[nodiscard]] const std::vector<const Node*>* onlyStyleAttributes() const;
     // The elements changed in since the changes were last taken (their attributes, the text
