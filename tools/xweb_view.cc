@@ -1606,6 +1606,15 @@ public:
         if (laid_out_width_ <= 0) return;
         ++perf_.script_layouts;
         perf_.report();
+        script_asking_ = true;
+        tree_print_.reset();
+        struct Asked {
+            RenderWebPage& v;
+            ~Asked() {
+                v.script_asking_ = false;
+                v.tree_print_.reset();
+            }
+        } asked{*this};
         Timed timed{perf_.on, perf_.script_layout_ms};
         // What it changed came to nothing (a style set and put back, something in a part
         // that isn't shown: three in four of yanolja.com's questions): the last layout
@@ -2355,17 +2364,9 @@ private:
         const auto [plain, full] = contentPrints(attributes);
         return attributes ? full : plain;
     }
-    // Both (`both` false: the one without attributes only), from one walk of the tree: a
-    // layout records both, and on a big page each walk took most of a millisecond.
-    [[nodiscard]] std::pair<uint64_t, uint64_t> contentPrints(bool both) const {
-        ++perf_.prints;
-        Timed timed{perf_.on, perf_.print_ms};
-        uint64_t h = 1469598103934665603ull, f = h;
-        const auto mix = [](uint64_t& x, uint64_t v) { x = (x ^ v) * 0x9E3779B97F4A7C15ull; x ^= x >> 29; };
-        const auto common = [&](uint64_t v) {
-            mix(h, v);
-            if (both) mix(f, v);
-        };
+    template <class Mix, class Common>
+    // The tree's part of contentPrints: `common` mixed into both, `mix` into the full's (f).
+    void treePrint(uint64_t& f, bool both, const Mix& mix, const Common& common) const {
         std::vector<const web::Node*> todo{page_->doc->root()};
         while (!todo.empty()) {
             const web::Node* n = todo.back();
@@ -2383,6 +2384,35 @@ private:
             }
             common(n->children.size());
             todo.insert(todo.end(), n->children.rbegin(), n->children.rend());
+        }
+    }
+    mutable std::optional<std::pair<uint64_t, uint64_t>> tree_print_;   // (contentPrints, while script_asking_)
+    bool script_asking_ = false;
+    // Both (`both` false: the one without attributes only), from one walk of the tree: a
+    // layout records both, and on a big page each walk took most of a millisecond.
+    [[nodiscard]] std::pair<uint64_t, uint64_t> contentPrints(bool both) const {
+        ++perf_.prints;
+        Timed timed{perf_.on, perf_.print_ms};
+        uint64_t h = 1469598103934665603ull, f = h;
+        const auto mix = [](uint64_t& x, uint64_t v) { x = (x ^ v) * 0x9E3779B97F4A7C15ull; x ^= x >> 29; };
+        const auto common = [&](uint64_t v) {
+            mix(h, v);
+            if (both) mix(f, v);
+        };
+        // The tree's part: walked once in a script's question (refreshForScript), which no
+        // script or parsing can change while it's answered.
+        // (Its first, without attributes, is the same either way.)
+        if (tree_print_ && script_asking_) {
+            h = tree_print_->first;
+            if (both) f = tree_print_->second;
+        } else {
+            // (Both while a script asks: the other is wanted next.)
+            const bool all = both || script_asking_;
+            treePrint(f, all, mix, [&](uint64_t v) {
+                mix(h, v);
+                if (all) mix(f, v);
+            });
+            if (script_asking_) tree_print_.emplace(h, f);
         }
         if (both) mix(f, page_->sheets.size());
         common(page_->images.size());

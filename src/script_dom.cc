@@ -197,7 +197,11 @@ void PageScript::Impl::upgrade(Node* el, const CustomDefinition& def) {
         return;
     }
     el->custom_state = 2;
-    dirty = true;
+    // What :defined matches has changed, for it (and what's styled by it): restyled from
+    // there, as for an attribute of its (its style key has the state). Not the whole page
+    // (Daum's custom elements, upgraded one by one, restyled it each time).
+    if (!inDocument(el)) changedOutside(el);
+    else dirty.attribute(el);
     for (const std::string& name : def.observed)
         if (const std::string* v = el->attr(name)) callReaction(el, def.attribute_changed, {str(name), Value::null(), str(*v)});
     if (inDocument(el)) callReaction(el, def.connected, {});
