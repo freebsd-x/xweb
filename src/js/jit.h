@@ -51,6 +51,10 @@ struct Helpers {
     Fn store_free = nullptr, append_free = nullptr, mod = nullptr, imod = nullptr;
     Fn call = nullptr, make = nullptr, load_callee = nullptr, load_this = nullptr;
     Fn type_of = nullptr, logical_not = nullptr;
+    // Things made: a function expression's closure (in runVm's scope), an object or an
+    // array literal and its parts; and the arguments' count and elements, not made.
+    Fn closure = nullptr, new_object = nullptr, define_named = nullptr, new_array = nullptr;
+    Fn array_new = nullptr, array_push = nullptr, array_hole = nullptr, arg_len = nullptr, arg_elem = nullptr;
     // These given the registers (rdi), not the context: pure code may use them.
     Fn strict_eq = nullptr, loose_eq = nullptr, same = nullptr;
     Fn truthy = nullptr;   // register o[1] as a boolean, 1 or 0 (a string's, a symbol's, a BigInt's)

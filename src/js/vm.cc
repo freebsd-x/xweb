@@ -29,6 +29,7 @@
 #include <unordered_set>
 
 #include "bigint.h"
+#include "coroutine.h"
 #include "interpreter.h"
 #include "jit.h"
 #include "vm_ops.h"
@@ -40,6 +41,10 @@ namespace {
 // (The instructions: vm_ops.h.)
 
 constexpr uint32_t kNone = 0xFFFFFFFFu;
+// A function's registers: on the machine stack up to so many (8 bytes each), on the heap
+// past that (a bundle's one module function, its every top-level name a register); and no
+// more than so many at all.
+constexpr uint32_t kStackRegs = 2000, kMaxRegs = 1u << 20;
 // A finally's kinds of leaving: normally, by return, by a throw; then each jump out.
 constexpr int kFinNormal = 0, kFinReturn = 1, kFinThrow = 2, kFinJumps = 3;
 
@@ -218,7 +223,7 @@ public:
             }
         }
         for (Label* l : labels_owned_) resolve(*l);
-        if (max_ > 2000) fail("too many registers");
+        if (max_ > kMaxRegs) fail("too many registers");
         code_->globals.resize(code_->nodes.size());
         code_->nregs = std::max(max_, next_);
         if (code_->nregs == 0) code_->nregs = 1;
@@ -2127,7 +2132,7 @@ const jit::Code* compileJit(VmCode& code) {
     code.jit = jit::compile(code.ops, code.starts, bits, jitHelpers(), jitLayout(), code.places.data(), code.jit_avoid, inlines,
                              jit::Caches{code.get_cache.data(), code.get_cache.size()});
     code.inline_notes = jitLayout().calls ? kInlineNotes : 0;
-    code.light = code.jit && code.jit->whole() && !code.needs_env;
+    code.light = code.jit && code.jit->whole() && !code.needs_env && code.nregs <= kStackRegs;
     code.pure = code.light && code.jit->pure() && code.nregs <= kPureRegs;
     return code.jit.get();
 }
@@ -2291,6 +2296,7 @@ struct JitCtx {
     bool this_known = false, arrow = false;
     bool thrown = false;   // a call from the machine code threw: t_thrown has it
     Value this_value;
+    std::span<const Value> args;   // the call's arguments (OpArgLen, OpArgElem)
     [[gnu::always_inline]] void setThis(const FunctionInfo* info, const Value& v) {
         arrow = info->arrow;
         if (arrow) return;
@@ -2552,6 +2558,124 @@ struct JitHelpers {
         c.r[o[1]] = prop->value;
         return true;
     }
+    // OpClosure as runVm has it, in its scope (env_stack's last, as setEnv keeps it).
+    static bool closure(void* p, const uint32_t* o) noexcept {
+        JitCtx& c = *static_cast<JitCtx*>(p);
+        try {
+            Env* env = c.rt->env_stack.back();
+            Node* fnode = c.code->nodes[o[2]];
+            if (fnode->kind == N::FunctionExpr && !fnode->str.empty()) {
+                // A named function expression sees its own name.
+                Env* named = c.rt->allocate<Env>(env);
+                Object* fn = c.in->makeFunction(fnode->fn, named, nullptr);
+                Binding self{Value::object(fn), false, true};
+                self.function_name = true;
+                named->vars[fnode->str] = self;
+                c.r[o[1]] = Value::object(fn);
+            } else {
+                c.r[o[1]] = Value::object(c.in->makeFunction(fnode->fn, env, nullptr));
+            }
+            return true;
+        } catch (...) {
+            t_thrown = std::current_exception();
+            c.thrown = true;
+            return false;
+        }
+    }
+    // An object literal and its keys, as runVm makes them.
+    static bool newObject(void* p, const uint32_t* o) noexcept {
+        JitCtx& c = *static_cast<JitCtx*>(p);
+        try {
+            Object* obj = c.rt->newObject();
+            obj->reserveProps(o[2]);
+            c.r[o[1]] = Value::object(obj);
+            return true;
+        } catch (...) {
+            t_thrown = std::current_exception();
+            c.thrown = true;
+            return false;
+        }
+    }
+    static bool defineNamed(void* p, const uint32_t* o) noexcept {
+        JitCtx& c = *static_cast<JitCtx*>(p);
+        VmCode& code = *c.code;
+        if (!c.r[o[1]].isObject()) return false;
+        Object* obj = c.r[o[1]].asObject();
+        // The same shape on from the same shape as the last time.
+        if (o[2] < code.set_cache.size()) {
+            const VmCode::PropCache& pc = code.set_cache[o[2]];
+            if (pc.added && obj->shape() == pc.added->parent()) {
+                obj->addShaped(const_cast<Shape*>(pc.added), Property{c.r[o[3]]});
+                return true;
+            }
+        }
+        return false;   // (the interpreter's: it remembers the shape made)
+    }
+    // An array literal: from registers, or begun empty and pushed onto.
+    static bool newArray(void* p, const uint32_t* o) noexcept {
+        JitCtx& c = *static_cast<JitCtx*>(p);
+        try {
+            std::vector<Value> items(c.r + o[2], c.r + o[2] + o[3]);
+            c.r[o[1]] = Value::object(c.rt->newArray(std::move(items)));
+            return true;
+        } catch (...) {
+            t_thrown = std::current_exception();
+            c.thrown = true;
+            return false;
+        }
+    }
+    static bool arrayNew(void* p, const uint32_t* o) noexcept {
+        JitCtx& c = *static_cast<JitCtx*>(p);
+        try {
+            c.r[o[1]] = Value::object(c.rt->newArray({}));
+            return true;
+        } catch (...) {
+            t_thrown = std::current_exception();
+            c.thrown = true;
+            return false;
+        }
+    }
+    static bool arrayPush(void* p, const uint32_t* o) noexcept {
+        JitCtx& c = *static_cast<JitCtx*>(p);
+        try {
+            c.r[o[1]].asObject()->elements.push_back(c.r[o[2]]);
+            return true;
+        } catch (...) {
+            t_thrown = std::current_exception();
+            c.thrown = true;
+            return false;
+        }
+    }
+    static bool arrayHole(void* p, const uint32_t* o) noexcept {
+        JitCtx& c = *static_cast<JitCtx*>(p);
+        try {
+            c.r[o[1]].asObject()->elements.push_back(Value::empty());
+            return true;
+        } catch (...) {
+            t_thrown = std::current_exception();
+            c.thrown = true;
+            return false;
+        }
+    }
+    // arguments.length and arguments[k], while the arguments object isn't made (o[2]
+    // empty): from the call's arguments. Else, or past them, the interpreter's.
+    static bool argLen(void* p, const uint32_t* o) noexcept {
+        JitCtx& c = *static_cast<JitCtx*>(p);
+        if (!c.r[o[2]].isEmpty()) return false;
+        c.r[o[1]].setNumber(static_cast<double>(c.args.size()));
+        return true;
+    }
+    static bool argElem(void* p, const uint32_t* o) noexcept {
+        JitCtx& c = *static_cast<JitCtx*>(p);
+        const Value& k = c.r[o[3]];
+        if (!c.r[o[2]].isEmpty() || !k.isNumber()) return false;
+        const double d = k.asNumber();
+        if (!(d >= 0 && d < static_cast<double>(c.args.size()))) return false;
+        const auto i = static_cast<size_t>(d);
+        if (static_cast<double>(i) != d) return false;
+        c.r[o[1]] = c.args[i];
+        return true;
+    }
     // A property's getter called, as the interpreter's OpGetNamed does (`this` the value
     // read from). What it throws is kept for the machine code's caller to throw again.
     [[gnu::noinline]] static bool callGetter(JitCtx& c, const uint32_t* o, Object* getter) noexcept {
@@ -2798,6 +2922,7 @@ struct JitEntry {
     Program* prog;
     const FunctionInfo* info;
     const Value* this_value;   // (null: not known yet)
+    std::span<const Value> args;
 
     // Where errors are reported from: the statement machine code ran last, if any.
     static void siteAt(const jit::Frame& jf, const VmCode& code, const Program* prog, ThrowSite& site) {
@@ -2823,6 +2948,7 @@ uint32_t JitEntry::enter(const JitEntry& e, uint32_t pc) {
         st->f.fuel = kJitFuel;
         st->c = JitCtx{e.in, &e.in->rt_, &code, e.closure, e.global, e.plain_global, e.r};
         if (e.this_value) st->c.setThis(e.info, *e.this_value);
+        st->c.args = e.args;
         st->f.ctx = &st->c;
         st->f.closure = e.closure;
         st->f.places = &e.in->rt_.place_gen;
@@ -2864,6 +2990,15 @@ const jit::Helpers& jitHelpers() {
         x.loose_eq = &JitHelpers::looseEq;
         x.same = &JitHelpers::same;
         x.truthy = &JitHelpers::truthy;
+        x.closure = &JitHelpers::closure;
+        x.new_object = &JitHelpers::newObject;
+        x.define_named = &JitHelpers::defineNamed;
+        x.new_array = &JitHelpers::newArray;
+        x.array_new = &JitHelpers::arrayNew;
+        x.array_push = &JitHelpers::arrayPush;
+        x.array_hole = &JitHelpers::arrayHole;
+        x.arg_len = &JitHelpers::argLen;
+        x.arg_elem = &JitHelpers::argElem;
         x.has = &JitHelpers::has;
         x.constant = &JitHelpers::constant;
         x.logical_not = &JitHelpers::logicalNot;
@@ -2918,6 +3053,7 @@ Value Interpreter::runLight(Object* f, VmCode& code, const Value& this_in, const
     st.c.plain_global = global->cls == ObjectClass::Ordinary || global->cls == ObjectClass::Function;
     st.c.r = r;
     st.c.setThis(f->code->info, new_target ? made : this_in);
+    st.c.args = args;
     const uint32_t pc = jit->run(st.f, 0);
     if (!st.c.thrown) {
         const uint32_t op = code.ops[pc];
@@ -2960,17 +3096,23 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
     } env_pop{rt_};
     const bool strict = info->strict;
     // The registers, on this stack: a collection mid-script finds what they hold there.
-    // (Going on from machine code: they're the caller's, as it left them.)
+    // (Going on from machine code: they're the caller's, as it left them.) A function too
+    // big for that (a bundle's one module function): on the heap, a root while it runs.
+    const bool on_heap = !from && code.nregs > kStackRegs;
+    std::vector<Value> heap_regs(on_heap ? code.nregs : 0);
+    std::optional<TempRoots> heap_roots;
+    if (on_heap) heap_roots.emplace(rt_, heap_regs);
     const uint32_t n = from ? 0 : code.nregs;
-    Value* const r = from ? from->r : static_cast<Value*>(alloca(sizeof(Value) * n));
-    for (uint32_t i = 0; i < n; ++i) new (&r[i]) Value();
+    const uint32_t on_stack = on_heap ? 0 : n;
+    Value* const r = from ? from->r : on_heap ? heap_regs.data() : static_cast<Value*>(alloca(sizeof(Value) * on_stack));
+    for (uint32_t i = 0; i < on_stack; ++i) new (&r[i]) Value();
     struct Regs {
         Value* r;
         uint32_t n;
         ~Regs() {
             for (uint32_t i = 0; i < n; ++i) r[i].~Value();
         }
-    } regs_guard{r, n};
+    } regs_guard{r, on_stack};
     const size_t na = std::min<size_t>({args.size(), code.nparams, n});
     for (size_t i = 0; i < na; ++i) r[i] = args[i];
 
@@ -3115,7 +3257,7 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
     // for it (a test at each instruction cost calls a twentieth, a call there a tenth).
     const auto goIn = [&](uint32_t at_pc) -> uint32_t {
         const Value* known = derived_ctor ? nullptr : this_ready ? &this_value : &this_in;
-        const uint32_t to = JitEntry::enter(JitEntry{this, &jst, &code, closure, global, plain_global, r, &site, prog_.get(), info, known}, at_pc);
+        const uint32_t to = JitEntry::enter(JitEntry{this, &jst, &code, closure, global, plain_global, r, &site, prog_.get(), info, known, args}, at_pc);
         if (jst->c.thrown) [[unlikely]] {
             jst->c.thrown = false;
             at = to;   // (for its handler)

@@ -1450,6 +1450,31 @@ TEST(Js, HotLookups) {
               "all right");
 }
 
+// In machine code: closures made, object and array literals, arguments.length and
+// arguments[k] (b427); and a function with more registers than the stack holds.
+TEST(Js, HotMakes) {
+    EXPECT_EQ(run(R"X((function () {
+  const bad=[];function eq(a,b,m){if(!Object.is(a,b)&&bad.length<5)bad.push(m+': '+String(a)+' not '+String(b))}
+  const N=6000;let s,i,t;
+  function adder(k){return function(x){return x+k}}s=0;for(i=0;i<N;i++)s+=adder(i)(1);eq(s,N*(N-1)/2+N,'closures');
+  function counter(){let n=0;return{inc(){return ++n},get:()=>n}}const cs=[];for(i=0;i<N;i++){const c=counter();c.inc();c.inc();cs.push(c)}
+  s=0;for(i=0;i<N;i++)s+=cs[i].get();eq(s,2*N,'each its own scope');
+  function named(){return function fact(n){return n<=1?1:n*fact(n-1)}}s=0;for(i=0;i<N;i++)s+=named()(5);eq(s,120*N,'named function expression');
+  function shadow(){const f=function g(){g=1;return typeof g};return f()}for(i=0;i<N;i++)t=shadow();eq(t,'function','its own name kept');
+  function alen(){return arguments.length}s=0;for(i=0;i<N;i++)s+=alen(1,2,i);eq(s,3*N,'arguments.length');
+  function aat(k){return arguments[k]}s=0;for(i=0;i<N;i++)s+=aat(1,5);eq(s,5*N,'arguments[k]');
+  for(i=0;i<N;i++)t=aat(9);eq(t,undefined,'past them');for(i=0;i<N;i++)t=aat(0.5);eq(t,undefined,'not an index');for(i=0;i<N;i++)t=aat('length');eq(t,1,'a string key');
+  function made(){const a=arguments;a[0]=9;return arguments[0]+arguments.length}for(i=0;i<N;i++)t=made(1,2);eq(t,11,'once made');
+  function lit(i){return{a:i,b:'x',c:[i,,i+1]}}s=0;for(i=0;i<N;i++){const l=lit(i);s+=l.a+l.c.length+(1 in l.c?100:0)+l.c[2]}eq(s,N*(N-1)+3*N+N,'literals');
+  function lit2(i){return i%2?{a:1,b:2}:{b:2,a:1}}s='';for(i=0;i<4;i++)s+=Object.keys(lit2(i)).join('');eq(s,'baabbaab','key order');
+  function lit3(k){return{a:1,[k]:2,get g(){return 3},...{z:4}}}for(i=0;i<N;i++)t=lit3('q');eq(t.a+t.q+t.g+t.z,10,'computed, getter, spread');
+  let src='"use strict";';for(i=0;i<3000;i++)src+='var v'+i+'={k:'+i+'};';src+='const junk=[];for(let q=0;q<2000;q++)junk.push({q});return [v0.k+v2999.k+v1500.k,()=>v7.k];';
+  const big=Function(src);const res=big();eq(res[0],4499,'a function of 3000 registers');eq(res[1](),7,'a closure into it');
+  return bad.join('; ')||'all right';
+})())X"),
+              "all right");
+}
+
 TEST(Js, HotCompare) {
     EXPECT_EQ(run(R"X((function () {
   const bad=[];function eq(a,b,m){if(!Object.is(a,b))bad.push(m+': '+String(a)+' not '+String(b))}

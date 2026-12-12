@@ -64,6 +64,12 @@ Code::~Code() {
     if (mem_) munmap(mem_, size_);
 }
 
+// (Not checked by UBSan's -fsanitize=function: it reads a signature in the 8 bytes before
+// the function called, and the machine code starts its own mapping, after which the page
+// before may be no one's: a SEGV under the sanitizers, as layout had it.)
+#if defined(__clang__)
+[[clang::no_sanitize("function")]]
+#endif
 uint32_t Code::run(Frame& f, uint32_t pc) const {
     using Fn = uint32_t (*)(Frame*, const void*);
     const Fn fn = reinterpret_cast<Fn>(mem_);
@@ -876,6 +882,15 @@ private:
                 return callOut(helpers_.call, pc);
             }
             case OpNew: return callOut(helpers_.make, pc);
+            case OpClosure: return callOut(helpers_.closure, pc);
+            case OpNewObject: return callOut(helpers_.new_object, pc);
+            case OpDefineNamed: return callOut(helpers_.define_named, pc);
+            case OpNewArray: return callOut(helpers_.new_array, pc);
+            case OpArrayNew: return callOut(helpers_.array_new, pc);
+            case OpArrayPush: return callOut(helpers_.array_push, pc);
+            case OpArrayHole: return callOut(helpers_.array_hole, pc);
+            case OpArgLen: return callOut(helpers_.arg_len, pc);
+            case OpArgElem: return callOut(helpers_.arg_elem, pc);
             case OpLoadCallee: return loadFree(helpers_.load_callee, o[1], o[2], o[3], pc);
             case OpLoadThis: {
                 if (!in_place_) return callOut(helpers_.load_this, pc);
