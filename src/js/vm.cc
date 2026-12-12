@@ -2024,13 +2024,30 @@ inline int32_t toI32(double d) { return static_cast<int32_t>(static_cast<uint32_
 // turns), and how many loop turns it runs before one goes by the interpreter's safe point.
 constexpr uint32_t kJitHeat = 2000, kJitCallHeat = 20;
 constexpr uint32_t kJitMisses = 64, kJitRecompiles = 4;   // (jitMissed)
-constexpr uint32_t kInlineNotes = 4096, kInlineRecompiles = 4;   // (VmCode::inline_notes)
+constexpr uint32_t kInlineNotes = 16384, kInlineRecompiles = 4;   // (VmCode::inline_notes)
 constexpr int32_t kJitFuel = 1000;
 constexpr uint32_t kPureRegs = 16;   // (VmCode::pure)
 
 bool vmProfiling();
 
 const jit::Helpers& jitHelpers();
+
+}  // namespace
+
+// Object's own fields, for the machine code (a friend of it).
+struct ObjectLayout {
+    static void fill(jit::Layout& x) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Winvalid-offsetof"
+        x.obj_shape = offsetof(Object, shape_);
+        x.obj_values = offsetof(Object, values_);
+        x.obj_later = offsetof(Object, later_);
+        x.obj_proto = offsetof(Object, prototype);
+#pragma clang diagnostic pop
+    }
+};
+
+namespace {
 
 // Where machine code finds an array's elements and a variable's value.
 const jit::Layout& jitLayout() {
@@ -2046,7 +2063,15 @@ const jit::Layout& jitLayout() {
         x.initialized = offsetof(Binding, initialized);
         x.fn_code = offsetof(Object, code);
         x.code_info = offsetof(FunctionData, info);
+        x.code_closure = offsetof(FunctionData, closure);
+        x.cache_shape = offsetof(VmCode::PropCache, shape);
+        x.cache_up1 = offsetof(VmCode::PropCache, up1);
+        x.cache_up2 = offsetof(VmCode::PropCache, up2);
+        x.cache_depth = offsetof(VmCode::PropCache, depth);
+        x.cache_slot = offsetof(VmCode::PropCache, slot);
+        x.cache_size = sizeof(VmCode::PropCache);
 #pragma clang diagnostic pop
+        ObjectLayout::fill(x);
         x.array = static_cast<uint8_t>(ObjectClass::Array);
         // (A vector begins with where its elements are, then where they end.)
         std::vector<Value> probe(3);
@@ -2061,6 +2086,8 @@ const jit::Layout& jitLayout() {
         static_assert(sizeof data >= sizeof first);
         std::memcpy(&first, static_cast<const void*>(&data), sizeof first);
         x.calls = x.known && first == data.get() && !std::getenv("XWEB_JIT_NO_INLINE");
+        static_assert(sizeof(Property) == 32 && sizeof(VmCode::PropCache::depth) == 4 && sizeof(VmCode::PropCache::slot) == 4);
+        x.props = x.known && !std::getenv("XWEB_JIT_NO_PROPS");
         return x;
     }();
     return l;
@@ -2078,7 +2105,7 @@ const jit::Code* compileJit(VmCode& code) {
     std::vector<jit::Inline> inlines;
     for (const auto& [pc, info] : code.calls_seen) {
         VmCode* cc = info ? vmCodeFor(info) : nullptr;
-        if (!cc || cc == &code || !cc->pure || cc->ops.size() > jit::kInlineWords || cc->nregs > jit::kInlineRegs) continue;
+        if (!cc || cc == &code || !cc->light || !cc->jit || cc->ops.size() > jit::kInlineWords || cc->nregs > jit::kInlineRegs) continue;
         if (std::find(code.inline_tried.begin(), code.inline_tried.end(), pc) == code.inline_tried.end()) code.inline_tried.push_back(pc);
         jit::Inline& in = inlines.emplace_back();
         in.pc = pc;
@@ -2089,8 +2116,15 @@ const jit::Code* compileJit(VmCode& code) {
         if (!in.consts.empty()) std::memcpy(in.consts.data(), static_cast<const void*>(cc->consts.data()), in.consts.size() * sizeof(uint64_t));
         in.nregs = cc->nregs;
         in.nparams = cc->nparams;
+        if (cc->places.empty()) cc->places.resize(cc->nodes.size());
+        if (cc->get_cache.size() < cc->nodes.size()) cc->get_cache.resize(cc->nodes.size());   // (never again: they stay put)
+        in.places = cc->places.data();
+        in.caches = {cc->get_cache.data(), cc->get_cache.size()};
+        in.arrow = info->arrow;
     }
-    code.jit = jit::compile(code.ops, code.starts, bits, jitHelpers(), jitLayout(), code.places.data(), code.jit_avoid, inlines);
+    if (code.get_cache.size() < code.nodes.size()) code.get_cache.resize(code.nodes.size());
+    code.jit = jit::compile(code.ops, code.starts, bits, jitHelpers(), jitLayout(), code.places.data(), code.jit_avoid, inlines,
+                             jit::Caches{code.get_cache.data(), code.get_cache.size()});
     code.inline_notes = jitLayout().calls ? kInlineNotes : 0;
     code.light = code.jit && code.jit->whole() && !code.needs_env;
     code.pure = code.light && code.jit->pure() && code.nregs <= kPureRegs;
@@ -2101,6 +2135,27 @@ const jit::Code* compileJit(VmCode& code) {
 void noteCall(VmCode& code, uint32_t pc, FunctionInfo* info) {
     const auto [it, added] = code.calls_seen.try_emplace(pc, info);
     if (!added && it->second != info) it->second = nullptr;
+}
+
+const jit::Code* compileJit(VmCode& code);
+
+// A call of compiled `callee` (function f) at pc, from compiled code or the interpreter
+// (VmCode::inline_notes): noted, and once the caller's compiled, compiled again if it's
+// one to be done in place that it wasn't compiled with. (The code running now is kept: it
+// goes on, and its loop comes into the new.)
+[[gnu::noinline]] void considerInline(VmCode& code, uint32_t pc, Object* f, const VmCode& callee, const Program* caller) {
+    if (code.jit_tried) --code.inline_notes;
+    if (f->code->program.get() != caller || &callee == &code) return;
+    noteCall(code, pc, f->code->info);
+    if (!code.jit_tried) return;
+    if (!callee.light || !callee.jit || callee.ops.size() > jit::kInlineWords || callee.nregs > jit::kInlineRegs ||
+        code.inline_recompiles >= kInlineRecompiles)
+        return;
+    const auto it = code.calls_seen.find(pc);
+    if (it == code.calls_seen.end() || !it->second) return;
+    if (std::find(code.inline_tried.begin(), code.inline_tried.end(), pc) != code.inline_tried.end()) return;
+    ++code.inline_recompiles;
+    compileJit(code);
 }
 
 [[gnu::noinline]] const jit::Code* warm(VmCode& code, uint32_t by) {
@@ -2536,22 +2591,6 @@ struct JitHelpers {
         FunctionInfo* info = f->code->info;
         return info->is_async || info->is_generator ? nullptr : vmCodeFor(info);
     }
-    // A call of a pure function from machine code (VmCode::inline_notes): noted, and the
-    // caller compiled again if it's one to be done in place it wasn't compiled with.
-    [[gnu::noinline]] static void noteInline(JitCtx& c, const uint32_t* o, Object* f, const VmCode& callee) {
-        VmCode& code = *c.code;
-        --code.inline_notes;
-        if (f->code->program.get() != c.in->prog_.get() || &callee == &code) return;
-        const auto pc = static_cast<uint32_t>(o - code.ops.data());
-        noteCall(code, pc, f->code->info);
-        if (callee.ops.size() > jit::kInlineWords || callee.nregs > jit::kInlineRegs || code.inline_recompiles >= kInlineRecompiles) return;
-        const auto it = code.calls_seen.find(pc);
-        if (it == code.calls_seen.end() || !it->second) return;
-        if (std::find(code.inline_tried.begin(), code.inline_tried.end(), pc) != code.inline_tried.end()) return;
-        // (The code running now is kept: it goes on, and its loop comes into the new.)
-        ++code.inline_recompiles;
-        compileJit(code);
-    }
     static bool call(void* p, const uint32_t* o) noexcept {
         JitCtx& c = *static_cast<JitCtx*>(p);
         Value* r = c.r;
@@ -2562,10 +2601,9 @@ struct JitHelpers {
             const std::span<const Value> args(r + o[4], o[5]);
             VmCode* const code = f->class_constructor ? nullptr : compiled(f);
             // (One that's pure throws nothing: no place to report is kept for it.)
-            if (code && code->pure && callPure(*c.rt, *code, args, r[o[1]])) {
-                if (c.code->inline_notes) [[unlikely]] noteInline(c, o, f, *code);
-                return true;
-            }
+            if (code && c.code->inline_notes) [[unlikely]]
+                considerInline(*c.code, static_cast<uint32_t>(o - c.code->ops.data()), f, *code, c.in->prog_.get());
+            if (code && code->pure && callPure(*c.rt, *code, args, r[o[1]])) return true;
             c.in->here(c.code->nodes[o[6]]);
             if (code) {
                 r[o[1]] = c.in->callCompiled(f, *code, r[o[3]], args);
@@ -3661,7 +3699,7 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                                 FunctionInfo* ci = fo->code->info;
                                 if (!ci->is_async && !ci->is_generator)
                                     if (VmCode* cc = vmCodeFor(ci)) {
-                                        if (!code.jit_tried && fo->code->program.get() == prog_.get()) noteCall(code, pc, ci);
+                                        if (!code.jit_tried || code.inline_notes) [[unlikely]] considerInline(code, pc, fo, *cc, prog_.get());
                                         const std::span<const Value> av(r + o[4], o[5]);
                                         Value v;
                                         if (!(cc->pure && light(*cc, ci, nullptr) && callPure(rt_, *cc, av, v))) v = callCompiled(fo, *cc, r[o[3]], av);

@@ -143,6 +143,9 @@ struct Asm {
     void addImm8(int r, int8_t imm) { rex(true, 0, r); u8(0x83); modrr(0, r); u8(static_cast<uint8_t>(imm)); }
     void addImm32(int r, int32_t imm) { rex(true, 0, r); u8(0x81); modrr(0, r); u32(static_cast<uint32_t>(imm)); }
     void test64(int a, int b2) { rex(true, b2, a); u8(0x85); modrr(b2, a); }
+    void load32(int dst, int base, int32_t disp) { rex(false, dst, base); u8(0x8B); mem(dst, base, disp); }
+    void add64(int dst, int src) { rex(true, src, dst); u8(0x01); modrr(src, dst); }
+    void testByte(int base, int32_t disp, uint8_t imm) { rex(false, 0, base); u8(0xF6); mem(0, base, disp); u8(imm); }
     void testImm32(int r, uint32_t imm) { rex(false, 0, r); u8(0xF7); modrr(0, r); u32(imm); }
     void subMem32Imm8(int base, int32_t disp, int8_t imm) { rex(false, 0, base); u8(0x83); mem(5, base, disp); u8(static_cast<uint8_t>(imm)); }
     void cmpByte(int base, int32_t disp, uint8_t imm) { rex(false, 0, base); u8(0x80); mem(7, base, disp); u8(imm); }
@@ -191,14 +194,16 @@ struct Asm {
 class Compiler {
 public:
     Compiler(const std::vector<uint32_t>& ops, const std::vector<uint32_t>& starts, const std::vector<uint64_t>& consts, const Helpers& helpers,
-             const Layout& layout, const Place* places, const std::vector<uint32_t>& avoid, const std::vector<Inline>& inlines)
-        : ops_(ops), starts_(starts), consts_(consts), helpers_(helpers), layout_(layout), places_(places), avoid_(avoid.begin(), avoid.end()),
-          a_(own_) {
+             const Layout& layout, const Place* places, const std::vector<uint32_t>& avoid, const std::vector<Inline>& inlines, const Caches& caches)
+        : ops_(ops), starts_(starts), consts_(consts), helpers_(helpers), layout_(layout), places_(places), caches_(caches),
+          avoid_(avoid.begin(), avoid.end()), a_(own_) {
         for (const Inline& in : inlines) inlines_[in.pc] = &in;
     }
     // A callee's, done in place (inlineCall): into the caller's code.
+    // Its registers (rbx) are followed by its closure and its `this` (an object).
     Compiler(const Inline& in, const Helpers& helpers, const Layout& layout, Asm& into)
-        : ops_(*in.ops), starts_(*in.starts), consts_(in.consts), helpers_(helpers), layout_(layout), places_(nullptr), a_(into) {}
+        : ops_(*in.ops), starts_(*in.starts), consts_(in.consts), helpers_(helpers), layout_(layout), places_(in.places), caches_(in.caches),
+          a_(into), in_place_(&in) {}
 
     // The callee's instructions (rbx its registers): where they stop to `bail`, their
     // returns (rax the value) to `back`. False: something here it can't do in place.
@@ -364,10 +369,12 @@ private:
     const Helpers& helpers_;
     const Layout& layout_;
     const Place* places_;
+    Caches caches_;
     std::unordered_set<uint32_t> avoid_;
     std::unordered_map<uint32_t, const Inline*> inlines_;
     Asm own_;
     Asm& a_;
+    const Inline* in_place_ = nullptr;   // done in place in a caller (inlineCall): what it can't do, the call does
     size_t epilogue_ = 0;
     uint32_t pc_ = 0;
     std::vector<size_t> exits_here_;
@@ -493,10 +500,10 @@ private:
         slow.push_back(a_.jcc(NE));
         a_.shift64Imm(4, RAX, 16);
         a_.shift64Imm(5, RAX, 16);
-        a_.load(RAX, RAX, layout_.fn_code);
-        a_.test64(RAX, RAX);
+        a_.load(R8, RAX, layout_.fn_code);
+        a_.test64(R8, R8);
         slow.push_back(a_.jcc(E));
-        a_.load(RAX, RAX, layout_.code_info);
+        a_.load(RAX, R8, layout_.code_info);
         a_.movImm(RCX, reinterpret_cast<uint64_t>(in.info));
         a_.cmp(RAX, RCX);
         slow.push_back(a_.jcc(NE));
@@ -506,7 +513,8 @@ private:
         slow.push_back(a_.jcc(AE));
         // Its registers on the stack (16-aligned for the register helpers' calls, as
         // they expect it on entry: 8 off), its arguments in them, the rest undefined.
-        const int32_t room = static_cast<int32_t>((in.nregs * 8 + 15) / 16 * 16 + 8);
+        // (Then its closure and its `this`.)
+        const int32_t room = static_cast<int32_t>(((in.nregs + 2) * 8 + 15) / 16 * 16 + 8);
         a_.push(RBX);
         a_.addImm32(RSP, -room);
         const uint32_t given = std::min(o[5], in.nparams);
@@ -519,6 +527,10 @@ private:
                 a_.store(RSP, reg(i), RCX);
             }
         }
+        a_.load(RAX, R8, layout_.code_closure);
+        a_.store(RSP, reg(in.nregs), RAX);
+        a_.load(RAX, RBX, reg(o[3]));
+        a_.store(RSP, reg(in.nregs + 1), RAX);
         a_.mov(RBX, RSP);
         std::vector<size_t> bail, back;
         // Only the helpers given the registers: the rest work on the caller's (the frame's).
@@ -573,11 +585,13 @@ private:
     }
     // A name's value, where load_free last found it; as a callee's, `self` undefined.
     bool loadFree(Helpers::Fn fn, uint32_t d, std::optional<uint32_t> self, uint32_t name, uint32_t pc) {
-        if (!layout_.known || !places_ || !fn) return callOut(fn, pc);
+        if (in_place_ && (self || !layout_.known || !places_)) return false;
+        if (!in_place_ && (!layout_.known || !places_ || !fn)) return callOut(fn, pc);
         std::vector<size_t> slow;
         a_.movImm(RSI, reinterpret_cast<uint64_t>(places_ + name));
         a_.load(RAX, RSI, offsetof(Place, closure));
-        a_.cmpMem(RAX, R12, kFrameClosure);
+        if (in_place_) a_.cmpMem(RAX, RBX, reg(in_place_->nregs));
+        else a_.cmpMem(RAX, R12, kFrameClosure);
         slow.push_back(a_.jcc(NE));
         a_.load(RAX, RSI, offsetof(Place, gen));
         a_.load(RCX, R12, kFramePlaces);
@@ -596,7 +610,74 @@ private:
         }
         a_.store(RBX, reg(d), RAX);
         if (self) a_.store(RBX, reg(*self), RCX);
+        if (in_place_) {
+            exits_here_.insert(exits_here_.end(), slow.begin(), slow.end());
+            return true;
+        }
         return orOut(slow, fn, pc);
+    }
+    // A property by its cache, as cachedGet has it (not an accessor, nor a string: the
+    // helper's); in place, what it can't do is the call's.
+    bool getNamed(const uint32_t* o, uint32_t pc) {
+        const bool known = layout_.props && caches_.get && o[3] < caches_.gets;
+        if (!known) return in_place_ ? false : callOut(helpers_.get_named, pc);
+        if (!in_place_ && !helpers_.get_named) return false;
+        std::vector<size_t> slow;
+        a_.load(RAX, RBX, reg(o[2]));
+        a_.mov(RCX, RAX);
+        a_.shift64Imm(5, RCX, 48);
+        a_.cmp32Imm(RCX, kTagObject);
+        slow.push_back(a_.jcc(NE));
+        a_.shift64Imm(4, RAX, 16);
+        a_.shift64Imm(5, RAX, 16);
+        a_.movImm(RSI, reinterpret_cast<uint64_t>(static_cast<const char*>(caches_.get) + static_cast<size_t>(o[3]) * static_cast<size_t>(layout_.cache_size)));
+        // Its shape, and nothing to be made later.
+        const auto sameShape = [&](int32_t cache_field) {
+            a_.load(RCX, RSI, cache_field);
+            a_.test64(RCX, RCX);
+            slow.push_back(a_.jcc(E));
+            a_.cmpMem(RCX, RAX, layout_.obj_shape);
+            slow.push_back(a_.jcc(NE));
+            a_.load(RCX, RAX, layout_.obj_later);
+            a_.test64(RCX, RCX);
+            slow.push_back(a_.jcc(NE));
+        };
+        sameShape(layout_.cache_shape);
+        // Up the chain as far as the cache says (two at most), each its shape.
+        a_.load32(RDX, RSI, layout_.cache_depth);
+        a_.cmp32Imm(RDX, 0);
+        const size_t own = a_.jcc(E);
+        a_.load(RAX, RAX, layout_.obj_proto);
+        a_.test64(RAX, RAX);
+        slow.push_back(a_.jcc(E));
+        sameShape(layout_.cache_up1);
+        a_.cmp32Imm(RDX, 1);
+        const size_t first = a_.jcc(E);
+        a_.cmp32Imm(RDX, 2);
+        slow.push_back(a_.jcc(NE));
+        a_.load(RAX, RAX, layout_.obj_proto);
+        a_.test64(RAX, RAX);
+        slow.push_back(a_.jcc(E));
+        sameShape(layout_.cache_up2);
+        a_.bind(own, a_.pos());
+        a_.bind(first, a_.pos());
+        // Its value at the slot: not an accessor's, nor a string (a count to take).
+        a_.load32(RCX, RSI, layout_.cache_slot);
+        a_.shift64Imm(4, RCX, 5);
+        a_.load(RDX, RAX, layout_.obj_values);
+        a_.add64(RDX, RCX);
+        a_.testByte(RDX, static_cast<int32_t>(offsetof(Property, flags)), kAccessor);
+        slow.push_back(a_.jcc(NE));
+        a_.load(RAX, RDX, static_cast<int32_t>(offsetof(Property, value)));
+        a_.cmp(RAX, R14);
+        slow.push_back(a_.jcc(AE));
+        plainRegister(o[1], slow);
+        a_.store(RBX, reg(o[1]), RAX);
+        if (in_place_) {
+            exits_here_.insert(exits_here_.end(), slow.begin(), slow.end());
+            return true;
+        }
+        return orOut(slow, helpers_.get_named, pc);
     }
     // The register written mustn't hold a reference (a string's) to let go of.
     // (It does: let go of it, then the instruction again from its start.)
@@ -774,7 +855,7 @@ private:
             case OpAppendFree: return callOut(helpers_.append_free, pc);
             case OpBMod: return callOut(helpers_.mod, pc);
             case OpIMod: return callOut(helpers_.imod, pc);
-            case OpGetNamed: return callOut(helpers_.get_named, pc);
+            case OpGetNamed: return getNamed(o, pc);
             case OpSetNamed: return callOut(helpers_.set_named, pc);
             case OpLoadCap: return callOut(helpers_.load_cap, pc);
             case OpStoreCap: return callOut(helpers_.store_cap, pc);
@@ -792,7 +873,19 @@ private:
             }
             case OpNew: return callOut(helpers_.make, pc);
             case OpLoadCallee: return loadFree(helpers_.load_callee, o[1], o[2], o[3], pc);
-            case OpLoadThis: return callOut(helpers_.load_this, pc);
+            case OpLoadThis: {
+                if (!in_place_) return callOut(helpers_.load_this, pc);
+                // The call's, if it's an object (as it is to any function): else the call's.
+                if (in_place_->arrow) return false;
+                a_.load(RAX, RBX, reg(in_place_->nregs + 1));
+                a_.mov(RCX, RAX);
+                a_.shift64Imm(5, RCX, 48);
+                a_.cmp32Imm(RCX, kTagObject);
+                guard(NE);
+                plainDest(o[1]);
+                a_.store(RBX, reg(o[1]), RAX);
+                return true;
+            }
             case OpTypeof: return callOut(helpers_.type_of, pc);
             case OpNot: return callOut(helpers_.logical_not, pc);
             case OpMov: case OpLoadLex: {
@@ -1006,11 +1099,11 @@ private:
 
 std::unique_ptr<Code> compile(const std::vector<uint32_t>& ops, const std::vector<uint32_t>& starts, const std::vector<uint64_t>& consts,
                               const Helpers& helpers, const Layout& layout, const Place* places, const std::vector<uint32_t>& avoid,
-                              const std::vector<Inline>& inlines) {
+                              const std::vector<Inline>& inlines, const Caches& caches) {
     if (!enabled() || starts.empty()) return nullptr;
     std::vector<uint8_t> bytes;
     std::unique_ptr<Code> code(new Code);
-    Compiler c(ops, starts, consts, helpers, layout, places, avoid, inlines);
+    Compiler c(ops, starts, consts, helpers, layout, places, avoid, inlines, caches);
     if (!c.run(bytes, code->entry_, code->fast_, code->whole_)) return nullptr;
     code->pure_ = !c.callsOut();
     const size_t page = 4096;
@@ -1030,7 +1123,7 @@ std::unique_ptr<Code> compile(const std::vector<uint32_t>& ops, const std::vecto
 #else
 
 std::unique_ptr<Code> compile(const std::vector<uint32_t>&, const std::vector<uint32_t>&, const std::vector<uint64_t>&, const Helpers&,
-                              const Layout&, const Place*, const std::vector<uint32_t>&, const std::vector<Inline>&) {
+                              const Layout&, const Place*, const std::vector<uint32_t>&, const std::vector<Inline>&, const Caches&) {
     return nullptr;
 }
 

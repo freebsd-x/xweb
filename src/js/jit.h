@@ -73,7 +73,18 @@ struct Layout {
     // A function's code (in an Object: where its FunctionData is) and that's function (in
     // it: its FunctionInfo). `calls`: known.
     bool calls = false;
-    int32_t fn_code = 0, code_info = 0;
+    int32_t fn_code = 0, code_info = 0, code_closure = 0;
+    // A property read by its cache (vm.cc's PropCache), as cachedGet does it. `props`: known.
+    bool props = false;
+    int32_t obj_shape = 0, obj_values = 0, obj_later = 0, obj_proto = 0;   // in an Object
+    int32_t cache_shape = 0, cache_up1 = 0, cache_up2 = 0, cache_depth = 0, cache_slot = 0, cache_size = 0;
+};
+
+// A function's property caches (vm.cc's VmCode::get_cache, sized for good: they don't move),
+// read by the machine code as they are then.
+struct Caches {
+    const void* get = nullptr;
+    size_t gets = 0;
 };
 
 // A call whose function has always been the same small one that works on its registers
@@ -87,6 +98,9 @@ struct Inline {
     const std::vector<uint32_t>* starts = nullptr;
     std::vector<uint64_t> consts;
     uint32_t nregs = 0, nparams = 0;
+    const Place* places = nullptr;   // its names' (load_free's)
+    Caches caches;
+    bool arrow = false;              // (its `this` isn't the call's)
 };
 // The most instruction words a function done in place may have, and registers.
 inline constexpr size_t kInlineWords = 96;
@@ -114,7 +128,7 @@ public:
 private:
     friend std::unique_ptr<Code> compile(const std::vector<uint32_t>& ops, const std::vector<uint32_t>& starts, const std::vector<uint64_t>& consts,
                                          const Helpers& helpers, const Layout& layout, const Place* places, const std::vector<uint32_t>& avoid,
-                                         const std::vector<Inline>& inlines);
+                                         const std::vector<Inline>& inlines, const Caches& caches);
     Code() = default;
     void* mem_ = nullptr;
     size_t size_ = 0;
@@ -130,7 +144,7 @@ private:
 // executable memory).
 std::unique_ptr<Code> compile(const std::vector<uint32_t>& ops, const std::vector<uint32_t>& starts, const std::vector<uint64_t>& consts,
                               const Helpers& helpers, const Layout& layout, const Place* places, const std::vector<uint32_t>& avoid = {},
-                              const std::vector<Inline>& inlines = {});
+                              const std::vector<Inline>& inlines = {}, const Caches& caches = {});
 
 bool enabled();
 bool eager();

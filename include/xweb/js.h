@@ -545,6 +545,7 @@ public:
     void* host = nullptr;   // (and host_kind, above)
 
 private:
+    friend struct ObjectLayout;   // where the JIT's machine code finds these (vm.cc)
     // With a shape: its values, in the shape's order.
     Shape* shape_ = nullptr;
     std::vector<Property> values_;

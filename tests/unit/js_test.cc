@@ -1387,6 +1387,40 @@ TEST(Js, HotInline) {
               "all right");
 }
 
+// Functions done in place that read properties, closure variables and `this` (jit::Inline),
+// and properties read by their caches in machine code: right as what they read changes.
+TEST(Js, HotInlineReads) {
+    EXPECT_EQ(run(R"X((function () {
+  const bad=[];function eq(a,b,m){if(!Object.is(a,b)&&bad.length<5)bad.push(m+': '+String(a)+' not '+String(b))}
+  const N=8000;let s,i,k=3;
+  function getF(t){return t.f}function getG(t){return t.g}function getK(x){return x+k}function setK(v){k=v}
+  function meth(){return this.v}function both(t){return t.a*10+t.b}function lenOf(t){return t.length}
+  const o={f:1};s=0;for(i=0;i<N;i++)s+=getF(o);eq(s,N,'own');
+  const o2={x:0,f:2};s=0;for(i=0;i<N;i++)s+=getF(o2);eq(s,2*N,'another shape');
+  const p={g:5},c=Object.create(p);s=0;for(i=0;i<N;i++)s+=getG(c);eq(s,5*N,'prototype');
+  p.g=6;s=0;for(i=0;i<N;i++)s+=getG(c);eq(s,6*N,'prototype changed');
+  c.g=7;s=0;for(i=0;i<N;i++)s+=getG(c);eq(s,7*N,'own shadows');
+  delete c.g;s=0;for(i=0;i<N;i++)s+=getG(c);eq(s,6*N,'deleted');
+  Object.defineProperty(p,'g',{get(){return 8},configurable:true});s=0;for(i=0;i<N;i++)s+=getG(c);eq(s,8*N,'prototype getter');
+  let t='';for(i=0;i<100;i++)t=getF({f:'ab'});eq(t,'ab','a string');
+  Object.defineProperty(o,'f',{get(){return 3}});s=0;for(i=0;i<N;i++)s+=getF(o);eq(s,3*N,'became a getter');
+  s=0;for(i=0;i<N;i++){if(i===N/2)setK(4);s+=getK(0)}eq(s,3*N/2+4*N/2,'closure variable changed');
+  k='x';eq(getK(1),'1x','closure variable a string');k=3;
+  const m1={v:1,m:meth};s=0;for(i=0;i<N;i++)s+=m1.m();eq(s,N,'method');
+  const m2={w:0,v:2,m:meth};s=0;for(i=0;i<N;i++)s+=m2.m();eq(s,2*N,'method, another shape');
+  eq(meth.call(5),undefined,'this a number');eq(meth.call({v:9}),9,'call');
+  const ab={a:1,b:2};s=0;for(i=0;i<N;i++)s+=both(ab);eq(s,12*N,'two reads');ab.a='q';eq(both(ab),NaN,'NaN');
+  const arr=[1,2,3];s=0;for(i=0;i<N;i++)s+=lenOf(arr);eq(s,3*N,'array length');
+  s=0;for(i=0;i<N;i++)s+=lenOf('abcd');eq(s,4*N,'string length');
+  const ta=new Uint8Array(5);s=0;for(i=0;i<N;i++)s+=lenOf(ta);eq(s,5*N,'typed array length');
+  const fr=Object.freeze({f:7});s=0;for(i=0;i<N;i++)s+=getF(fr);eq(s,7*N,'frozen');
+  const px=new Proxy({f:1},{get(t,n){return n==='f'?9:t[n]}});s=0;for(i=0;i<N;i++)s+=getF(px);eq(s,9*N,'proxy');
+  let calls=0;const g={get f(){calls++;return 1}};for(i=0;i<1000;i++)getF(g);eq(calls,1000,'a getter once each');
+  return bad.join('; ')||'all right';
+})())X"),
+              "all right");
+}
+
 TEST(Js, HotCompare) {
     EXPECT_EQ(run(R"X((function () {
   const bad=[];function eq(a,b,m){if(!Object.is(a,b))bad.push(m+': '+String(a)+' not '+String(b))}
