@@ -50,6 +50,10 @@ struct Helpers {
     Fn load_cap = nullptr, store_cap = nullptr, init_cap = nullptr, mov = nullptr;
     Fn store_free = nullptr, append_free = nullptr, mod = nullptr, imod = nullptr;
     Fn call = nullptr, make = nullptr, load_callee = nullptr, load_this = nullptr;
+    Fn type_of = nullptr, logical_not = nullptr;
+    // These given the registers (rdi), not the context: pure code may use them.
+    Fn strict_eq = nullptr, loose_eq = nullptr, same = nullptr;
+    void (*constant)(void* to, uint64_t bits) noexcept = nullptr;
 };
 
 // A name's variable in a closure's scopes, as load_free last found it: there still while

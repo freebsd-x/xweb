@@ -2357,9 +2357,59 @@ struct JitHelpers {
         if (o[3] >= c.code->get_cache.size()) return false;
         Object* from = v.isObject() ? v.asObject() : v.isString() ? c.rt->string_prototype : nullptr;
         if (!from) return false;
-        const Property* prop = cachedGet(c.code->get_cache[o[3]], from);
+        VmCode::PropCache& cache = c.code->get_cache[o[3]];
+        const Property* prop = cachedGet(cache, from);
+        // Another shape than the one remembered (a place that meets several): looked up
+        // and remembered here, as the interpreter would, not left to it.
+        if (!prop) {
+            const Node* m = c.code->nodes[o[3]];
+            if (!m->key || !shapeKey(*m->key) || !fillGet(cache, from, *m->key)) return false;
+            prop = cachedGet(cache, from);
+        }
         if (!prop || (prop->flags & kAccessor)) return false;
         c.r[o[1]] = prop->value;
+        return true;
+    }
+    // Given the registers, not a JitCtx: what a function that never calls out may use.
+    // === and !== of what aren't both numbers (those are the machine code's).
+    static bool strictEq(void* p, const uint32_t* o) noexcept {
+        Value* r = static_cast<Value*>(p);
+        r[o[1]].setBoolean(Runtime::strictEquals(r[o[2]], r[o[3]]) == (o[0] == OpBStrictEq));
+        return true;
+    }
+    // == and !=, where neither side would be converted (no call can come of it).
+    static bool looseEq(void* p, const uint32_t* o) noexcept {
+        Value* r = static_cast<Value*>(p);
+        const Value &a = r[o[2]], &b = r[o[3]];
+        const auto nullish = [](const Value& v) { return v.isNull() || v.isUndefined() || (v.isObject() && v.asObject()->html_dda); };
+        bool eq;
+        if (a.type() == b.type() && !(a.isObject() && (a.asObject()->html_dda || b.asObject()->html_dda))) eq = Runtime::strictEquals(a, b);
+        else if ((a.isNull() || a.isUndefined()) || (b.isNull() || b.isUndefined())) eq = nullish(a) && nullish(b);
+        else return false;
+        r[o[1]].setBoolean(eq == (o[0] == OpBEq));
+        return true;
+    }
+    // Whether two registers are ===: 1 or 0 (for a jump on it).
+    static bool same(void* p, const uint32_t* o) noexcept {
+        Value* r = static_cast<Value*>(p);
+        return Runtime::strictEquals(r[o[1]], r[o[2]]);
+    }
+    // A constant that's counted (a string) into a register, a reference taken.
+    static void constant(void* to, uint64_t bits) noexcept {
+        Value v;
+        std::memcpy(static_cast<void*>(&v), &bits, sizeof v);
+        *static_cast<Value*>(to) = v;
+        const Value none;
+        std::memcpy(static_cast<void*>(&v), static_cast<const void*>(&none), sizeof v);   // (not ours to let go of)
+    }
+    static bool typeOf(void* p, const uint32_t* o) noexcept {
+        JitCtx& c = *static_cast<JitCtx*>(p);
+        c.r[o[1]] = c.rt->typeOf(c.r[o[2]]);
+        return true;
+    }
+    static bool logicalNot(void* p, const uint32_t* o) noexcept {
+        JitCtx& c = *static_cast<JitCtx*>(p);
+        c.r[o[1]].setBoolean(!c.rt->toBoolean(c.r[o[2]]));
         return true;
     }
     static bool setNamed(void* p, const uint32_t* o) noexcept {
@@ -2368,12 +2418,29 @@ struct JitHelpers {
         if (!obj || o[2] >= c.code->set_cache.size()) return false;
         const VmCode::PropCache& pc = c.code->set_cache[o[2]];
         if (!pc.shape || obj->shape() != pc.shape || obj->ownLater()) {
-            if (!cachedAdd(pc, obj)) return false;
+            if (!cachedAdd(pc, obj)) return setNamedOwn(c, obj, o);
             obj->addShaped(const_cast<Shape*>(pc.added), Property{c.r[o[3]]});
             return true;
         }
         Property& prop = obj->slot(pc.slot);
         if ((prop.flags & (kAccessor | kWritable)) != kWritable) return false;
+        prop.value = c.r[o[3]];
+        return true;
+    }
+    // Set where the cache's shape isn't o's (a place that meets several): an own property
+    // that's there and writable, found and remembered here, as the interpreter would.
+    static bool setNamedOwn(JitCtx& c, Object* obj, const uint32_t* o) noexcept {
+        const Node* m = c.code->nodes[o[2]];
+        if (!m->key || !obj->shape() || obj->ownLater() || !shapeKey(*m->key) ||
+            (obj->cls != ObjectClass::Ordinary && obj->cls != ObjectClass::Function))
+            return false;
+        const ptrdiff_t at = obj->shape()->find(*m->key, Object::keyHash(*m->key));
+        if (at < 0) return false;
+        Property& prop = obj->slot(static_cast<size_t>(at));
+        if ((prop.flags & (kAccessor | kWritable)) != kWritable) return false;
+        VmCode::PropCache& pc = c.code->set_cache[o[2]];
+        pc.shape = obj->shape();
+        pc.slot = static_cast<uint32_t>(at);
         prop.value = c.r[o[3]];
         return true;
     }
@@ -2577,6 +2644,12 @@ const jit::Helpers& jitHelpers() {
         x.make = &JitHelpers::make;
         x.load_callee = &JitHelpers::loadCallee;
         x.load_this = &JitHelpers::loadThis;
+        x.type_of = &JitHelpers::typeOf;
+        x.strict_eq = &JitHelpers::strictEq;
+        x.loose_eq = &JitHelpers::looseEq;
+        x.same = &JitHelpers::same;
+        x.constant = &JitHelpers::constant;
+        x.logical_not = &JitHelpers::logicalNot;
         x.store_free = &JitHelpers::storeFree;
         x.append_free = &JitHelpers::appendFree;
         x.mod = &JitHelpers::mod;

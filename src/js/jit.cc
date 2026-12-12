@@ -358,6 +358,26 @@ private:
         guard(E);
         return true;
     }
+    // A helper given the registers, not the context (none is needed: not a call out).
+    void callRegs(Helpers::Fn fn, uint32_t pc) {
+        a_.mov(RDI, RBX);
+        a_.movImm(RSI, reinterpret_cast<uint64_t>(ops_.data() + pc));
+        a_.movImm(RAX, reinterpret_cast<uint64_t>(fn));
+        a_.addImm8(RSP, -8);   // (the stack 16-aligned at the call)
+        a_.callReg(RAX);
+        a_.addImm8(RSP, 8);
+    }
+    // Registers a and b both numbers: into xmm0 and xmm1; else the jumps added to `other`.
+    void numbers(uint32_t a, uint32_t b, std::vector<size_t>& other) {
+        a_.load(RAX, RBX, reg(a));
+        a_.cmp(RAX, R13);
+        other.push_back(a_.jcc(AE));
+        a_.load(RCX, RBX, reg(b));
+        a_.cmp(RCX, R13);
+        other.push_back(a_.jcc(AE));
+        a_.movqToX(XMM0, RAX);
+        a_.movqToX(XMM1, RCX);
+    }
     // Where an array's element is: rsi its elements, rcx its place there, rax the array.
     // Anything else (the jumps added to `slow`): the helper's.
     void element(uint32_t base, uint32_t key, std::vector<size_t>& slow) {
@@ -580,7 +600,18 @@ private:
             case OpConst: {
                 // A number, or anything else held without a count (the code's constants
                 // keep it alive); a string is the interpreter's.
-                if (o[2] >= consts_.size() || consts_[o[2]] >= kCounted) return false;
+                if (o[2] >= consts_.size()) return false;
+                if (consts_[o[2]] >= kCounted) {
+                    // A string: a reference taken, by a helper.
+                    if (!helpers_.constant) return false;
+                    a_.lea(RDI, RBX, reg(o[1]));
+                    a_.movImm(RSI, consts_[o[2]]);
+                    a_.movImm(RAX, reinterpret_cast<uint64_t>(helpers_.constant));
+                    a_.addImm8(RSP, -8);
+                    a_.callReg(RAX);
+                    a_.addImm8(RSP, 8);
+                    return true;
+                }
                 plainDest(o[1]);
                 a_.movImm(RAX, consts_[o[2]]);
                 a_.store(RBX, reg(o[1]), RAX);
@@ -632,6 +663,8 @@ private:
             case OpNew: return callOut(helpers_.make, pc);
             case OpLoadCallee: return loadFree(helpers_.load_callee, o[1], o[2], o[3], pc);
             case OpLoadThis: return callOut(helpers_.load_this, pc);
+            case OpTypeof: return callOut(helpers_.type_of, pc);
+            case OpNot: return callOut(helpers_.logical_not, pc);
             case OpMov: case OpLoadLex: {
                 // A string's (counted): moved by the helper; else here.
                 a_.load(RAX, RBX, reg(o[2]));
@@ -703,7 +736,27 @@ private:
                 storeDouble(o[1], XMM0);
                 return true;
             }
-            case OpBLt: case OpBGt: case OpBLe: case OpBGe: case OpBStrictEq: case OpBStrictNe: case OpBEq: case OpBNe: {
+            case OpBStrictEq: case OpBStrictNe: case OpBEq: case OpBNe: {
+                // Numbers here; anything else by a helper (== where a side would be
+                // converted: the interpreter's).
+                const bool strict = o[0] == OpBStrictEq || o[0] == OpBStrictNe;
+                Helpers::Fn fn = strict ? helpers_.strict_eq : helpers_.loose_eq;
+                if (!fn) return false;
+                std::vector<size_t> other;
+                numbers(o[2], o[3], other);
+                plainDest(o[1]);
+                storeFlag(o[1], compare(static_cast<Opc>(o[0])));
+                const size_t done = a_.jmp();
+                for (size_t j : other) a_.bind(j, a_.pos());
+                callRegs(fn, pc);
+                if (!strict) {
+                    a_.testAl();
+                    guard(E);
+                }
+                a_.bind(done, a_.pos());
+                return true;
+            }
+            case OpBLt: case OpBGt: case OpBLe: case OpBGe: {
                 number(XMM0, RAX, o[2]);
                 number(XMM1, RCX, o[3]);
                 plainDest(o[1]);
@@ -767,8 +820,21 @@ private:
                 storeInt32(o[1], RAX, o[0] == OpIUShr);
                 return true;
             }
-            case OpJRLtT: case OpJRLtF: case OpJRLeT: case OpJRLeF: case OpJRGtT: case OpJRGtF: case OpJRGeT: case OpJRGeF:
             case OpJRStrictEqT: case OpJRStrictEqF: {
+                if (!helpers_.same) return false;
+                const bool when = o[0] == OpJRStrictEqT;
+                std::vector<size_t> other;
+                numbers(o[1], o[2], other);
+                jumpOn(OpBStrictEq, when, o[3]);
+                const size_t done = a_.jmp();
+                for (size_t j : other) a_.bind(j, a_.pos());
+                callRegs(helpers_.same, pc);
+                a_.testAl();
+                jumpTo(when ? NE : E, o[3]);
+                a_.bind(done, a_.pos());
+                return true;
+            }
+            case OpJRLtT: case OpJRLtF: case OpJRLeT: case OpJRLeF: case OpJRGtT: case OpJRGtF: case OpJRGeT: case OpJRGeF: {
                 number(XMM0, RAX, o[1]);
                 number(XMM1, RCX, o[2]);
                 const Opc k = static_cast<Opc>(o[0]);
