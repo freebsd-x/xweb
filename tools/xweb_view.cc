@@ -6193,21 +6193,27 @@ int webViewMain(int argc, char** argv) {
         return image;
     });
     std::thread webgl_driver([] { (void)web::prepareWebGL(); });
-    // And the fonts, each found among all there are (over a millisecond): while the window's
-    // asked for, not after.
+    // And the fonts, each found among all there are and opened: while the window's asked
+    // for, not after; on threads of their own, a family and style each.
     std::thread fonts([] {
         using fbx::xrender::FontManager;
         using fbx::xrender::FontStyle;
         using fbx::xrender::FontWeight;
+        std::vector<std::thread> each;
         for (const char* family : {"", "sans-serif", "serif", "monospace"})
-            for (const int weight : {100, 200, 300, 400, 500, 600, 700, 800, 900})
-                for (const FontStyle style : {FontStyle::Normal, FontStyle::Italic})
-                    (void)FontManager::getFace(family, static_cast<FontWeight>(weight), style);
-        (void)FontManager::getCjkFace();
-        (void)FontManager::getHangulFace();
-        (void)FontManager::getHangulFace(true);
-        (void)FontManager::getCjkFace(true);
-        (void)FontManager::getLastResortFace();
+            for (const FontStyle style : {FontStyle::Normal, FontStyle::Italic})
+                each.emplace_back([family, style] {
+                    for (const int weight : {100, 200, 300, 400, 500, 600, 700, 800, 900})
+                        (void)FontManager::getFace(family, static_cast<FontWeight>(weight), style);
+                });
+        each.emplace_back([] {
+            (void)FontManager::getCjkFace();
+            (void)FontManager::getHangulFace();
+            (void)FontManager::getHangulFace(true);
+            (void)FontManager::getCjkFace(true);
+            (void)FontManager::getLastResortFace();
+        });
+        for (std::thread& t : each) t.join();
     });
     const int status = XApplication::Run(root, "/tmp/freebsdx.sock", false, false, [start, &webgl_driver, &fonts](XBusClient& xbus) {
         g_xbus = &xbus;
