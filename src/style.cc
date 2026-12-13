@@ -2331,12 +2331,7 @@ public:
             previous->forms_ == out_.forms_) {
             previous_ = previous;
             out_.asks_fonts_ = previous->asks_fonts_;
-            if (previous->kept_.size() + 1 < kMaxKeptGenerations) {
-                out_.kept_ = previous->kept_;
-                if (!previous->storage_->empty()) out_.kept_.push_back(previous->storage_);
-            } else {
-                copy_kept_ = true;   // copied into this one's storage: the old ones go
-            }
+            keepGenerations(*previous);
         }
     }
 
@@ -2584,8 +2579,7 @@ public:
         out_.states_matter_ = previous.states_matter_;
         out_.asks_style_ = false;
         out_.asks_fonts_ = previous.asks_fonts_;
-        out_.kept_ = previous.kept_;
-        if (!previous.storage_->empty()) out_.kept_.push_back(previous.storage_);   // (nothing's in it: nothing was styled anew)
+        keepGenerations(previous);
         previous_ = &previous;
         if (!again.maps) return;
         out_.styles_ = previous.styles_;
@@ -2594,6 +2588,7 @@ public:
         out_.after_ = previous.after_;
         out_.placeholder_ = previous.placeholder_;
         out_.backdrop_ = previous.backdrop_;
+        moveKept();
         out_.keys_ = previous.keys_;
         out_.has_prints_ = previous.has_prints_;
         out_.uses_counters_ = previous.uses_counters_;
@@ -2605,7 +2600,6 @@ public:
         if (!previous.reusable_) return "the last styles can't be reused";
         if (previous.has_hosts_) return "shadow trees";
         if (!previous.index_kept_) return "no rules kept";
-        if (previous.kept_.size() + 1 >= kMaxKeptGenerations) return "too many generations";
         if (previous.media_.width != now.media_.width || previous.media_.height != now.media_.height) return "another size";
         if (previous.forms_ != now.forms_) return "other form state";
         return "a selector asks about style attributes";
@@ -2614,7 +2608,7 @@ public:
     // `style_selectors`: whether one that asks about style attributes may be among the
     // rules (restyle then takes their changes as any other attribute's).
     static bool canStyleAgain(const StyledDocument& previous, const StyledDocument& now, bool style_selectors = false) {
-        if (!previous.reusable_ || previous.has_hosts_ || !previous.index_kept_ || previous.kept_.size() + 1 >= kMaxKeptGenerations ||
+        if (!previous.reusable_ || previous.has_hosts_ || !previous.index_kept_ ||
             previous.media_.width != now.media_.width || previous.media_.height != now.media_.height || previous.forms_ != now.forms_)
             return false;
         // (A selector that asks for style attributes sees them from anywhere.)
@@ -2695,7 +2689,7 @@ public:
         // ms): not where what's in it is keyed by more than it (fonts come, other rules, a
         // container's size), nor with styles copied over.
         static const bool no_skip = std::getenv("XWEB_NO_SKIP_KEPT") != nullptr;
-        skip_kept_ = !no_skip && previous_ && !copy_kept_ && index_kept_ == previous_->index_kept_ &&
+        skip_kept_ = !no_skip && previous_ && index_kept_ == previous_->index_kept_ &&
                      previous_->media_.fonts == out_.media_.fonts;
         if (skip_kept_)
             for (const Node* n : all)
@@ -2792,7 +2786,7 @@ public:
     // elements visited, 14 ms). False if that can't be done.
     bool restyleForSheets(const std::vector<const Node*>& changed, const std::vector<const Node*>& attributes) {
         static const bool off = std::getenv("XWEB_NO_SHEET_RESTYLE") != nullptr;
-        if (off || !previous_ || copy_kept_ || out_.has_hosts_ || previous_->has_hosts_ || !previous_->index_kept_) return false;
+        if (off || !previous_ || out_.has_hosts_ || previous_->has_hosts_ || !previous_->index_kept_) return false;
         const auto& now = static_cast<const Cached*>(index_kept_.get())->salts;
         const auto& before = static_cast<const Cached*>(previous_->index_kept_.get())->salts;
         std::unordered_set<uint32_t> fresh;
@@ -2932,6 +2926,7 @@ public:
         out_.has_prints_ = previous.has_prints_;
         out_.uses_counters_ = previous.uses_counters_;
         out_.containers_ = previous.containers_;
+        moveKept();
         const auto t0 = std::chrono::steady_clock::now();
         const size_t matches = seeds.size();
         seeds.insert(seeds.end(), attributes.begin(), attributes.end());
@@ -3035,10 +3030,7 @@ public:
                 const auto st = previous_->styles_.find(el);
                 if (st != previous_->styles_.end() && st->second) {
                     const ComputedStyle* style = st->second;
-                    if (copy_kept_) {
-                        out_.storage_->push_back(*style);
-                        style = &out_.storage_->back();
-                    }
+                    style = moved(style);
                     out_.styles_[el] = style;
                     if (style->display == Display::None && el->ns != Namespace::Svg) {
                         ok = false;
@@ -7188,11 +7180,7 @@ private:
             }
         }
         if (kept) {
-            const auto keep = [&](const ComputedStyle* style) -> const ComputedStyle* {
-                if (!copy_kept_) return style;
-                out_.storage_->push_back(*style);
-                return &out_.storage_->back();
-            };
+            const auto keep = [&](const ComputedStyle* style) { return moved(style); };
             out_.styles_[el] = keep(kept);
             ++dbg_kept_;
             if (print_matches)
@@ -7329,7 +7317,39 @@ private:
     const StyledDocument* previous_ = nullptr;
     std::pmr::unordered_map<const Node*, uint64_t> own_prints_{&pool_}, trait_prints_{&pool_}, preceding_prints_{&pool_},
         following_exact_{&pool_}, following_any_{&pool_};
-    bool copy_kept_ = false;
+    // The styles in the earlier documents' storage let go (keepGenerations): each copied
+    // into this one's the first time it's kept, by where it was.
+    std::unordered_map<const ComputedStyle*, const ComputedStyle*> moving_;
+    const ComputedStyle* moved(const ComputedStyle* style) {
+        if (moving_.empty()) return style;
+        const auto it = moving_.find(style);
+        if (it == moving_.end()) return style;
+        if (!it->second) {
+            out_.storage_->push_back(*style);
+            it->second = &out_.storage_->back();
+        }
+        return it->second;
+    }
+    // The styles as copied from the earlier document, where they're let go.
+    void moveKept() {
+        if (moving_.empty()) return;
+        for (auto* map : {&out_.styles_, &out_.before_, &out_.after_, &out_.placeholder_, &out_.backdrop_})
+            for (auto& [el, style] : *map) style = moved(style);
+    }
+    // Holds the storage of those it keeps styles from; past kKeptGenerations of them, the
+    // oldest half let go, what's kept from them copied (every element visited afresh to copy
+    // all of it had daum.net styled whole each 32 restyles, 10 ms).
+    void keepGenerations(const StyledDocument& previous) {
+        std::vector<std::shared_ptr<const std::deque<ComputedStyle>>> all = previous.kept_;
+        if (!previous.storage_->empty()) all.push_back(previous.storage_);   // (nothing's in it: nothing was styled anew)
+        if (all.size() >= kMaxKeptGenerations) {
+            const size_t drop = all.size() / 2;
+            for (size_t i = 0; i < drop; ++i)
+                for (const ComputedStyle& st : *all[i]) moving_.emplace(&st, nullptr);
+            all.erase(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(drop));
+        }
+        out_.kept_ = std::move(all);
+    }
     std::vector<const Node*> hosts_;   // elements with a shadow root, as the walk for sheets met them
     std::vector<SheetUse> uses_;
     std::shared_ptr<const void> index_kept_;   // what ua_p_ and doc_p_ point into

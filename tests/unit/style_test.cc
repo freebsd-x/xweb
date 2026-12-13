@@ -1850,6 +1850,38 @@ TEST(Restyle, SheetsInPart) {
     EXPECT_GT(in_part, steps / 3);   // (most of them, not all falling back)
 }
 
+// Styled again 120 times, only the last kept each time: the storage of the oldest styles is
+// let go now and then (what's still kept from it copied), styles as styling it all gives,
+// and the storage held stays bounded (under ASan: nothing's style in what was let go).
+TEST(Restyle, ManyGenerations) {
+    std::string html = "<!doctype html><style>.a{color:rgb(9,0,0)} .a p{font-size:20px} p:first-child::before{content:'x'}"
+                       " .b{display:none}</style><body id=body>";
+    for (int i = 0; i < 40; ++i) html += "<div id=d" + std::to_string(i) + "><p>t</p><p>u</p></div>";
+    auto doc = parseHtml(html);
+    auto styles = std::make_unique<StyledDocument>(*doc, css::MediaContext{800, 600});
+    uint32_t seed = 7;
+    size_t parts = 0, most = 0;
+    for (int k = 0; k < 120; ++k) {
+        seed = seed * 1664525 + 1013904223;
+        Node* d = elementById(*doc, ("d" + std::to_string((seed >> 8) % 40)).c_str());
+        setAttribute(d, "class", (seed >> 20) % 3 == 0 ? "b" : (seed >> 20) % 3 == 1 ? "a" : "");
+        auto made = k % 17 == 16 ? nullptr
+                                  : StyledDocument::withStyleAttributes({}, {d}, *doc, css::MediaContext{800, 600}, StyledDocument::SheetLoader{},
+                                                                        StyledDocument::ChMeasure{}, nullptr, *styles);
+        if (made) ++parts;
+        else made = std::make_unique<StyledDocument>(*doc, css::MediaContext{800, 600}, StyledDocument::SheetLoader{}, StyledDocument::ChMeasure{}, nullptr, styles.get());
+        styles = std::move(made);   // (the one before, and what only it held, gone)
+        most = std::max(most, styles->keepAlive().size());
+        expectSameAsFresh(*doc, *styles, "generations");
+        if (::testing::Test::HasFailure()) {
+            std::fprintf(stderr, "step %d\n", k);
+            return;
+        }
+    }
+    EXPECT_GT(parts, 100u);
+    EXPECT_LE(most, 33u);
+}
+
 // Styled again in part for a change elsewhere, a container grown meanwhile: what's in it
 // is styled for its new size (the container itself kept, what's in it isn't).
 TEST(Restyle, ContainerGrownInPart) {
