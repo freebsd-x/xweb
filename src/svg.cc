@@ -1237,13 +1237,13 @@ const Node* SvgImage::elementById(std::string_view id) const {
     return nullptr;
 }
 
-Raster SvgImage::render(uint32_t width, uint32_t height) const {
-    if (pictures_.empty()) return renderSvg(*root_, width, height, styles_.get(), Color{0, 0, 0, 255}, &size_);
+Raster SvgImage::render(uint32_t width, uint32_t height, const SvgTextResolver* texts) const {
+    if (pictures_.empty()) return renderSvg(*root_, width, height, styles_.get(), Color{0, 0, 0, 255}, &size_, nullptr, nullptr, texts);
     const SvgImageResolver pictures = [this](const std::string& href, uint32_t, uint32_t) -> std::shared_ptr<const Raster> {
         const auto it = pictures_.find(href);
         return it == pictures_.end() ? nullptr : it->second;
     };
-    return renderSvg(*root_, width, height, styles_.get(), Color{0, 0, 0, 255}, &size_, nullptr, &pictures);
+    return renderSvg(*root_, width, height, styles_.get(), Color{0, 0, 0, 255}, &size_, nullptr, &pictures, texts);
 }
 
 bool SvgImage::sniff(std::string_view bytes, std::string_view content_type, std::string_view url) {

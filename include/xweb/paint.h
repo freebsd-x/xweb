@@ -235,7 +235,8 @@ public:
     // (a picture in an SVG shown as an image may only be one of its own, not fetched).
     [[nodiscard]] static std::shared_ptr<const SvgImage> parse(std::string_view text, const Decoder& decoder = nullptr);
     [[nodiscard]] const SvgSize& size() const noexcept { return size_; }
-    [[nodiscard]] Raster render(uint32_t width, uint32_t height) const;
+    // `texts`: its <text>s' glyphs (none drawn without).
+    [[nodiscard]] Raster render(uint32_t width, uint32_t height, const SvgTextResolver* texts = nullptr) const;
     // Its element with this id (for a <use> elsewhere that points into it), or null.
     [[nodiscard]] const Node* elementById(std::string_view id) const;
     // Whether `bytes` look like SVG rather than a bitmap format.

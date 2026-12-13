@@ -304,6 +304,18 @@ TEST(Forms, SelectWithoutAppearanceIsAsWideAsItsWidestOption) {
     EXPECT_NEAR(r.box("n").h - r.box("a").h, 2, 0.5);
 }
 
+TEST(Flex, PicturesWithPercentMaxWidthGiveWay) {
+    // debian.org's two columns (flex: 1, basis 100%): a wide picture with max-width: 100%
+    // in one doesn't make it wider than its twin (Chrome: none of it in the min-content);
+    // in a table cell it still holds the cell open.
+    const auto r = layout("<div style='display:flex;width:400px'><div id=a style='flex:1;flex-basis:100%'>a</div>"
+                          "<div id=b style='flex:1;flex-basis:100%'><img src='wide.png' style='max-width:100%;height:auto' width=600 height=300></div></div>"
+                          "<table style='width:10px'><tr><td id=c style='padding:0'><img src='wide.png' style='max-width:100%'></td></tr></table>");
+    EXPECT_FLOAT_EQ(r.box("a").w, 200);
+    EXPECT_FLOAT_EQ(r.box("b").w, 200);
+    EXPECT_FLOAT_EQ(r.box("c").w, 200);
+}
+
 TEST(Block, BlockButtonsShrinkToFit) {
     // developer.mozilla.org's search: a display:flex <button> with margin: 0 auto is as wide
     // as its text, centred; with a width it has that.

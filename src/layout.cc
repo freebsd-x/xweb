@@ -481,6 +481,7 @@ private:
 
     std::deque<ComputedStyle>& anonStyles();
     std::deque<Node>& syntheticNodes();
+    int measuring_cells_ = 0;   // a table's cells' min-content being measured (pictures keep their % max-width out)
     void startKeeping(const Node* root_el);
     void keepFor(std::unique_ptr<Box> root);
     uint64_t printOf(const Node* el);
@@ -1583,6 +1584,9 @@ private:
         // min-width wider than its content made its floated list item too narrow for it.
         // (Percentages of the unknown width count as none.)
         if (k.kind != BoxKind::Text) w = clampWidth(k, w, kUnbounded);
+        // (A picture with a percentage max-width gives way in a min-content, its width
+        // whatever it is: see layoutReplaced.)
+        if (!max_content && (k.kind == BoxKind::Replaced || k.replaced_outer) && s.max_width.hasPercent() && measuring_cells_ == 0) w = 0;
         return w + k.frameWidth() + k.margin[Left] + k.margin[Right];
     }
 
@@ -1908,6 +1912,11 @@ private:
         if (has_h && !has_w && ratio > 0) w = h * ratio;
         const float auto_w = w;
         w = fill ? std::max(0.0f, w) : clampWidth(b, std::max(0.0f, w), cb_width);
+        // A percentage max-width of no room at all is none of it: so a picture with max-width:
+        // 100% gives way in its box's min-content, as Chrome has it (CSS Sizing's compressible
+        // replaced elements; debian.org's logo made its flex column 80px wider than its twin's,
+        // and the picture with it). Not in a table cell's, which keeps it whole, as Chrome does.
+        if (!fill && cb_width == 0 && s.max_width.hasPercent() && measuring_cells_ == 0) w = 0;
         // max-width: 100% on an image keeps its shape.
         if (w != auto_w && !has_h && ratio > 0) h = w / ratio;
         b.width = w;
@@ -1999,7 +2008,9 @@ private:
                 Box& box = *c.box;
                 const float frame = frameOf(box);
                 const ComputedStyle& s = *box.style;
+                ++measuring_cells_;
                 float min_w = minContentWidth(box) + frame;
+                --measuring_cells_;
                 float max_w = preferredWidth(box) + frame;
                 // A width is what the column would like, not its least: squeezed, it goes
                 // down to its content's width (Chrome, standards and quirks alike).

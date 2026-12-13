@@ -876,6 +876,18 @@ std::optional<web::PageScript::Host::CanvasText> canvasText(const std::string& t
     return out;
 }
 
+// SVG <text>s' glyphs, inline or in an image (a background's, an <img>'s): the same fonts as
+// a canvas's fillText. (debian.org's banner, "The universal operating system", is text in its
+// background SVG: none was drawn.)
+const web::SvgTextResolver& svgTexts() {
+    static const web::SvgTextResolver texts = [](const std::string& text, const std::string& font, float scale) -> std::optional<web::SvgTextRun> {
+        auto got = canvasText(text, font, scale, true);
+        if (!got) return std::nullopt;
+        return web::SvgTextRun{std::move(got->mask), got->advance, got->ascent};
+    };
+    return texts;
+}
+
 std::vector<std::string> imageSources(const Page& page) {
     std::vector<std::string> out;
     int win_w = 0, win_h = 0;
@@ -3000,18 +3012,13 @@ private:
                     nh *= k;
                 }
                 const auto px = [](float v) { return static_cast<uint32_t>(std::clamp(std::ceil(v), 1.0f, 4096.0f)); };
-                auto r = std::make_shared<web::Raster>(img->svg->render(px(nw), px(nh)));
+                auto r = std::make_shared<web::Raster>(img->svg->render(px(nw), px(nh), &svgTexts()));
                 return r->empty() ? nullptr : r;
             }
             if (img->width == 0 || img->height == 0 || img->pixels.empty()) return nullptr;
             return std::make_shared<web::Raster>(web::Raster{img->width, img->height, img->pixels});
         };
-        // Its <text>s' glyphs: the same fonts as a canvas's fillText.
-        const web::SvgTextResolver texts = [](const std::string& text, const std::string& font, float scale) -> std::optional<web::SvgTextRun> {
-            auto got = canvasText(text, font, scale, true);
-            if (!got) return std::nullopt;
-            return web::SvgTextRun{std::move(got->mask), got->advance, got->ascent};
-        };
+        const web::SvgTextResolver& texts = svgTexts();
         if (const CachedRaster* r = cached(key, [&, pw = pw, ph = ph] {
                 return web::renderSvg(*node, pw, ph, styles, color, nullptr, &external, &pictures, &texts);
             }))
@@ -3129,10 +3136,10 @@ private:
                         // The whole picture at the size it's drawn at, then the part shown.
                         const float sw = std::max(1.0f, static_cast<float>(pw) / std::max(0.001f, op.u1 - op.u0));
                         const float sh = std::max(1.0f, static_cast<float>(ph) / std::max(0.001f, op.v1 - op.v0));
-                        out = croppedTo(loaded->svg->render(static_cast<uint32_t>(std::min(8192.0f, sw)), static_cast<uint32_t>(std::min(8192.0f, sh))), op);
+                        out = croppedTo(loaded->svg->render(static_cast<uint32_t>(std::min(8192.0f, sw)), static_cast<uint32_t>(std::min(8192.0f, sh)), &svgTexts()), op);
                         if (out.width != pw || out.height != ph) out = web::resampled(out, pw, ph);
                     } else {
-                        out = loaded->svg->render(pw, ph);
+                        out = loaded->svg->render(pw, ph, &svgTexts());
                     }
                 } else {
                     out.width = loaded->width;
@@ -4660,7 +4667,7 @@ private:
             auto r = std::make_shared<web::Raster>();
             if (img.svg) {
                 const web::SvgSize& z = img.svg->size();
-                *r = img.svg->render(static_cast<uint32_t>(z.width.value_or(300)), static_cast<uint32_t>(z.height.value_or(150)));
+                *r = img.svg->render(static_cast<uint32_t>(z.width.value_or(300)), static_cast<uint32_t>(z.height.value_or(150)), &svgTexts());
             } else {
                 r->width = img.width;
                 r->height = img.height;
@@ -4677,7 +4684,7 @@ private:
             auto r = std::make_shared<web::Raster>();
             if (image->svg) {
                 const web::SvgSize& z = image->svg->size();
-                *r = image->svg->render(static_cast<uint32_t>(z.width.value_or(300)), static_cast<uint32_t>(z.height.value_or(150)));
+                *r = image->svg->render(static_cast<uint32_t>(z.width.value_or(300)), static_cast<uint32_t>(z.height.value_or(150)), &svgTexts());
             } else {
                 r->width = image->width;
                 r->height = image->height;
