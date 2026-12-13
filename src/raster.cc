@@ -669,6 +669,84 @@ void Canvas::composite(const Canvas& layer, float opacity, const Canvas* mask, B
         }
 }
 
+namespace {
+
+// One box blur along rows (or, by stride, columns) of premultiplied RGBA, `r` each side.
+void boxBlur(std::vector<float>& px, std::vector<float>& tmp, uint32_t n_lines, uint32_t length, size_t line_step, size_t step, int r) {
+    if (r <= 0 || length == 0) return;
+    const float k = 1.0f / static_cast<float>(2 * r + 1);
+    for (uint32_t line = 0; line < n_lines; ++line) {
+        const size_t base = line * line_step;
+        for (uint32_t i = 0; i < length; ++i)
+            for (int c = 0; c < 4; ++c) tmp[i * 4 + c] = px[base + i * step + c];
+        float sum[4] = {0, 0, 0, 0};
+        const auto at = [&](int64_t i, int c) { return i < 0 || i >= static_cast<int64_t>(length) ? 0.0f : tmp[static_cast<size_t>(i) * 4 + c]; };
+        for (int64_t i = -r; i <= r; ++i)
+            for (int c = 0; c < 4; ++c) sum[c] += at(i, c);
+        for (uint32_t i = 0; i < length; ++i) {
+            for (int c = 0; c < 4; ++c) {
+                px[base + i * step + c] = sum[c] * k;
+                sum[c] += at(static_cast<int64_t>(i) + r + 1, c) - at(static_cast<int64_t>(i) - r, c);
+            }
+        }
+    }
+}
+
+}  // namespace
+
+void Canvas::gaussianBlur(float sx, float sy) {
+    // (The spec's box size for a deviation; past 100px of blur, no more.)
+    const auto radius = [](float sd) {
+        if (!(sd > 0.1f)) return 0;
+        const int d = static_cast<int>(std::floor(std::min(sd, 100.0f) * 3 * std::sqrt(2 * 3.14159265f) / 4 + 0.5f));
+        return std::max(1, d / 2);
+    };
+    const int rx = radius(sx), ry = radius(sy);
+    std::vector<float> tmp(static_cast<size_t>(std::max(width_, height_)) * 4);
+    for (int pass = 0; pass < 3; ++pass) {
+        boxBlur(px_, tmp, height_, width_, static_cast<size_t>(width_) * 4, 4, rx);
+        boxBlur(px_, tmp, width_, height_, 4, static_cast<size_t>(width_) * 4, ry);
+    }
+}
+
+void Canvas::offset(int dx, int dy) {
+    if (dx == 0 && dy == 0) return;
+    std::vector<float> out(px_.size(), 0.0f);
+    for (int64_t y = 0; y < height_; ++y) {
+        const int64_t sy = y - dy;
+        if (sy < 0 || sy >= height_) continue;
+        for (int64_t x = 0; x < width_; ++x) {
+            const int64_t sx = x - dx;
+            if (sx < 0 || sx >= width_) continue;
+            std::memcpy(&out[(static_cast<size_t>(y) * width_ + x) * 4], &px_[(static_cast<size_t>(sy) * width_ + sx) * 4], 4 * sizeof(float));
+        }
+    }
+    px_ = std::move(out);
+}
+
+void Canvas::alphaOnly() {
+    for (size_t i = 0; i < px_.size(); i += 4) px_[i] = px_[i + 1] = px_[i + 2] = 0;
+}
+
+void Canvas::flood(Color color, float opacity) {
+    const float a = color.a / 255.0f * std::clamp(opacity, 0.0f, 1.0f);
+    const float r = color.r / 255.0f * a, g = color.g / 255.0f * a, b = color.b / 255.0f * a;
+    for (size_t i = 0; i < px_.size(); i += 4) {
+        px_[i] = r;
+        px_[i + 1] = g;
+        px_[i + 2] = b;
+        px_[i + 3] = a;
+    }
+}
+
+void Canvas::keepWhere(const Canvas& by, bool inside) {
+    if (by.width_ != width_ || by.height_ != height_) return;
+    for (size_t i = 0; i < px_.size(); i += 4) {
+        const float k = inside ? by.px_[i + 3] : 1 - by.px_[i + 3];
+        for (int c = 0; c < 4; ++c) px_[i + c] *= k;
+    }
+}
+
 void Canvas::clearRect(int x, int y, int w, int h) {
     const int x0 = std::max(0, x), y0 = std::max(0, y);
     const int x1 = std::min<int64_t>(width_, static_cast<int64_t>(x) + w), y1 = std::min<int64_t>(height_, static_cast<int64_t>(y) + h);

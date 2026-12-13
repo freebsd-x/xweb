@@ -103,6 +103,16 @@ public:
     [[nodiscard]] Raster readRect(int x, int y, int w, int h) const;
     void writeRect(const Raster& image, int dx, int dy);
 
+    // For SVG filters, each over the whole canvas: blurred about as a Gaussian of these
+    // deviations, in pixels (three box blurs each way, as the spec allows); moved by whole
+    // pixels; only its alpha kept (SourceAlpha); filled with one colour; and kept only where
+    // `by` covers (operator in), or only where it doesn't (out).
+    void gaussianBlur(float sx, float sy);
+    void offset(int dx, int dy);
+    void alphaOnly();
+    void flood(Color color, float opacity);
+    void keepWhere(const Canvas& by, bool inside);
+
     void setClip(float x, float y, float w, float h);
     void resetClip();
     [[nodiscard]] Raster toRaster() const;

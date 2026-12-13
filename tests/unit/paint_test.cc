@@ -461,6 +461,28 @@ TEST(Svg, BlendModes) {
     EXPECT_EQ(rgb(45)[3], 255);
 }
 
+// filter: a Gaussian blur spreads a shape past its edge; a drop shadow (offset, flood,
+// composite in, merge under the shape) lands beside it; one we don't do draws plainly.
+TEST(Svg, Filters) {
+    const Raster r = svgOf("<svg width='120' height='40'><defs>"
+                           "<filter id='b'><feGaussianBlur stdDeviation='3'/></filter>"
+                           "<filter id='s'><feOffset in='SourceAlpha' dx='6' dy='0' result='o'/><feFlood flood-color='#00f'/>"
+                           "<feComposite in2='o' operator='in'/><feMerge><feMergeNode/><feMergeNode in='SourceGraphic'/></feMerge></filter>"
+                           "<filter id='x'><feTurbulence/></filter></defs>"
+                           "<rect x='10' y='10' width='20' height='20' fill='#f00' filter='url(#b)'/>"
+                           "<rect x='50' y='10' width='20' height='20' fill='#f00' filter='url(#s)'/>"
+                           "<rect x='90' y='10' width='20' height='20' fill='#0f0' filter='url(#x)'/></svg>", 120, 40);
+    EXPECT_GT(at(r, 8, 20).a, 20);    // blurred out past its left edge
+    EXPECT_LT(at(r, 8, 20).a, 200);
+    EXPECT_LT(at(r, 11, 20).a, 250);  // and softened inside it
+    EXPECT_EQ(at(r, 20, 20).r, 255);  // its middle still red
+    EXPECT_EQ(at(r, 60, 20).r, 255);  // the shape, over its shadow
+    EXPECT_EQ(at(r, 73, 20).b, 255);  // the blue shadow, 6px to the right
+    EXPECT_EQ(at(r, 73, 20).r, 0);
+    EXPECT_EQ(at(r, 77, 20).a, 0);
+    EXPECT_EQ(at(r, 100, 20).g, 255); // not done: drawn as it is
+}
+
 TEST(Svg, NaturalSize) {
     auto a = SvgImage::parse("<?xml version='1.0'?><svg width='40' height='20'></svg>");
     ASSERT_TRUE(a);
