@@ -3961,6 +3961,39 @@ public:
         if (sub.post) navigate(sub.url, Mode::New, sub);
         else navigate(sub.url, Mode::New);
     }
+    // A form of the page sent where it's aimed (the submitter's formtarget, else the form's
+    // target, else the page's <base target>): a frame of the page by that name loads it; the
+    // window does for none, _self, _top or _parent. _blank, or a name no frame has, is a new
+    // window: none here (no tabs), so the window, if the person sent it; a script's goes
+    // nowhere, as a browser blocks a window not asked for. (hani.co.kr's Taboola sends its
+    // reports by a form aimed at a hidden frame: the page was taken away for a JSON answer.)
+    void submitAt(const Page& page, const web::Node* form, const web::Node* submitter, web::FormSubmission sub, bool by_person) {
+        std::string target;
+        if (submitter && submitter->attr("formtarget")) target = *submitter->attr("formtarget");
+        else if (const std::string* t = form->attr("target")) target = *t;
+        const web::Node* named = nullptr;
+        bool have_base = false;
+        if (page.doc) {
+            std::vector<const web::Node*> todo{page.doc->root()};
+            while (!todo.empty() && !named) {
+                const web::Node* n = todo.back();
+                todo.pop_back();
+                if (!have_base && target.empty() && n->isHtml("base"))
+                    if (const std::string* t = n->attr("target")) target = *t, have_base = true;
+                if (!target.empty() && (n->isHtml("iframe") || n->isHtml("frame")))
+                    if (const std::string* name = n->attr("name"); name && *name == target) named = n;
+                todo.insert(todo.end(), n->children.rbegin(), n->children.rend());
+            }
+        }
+        std::string lower = target;
+        for (char& ch : lower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        // (Gone to after the event that sent it, not inside the script that did.)
+        if (named) XApplication::post([this, named, sub = std::move(sub), mine = generation_.load()] {
+            if (generation_.load() == mine) submitFrame(named, sub);   // (the page not gone on since)
+        });
+        else if (lower.empty() || lower == "_self" || lower == "_top" || lower == "_parent" || by_person) XApplication::post([this, sub = std::move(sub)] { submit(sub); });
+    }
+
     // A frame's form sent: the frame loads what it answers (a POST's body kept for its loader).
     void submitFrame(const web::Node* iframe, const web::FormSubmission& sub) {
         if (sub.post) frame_posts_[iframe] = sub;
@@ -4690,7 +4723,7 @@ private:
             return st;
         };
         host.submit = [this, raw](const web::Node* form) {
-            if (auto sub = web::submitForm(form, nullptr, raw->forms, raw->base, raw->charset)) XApplication::post([this, sub = std::move(*sub)] { submit(sub); });
+            if (auto sub = web::submitForm(form, nullptr, raw->forms, raw->base, raw->charset)) submitAt(*raw, form, nullptr, std::move(*sub), false);
         };
         host.focus = [this, raw](const web::Node* n) {
             if (!web::isTypedInto(web::controlKind(n))) return;
@@ -6073,8 +6106,7 @@ private:
         }
         auto sub = web::submitForm(form, submitter, page->forms, page->base, page->charset);
         if (!sub) return;
-        Browser* browser = browser_;
-        XApplication::post([browser, sub = std::move(*sub)] { browser->submit(sub); });
+        browser_->submitAt(*page, form, submitter, std::move(*sub), true);
     }
 
     // Tab and Shift+Tab: the next field that takes typing, in document order.
