@@ -82,6 +82,9 @@ constexpr uint64_t kMaxRasterCachePixels = 32'000'000;   // SVG, gradients and m
 constexpr size_t kMaxLocalFile = 32u << 20;
 constexpr auto kRelayoutEvery = std::chrono::milliseconds(200);
 constexpr size_t kFontWorkers = 4;
+// The longest a page's scripts wait for its stylesheets to be fetched before they're
+// fetched too.
+constexpr auto kScriptsAfterSheets = std::chrono::milliseconds(1500);
 constexpr int kImagesInFlight = 6;            // a page's pictures being fetched at once, its batches together
 constexpr int kImagesInFlightWithFonts = 2;   // while a web font comes: text first (brunch.co.kr's fonts shared
                                               // its CDN with a dozen 1 MB thumbnails, and took 8 s instead of 1)
@@ -4408,11 +4411,30 @@ private:
             // stylesheets are here (bbc.com: 0.2 s, its scripts 1 s), and they run after
             // that, as they come. (Modules are all waited for. Only this thread fills
             // page->scripts; nothing else reads them until they run.)
+            //
+            // Fetched once the stylesheets are here, though: the page is shown only then,
+            // and its scripts run only after that, so fetching (and parsing) them alongside
+            // just slowed the stylesheets (theverge.com's shown at 1.35 s, 0.42 s without).
+            // Not waited for long, a stylesheet's server being slow (XWEB_SCRIPTS_WITH_SHEETS=1:
+            // all together, as before).
+            std::mutex sheets_mutex;
+            std::condition_variable sheets_cv;
+            bool sheets_in = false;
             std::thread scripts([&] {
+                static const bool together = std::getenv("XWEB_SCRIPTS_WITH_SHEETS") != nullptr;
+                if (!together) {
+                    std::unique_lock lock(sheets_mutex);
+                    sheets_cv.wait_for(lock, kScriptsAfterSheets, [&] { return sheets_in; });
+                }
                 loadScripts(*page, generation_, mine);
                 mark("scripts fetched");
             });
             loadSheets(*page, generation_, mine);
+            {
+                std::lock_guard lock(sheets_mutex);
+                sheets_in = true;
+            }
+            sheets_cv.notify_all();
             mark("stylesheets fetched");
             if (generation_.load() == mine) {
                 std::vector<std::string> images = imageSources(*page);
