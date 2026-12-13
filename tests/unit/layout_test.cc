@@ -295,6 +295,15 @@ TEST(Forms, SelectWithoutAppearanceHasNoArrow) {
     EXPECT_EQ(arrows, 2);
 }
 
+TEST(Forms, SelectWithoutAppearanceIsAsWideAsItsWidestOption) {
+    // rust-lang.org's language menu (appearance: none, an arrow of its own): no room for ours,
+    // as in Chrome, or its nav wrapped a line; with its look it keeps the room.
+    const auto r = layout("<select id=n style='padding:0;border:0'><option>English (en-US)</option><option>es</option></select><br>"
+                          "<select id=a style='appearance:none;padding:0;border:0'><option>English (en-US)</option><option>es</option></select>");
+    EXPECT_NEAR(r.box("n").w - r.box("a").w, 20, 0.5);
+    EXPECT_NEAR(r.box("n").h - r.box("a").h, 2, 0.5);
+}
+
 TEST(Block, BlockButtonsShrinkToFit) {
     // developer.mozilla.org's search: a display:flex <button> with margin: 0 auto is as wide
     // as its text, centred; with a width it has that.

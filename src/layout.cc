@@ -1867,8 +1867,11 @@ private:
             const FontSpec font = fontOf(s);
             float widest = 0;
             for (const Node* o : optionsOf(n)) widest = std::max(widest, text_.width(optionLabel(o), font));
-            natural_w = widest + 20;   // the arrow's room
-            natural_h = lineHeightOf(s) + 2;
+            // The arrow's room, and a little height: not when the page draws its own (appearance:
+            // none, as Chromium has it; rust-lang.org's language menu, 20px too wide, pushed its
+            // page down a line).
+            natural_w = widest + (s.appearance_none ? 0 : 20);
+            natural_h = lineHeightOf(s) + (s.appearance_none ? 0 : 2);
             b.last_baseline = text_.ascent(font) + (natural_h - text_.ascent(font) - text_.descent(font)) / 2;
         } else if (n->isHtml("progress") || n->isHtml("meter")) {
             natural_w = 160;
