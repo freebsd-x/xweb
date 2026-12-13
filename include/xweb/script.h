@@ -53,6 +53,10 @@ public:
         std::function<void(std::string_view level, const std::string& text)> console;
         std::function<void(const std::string& url)> navigate;
         std::function<std::optional<ElementRect>(const Node*)> rect;
+        // The same from the layout there is, not laid out again for what's changed since
+        // (IntersectionObserver's checks, as a browser's come after a frame's layout).
+        // Unset: as `rect`.
+        std::function<std::optional<ElementRect>(const Node*)> rect_as_laid_out;
         // A text node's boxes, a line's worth each, on the page (for a Range over it).
         std::function<std::vector<ElementRect>(const Node* text)> text_rects;
         // The element shown at a point of the page (not the window); null if none.

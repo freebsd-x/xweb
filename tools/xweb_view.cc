@@ -4534,6 +4534,19 @@ private:
             }
             return std::nullopt;
         };
+        // (The page drawn is laid out again at each frame it's changed by then.)
+        host.rect_as_laid_out = [this, raw = page.get()](const web::Node* n) -> std::optional<web::ElementRect> {
+            if (raw->script && raw->script->inFrame(n)) {
+                const std::shared_ptr<Page> in = node_->liveFrameFor(*raw, n);
+                return in ? node_->frameRectOf(in.get(), n) : std::nullopt;
+            }
+            if (node_->page() != raw) return std::nullopt;
+            if (const web::ElementBox* b = node_->boxOf(n)) {
+                const float shift = node_->pinShift(b->pin);
+                return web::ElementRect{b->x, b->y + shift, b->w, b->h, b->lx, b->ly + shift, b->lw, b->lh};
+            }
+            return std::nullopt;
+        };
         host.text_rects = [this, raw = page.get()](const web::Node* n) {
             if (raw->script && raw->script->inFrame(n)) {
                 const std::shared_ptr<Page> in = node_->liveFrameFor(*raw, n);

@@ -843,6 +843,34 @@ const char* const kScriptPrelude = R"JS(
     const r = el.getBoundingClientRect();
     return { x: r.x, y: r.y, width: r.width, height: r.height, top: r.top, left: r.left, right: r.right, bottom: r.bottom };
   }
+  // By the last layout, not laid out again for it: what a check after the first goes by.
+  // (Each forced a layout of the whole page while it was changing: daum.net's ad widget's
+  // targets, polled, took 945 of them in its first seconds, 340 ms.)
+  const noRect = { x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 };
+  const rectAsLaidOut = global.__xwebRectAsLaidOut;
+  delete global.__xwebRectAsLaidOut;
+  function entryRectAsLaidOut(el) {
+    if (typeof rectAsLaidOut !== 'function') return entryRect(el);
+    return rectAsLaidOut(el) || noRect;
+  }
+  // As a browser says what's newly observed: after the next frame's layout (the turn after
+  // its frame callbacks, when it's been laid out and drawn), not laying it out for each.
+  // (Or a while on, if no frame comes.) Those asked for meanwhile wait together.
+  let layoutWaiters = null;
+  function afterLayout(fn) {
+    if (layoutWaiters) { layoutWaiters.push(fn); return; }
+    layoutWaiters = [fn];
+    let done = false;
+    const run = () => {
+      if (done) return;
+      done = true;
+      const list = layoutWaiters;
+      layoutWaiters = null;
+      for (const f of list) f();
+    };
+    requestAnimationFrame(() => setTimeout(run, 0));
+    setTimeout(run, 100);
+  }
   // IntersectionObserver: each target's crossing in or out of the viewport, said when
   // it's first observed and again whenever it changes (scrolling, or the page moving).
   const liveObservers = new Set();
@@ -879,7 +907,7 @@ const char* const kScriptPrelude = R"JS(
       this._targets.add(el);
       this._fresh.add(el);
       liveObservers.add(this);
-      setTimeout(() => this._check(true), 0);
+      afterLayout(() => this._check(true));
       keepChecking(true);
     }
     _check(firstOnly) {
@@ -889,7 +917,7 @@ const char* const kScriptPrelude = R"JS(
       for (const target of this._targets) {
         const fresh = this._fresh.has(target);
         if (firstOnly && !fresh) continue;
-        const r = entryRect(target);
+        const r = entryRectAsLaidOut(target);
         const visible = (r.width > 0 || r.height > 0) && r.bottom > -m && r.top < vh + m && r.right > -m && r.left < vw + m;
         if (!fresh && this._state.get(target) === visible) continue;
         this._fresh.delete(target);

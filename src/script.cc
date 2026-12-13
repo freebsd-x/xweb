@@ -683,6 +683,29 @@ void PageScript::Impl::installElement() {
         rt.put(o, u"bottom", Value::number(r.y - sy + r.h), js::kDefaultFlags);
         return Value::object(o);
     });
+    // __xwebRectAsLaidOut(element): its box in the viewport by the last layout, as
+    // getBoundingClientRect's (not laid out again for it), or null if it had none.
+    method(rt.global(), u"__xwebRectAsLaidOut", 1, [self](Runtime& rt, const Value&, Args a) {
+        const Value v = arg(a, 0);
+        Node* n = v.isObject() ? self->node(v) : nullptr;
+        if (!n || !n->isElement()) return Value::null();
+        const auto& get = self->host.rect_as_laid_out ? self->host.rect_as_laid_out : self->host.rect;
+        if (!get) return Value::null();
+        const std::optional<ElementRect> got = get(n);
+        if (!got) return Value::null();
+        const ElementRect& r = *got;
+        const float sy = self->scrolledAt(n);
+        Object* o = rt.newObject();
+        rt.put(o, u"x", Value::number(r.x), js::kDefaultFlags);
+        rt.put(o, u"y", Value::number(r.y - sy), js::kDefaultFlags);
+        rt.put(o, u"left", Value::number(r.x), js::kDefaultFlags);
+        rt.put(o, u"top", Value::number(r.y - sy), js::kDefaultFlags);
+        rt.put(o, u"width", Value::number(r.w), js::kDefaultFlags);
+        rt.put(o, u"height", Value::number(r.h), js::kDefaultFlags);
+        rt.put(o, u"right", Value::number(r.x + r.w), js::kDefaultFlags);
+        rt.put(o, u"bottom", Value::number(r.y - sy + r.h), js::kDefaultFlags);
+        return Value::object(o);
+    });
     // __xwebTextRects(text node): its boxes as [x, y, width, height], in the viewport.
     method(rt.global(), u"__xwebTextRects", 1, [self](Runtime& rt, const Value&, Args a) {
         std::vector<Value> out;

@@ -781,6 +781,34 @@ TEST(Script, IntersectionObserversSayWhatsInView) {
     EXPECT_NE(p.console.find("log:seen a true\n"), std::string::npos) << p.console;
 }
 
+// An IntersectionObserver goes by the layout there is, after the next frame's (scrolling's
+// check here as much as its first), not laying the page out again for its targets.
+TEST(Script, IntersectionObserversLookAgainByTheLastLayout) {
+    auto doc = parseHtml(R"(<body><div id=a></div><script>
+        const io = new IntersectionObserver(es => es.forEach(e => console.log('seen', e.target.id, e.isIntersecting)));
+        io.observe(document.getElementById('a'));
+        </script>)");
+    std::string console;
+    int forced = 0, laid = 0;
+    float y = 20;
+    PageScript::Host host;
+    host.url = "https://example.org/";
+    host.base = host.url;
+    host.console = [&console](std::string_view, const std::string& text) { console += text + "\n"; };
+    host.rect = [&forced](const Node*) { ++forced; return std::optional<ElementRect>(ElementRect{10, 20, 300, 40}); };
+    host.rect_as_laid_out = [&laid, &y](const Node*) { ++laid; return std::optional<ElementRect>(ElementRect{10, y, 300, 40}); };
+    PageScript script(*doc, host);
+    script.run([](const std::string&) { return std::nullopt; });
+    for (int i = 0; i < 3; ++i) script.tick();
+    EXPECT_EQ(console, "seen a true\n");
+    y = 5000;   // (moved down since)
+    script.scrolled();
+    script.tick();
+    EXPECT_EQ(console, "seen a true\nseen a false\n");
+    EXPECT_EQ(laid, 2);
+    EXPECT_EQ(forced, 0);
+}
+
 TEST(Script, DOMParserMakesDocumentsOfItsOwn) {
     Page p(R"(<body><p id=x>page</p><script>
         const d = new DOMParser().parseFromString('<title>T</title><p id=x>parsed<script>console.log("ran!")<\/script>', 'text/html');
