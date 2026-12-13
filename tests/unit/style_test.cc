@@ -1786,7 +1786,11 @@ TEST(Restyle, SheetsInPart) {
                 }
                 case 2: {
                     auto& css = elementById(*doc, rnd(2) ? "s" : "t")->adopted_css;
-                    if (!css.empty()) css.erase(css.begin() + rnd(static_cast<uint32_t>(css.size())));
+                    if (!css.empty()) {
+                        const auto at = css.begin() + rnd(static_cast<uint32_t>(css.size()));
+                        if (std::getenv("FUZZ_TRACE")) std::fprintf(stderr, "step %d unadopt %s\n", k, (*at)->c_str());
+                        css.erase(at);
+                    }
                     break;
                 }
                 case 3: {   // a <style> put in somewhere
@@ -1810,6 +1814,7 @@ TEST(Restyle, SheetsInPart) {
                     Node* st = sheets[i];
                     sheets.erase(sheets.begin() + static_cast<ptrdiff_t>(i));
                     Node* parent = st->parent;
+                    if (std::getenv("FUZZ_TRACE")) std::fprintf(stderr, "step %d style out of %s: %s\n", k, parent->name.c_str(), st->children[0]->data.c_str());
                     parent->remove(st);
                     attributes.push_back(parent);
                     attributes.push_back(st);
@@ -1843,6 +1848,135 @@ TEST(Restyle, SheetsInPart) {
         }
     }
     EXPECT_GT(in_part, steps / 3);   // (most of them, not all falling back)
+}
+
+// What's kept of a sibling selector's elements when others are put in among them: an
+// element nothing looks at, put between `.a` and the `p` after it, stops `.a + p`; one put
+// before them changes nothing of the `p` (nor of a :first-child's after the first).
+TEST(Restyle, SiblingPutInBetween) {
+    auto doc = parseHtml("<!doctype html><style>.a + p{color:rgb(200,0,0)} .a ~ i{color:rgb(0,200,0)} b:first-child{font-size:30px}"
+                         "</style><body id=body><b id=f></b><div class=a id=a></div><p id=t></p><u id=u></u><i id=i></i></body>");
+    auto styles = std::make_unique<StyledDocument>(*doc, css::MediaContext{800, 600});
+    ASSERT_EQ(styles->styleOf(elementById(*doc, "t"))->color.r, 200);
+    const ComputedStyle* t_before = styles->styleOf(elementById(*doc, "t"));
+    const auto again = [&] {
+        styles = std::make_unique<StyledDocument>(*doc, css::MediaContext{800, 600}, StyledDocument::SheetLoader{}, StyledDocument::ChMeasure{}, nullptr, styles.get());
+        expectSameAsFresh(*doc, *styles, "siblings");
+    };
+    Node* body = elementById(*doc, "body");
+    Node* e = doc->make(NodeType::Element);
+    e->name = "span";
+    e->ns = Namespace::Html;
+    body->insertBefore(e, body->children[0]);   // first of all
+    again();
+    EXPECT_EQ(styles->styleOf(elementById(*doc, "t")), t_before);   // kept, the very one
+    EXPECT_EQ(styles->styleOf(elementById(*doc, "f"))->font_size, 16);
+    Node* x = doc->make(NodeType::Element);
+    x->name = "span";
+    x->ns = Namespace::Html;
+    body->insertBefore(x, elementById(*doc, "t"));   // between .a and the p
+    again();
+    EXPECT_EQ(styles->styleOf(elementById(*doc, "t"))->color.r, 0);
+    EXPECT_EQ(styles->styleOf(elementById(*doc, "i"))->color.g, 200);
+}
+
+// Elements put in, taken out and changed at random under rules looking at siblings
+// (`+`, `~`, :nth-child, :first-of-type, :has()), styled again keeping what's kept (all
+// of it walked, and only what changed): as styling it all gives.
+TEST(Restyle, SiblingsPutInAndTakenOut) {
+    uint32_t seed = std::getenv("FUZZ_SEED") ? static_cast<uint32_t>(std::atoi(std::getenv("FUZZ_SEED"))) : 23;
+    const int rounds = std::getenv("FUZZ_ROUNDS") ? std::atoi(std::getenv("FUZZ_ROUNDS")) : 30;
+    const auto rnd = [&seed](uint32_t n) {
+        seed = seed * 1664525 + 1013904223;
+        return (seed >> 8) % n;
+    };
+    const std::string classes[] = {"a", "b", "c", "d"}, tags[] = {"div", "p", "span", "li", "iframe"};
+    const auto simple = [&]() -> std::string {
+        switch (rnd(14)) {
+            case 0: return tags[rnd(5)];
+            case 1: return "." + classes[rnd(4)] + ":first-child";
+            case 2: return ":first-child";
+            case 3: return tags[rnd(4)] + ":nth-child(" + std::to_string(rnd(3) + 1) + "n)";
+            case 4: return ":nth-child(2n+1)";
+            case 5: return tags[rnd(4)] + ":first-of-type";
+            case 6: return ":nth-of-type(" + std::to_string(rnd(3) + 1) + ")";
+            case 7: return "." + classes[rnd(4)] + ":has(+ ." + classes[rnd(4)] + ")";
+            case 8: return tags[rnd(4)] + ":has(." + classes[rnd(4)] + ")";
+            case 9: return ":nth-child(odd of ." + classes[rnd(4)] + ")";
+            case 10: return ":only-child";
+            case 11: return "[data-x]";
+            default: return "." + classes[rnd(4)];
+        }
+    };
+    const auto rule = [&] {
+        std::string css = simple();
+        for (uint32_t n = rnd(3); n; --n) css += std::string(rnd(3) == 0 ? " " : rnd(3) == 0 ? ">" : rnd(2) ? "+" : "~") + simple();
+        return css + "{color:rgb(" + std::to_string(rnd(250) + 1) + ",0,0)}";
+    };
+    size_t parts = 0;
+    for (int r = 0; r < rounds; ++r) {
+        std::string css;
+        for (uint32_t n = rnd(4) + 2; n; --n) css += rule();
+        std::string html = "<!doctype html><style>" + css + "</style><body id=body>";
+        for (int i = 0; i < 30; ++i) html += "<" + tags[rnd(4)] + " class='" + classes[rnd(4)] + "'>" + (rnd(3) ? "</div></p></span></li>" : "");
+        auto doc = parseHtml(html);
+        auto styles = std::make_unique<StyledDocument>(*doc, css::MediaContext{800, 600});
+        const auto elements = [&] {
+            std::vector<Node*> all;
+            std::vector<Node*> todo{elementById(*doc, "body")};
+            while (!todo.empty()) {
+                Node* n = todo.back();
+                todo.pop_back();
+                all.push_back(n);
+                for (Node* c : n->children)
+                    if (c->isElement()) todo.push_back(c);
+            }
+            return all;
+        };
+        for (int k = 0; k < 25; ++k) {
+            std::vector<Node*> all = elements();
+            Node* const n = all[rnd(static_cast<uint32_t>(all.size()))];
+            std::vector<const Node*> attributes;
+            switch (rnd(4)) {
+                case 0: case 1: {   // one put in, anywhere among n's children
+                    // (Half of them what no rule looks at, as an ad's <iframe> or a script's <em>.)
+                    Node* e = doc->make(NodeType::Element);
+                    const bool unseen = rnd(2);
+                    e->name = unseen ? "em" : tags[rnd(5)];
+                    e->ns = Namespace::Html;
+                    if (!unseen && rnd(2)) e->attrs.push_back({"class", classes[rnd(4)]});
+                    n->insertBefore(e, n->children.empty() || rnd(3) == 0 ? nullptr : n->children[rnd(static_cast<uint32_t>(n->children.size()))]);
+                    attributes.push_back(n);
+                    break;
+                }
+                case 2: {   // n taken out
+                    if (!n->parent || n == elementById(*doc, "body")) break;
+                    Node* parent = n->parent;
+                    parent->remove(n);
+                    attributes.push_back(parent);
+                    attributes.push_back(n);
+                    break;
+                }
+                default:
+                    setAttribute(n, rnd(3) ? "class" : "data-x", classes[rnd(4)]);
+                    attributes.push_back(n);
+                    break;
+            }
+            std::unique_ptr<StyledDocument> made;
+            if (rnd(2))
+                made = StyledDocument::withStyleAttributes({}, attributes, *doc, css::MediaContext{800, 600}, StyledDocument::SheetLoader{},
+                                                           StyledDocument::ChMeasure{}, nullptr, *styles);
+            if (made) ++parts;
+            else made = std::make_unique<StyledDocument>(*doc, css::MediaContext{800, 600}, StyledDocument::SheetLoader{}, StyledDocument::ChMeasure{}, nullptr, styles.get());
+            styles = std::move(made);
+            expectSameAsFresh(*doc, *styles, css.c_str());
+            if (::testing::Test::HasFailure()) {
+                std::fprintf(stderr, "round %d step %d\n", r, k);
+                return;
+            }
+        }
+    }
+    EXPECT_GT(parts, 0u);
 }
 
 // Style attributes changed at random, styled again with only those: as styling it all gives.

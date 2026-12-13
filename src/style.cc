@@ -2223,6 +2223,11 @@ struct Notes {
     std::unordered_set<uint32_t> state_anchors_;
     bool follow_any_ = false, follow_exact_any_ = false;
     std::unordered_set<uint32_t> follow_anchors_, follow_exact_anchors_;   // (exact: :nth-last-*)
+    // What's asked of the siblings before an element (precedingPrint): whether it's the
+    // first (of its type); how many there are (:nth-child, :nth-of-type), of any element or
+    // these; and which of them a `+` or `~` can match, of any or these.
+    bool precede_first_ = false, precede_exact_any_ = false, sib_left_any_ = false;
+    std::unordered_set<uint32_t> precede_exact_anchors_, sib_left_anchors_;
     std::unordered_set<std::string> inherit_used_;   // properties a rule gives `inherit`
     std::vector<const CompoundSelector*> has_args_;   // what the :has()s with no anchor look for
     bool has_args_siblings_ = false;                  // one among later siblings
@@ -2253,6 +2258,11 @@ struct Notes {
         follow_exact_any_ |= o.follow_exact_any_;
         all(follow_anchors_, o.follow_anchors_);
         all(follow_exact_anchors_, o.follow_exact_anchors_);
+        precede_first_ |= o.precede_first_;
+        precede_exact_any_ |= o.precede_exact_any_;
+        sib_left_any_ |= o.sib_left_any_;
+        all(precede_exact_anchors_, o.precede_exact_anchors_);
+        all(sib_left_anchors_, o.sib_left_anchors_);
         all(inherit_used_, o.inherit_used_);
         has_args_.insert(has_args_.end(), o.has_args_.begin(), o.has_args_.end());
         has_args_siblings_ |= o.has_args_siblings_;
@@ -2782,19 +2792,24 @@ public:
         bool precise = true;
         const bool frames_changed = fresh.count(featureHash('k', "animation")) != 0;
         {
-            const auto* a = static_cast<const Cached*>(previous_->index_kept_.get());
-            const auto* b = static_cast<const Cached*>(index_kept_.get());
-            const auto in = [](const Cached* c, const SheetUse& u) {
-                return std::any_of(c->uses.begin(), c->uses.end(), [&](const SheetUse& v) { return v.sheet == u.sheet; });
+            // The sheets between those the same at the start and at the end, as setLineage
+            // has them (by where they are: two alike are one parsed sheet, and one of them
+            // taken out is a change all the same).
+            const std::vector<SheetUse>& a = static_cast<const Cached*>(previous_->index_kept_.get())->uses;
+            const std::vector<SheetUse>& b = static_cast<const Cached*>(index_kept_.get())->uses;
+            const auto same = [](const SheetUse& x, const SheetUse& y) {
+                return x.sheet == y.sheet && x.origin == y.origin && x.to_ua == y.to_ua && x.url == y.url;
             };
+            size_t front = 0, back = 0;
+            while (front < a.size() && front < b.size() && same(a[front], b[front])) ++front;
+            while (front + back < a.size() && front + back < b.size() && same(a[a.size() - 1 - back], b[b.size() - 1 - back])) ++back;
+            const auto changed_in = [&](const std::vector<SheetUse>& uses, size_t i) { return i >= front && i + back < uses.size(); };
             // @keyframes put in or taken out: the rules, of any sheet, naming them too.
             std::unordered_set<std::string> frames;
-            for (const SheetUse& u : b->uses)
-                if (!in(a, u))
-                    for (const css::KeyframesRule& k : u.sheet->keyframes) frames.insert(k.name);
-            for (const SheetUse& u : a->uses)
-                if (!in(b, u))
-                    for (const css::KeyframesRule& k : u.sheet->keyframes) frames.insert(k.name);
+            for (size_t i = front; i + back < b.size(); ++i)
+                for (const css::KeyframesRule& k : b[i].sheet->keyframes) frames.insert(k.name);
+            for (size_t i = front; i + back < a.size(); ++i)
+                for (const css::KeyframesRule& k : a[i].sheet->keyframes) frames.insert(k.name);
             if (frames_changed && frames.empty()) precise = false;   // (can't be told what salted them)
             const auto take = [&](const SheetUse& u, bool naming) {
                 for (const css::Rule& rule : u.sheet->rules) {
@@ -2832,11 +2847,10 @@ public:
                     }
                 }
             };
-            for (const SheetUse& u : b->uses)
-                if (!in(a, u)) take(u, false);
-                else if (!frames.empty()) take(u, true);
-            for (const SheetUse& u : a->uses)
-                if (!in(b, u)) take(u, false);
+            for (size_t i = 0; i < b.size(); ++i)
+                if (changed_in(b, i)) take(b[i], false);
+                else if (!frames.empty()) take(b[i], true);
+            for (size_t i = front; i + back < a.size(); ++i) take(a[i], false);
             if (rules.size() > 2000) precise = false;
         }
         const auto matched = [&](const Node* el) {
@@ -3144,6 +3158,7 @@ private:
                 if (!sibling_matters_) sibling_matters_ = looksAtSiblings(sel);
                 noteAttributes(sel);
                 noteFollowing(sel);
+                notePreceding(sel);
                 noteStates(sel);
                 index(sel, rule, origin);
             }
@@ -6597,7 +6612,15 @@ private:
     // Everything about the element itself a selector can ask.
     uint64_t ownPrint(const Node* el) {
         if (const auto it = own_prints_.find(el); it != own_prints_.end()) return it->second;
-        uint64_t h = mix(1469598103934665603ull, reinterpret_cast<uintptr_t>(el));
+        const uint64_t h = mix(mix(1469598103934665603ull, reinterpret_cast<uintptr_t>(el)), traitsPrint(el));
+        own_prints_[el] = h;
+        return h;
+    }
+    // That, but not which element it is: what a selector sees of one (two alike are alike to
+    // it but for where they are, which precedingPrint has).
+    uint64_t traitsPrint(const Node* el) {
+        if (const auto it = trait_prints_.find(el); it != trait_prints_.end()) return it->second;
+        uint64_t h = 1469598103934665603ull;
         h = mixText(h, el->name);
         h = mix(h, static_cast<uint64_t>(el->ns));
         h = mix(h, static_cast<uint64_t>(el->custom_state));
@@ -6625,26 +6648,53 @@ private:
                 if (sel && sel->isHtml("select")) h = mix(h, static_cast<uint64_t>(f->selected(sel) + 7));
             }
         }
-        own_prints_[el] = h;
+        trait_prints_[el] = h;
         return h;
     }
 
-    // The element siblings before one: all that `+`, `~`, :first-child and :nth-child see
-    // (with no :last-child and the like, a sibling added after it changes nothing of it: a
-    // script adding to the end of the body restyled all of a 9000-element page).
+    // What selectors can see of the element siblings before one (with no :last-child and
+    // the like, a sibling added after it changes nothing of it: a script adding to the end
+    // of the body restyled all of a 9000-element page): whether it's the first (of its
+    // type); how many there are, where :nth-child is asked of it; and of those a `+` or `~`
+    // can match, what they are, in order, a run of others between them as one. (With every
+    // one of them, and which element each was, a script putting an <iframe> at the start of
+    // daum.net's body restyled all 3000 elements after it, 40-55 ms a time.)
     uint64_t precedingPrint(const Node* el) {
         if (const auto it = preceding_prints_.find(el); it != preceding_prints_.end()) return it->second;
         const Node* parent = el->parent;
         if (!parent) return 0;
+        const bool sequence = sib_left_any_ || !sib_left_anchors_.empty() || (uses_has_ && (has_context_ || !has_context_anchors_.empty()));
+        const bool counts = precede_exact_any_ || !precede_exact_anchors_.empty();
+        const bool types = precede_first_ || counts;
+        std::unordered_map<std::string_view, uint32_t> of_type;
+        uint32_t count = 0;
         uint64_t h = 0xC0FFEE;
-        for (const Node* c : parent->children)
-            if (c->isElement()) {
-                preceding_prints_[c] = h;
-                h = mix(h, ownPrint(c));
-                // One a :has() is asked of for those after it (`a:has(~ .b) + c`, `a:has(.b) ~ c`):
-                // all that :has() could see, too.
-                if (uses_has_ && contextAnchor(c)) h = mix(h, anchorPrint(c));
+        bool gap = false;
+        for (const Node* c : parent->children) {
+            if (!c->isElement()) continue;
+            uint64_t p = h;
+            const uint32_t typed = types ? of_type[c->name] : 0;
+            if (precede_first_) p = mix(p, (count == 0 ? 1u : 0u) | (typed == 0 ? 2u : 0u));
+            if (precede_exact_any_ || anchorIn(c, precede_exact_anchors_)) p = mix(mix(p, count + 0x100u), typed + 0x200u);
+            preceding_prints_[c] = p;
+            ++count;
+            if (types) ++of_type[c->name];
+            if (!sequence) continue;
+            // One a :has() is asked of for those after it (`a:has(~ .b) + c`, `a:has(.b) ~ c`):
+            // all that :has() could see, too.
+            const bool context = uses_has_ && contextAnchor(c);
+            if (sib_left_any_ || context || anchorIn(c, sib_left_anchors_)) {
+                // (And where it is: `p:nth-child(2n) + .c`, `:last-child ~ .c`.)
+                h = mix(p, traitsPrint(c));
+                if (follow_exact_any_ || anchorIn(c, follow_exact_anchors_)) h = mix(h, followingPrint(c, true));
+                else if (follow_any_ || anchorIn(c, follow_anchors_)) h = mix(h, followingPrint(c, false));
+                if (context) h = mix(h, anchorPrint(c));
+                gap = false;
+            } else if (!gap) {
+                h = mix(h, 0x6A9);
+                gap = true;
             }
+        }
         const auto it = preceding_prints_.find(el);
         return it != preceding_prints_.end() ? it->second : 0;
     }
@@ -6723,6 +6773,41 @@ private:
                 for (const SimpleSelector& y : c.simple)
                     if (asksForFollowing(y, exact)) return true;
         return false;
+    }
+
+    // What an element must have to be one of a compound, as anchorIn tells (0: nothing).
+    static uint32_t anchorOf(const CompoundSelector& c) {
+        for (const SimpleSelector& y : c.simple) {
+            if (y.kind == SimpleKind::Type) return featureHash('t', y.name);
+            if (y.kind == SimpleKind::Id) return featureHash('i', y.name);
+            if (y.kind == SimpleKind::Class) return featureHash('c', y.name);
+            if (y.kind == SimpleKind::Attribute && y.op == AttrOp::Equals && !y.case_insensitive) return featureHash('v', lower(y.name) + '=' + y.value);
+            if (y.kind == SimpleKind::Attribute) return featureHash('a', lower(y.name));
+        }
+        return 0;
+    }
+    // What's asked of earlier siblings (see precede_first_): the compounds before a `+` or
+    // `~`, and those with :nth-child and the like (in :is(), :not() and :has() too).
+    void notePreceding(const ComplexSelector& sel) {
+        for (size_t i = 0; i < sel.parts.size(); ++i) {
+            const CompoundSelector& c = sel.parts[i];
+            if (i + 1 < sel.parts.size() && (sel.parts[i + 1].combinator == Combinator::NextSibling || sel.parts[i + 1].combinator == Combinator::SubsequentSibling)) {
+                if (const uint32_t f = anchorOf(c)) sib_left_anchors_.insert(f);
+                else sib_left_any_ = true;
+            }
+            for (const SimpleSelector& x : c.simple) {
+                if (x.kind == SimpleKind::PseudoClass) {
+                    if (x.name == "first-child" || x.name == "only-child" || x.name == "first-of-type" || x.name == "only-of-type") precede_first_ = true;
+                    if (x.name == "nth-child" || x.name == "nth-of-type") {
+                        // (`of S`: which of them are S, of any of them.)
+                        if (!x.args.empty()) precede_exact_any_ = sib_left_any_ = true;
+                        else if (const uint32_t f = anchorOf(c)) precede_exact_anchors_.insert(f);
+                        else precede_exact_any_ = true;
+                    }
+                }
+                for (const ComplexSelector& a : x.args) notePreceding(a);
+            }
+        }
     }
 
     // The compounds asking about siblings after: what an element must have to be asked
@@ -7199,7 +7284,7 @@ private:
     std::pmr::monotonic_buffer_resource pool_{size_t{1} << 20};
     std::pmr::unordered_map<const Node*, uint64_t> subtree_prints_{&pool_};
     const StyledDocument* previous_ = nullptr;
-    std::pmr::unordered_map<const Node*, uint64_t> own_prints_{&pool_}, preceding_prints_{&pool_},
+    std::pmr::unordered_map<const Node*, uint64_t> own_prints_{&pool_}, trait_prints_{&pool_}, preceding_prints_{&pool_},
         following_exact_{&pool_}, following_any_{&pool_};
     bool copy_kept_ = false;
     std::vector<const Node*> hosts_;   // elements with a shadow root, as the walk for sheets met them
