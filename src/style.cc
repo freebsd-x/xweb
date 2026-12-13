@@ -2690,6 +2690,17 @@ public:
                 if (all.size() > 20000) { why_not_ = "too many"; return false; }
             }
         }
+        // What's kept with nothing changed in it keeps what's in it too, unwalked (an element
+        // put in daum.net's <body> had all its 3000 elements visited to find them kept, 10-30
+        // ms): not where what's in it is keyed by more than it (fonts come, other rules, a
+        // container's size), nor with styles copied over.
+        static const bool no_skip = std::getenv("XWEB_NO_SKIP_KEPT") != nullptr;
+        skip_kept_ = !no_skip && previous_ && !copy_kept_ && index_kept_ == previous_->index_kept_ &&
+                     previous_->media_.fonts == out_.media_.fonts;
+        if (skip_kept_)
+            for (const Node* n : all)
+                for (const Node* p = n; p && p->isElement(); p = p->parent)
+                    if (!on_path_.insert(p).second) break;
         bool same = true;
         for (const Node* n : all) {
             std::vector<const Node*> chain;
@@ -2731,7 +2742,15 @@ public:
                 parent_key = children_key;
                 parent_full_key = key;
             }
-            if (shown) {
+            if (shown && skip_kept_) {
+                // Each out as it's walked, and in again as it's now (what's skipped stays).
+                const size_t visited = dbg_visited_, erased = dbg_erased_, kept = dbg_kept_;
+                erase_as_walked_ = true;
+                walk(n, *parent, chain.size() - 1, doc_p_, nullptr, parent_key, parent_full_key);
+                erase_as_walked_ = false;
+                const size_t now = dbg_visited_ - visited;
+                same = same && dbg_erased_ - erased == now && dbg_kept_ - kept == now;
+            } else if (shown) {
                 // All in it, out; and in again as it's now.
                 size_t had = 0;
                 std::vector<const Node*> todo{n};
@@ -3085,7 +3104,11 @@ public:
                          has_context_, dbg_why_);
     }
     const char* dbg_why_ = "";   // why nothing could be kept (XWEB_DEBUG_RESTYLE)
-    size_t dbg_kept_ = 0, dbg_roots_ = 0, dbg_shared_ = 0, dbg_visited_ = 0;
+    size_t dbg_kept_ = 0, dbg_roots_ = 0, dbg_shared_ = 0, dbg_visited_ = 0, dbg_erased_ = 0, dbg_skipped_ = 0;
+    // restyle(): kept elements with nothing changed in them left unwalked (on_path_: those
+    // with something that changed in them, or that changed).
+    bool skip_kept_ = false, erase_as_walked_ = false;
+    std::unordered_set<const Node*> on_path_;
 
 private:
     // A script's sheet: its text's looked up by where it is, not by what it is.
@@ -7242,10 +7265,30 @@ private:
     void walk(const Node* el, const ComputedStyle& parent, size_t depth, const Scope* scope, const Node* slot, uint64_t parent_key = 0,
               uint64_t parent_full_key = 0) {
         if (depth > kMaxStyledDepth) return;
+        if (erase_as_walked_ && out_.keys_.erase(el)) {
+            ++dbg_erased_;
+            out_.styles_.erase(el);
+            out_.before_.erase(el);
+            out_.after_.erase(el);
+            out_.placeholder_.erase(el);
+            out_.backdrop_.erase(el);
+            out_.has_prints_.erase(el);
+        }
+        const size_t kept_before = dbg_kept_;
         const auto [style, key, children_key] = visit(el, parent, scope, slot, parent_key, parent_full_key);
         const ComputedStyle& s = *style;
         // Nothing below gets a box; but an SVG's hidden parts can still be drawn by <use>.
-        if (s.display == Display::None && el->ns != Namespace::Svg) return;
+        if (s.display == Display::None && el->ns != Namespace::Svg) {
+            if (erase_as_walked_)
+                for (const Node* c : el->children) dropStyles(c);   // (styled before, maybe)
+            return;
+        }
+        // Kept, and nothing changed in it: nor anything in it.
+        if (skip_kept_ && dbg_kept_ != kept_before && !s.container_type && !el->shadow_root && !el->isHtml("slot") &&
+            !on_path_.count(el)) {
+            ++dbg_skipped_;
+            return;
+        }
         if (el->shadow_root) {
             const auto it = shadow_scopes_.find(el->shadow_root);
             const Scope* inner = it == shadow_scopes_.end() ? scope : it->second.get();
@@ -7484,8 +7527,8 @@ std::unique_ptr<StyledDocument> StyledDocument::withStyleAttributes(const std::v
         return nullptr;
     }
     if (dbg)
-        std::fprintf(stderr, "[restyle] in part: %zu + %zu changed, %zu styled, %zu kept, %.1f ms\n", changed.size(), attributes.size(), resolver.dbg_visited_,
-                     resolver.dbg_kept_, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        std::fprintf(stderr, "[restyle] in part: %zu + %zu changed, %zu styled, %zu kept, %zu skipped, %.1f ms\n", changed.size(), attributes.size(), resolver.dbg_visited_,
+                     resolver.dbg_kept_, resolver.dbg_skipped_, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     out->checkReuse(doc, loader);
     return out;
 }

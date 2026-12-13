@@ -1850,6 +1850,28 @@ TEST(Restyle, SheetsInPart) {
     EXPECT_GT(in_part, steps / 3);   // (most of them, not all falling back)
 }
 
+// Styled again in part for a change elsewhere, a container grown meanwhile: what's in it
+// is styled for its new size (the container itself kept, what's in it isn't).
+TEST(Restyle, ContainerGrownInPart) {
+    auto doc = parseHtml("<!doctype html><style>#c{container-type:inline-size} @container (min-width:300px){p{color:rgb(9,0,0)}}"
+                         "</style><body id=body><div id=c><p id=p>x</p></div><span id=s></span></body>");
+    css::ContainerSizes sizes;
+    sizes[elementById(*doc, "c")] = {200, 0};
+    auto styles = std::make_unique<StyledDocument>(*doc, css::MediaContext{800, 600, &sizes});
+    ASSERT_EQ(styles->styleOf(elementById(*doc, "p"))->color.r, 0);
+    css::ContainerSizes grown = sizes;
+    grown[elementById(*doc, "c")] = {400, 0};
+    Node* body = elementById(*doc, "body");
+    Node* e = doc->make(NodeType::Element);
+    e->name = "em";
+    e->ns = Namespace::Html;
+    body->insertBefore(e, nullptr);
+    auto made = StyledDocument::withStyleAttributes({}, {body}, *doc, css::MediaContext{800, 600, &grown}, StyledDocument::SheetLoader{},
+                                                    StyledDocument::ChMeasure{}, nullptr, *styles);
+    ASSERT_TRUE(made);
+    EXPECT_EQ(made->styleOf(elementById(*doc, "p"))->color.r, 9);
+}
+
 // What's kept of a sibling selector's elements when others are put in among them: an
 // element nothing looks at, put between `.a` and the `p` after it, stops `.a + p`; one put
 // before them changes nothing of the `p` (nor of a :first-child's after the first).
