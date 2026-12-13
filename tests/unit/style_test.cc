@@ -907,6 +907,81 @@ TEST(Restyle, AnOwnBoxStyleAttributeKeepsTheChildren) {
     setAttribute(elementById(*doc2, "wide"), "style", "margin-top: 20px");
     again2("another");
     EXPECT_EQ(styles2->styleOf(elementById(*doc2, "i"))->margin[0].px, 20);
+
+    // But only those: a width inherited somewhere leaves a margin unseen (espn.com's leagues).
+    auto doc3 = parseHtml(R"(<!doctype html><style>.w i { display: block; width: inherit } .l b { color: rgb(1, 2, 3) }
+        .box em { position: absolute; left: inherit }</style>
+      <div id=l class="l w"><p><b id=b>b</b><i id=i>i</i></p></div><div id=box class=box><em id=em>e</em></div>)");
+    auto styles3 = std::make_unique<StyledDocument>(*doc3, css::MediaContext{800, 600});
+    const auto again3 = restyler(doc3, styles3);
+    again3("nothing changed");
+    const ComputedStyle* b3 = styles3->styleOf(elementById(*doc3, "b"));
+    setAttribute(elementById(*doc3, "l"), "style", "margin-left: -120px");
+    again3("a margin, not inherited anywhere");
+    EXPECT_EQ(styles3->styleOf(elementById(*doc3, "b")), b3);   // kept
+    setAttribute(elementById(*doc3, "l"), "style", "");
+    again3("cleared");
+    EXPECT_EQ(styles3->styleOf(elementById(*doc3, "b")), b3);
+    setAttribute(elementById(*doc3, "box"), "style", "position: relative; inset: 7px");
+    again3("left, through inset");
+    EXPECT_EQ(styles3->styleOf(elementById(*doc3, "em"))->offset[3].px, 7);
+    setAttribute(elementById(*doc3, "l"), "style", "overflow: hidden; background: red; margin-left: -60px");
+    again3("an overflow and a background beside it, nothing anyone inherits");
+    EXPECT_EQ(styles3->styleOf(elementById(*doc3, "b")), b3);
+
+    // A border inherited somewhere: all the border's longhands and shorthands are seen.
+    auto doc4 = parseHtml(R"(<!doctype html><style>.f u { display: block; border: 1px solid; border-color: inherit }</style>
+      <div id=f class=f><u id=u>u</u></div>)");
+    auto styles4 = std::make_unique<StyledDocument>(*doc4, css::MediaContext{800, 600});
+    const auto again4 = restyler(doc4, styles4);
+    setAttribute(elementById(*doc4, "f"), "style", "border-top: 2px solid rgb(0, 128, 0)");
+    again4("a border, inherited");
+    EXPECT_EQ(styles4->styleOf(elementById(*doc4, "u"))->border_color[0], (Color{0, 128, 0, 255}));
+
+    // Inherited by a rule about some elements only: seen by the children those are only.
+    auto doc5 = parseHtml(R"(<!doctype html><style>.tabs { overflow: inherit } b { color: rgb(1, 2, 3) }</style>
+      <ul id=list><li id=li><b id=b>b</b></li></ul><div id=bar><div id=tabs class=tabs>t</div></div>)");
+    auto styles5 = std::make_unique<StyledDocument>(*doc5, css::MediaContext{800, 600});
+    const auto again5 = restyler(doc5, styles5);
+    again5("nothing changed");
+    const ComputedStyle* li5 = styles5->styleOf(elementById(*doc5, "li"));
+    setAttribute(elementById(*doc5, "list"), "style", "overflow: hidden; margin-left: 4px");
+    again5("an overflow where no child takes it");
+    EXPECT_EQ(styles5->styleOf(elementById(*doc5, "li")), li5);   // kept
+    setAttribute(elementById(*doc5, "bar"), "style", "overflow: hidden");
+    again5("where one does");
+    EXPECT_TRUE(styles5->styleOf(elementById(*doc5, "tabs"))->overflow_clip);
+}
+
+// A selector asking about a style attribute of an ancestor asks it of those its compound
+// names only: another element's style attribute, all its own box, keeps what's in it
+// (espn.com's `.strip-group[style="display: none;"] li`, and its scoreboard's margins).
+TEST(Restyle, AStyleAttributeAskedInContextOnlyOfItsCompound) {
+    auto doc = parseHtml(R"(<!doctype html><style>.g[style="display: none;"] li { color: rgb(1, 2, 3) } li b { color: rgb(4, 5, 6) }
+        .h + p { color: rgb(7, 8, 9) } .h[style] + p { color: rgb(9, 9, 9) }</style>
+      <ul id=g class=g><li id=li><b id=b>b</b></li></ul><div id=h class=h></div><p id=p>p</p>)");
+    auto styles = std::make_unique<StyledDocument>(*doc, css::MediaContext{800, 600});
+    const auto again = [&](const char* step) {
+        styles = std::make_unique<StyledDocument>(*doc, css::MediaContext{800, 600}, StyledDocument::SheetLoader{},
+                                                  StyledDocument::ChMeasure{}, nullptr, styles.get());
+        expectSameAsFresh(*doc, *styles, step);
+    };
+    again("nothing changed");
+    const ComputedStyle* b = styles->styleOf(elementById(*doc, "b"));
+    setAttribute(elementById(*doc, "li"), "style", "margin-left: -40px");
+    again("an <li>'s margin");
+    EXPECT_EQ(styles->styleOf(elementById(*doc, "b")), b);   // kept
+    setAttribute(elementById(*doc, "li"), "style", "");
+    again("cleared");
+    EXPECT_EQ(styles->styleOf(elementById(*doc, "b")), b);
+    setAttribute(elementById(*doc, "g"), "style", "display: none;");
+    again("the one asked about");
+    setAttribute(elementById(*doc, "g"), "style", "");
+    again("and back");
+    EXPECT_EQ(styles->styleOf(elementById(*doc, "li"))->color, (Color{0, 0, 0, 255}));
+    setAttribute(elementById(*doc, "h"), "style", "width: 3px");
+    again("a sibling's, asked by +");
+    EXPECT_EQ(styles->styleOf(elementById(*doc, "p"))->color, (Color{9, 9, 9, 255}));
 }
 
 // One element's style by styling only it and its ancestors: as styling the whole page

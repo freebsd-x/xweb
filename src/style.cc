@@ -2209,6 +2209,11 @@ struct Notes {
     // One asks about them of another than the element it styles (`[style*=none] p`, inside
     // :not() or :has()): what's in or after an element sees its style attribute.
     bool style_in_context_ = false;
+    // Of which elements their style attribute is asked so: those with these (a tag, ID,
+    // class or attribute of the compound asking it: espn.com's `.strip-group[style="display:
+    // none;"] li`), or of any (style_context_any_).
+    bool style_context_any_ = false;
+    std::unordered_set<uint32_t> style_context_anchors_;
     // A selector that looks at an element's earlier siblings (a + b, a ~ b, :nth-child(of S)):
     // an attribute changed can change what those after it match.
     bool sibling_matters_ = false;
@@ -2229,6 +2234,10 @@ struct Notes {
     bool precede_first_ = false, precede_exact_any_ = false, sib_left_any_ = false;
     std::unordered_set<uint32_t> precede_exact_anchors_, sib_left_anchors_;
     std::unordered_set<std::string> inherit_used_;   // properties a rule gives `inherit`
+    // Of those, the elements it may be given to: by their subjects' anchors (as has_anchors_),
+    // or any (inherit_any_, for one with none: `* { x: inherit }`).
+    std::unordered_map<std::string, std::unordered_set<uint32_t>> inherit_anchors_;
+    std::unordered_set<std::string> inherit_any_;
     std::vector<const CompoundSelector*> has_args_;   // what the :has()s with no anchor look for
     bool has_args_siblings_ = false;                  // one among later siblings
     // A :has() looks at its element's later siblings (`:has(+ .x)`, `:has(~ .x)`): what
@@ -2247,6 +2256,8 @@ struct Notes {
         has_any_anchor_ |= o.has_any_anchor_;
         style_selector_ |= o.style_selector_;
         style_in_context_ |= o.style_in_context_;
+        style_context_any_ |= o.style_context_any_;
+        all(style_context_anchors_, o.style_context_anchors_);
         sibling_matters_ |= o.sibling_matters_;
         all(attr_names_, o.attr_names_);
         attr_function_ |= o.attr_function_;
@@ -2264,6 +2275,8 @@ struct Notes {
         all(precede_exact_anchors_, o.precede_exact_anchors_);
         all(sib_left_anchors_, o.sib_left_anchors_);
         all(inherit_used_, o.inherit_used_);
+        for (const auto& [name, anchors] : o.inherit_anchors_) all(inherit_anchors_[name], anchors);
+        all(inherit_any_, o.inherit_any_);
         has_args_.insert(has_args_.end(), o.has_args_.begin(), o.has_args_.end());
         has_args_siblings_ |= o.has_args_siblings_;
         has_looks_aside_ |= o.has_looks_aside_;
@@ -3169,7 +3182,10 @@ private:
                 if (sel.parts.empty()) continue;
                 noteHasAnchors(sel);
                 if (!style_selector_) style_selector_ = asksForStyleAttribute(sel);
-                if (!style_in_context_ && style_selector_) style_in_context_ = asksStyleInContext(sel);
+                if (style_selector_ && asksStyleInContext(sel)) {
+                    style_in_context_ = true;
+                    noteStyleContext(sel);
+                }
                 if (!sibling_matters_) sibling_matters_ = looksAtSiblings(sel);
                 noteAttributes(sel);
                 noteFollowing(sel);
@@ -3178,7 +3194,15 @@ private:
                 index(sel, rule, origin);
             }
             for (const Declaration& d : rule.declarations) {
-                if (keyword(d.value) == "inherit") inherit_used_.insert(d.name);
+                if (keyword(d.value) == "inherit") {
+                    inherit_used_.insert(d.name);
+                    // Which elements: by the subjects' first tag, ID, class or attribute.
+                    for (const ComplexSelector& sel : rule.selectors) {
+                        const std::optional<uint32_t> a = sel.parts.empty() ? std::nullopt : compoundAnchor(sel.parts.back());
+                        if (a) inherit_anchors_[d.name].insert(*a);
+                        else inherit_any_.insert(d.name);
+                    }
+                }
                 if (!attr_function_)
                     for (const Token& t : d.value)
                         if (t.type == TokenType::Function && lower(t.text) == "attr") attr_function_ = true;
@@ -6652,7 +6676,7 @@ private:
         // (Nor what no selector asks about and has no look of its own: github.com's
         // data-turbo-loaded, put on <html>, restyled all of it.)
         for (const Attribute& a : el->attrs)
-            if ((style_in_context_ || a.name != "style") && attributeMatters(a.name)) h = mixText(mixText(h, a.name), a.value);
+            if ((a.name != "style" || styleAskedInContext(el)) && attributeMatters(a.name)) h = mixText(mixText(h, a.name), a.value);
         const bool empty = std::none_of(el->children.begin(), el->children.end(), [](const Node* c) {
             return c->isElement() || (c->type == NodeType::Text && !c->data.empty());
         });
@@ -6872,8 +6896,8 @@ private:
         h = mix(h, scope->ident ? scope->ident : reinterpret_cast<uintptr_t>(scope));
         h = salted(el, h);
         h = mix(h, reinterpret_cast<uintptr_t>(slot));
-        if (children_base) *children_base = mix(h, style_attr ? styleAttrPrint(*style_attr, true) : 0);
-        if (style_attr) h = mix(h, styleAttrPrint(*style_attr, false));
+        if (children_base) *children_base = mix(h, style_attr ? styleAttrPrint(*style_attr, el) : 0);
+        if (style_attr) h = mix(h, styleAttrPrint(*style_attr));
         const bool anchor = hasAnchor(el);
         if (anchored) *anchored = anchor;
         if (anchor) h = mix(h, anchorPrint(el));
@@ -6884,22 +6908,68 @@ private:
     // can see of it: nothing, when all it sets is an element's own box (a carousel's
     // width or transform, set and cleared around each question of 11st.co.kr's Swiper,
     // restyled all of every slide each time), and nothing has those `inherit`.
-    uint64_t styleAttrPrint(const std::string& text, bool for_children) {
+    // Each property on its own: a sheet's `width: inherit` makes a width seen, not a margin;
+    // and more than the box itself: its overflow, background, border and the like, which
+    // nothing in it takes either (espn.com's scoreboard set a margin beside `overflow:
+    // hidden` on its leagues list some 900 times while fitting it, and with the sheets'
+    // `width: inherit`s each restyled all 450-650 elements in it, 13-20 ms). And by the rules
+    // giving it `inherit`, of the children those could be about only (its `.tabs.has-dropdown
+    // { overflow: inherit }` made every overflow seen).
+    // `for_children`: the element whose children (null: for its own key, all of it).
+    uint64_t styleAttrPrint(const std::string& text, const Node* for_children = nullptr) {
         const uint64_t all = mixText(0x57A1E, text);
         if (!for_children) return all;
-        if (box_inherited_ < 0) {
-            // `inherit` for any of them, a shorthand or longhand of one, or `all`: then
-            // children see all of it.
-            box_inherited_ = 0;
-            for (const std::string& n : inherit_used_)
-                for (const std::string& p : kOwnBoxProperties)
-                    if (n == "all" || n.starts_with(p) || p.starts_with(n)) box_inherited_ = 1;
-        }
-        if (box_inherited_) return all;
         const std::shared_ptr<const std::vector<Declaration>> decls = parsedDeclarations(text);
-        for (const Declaration& d : *decls)
-            if (!kOwnBoxProperties.count(d.name)) return all;
+        for (const Declaration& d : *decls) {
+            const SeenByChildren& seen = seenByChildren(d.name);
+            if (seen.always) return all;
+            if (seen.anchors.empty()) continue;
+            // (A shadow tree's or a slot's children: told apart no further.)
+            if (for_children->shadow_root || for_children->isHtml("slot")) return all;
+            for (const Node* c : for_children->children)
+                if (c->isElement() && anchorIn(c, seen.anchors)) return all;
+        }
         return 0;   // as for none
+    }
+    // Whether an element's own value for the property can be in its children's styles:
+    // always if it's inherited, or does something to them (display: their blockifying), or a
+    // rule giving it `inherit` (a longhand or shorthand of it, or `all`) can be about any
+    // element; else in those the rules giving it `inherit` can be about (by their anchors).
+    struct SeenByChildren {
+        bool always = false;
+        std::unordered_set<uint32_t> anchors;
+    };
+    const SeenByChildren& seenByChildren(const std::string& name) {
+        if (const auto it = seen_by_children_.find(name); it != seen_by_children_.end()) return it->second;
+        SeenByChildren& seen = seen_by_children_[name];
+        const std::string_view family = ownFamily(name);
+        seen.always = family.empty() && !kOwnBoxProperties.count(name);
+        static const std::pair<std::string_view, std::string_view> kAlso[] = {
+            {"inset", "top"}, {"inset", "right"}, {"inset", "bottom"}, {"inset", "left"},
+            {"inline-size", "width"}, {"block-size", "height"}};
+        for (const std::string& n : inherit_used_) {
+            if (seen.always) break;
+            bool related = n == "all" || n.starts_with(name) || name.starts_with(n) || (!family.empty() && ownFamily(n) == family);
+            for (const auto& [a, b] : kAlso)
+                if ((n.starts_with(a) && name.starts_with(b)) || (n.starts_with(b) && name.starts_with(a))) related = true;
+            if (!related) continue;
+            if (inherit_any_.count(n)) seen.always = true;
+            else if (const auto it = inherit_anchors_.find(n); it != inherit_anchors_.end())
+                seen.anchors.insert(it->second.begin(), it->second.end());
+            else seen.always = true;   // (noted with no rule: not told)
+        }
+        return seen;
+    }
+    // The families of properties of an element's own look, longhands and shorthands, none
+    // inherited: their names' start ("" for others).
+    static std::string_view ownFamily(std::string_view name) {
+        if (name == "border-collapse" || name == "border-spacing") return {};   // (inherited)
+        for (const std::string_view f : {"background", "border", "outline", "overflow", "box-shadow", "scroll-margin",
+                                         "scroll-padding", "overscroll-behavior", "mask", "clip-path", "filter",
+                                         "backdrop-filter", "mix-blend-mode", "isolation", "position", "float", "clear",
+                                         "box-sizing", "vertical-align", "object-fit", "object-position", "resize"})
+            if (name.starts_with(f)) return f;
+        return {};
     }
     static inline const std::unordered_set<std::string> kOwnBoxProperties = {
         "width", "height", "min-width", "min-height", "max-width", "max-height", "inline-size", "block-size",
@@ -7077,6 +7147,42 @@ private:
                     if (asksForStyleAttribute(a) && (context || lower(x.name) == "has" || a.parts.size() > 1)) return true;
             }
         return false;
+    }
+    // The elements a selector asking about style attributes in context asks it of: by the
+    // compound asking it (one not the subject), its first tag, ID, class or attribute; any
+    // element when it has none, or asks it inside :is(), :not(), :has() and the like.
+    void noteStyleContext(const ComplexSelector& sel) {
+        for (size_t i = 0; i < sel.parts.size(); ++i) {
+            const CompoundSelector& c = sel.parts[i];
+            const bool context = i + 1 < sel.parts.size();
+            bool asks = false;
+            for (const SimpleSelector& x : c.simple) {
+                if (context && x.kind == SimpleKind::Attribute && lower(x.name) == "style") asks = true;
+                for (const ComplexSelector& a : x.args)
+                    if (asksForStyleAttribute(a)) style_context_any_ = true;
+            }
+            if (!asks) continue;
+            if (const auto a = compoundAnchor(c, "style")) style_context_anchors_.insert(*a);
+            else style_context_any_ = true;
+        }
+    }
+    // What an element a compound matches must have: its first tag, ID, class or attribute
+    // (but `except`), as featureHash has them (and anchorIn tells); none if it has none.
+    static std::optional<uint32_t> compoundAnchor(const CompoundSelector& c, std::string_view except = {}) {
+        for (const SimpleSelector& y : c.simple) {
+            if (y.kind == SimpleKind::Type && y.name != "*") return featureHash('t', lower(y.name));
+            if (y.kind == SimpleKind::Id) return featureHash('i', y.name);
+            if (y.kind == SimpleKind::Class) return featureHash('c', y.name);
+            if (y.kind == SimpleKind::Attribute && lower(y.name) != except) {
+                if (y.op == AttrOp::Equals && !y.case_insensitive) return featureHash('v', lower(y.name) + '=' + y.value);
+                return featureHash('a', lower(y.name));
+            }
+        }
+        return std::nullopt;
+    }
+    // Whether something else's style can depend on this element's style attribute.
+    bool styleAskedInContext(const Node* el) const {
+        return style_in_context_ && (style_context_any_ || anchorIn(el, style_context_anchors_));
     }
     static bool asksForStyleAttribute(const ComplexSelector& sel) {
         for (const CompoundSelector& c : sel.parts)
@@ -7316,7 +7422,7 @@ private:
     std::unordered_map<std::string, uint16_t> layer_ranks_;   // each @layer's place, by its full name
     std::vector<uint16_t> sheet_layer_ranks_;                  // the sheet being indexed's, by its own index
     bool recording_ = false, to_ua_ = false;
-    int box_inherited_ = -1;   // whether one of those is one of kOwnBoxProperties' (-1: not known yet)
+    std::unordered_map<std::string, SeenByChildren> seen_by_children_;   // seenByChildren's, by property
     std::unordered_map<const Node*, bool> has_arg_under_;
     // The per-element maps below, from one pool let go at once: freeing them node by node
     // was a quarter of a restyle of 11st.co.kr's 8800 elements.
