@@ -1,6 +1,7 @@
 // The CPU rasterizer, CSS gradients, SVG, and how style and layout hand them over.
 // Against a real browser, see scripts/xweb-pixels.py.
 
+#include <array>
 #include <gtest/gtest.h>
 
 #include <cmath>
@@ -435,6 +436,29 @@ TEST(Svg, Masks) {
     EXPECT_EQ(at(r, 10, 7).a, 255);
     EXPECT_EQ(at(r, 45, 7).a, 0);
     EXPECT_EQ(at(r, 85, 5).g, 255);
+}
+
+// mix-blend-mode: each blended over the red behind it as CSS Compositing says, and
+// over nothing as it is (freebsd.org's beastie: highlights screened over its red).
+TEST(Svg, BlendModes) {
+    const Raster r = svgOf("<svg width='50' height='10'><rect width='40' height='10' fill='#f00'/>"
+                           "<rect width='10' height='10' fill='#808080' style='mix-blend-mode:screen'/>"
+                           "<rect x='10' width='10' height='10' fill='#808080' style='mix-blend-mode:multiply'/>"
+                           "<g style='mix-blend-mode:difference'><rect x='20' width='10' height='10' fill='#fff'/></g>"
+                           "<rect x='30' width='10' height='10' fill='#fff' mix-blend-mode='luminosity'/>"
+                           "<rect x='40' width='10' height='10' fill='#808080' style='mix-blend-mode:screen'/></svg>", 50, 10);
+    const auto rgb = [&](int x) { const auto c = at(r, x, 5); return std::array<int, 4>{c.r, c.g, c.b, c.a}; };
+    EXPECT_EQ(rgb(5)[0], 255);   // screen: red stays, the grey lifts the rest
+    EXPECT_NEAR(rgb(5)[1], 128, 2);
+    EXPECT_NEAR(rgb(15)[0], 128, 2);   // multiply: darker red
+    EXPECT_EQ(rgb(15)[1], 0);
+    EXPECT_EQ(rgb(25)[0], 0);   // difference with white: cyan
+    EXPECT_EQ(rgb(25)[1], 255);
+    EXPECT_EQ(rgb(25)[2], 255);
+    EXPECT_EQ(rgb(35)[0], 255);   // luminosity of white: white
+    EXPECT_EQ(rgb(35)[1], 255);
+    EXPECT_NEAR(rgb(45)[0], 128, 2);   // over nothing: itself
+    EXPECT_EQ(rgb(45)[3], 255);
 }
 
 TEST(Svg, NaturalSize) {

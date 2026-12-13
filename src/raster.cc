@@ -559,7 +559,83 @@ Contours transformed(const Contours& contours, const Matrix& m) {
     return out;
 }
 
-void Canvas::composite(const Canvas& layer, float opacity, const Canvas* mask) {
+namespace {
+
+// CSS Compositing's blend functions, of the backdrop's colour and the source's (straight, 0..1).
+float blendChannel(BlendMode m, float cb, float cs) {
+    const auto multiply = [](float b, float s) { return b * s; };
+    const auto screen = [](float b, float s) { return b + s - b * s; };
+    const auto hardLight = [&](float b, float s) { return s <= 0.5f ? multiply(b, 2 * s) : screen(b, 2 * s - 1); };
+    switch (m) {
+        case BlendMode::Multiply: return multiply(cb, cs);
+        case BlendMode::Screen: return screen(cb, cs);
+        case BlendMode::Overlay: return hardLight(cs, cb);
+        case BlendMode::Darken: return std::min(cb, cs);
+        case BlendMode::Lighten: return std::max(cb, cs);
+        case BlendMode::ColorDodge:
+            if (cb <= 0) return 0;
+            if (cs >= 1) return 1;
+            return std::min(1.0f, cb / (1 - cs));
+        case BlendMode::ColorBurn:
+            if (cb >= 1) return 1;
+            if (cs <= 0) return 0;
+            return 1 - std::min(1.0f, (1 - cb) / cs);
+        case BlendMode::HardLight: return hardLight(cb, cs);
+        case BlendMode::SoftLight: {
+            if (cs <= 0.5f) return cb - (1 - 2 * cs) * cb * (1 - cb);
+            const float d = cb <= 0.25f ? ((16 * cb - 12) * cb + 4) * cb : std::sqrt(cb);
+            return cb + (2 * cs - 1) * (d - cb);
+        }
+        case BlendMode::Difference: return std::abs(cb - cs);
+        case BlendMode::Exclusion: return cb + cs - 2 * cb * cs;
+        default: return cs;
+    }
+}
+
+struct Rgb {
+    float r, g, b;
+};
+float lum(Rgb c) { return 0.3f * c.r + 0.59f * c.g + 0.11f * c.b; }
+Rgb clipColor(Rgb c) {
+    const float l = lum(c);
+    const float n = std::min({c.r, c.g, c.b}), x = std::max({c.r, c.g, c.b});
+    const auto each = [&](float v) {
+        if (n < 0 && l - n > 0) v = l + (v - l) * l / (l - n);
+        if (x > 1 && x - l > 0) v = l + (v - l) * (1 - l) / (x - l);
+        return v;
+    };
+    return {each(c.r), each(c.g), each(c.b)};
+}
+Rgb setLum(Rgb c, float l) {
+    const float d = l - lum(c);
+    return clipColor({c.r + d, c.g + d, c.b + d});
+}
+float sat(Rgb c) { return std::max({c.r, c.g, c.b}) - std::min({c.r, c.g, c.b}); }
+Rgb setSat(Rgb c, float s) {
+    float* v[3] = {&c.r, &c.g, &c.b};
+    std::sort(v, v + 3, [](const float* a, const float* b) { return *a < *b; });   // min, mid, max
+    if (*v[2] > *v[0]) {
+        *v[1] = (*v[1] - *v[0]) * s / (*v[2] - *v[0]);
+        *v[2] = s;
+    } else {
+        *v[1] = *v[2] = 0;
+    }
+    *v[0] = 0;
+    return c;
+}
+Rgb blendColor(BlendMode m, Rgb cb, Rgb cs) {
+    switch (m) {
+        case BlendMode::Hue: return setLum(setSat(cs, sat(cb)), lum(cb));
+        case BlendMode::Saturation: return setLum(setSat(cb, sat(cs)), lum(cb));
+        case BlendMode::Color: return setLum(cs, lum(cb));
+        case BlendMode::Luminosity: return setLum(cb, lum(cs));
+        default: return {blendChannel(m, cb.r, cs.r), blendChannel(m, cb.g, cs.g), blendChannel(m, cb.b, cs.b)};
+    }
+}
+
+}  // namespace
+
+void Canvas::composite(const Canvas& layer, float opacity, const Canvas* mask, BlendMode blend) {
     if (layer.width_ != width_ || layer.height_ != height_) return;
     if (mask && (mask->width_ != width_ || mask->height_ != height_)) return;
     for (int y = clip_y0_; y < clip_y1_; ++y)
@@ -568,10 +644,28 @@ void Canvas::composite(const Canvas& layer, float opacity, const Canvas* mask) {
             const float k = opacity * (mask ? mask->px_[i + 3] : 1.0f);
             if (k <= 0) continue;
             const float sa = layer.px_[i + 3] * k;
-            px_[i] = layer.px_[i] * k + px_[i] * (1 - sa);
-            px_[i + 1] = layer.px_[i + 1] * k + px_[i + 1] * (1 - sa);
-            px_[i + 2] = layer.px_[i + 2] * k + px_[i + 2] * (1 - sa);
-            px_[i + 3] = sa + px_[i + 3] * (1 - sa);
+            const float ab = px_[i + 3];
+            if (blend == BlendMode::Normal || sa <= 0 || ab <= 0) {
+                px_[i] = layer.px_[i] * k + px_[i] * (1 - sa);
+                px_[i + 1] = layer.px_[i + 1] * k + px_[i + 1] * (1 - sa);
+                px_[i + 2] = layer.px_[i + 2] * k + px_[i + 2] * (1 - sa);
+                px_[i + 3] = sa + ab * (1 - sa);
+                continue;
+            }
+            if (blend == BlendMode::PlusLighter) {
+                for (int c = 0; c < 4; ++c) px_[i + c] = std::min(1.0f, px_[i + c] + layer.px_[i + c] * k);
+                continue;
+            }
+            // (Straight colours for the blend; premultiplied for the rest.)
+            const float s_un = 1.0f / layer.px_[i + 3], b_un = 1.0f / ab;
+            const Rgb cs{std::clamp(layer.px_[i] * s_un, 0.0f, 1.0f), std::clamp(layer.px_[i + 1] * s_un, 0.0f, 1.0f), std::clamp(layer.px_[i + 2] * s_un, 0.0f, 1.0f)};
+            const Rgb cb{std::clamp(px_[i] * b_un, 0.0f, 1.0f), std::clamp(px_[i + 1] * b_un, 0.0f, 1.0f), std::clamp(px_[i + 2] * b_un, 0.0f, 1.0f)};
+            const Rgb mixed = blendColor(blend, cb, cs);
+            const float both = sa * ab;
+            px_[i] = layer.px_[i] * k * (1 - ab) + px_[i] * (1 - sa) + both * mixed.r;
+            px_[i + 1] = layer.px_[i + 1] * k * (1 - ab) + px_[i + 1] * (1 - sa) + both * mixed.g;
+            px_[i + 2] = layer.px_[i + 2] * k * (1 - ab) + px_[i + 2] * (1 - sa) + both * mixed.b;
+            px_[i + 3] = sa + ab * (1 - sa);
         }
 }
 

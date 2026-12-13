@@ -599,6 +599,13 @@ private:
         return 1;
     }
 
+    BlendMode elementBlend(const Node* n) const {
+        if (const ComputedStyle* st = styleOf(n)) return st->blend;
+        if (const std::string* v = n->attr("mix-blend-mode"))
+            if (const auto b = blendModeNamed(*v)) return *b;
+        return BlendMode::Normal;
+    }
+
     bool displayed(const Node* n) const {
         const ComputedStyle* st = styleOf(n);
         if (st) return st->display != Display::None;
@@ -647,15 +654,18 @@ private:
             const std::string* units = masked ? masked->attr("maskContentUnits") : nullptr;
             if (masked && (!isSvg(masked, "mask") || (units && *units == "objectBoundingBox") || active_.count(masked))) masked = nullptr;
         }
-        const bool layered = (clip || masked || (container && opacity < 1)) && layers_ < kMaxLayerDepth;
+        // (Blended with what's behind it, it's drawn apart too, all of it faded together.)
+        const BlendMode blend = elementBlend(n);
+        const bool apart = container || blend != BlendMode::Normal;
+        const bool layered = (clip || masked || (container && opacity < 1) || blend != BlendMode::Normal) && layers_ < kMaxLayerDepth;
         if (layered) {
             ++layers_;
             Canvas layer(into.width(), into.height());
-            drawElement(n, s, depth, layer, container ? 1.0f : opacity);
+            drawElement(n, s, depth, layer, apart ? 1.0f : opacity);
             std::optional<Canvas> mask;
             if (clip) mask = clipCoverage(clip, s, depth);
             if (masked) mask = maskCoverage(masked, s, depth, mask ? &*mask : nullptr);
-            into.composite(layer, container ? opacity : 1.0f, mask ? &*mask : nullptr);
+            into.composite(layer, apart ? opacity : 1.0f, mask ? &*mask : nullptr, blend);
             --layers_;
             return;
         }

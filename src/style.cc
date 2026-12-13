@@ -4842,6 +4842,7 @@ private:
         else if (p == "stop-opacity") to.stop_opacity = from.stop_opacity;
         else if (p == "clip-path") to.clip_path = from.clip_path;
         else if (p == "opacity") to.opacity = from.opacity;
+        else if (p == "mix-blend-mode") to.blend = from.blend;
         else if (p == "box-sizing") to.border_box = from.border_box;
         else if (p == "object-fit") to.object_fit = from.object_fit;
         else if (p == "aspect-ratio") { to.aspect_ratio = from.aspect_ratio; to.aspect_auto = from.aspect_auto; }
@@ -5612,6 +5613,13 @@ private:
         }
         if (p == "isolation") {
             if (kw == "isolate") s.makes_stacking_context = true;
+            return;
+        }
+        if (p == "mix-blend-mode") {
+            if (const auto b = blendModeNamed(kw)) {
+                s.blend = *b;
+                if (*b != BlendMode::Normal) s.makes_stacking_context = true;
+            }
             return;
         }
         if (p == "filter") {
@@ -7468,6 +7476,18 @@ bool decoratesOnlyOtherwise(const ComputedStyle& laid, const ComputedStyle& now)
     t.outline_color_set = laid.outline_color_set;
     t.outline_color = laid.outline_color;
     return t == laid;
+}
+
+std::optional<BlendMode> blendModeNamed(std::string_view name) {
+    static const std::pair<std::string_view, BlendMode> kNames[] = {
+        {"normal", BlendMode::Normal}, {"multiply", BlendMode::Multiply}, {"screen", BlendMode::Screen}, {"overlay", BlendMode::Overlay},
+        {"darken", BlendMode::Darken}, {"lighten", BlendMode::Lighten}, {"color-dodge", BlendMode::ColorDodge}, {"color-burn", BlendMode::ColorBurn},
+        {"hard-light", BlendMode::HardLight}, {"soft-light", BlendMode::SoftLight}, {"difference", BlendMode::Difference},
+        {"exclusion", BlendMode::Exclusion}, {"hue", BlendMode::Hue}, {"saturation", BlendMode::Saturation}, {"color", BlendMode::Color},
+        {"luminosity", BlendMode::Luminosity}, {"plus-lighter", BlendMode::PlusLighter}};
+    for (const auto& [n, b] : kNames)
+        if (n == name) return b;
+    return std::nullopt;
 }
 
 bool laysOutAs(const ComputedStyle& laid, const ComputedStyle& now) {

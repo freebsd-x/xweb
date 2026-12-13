@@ -253,6 +253,13 @@ class StyledDocument;
 // gains or loses a box). False past 5000 elements.
 [[nodiscard]] bool showsAsBefore(const std::vector<const Node*>& roots, const StyledDocument& before, const StyledDocument& now);
 
+// The ways of putting a layer over what's behind it (CSS Compositing's blend modes).
+enum class BlendMode : uint8_t {
+    Normal, Multiply, Screen, Overlay, Darken, Lighten, ColorDodge, ColorBurn, HardLight, SoftLight,
+    Difference, Exclusion, Hue, Saturation, Color, Luminosity, PlusLighter
+};
+[[nodiscard]] std::optional<BlendMode> blendModeNamed(std::string_view name);
+
 struct ComputedStyle {
     Display display = Display::Inline;
     Position position = Position::Static;
@@ -263,6 +270,10 @@ struct ComputedStyle {
     bool hidden = false;   // visibility: hidden
     bool border_box = false;
     float opacity = 1;
+    // mix-blend-mode: how it's put over what's behind it. (Drawn so in SVG, where the
+    // freebsd.org beastie's highlights are white-to-black gradients screened over its red,
+    // and came out black; a page's boxes don't blend yet, but it makes a stacking context.)
+    BlendMode blend = BlendMode::Normal;
     // A picture's fit in its box: fill, contain, cover, none, scale-down; and where.
     enum class Fit : uint8_t { Fill, Contain, Cover, None, ScaleDown } object_fit = Fit::Fill;
     Length object_x = Length::percentage(50), object_y = Length::percentage(50);

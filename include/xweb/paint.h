@@ -91,7 +91,8 @@ public:
     // scaled or skewed. Bilinear, with antialiased edges.
     void drawRaster(const Raster& image, const Matrix& to_canvas, float opacity = 1, const Color* tint = nullptr);
     // Another canvas the same size on top of this, faded, and through a coverage mask (if any).
-    void composite(const Canvas& layer, float opacity, const Canvas* mask = nullptr);
+    // Blended with what's here by `blend` (normal: source over).
+    void composite(const Canvas& layer, float opacity, const Canvas* mask = nullptr, BlendMode blend = BlendMode::Normal);
     // Coverage of these polygons, as a canvas whose alpha is it: for clip paths.
     static Canvas coverage(uint32_t width, uint32_t height, const Contours& contours, bool even_odd);
     // A mask from coverage values, one per pixel.
