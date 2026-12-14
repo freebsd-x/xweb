@@ -75,6 +75,12 @@ struct Paint {
 
 using Contours = std::vector<std::vector<Point>>;
 
+// A 2D canvas's globalCompositeOperation, of the Porter-Duff kind (how much of what's drawn
+// and of what's there is kept, by each other's alpha).
+enum class CompositeOp : uint8_t {
+    SourceOver, SourceIn, SourceOut, SourceAtop, DestinationOver, DestinationIn, DestinationOut, DestinationAtop, Xor, Copy
+};
+
 // An RGBA canvas that paths and images are composited onto, source over, with a clip.
 class Canvas {
 public:
@@ -93,6 +99,9 @@ public:
     // Another canvas the same size on top of this, faded, and through a coverage mask (if any).
     // Blended with what's here by `blend` (normal: source over).
     void composite(const Canvas& layer, float opacity, const Canvas* mask = nullptr, BlendMode blend = BlendMode::Normal);
+    // Another canvas the same size combined with this by a Porter-Duff operator, over all of
+    // it (source-in clears what the layer doesn't cover), through a coverage mask (if any).
+    void composite(const Canvas& layer, CompositeOp op, const Canvas* mask = nullptr);
     // Coverage of these polygons, as a canvas whose alpha is it: for clip paths.
     static Canvas coverage(uint32_t width, uint32_t height, const Contours& contours, bool even_odd);
     // A mask from coverage values, one per pixel.

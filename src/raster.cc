@@ -669,6 +669,35 @@ void Canvas::composite(const Canvas& layer, float opacity, const Canvas* mask, B
         }
 }
 
+void Canvas::composite(const Canvas& layer, CompositeOp op, const Canvas* mask) {
+    if (layer.width_ != width_ || layer.height_ != height_) return;
+    if (mask && (mask->width_ != width_ || mask->height_ != height_)) return;
+    for (int y = clip_y0_; y < clip_y1_; ++y)
+        for (int x = clip_x0_; x < clip_x1_; ++x) {
+            const size_t i = (static_cast<size_t>(y) * width_ + static_cast<size_t>(x)) * 4;
+            const float k = mask ? mask->px_[i + 3] : 1.0f;
+            if (k <= 0) continue;
+            const float as = layer.px_[i + 3], ab = px_[i + 3];
+            float fa = 1, fb = 1 - as;   // each one's share: source over
+            switch (op) {
+                case CompositeOp::SourceOver: break;
+                case CompositeOp::SourceIn: fa = ab; fb = 0; break;
+                case CompositeOp::SourceOut: fa = 1 - ab; fb = 0; break;
+                case CompositeOp::SourceAtop: fa = ab; fb = 1 - as; break;
+                case CompositeOp::DestinationOver: fa = 1 - ab; fb = 1; break;
+                case CompositeOp::DestinationIn: fa = 0; fb = as; break;
+                case CompositeOp::DestinationOut: fa = 0; fb = 1 - as; break;
+                case CompositeOp::DestinationAtop: fa = 1 - ab; fb = as; break;
+                case CompositeOp::Xor: fa = 1 - ab; fb = 1 - as; break;
+                case CompositeOp::Copy: fa = 1; fb = 0; break;
+            }
+            for (int c = 0; c < 4; ++c) {
+                const float out = layer.px_[i + c] * fa + px_[i + c] * fb;
+                px_[i + c] = out * k + px_[i + c] * (1 - k);
+            }
+        }
+}
+
 namespace {
 
 // One box blur along rows (or, by stride, columns) of premultiplied RGBA, `r` each side.

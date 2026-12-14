@@ -239,14 +239,40 @@ void PageScript::Impl::installCanvas() {
     };
     // Draws `draw` onto the canvas, through its clip if it has one.
     const auto clipped = [](CanvasSurface& s, const std::function<void(Canvas&)>& draw) {
-        if (!s.clip) {
+        const bool plain = s.op == CompositeOp::SourceOver && s.blend == BlendMode::Normal;
+        if (!s.clip && plain) {
             draw(*s.pixels);
             return;
         }
         Canvas layer(s.pixels->width(), s.pixels->height());
         draw(layer);
-        s.pixels->composite(layer, 1, s.clip.get());
+        if (s.op != CompositeOp::SourceOver) s.pixels->composite(layer, s.op, s.clip.get());
+        else s.pixels->composite(layer, 1, s.clip.get(), s.blend);
     };
+    // composite(canvas, name): the context's globalCompositeOperation; false for one that
+    // isn't one (left as it was). (swift.org's hero stroked each swoop and drew its picture
+    // source-in, only where the stroke was: drawn over it, the swoops were black.)
+    rt.method(n, u"composite", 2, [self, canvasArg](Runtime& r, const Value&, Args a) {
+        const std::string name = js::utf8(r.toStringValue(arg(a, 1)));
+        static const std::pair<const char*, CompositeOp> kOps[] = {
+            {"source-over", CompositeOp::SourceOver}, {"source-in", CompositeOp::SourceIn}, {"source-out", CompositeOp::SourceOut},
+            {"source-atop", CompositeOp::SourceAtop}, {"destination-over", CompositeOp::DestinationOver},
+            {"destination-in", CompositeOp::DestinationIn}, {"destination-out", CompositeOp::DestinationOut},
+            {"destination-atop", CompositeOp::DestinationAtop}, {"xor", CompositeOp::Xor}, {"copy", CompositeOp::Copy}};
+        std::optional<CompositeOp> op;
+        std::optional<BlendMode> blend;
+        for (const auto& [n, o] : kOps)
+            if (name == n) op = o;
+        if (!op) {
+            if (name == "lighter") blend = BlendMode::PlusLighter;
+            else if (name != "normal" && name != "plus-lighter") blend = blendModeNamed(name);
+        }
+        if (!op && !blend) return Value::boolean(false);
+        CanvasSurface& s = self->surfaceOf(canvasArg(r, a));
+        s.op = op.value_or(CompositeOp::SourceOver);
+        s.blend = blend.value_or(BlendMode::Normal);
+        return Value::boolean(true);
+    });
     rt.method(n, u"size", 1, [canvasArg](Runtime& r, const Value&, Args a) {
         const auto [w, h] = sizeOf(canvasArg(r, a));
         return Value::object(r.newArray({Value::number(w), Value::number(h)}));
@@ -264,6 +290,8 @@ void PageScript::Impl::installCanvas() {
         it->second->pixels = std::make_unique<Canvas>(std::max(1u, w), std::max(1u, h));
         it->second->clip.reset();
         it->second->tainted = false;
+        it->second->op = CompositeOp::SourceOver;
+        it->second->blend = BlendMode::Normal;
         changed(*it->second);
         return Value::undefined();
     });

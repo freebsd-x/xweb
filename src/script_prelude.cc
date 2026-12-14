@@ -4087,9 +4087,10 @@ const char* const kScriptPrelude = R"JS(
       save() { const s = this._s; this._stack.push(Object.assign({}, s, { m: s.m.slice(), dash: s.dash.slice(), clips: s.clips.slice() })); }
       restore() {
         if (!this._stack.length) return;
-        const had = this._s.clips.length;
+        const had = this._s.clips.length, op = this._s.composite;
         this._s = this._stack.pop();
         if (had !== this._s.clips.length) this._reclip();
+        if (op !== this._s.composite) N.composite(this.canvas, this._s.composite);
       }
       reset() { this._s = fresh(); this._stack = []; this._path = new Builder(); N.reset(this.canvas); }
       isContextLost() { return false; }
@@ -4155,6 +4156,34 @@ const char* const kScriptPrelude = R"JS(
         if (path instanceof Path2D) { const b = new Builder(); path._replay(b, this._s.m); return b; }
         return this._path;
       }
+      // A Path2D's points in canvas pixels, packed. Its curves are flattened once, in its own
+      // units, as finely as a scale a little over the one it's drawn at needs (scales in
+      // steps of a half power of two), kept with it, and then only transformed: docker.com's
+      // hero drew ~2000 shapes a frame, each a little differently scaled, each flattened
+      // again (400 ms a frame; its intro, run by frames, took 25 s to show).
+      _pathPacked(path) {
+        const m = this._s.m, step = Math.ceil(Math.log2(scaleOf(m)) * 2);
+        const k = Number.isFinite(step) ? 2 ** (step / 2) : 1;
+        let flat = path._flat;
+        if (!flat || flat.n !== path._cmds.length) flat = path._flat = { n: path._cmds.length, at: new Map() };
+        let c = flat.at.get(k);
+        if (!c) {
+          const b = new Builder();
+          path._replay(b, [k, 0, 0, k, 0, 0]);
+          c = b.packed();
+          for (let i = 0; i < c.pts.length; i++) c.pts[i] /= k;
+          if (flat.at.size >= 8) flat.at.clear();
+          flat.at.set(k, c);
+        }
+        const { pts, counts, closed } = c, out = new Float32Array(pts.length);
+        const [a, b, cc, d, e, f] = m;
+        for (let i = 0; i < pts.length; i += 2) {
+          const x = pts[i], y = pts[i + 1];
+          out[i] = a * x + cc * y + e;
+          out[i + 1] = b * x + d * y + f;
+        }
+        return { pts: out, counts, closed };
+      }
       _dashed(b) {
         const dash = this._s.dash;
         if (!dash.length || dash.every(d => d === 0)) return b;
@@ -4183,18 +4212,19 @@ const char* const kScriptPrelude = R"JS(
       }
       fill(a, b) {
         const path = a instanceof Path2D ? a : null, rule = path ? b : a;
-        const { pts, counts } = this._shape(path).packed();
+        const { pts, counts } = path ? this._pathPacked(path) : this._path.packed();
         if (counts.length) N.fill(this.canvas, pts, counts, rule === 'evenodd', styleValue(this._s.fill), new Float32Array(this._s.m), this._s.alpha);
       }
       stroke(path) {
-        const { pts, counts, closed } = this._dashed(this._shape(path instanceof Path2D ? path : null)).packed();
+        const dashed = this._s.dash.length && !this._s.dash.every(d => d === 0);
+        const { pts, counts, closed } = path instanceof Path2D && !dashed ? this._pathPacked(path) : this._dashed(this._shape(path instanceof Path2D ? path : null)).packed();
         if (counts.length)
           N.stroke(this.canvas, pts, counts, closed, this._s.lineWidth * scaleOf(this._s.m), CAPS[this._s.cap], JOINS[this._s.join], this._s.miter,
                    styleValue(this._s.stroke), new Float32Array(this._s.m), this._s.alpha);
       }
       clip(a, b) {
         const path = a instanceof Path2D ? a : null, rule = path ? b : a;
-        const { pts, counts } = this._shape(path).packed();
+        const { pts, counts } = path ? this._pathPacked(path) : this._path.packed();
         const c = { pts, counts, evenOdd: rule === 'evenodd' };
         this._s.clips = this._s.clips.concat([c]);
         N.clip(this.canvas, pts, counts, c.evenOdd);
@@ -4322,7 +4352,9 @@ const char* const kScriptPrelude = R"JS(
                             ['imageSmoothingQuality', 'smoothingQuality'], ['shadowBlur', 'shadowBlur'], ['shadowColor', 'shadowColor'],
                             ['shadowOffsetX', 'shadowOffsetX'], ['shadowOffsetY', 'shadowOffsetY'], ['filter', 'filter'], ['letterSpacing', 'letterSpacing']]) {
       const key = def === 'inherit' ? 'direction' : def;
-      Object.defineProperty(CanvasRenderingContext2D.prototype, k, { get() { return this._s[key]; }, set(v) { this._s[key] = v; }, configurable: true, enumerable: true });
+      if (k === 'globalCompositeOperation')   // (one that isn't an operator is ignored)
+        Object.defineProperty(CanvasRenderingContext2D.prototype, k, { get() { return this._s[key]; }, set(v) { v = String(v); if (N.composite(this.canvas, v)) this._s[key] = v; }, configurable: true, enumerable: true });
+      else Object.defineProperty(CanvasRenderingContext2D.prototype, k, { get() { return this._s[key]; }, set(v) { this._s[key] = v; }, configurable: true, enumerable: true });
     }
 
     const contexts = new WeakMap();

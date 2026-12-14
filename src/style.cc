@@ -3904,11 +3904,26 @@ private:
         }
         if (el->ns != Namespace::Html) return;
         const auto dimension = [&](std::string_view attr_name, std::string_view prop) {
+            // HTML's rules for dimension values: its leading number (a fraction too), a
+            // percentage if a % follows, what else follows ignored (kde.org's banner picture,
+            // height=72px, was its full size).
             const std::string* v = el->attr(attr_name);
-            if (!v || v->empty()) return;
-            const bool plain = std::all_of(v->begin(), v->end(), [](char c) { return c >= '0' && c <= '9'; });
-            if (plain) css_text += std::string(prop) + ":" + *v + "px;";
-            else if (v->back() == '%') css_text += std::string(prop) + ":" + *v + ";";
+            if (!v || v->empty() || v->size() > 64) return;
+            size_t i = 0;
+            while (i < v->size() && ((*v)[i] == ' ' || (*v)[i] == '\t' || (*v)[i] == '\n' || (*v)[i] == '\f' || (*v)[i] == '\r')) ++i;
+            const size_t from = i;
+            while (i < v->size() && (*v)[i] >= '0' && (*v)[i] <= '9') ++i;
+            if (i == from) return;
+            size_t end = i;
+            if (i + 1 < v->size() && (*v)[i] == '.' && (*v)[i + 1] >= '0' && (*v)[i + 1] <= '9') {
+                ++i;
+                while (i < v->size() && (*v)[i] >= '0' && (*v)[i] <= '9') ++i;
+                end = i;
+            } else if (i < v->size() && (*v)[i] == '.') {
+                ++i;
+            }
+            const std::string number = v->substr(from, end - from);
+            css_text += std::string(prop) + ":" + number + (i < v->size() && (*v)[i] == '%' ? "%;" : "px;");
         };
         const std::string& n = el->name;
         if (n == "img" || n == "table" || n == "td" || n == "th" || n == "video" || n == "canvas" || n == "iframe" ||

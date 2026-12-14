@@ -3080,3 +3080,57 @@ TEST(Script, TextAndCommentConstructors) {
     }
     EXPECT_EQ(console, "got 3 hi [] true true hi; 8 note true true true; TypeError\n");
 }
+
+// A Path2D filled again and again: the same pixels wherever it's moved, scaled, turned or
+// added to (its flattened points are kept between fills: docker.com drew ~2000 a frame).
+TEST(Script, Path2DFilledAgainAndMoved) {
+    Page p(R"(<body><canvas id=c width=40 height=20></canvas><script>
+        const c = document.getElementById('c'), x = c.getContext('2d');
+        const px = (X, Y) => x.getImageData(X, Y, 1, 1).data[3] ? 1 : 0;
+        const s = new Path2D('M0 0 L4 0 L4 4 L0 4 Z');
+        const out = [];
+        for (const [dx, dy] of [[0, 0], [10, 0], [20, 10]]) {
+          x.clearRect(0, 0, 40, 20);
+          x.setTransform(1, 0, 0, 1, dx, dy); x.fill(s);
+          out.push('' + px(dx + 2, dy + 2) + px(dx + 6, dy + 2));
+        }
+        x.clearRect(0, 0, 40, 20);
+        x.setTransform(2, 0, 0, 2, 10, 0); x.fill(s);        // scaled: 8 wide
+        out.push('' + px(16, 6) + px(19, 6));
+        s.rect(30, 0, 2, 2);                                  // added to: the new part filled too
+        x.clearRect(0, 0, 40, 20);
+        x.setTransform(1, 0, 0, 1, 0, 0); x.fill(s);
+        out.push('' + px(2, 2) + px(31, 1));
+        x.clearRect(0, 0, 40, 20);
+        x.setTransform(1, 0, 0, 1, 0, 0); x.beginPath(); x.rect(0, 0, 40, 20); x.clip(s); x.fillRect(0, 0, 40, 20);
+        out.push('' + px(2, 2) + px(10, 10));
+        console.log(out.join(' '));
+        </script>)");
+    EXPECT_EQ(p.console, "log:10 10 10 10 11 10\n") << p.console;
+}
+
+// globalCompositeOperation: source-in keeps what's drawn only where there was something
+// (and clears the rest), destination-out erases, restore() brings back the operation, and a
+// name that isn't one is ignored (swift.org's swoops: a stroke, its picture drawn source-in).
+TEST(Script, Canvas2dCompositeOperations) {
+    Page p(R"(<body><canvas id=c width=20 height=10></canvas><script>
+        const c = document.getElementById('c'), x = c.getContext('2d');
+        const px = (X, Y) => Array.from(x.getImageData(X, Y, 1, 1).data).join(',');
+        const out = [];
+        x.fillStyle = '#ff0000'; x.fillRect(0, 0, 10, 10);          // the "stroke": left half
+        x.save();
+        x.globalCompositeOperation = 'source-in';
+        x.fillStyle = '#0000ff'; x.fillRect(5, 0, 15, 10);          // the "picture": right 3/4
+        out.push(px(2, 5), px(7, 5), px(15, 5), x.globalCompositeOperation);
+        x.restore();
+        out.push(x.globalCompositeOperation);
+        x.globalCompositeOperation = 'nonsense';
+        out.push(x.globalCompositeOperation);
+        x.fillStyle = '#00ff00'; x.fillRect(0, 0, 4, 10);           // source over again
+        x.globalCompositeOperation = 'destination-out';
+        x.fillRect(0, 0, 2, 10);
+        out.push(px(1, 5), px(3, 5), px(7, 5));
+        console.log(out.join(' '));
+        </script>)");
+    EXPECT_EQ(p.console, "log:0,0,0,0 0,0,255,255 0,0,0,0 source-in source-over source-over 0,0,0,0 0,255,0,255 0,0,255,255\n") << p.console;
+}

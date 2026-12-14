@@ -1523,6 +1523,10 @@ struct PageScript::Impl {
         GlCanvas* gl = nullptr;   // its WebGL context's, when it has one (pixels unused then)
         std::unique_ptr<Canvas> clip;   // coverage in its alpha; none: no clip
         bool tainted = false;   // another site's picture was drawn on it: not to be read
+        // Its context's globalCompositeOperation: a Porter-Duff operator, or a blend mode
+        // (source over, when it's one of those).
+        CompositeOp op = CompositeOp::SourceOver;
+        BlendMode blend = BlendMode::Normal;
         uint64_t version = 1;
         mutable std::shared_ptr<const Raster> shown;   // pixels as a Raster, made when asked
         mutable uint64_t shown_version = 0;

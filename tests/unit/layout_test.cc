@@ -2076,3 +2076,16 @@ TEST(Replaced, SvgWithPercentSizesTakesItsViewBoxShape) {
     EXPECT_NEAR(r.box("a").w, 48.0f * 1025 / 331, 0.5);
     EXPECT_NEAR(r.box("b").w, 96, 0.5);
 }
+
+// An <img>'s width and height by HTML's rules for dimension values: the leading number,
+// a percentage if % follows, anything else after it ignored (kde.org's banner picture,
+// height=72px, was its full size).
+TEST(Replaced, DimensionAttributesTakeTheirLeadingNumber) {
+    const auto r = layout("<div style='width:400px'><img id=a src=x.png height=72px width=' 30.5em'>"
+                          "<img id=b src=x.png width='50%x' height=abc><img id=c src=x.png width=40 height=20></div>");
+    EXPECT_FLOAT_EQ(r.box("a").h, 72);
+    EXPECT_FLOAT_EQ(r.box("a").w, 30.5f);
+    EXPECT_FLOAT_EQ(r.box("b").w, 200);
+    EXPECT_FLOAT_EQ(r.box("c").w, 40);
+    EXPECT_FLOAT_EQ(r.box("c").h, 20);
+}
