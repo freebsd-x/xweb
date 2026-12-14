@@ -2022,3 +2022,57 @@ TEST(Block, AnInlineHoldingBlocksTakesNoRoomForItsFrame) {
     EXPECT_FLOAT_EQ(r.box("k").x, 0);
     EXPECT_FLOAT_EQ(r.box("k").w, 400);
 }
+
+// A size of calc(100% - 16px) (100% and -16px) is no negative size: in the shorthand too,
+// it's that wide (svelte.dev's logo was such a size and wasn't drawn). A plain negative
+// one is still refused.
+TEST(Background, CalcSizeWithANegativePartIsASize) {
+    const auto width = [](const PageLayout& page) {
+        for (const PaintOp& op : page.ops)
+            if (op.kind == PaintKind::Image && op.text == "column.png") return op.w;
+        return -1.0f;
+    };
+    auto r = layout("<div style='width:200px;height:30px;background:url(column.png) no-repeat 0 50% / calc(100% - 16px) auto'></div>");
+    EXPECT_FLOAT_EQ(width(r.page), 184);
+    r = layout("<div style='width:200px;height:30px;background:url(column.png) no-repeat;background-size:calc(100% - 16px) auto'></div>");
+    EXPECT_FLOAT_EQ(width(r.page), 184);
+    r = layout("<div style='width:200px;height:30px;background:url(column.png) no-repeat 0 0 / -16px auto'></div>");
+    EXPECT_FLOAT_EQ(width(r.page), -1);
+}
+
+// background-clip: text on an inline (vuejs.org's "Progressive" <span>): its text filled
+// with its gradient, over its own box (not the line's), no box of the gradient painted; text
+// outside it as it was.
+TEST(Background, AnInlineClippedToItsTextFillsItsText) {
+    const auto r = layout("<h1 style='margin:0;font-size:20px'>The <span id=s style='-webkit-text-fill-color:transparent;"
+                          "background:-webkit-linear-gradient(315deg,#42d392 25%,#647eff);-webkit-background-clip:text;background-clip:text'>"
+                          "Progressive</span> one</h1>");
+    int gradients = 0, filled = 0, plain = 0;
+    for (const PaintOp& op : r.page.ops) {
+        if (op.kind == PaintKind::Gradient) ++gradients;
+        if (op.kind != PaintKind::Text) continue;
+        if (op.text.find("Progressive") != std::string::npos) {
+            ASSERT_TRUE(op.gradient);
+            EXPECT_NEAR(op.gx, op.x, 1);
+            EXPECT_NEAR(op.gw, op.w, 1);
+            ++filled;
+        } else {
+            EXPECT_FALSE(op.gradient);
+            EXPECT_EQ(op.color.a, 255);
+            ++plain;
+        }
+    }
+    EXPECT_EQ(filled, 1);
+    EXPECT_GE(plain, 1);
+    EXPECT_EQ(gradients, 0);
+}
+
+// An <svg width="100%" height="100%" viewBox=...> sized height: 48px; width: auto takes its
+// viewBox's shape, in a flex row too (deno.com's logo was 2:1, from the 300x150 default, and
+// "Products" sat on its wordmark). Width and height that are lengths still give the shape.
+TEST(Replaced, SvgWithPercentSizesTakesItsViewBoxShape) {
+    const auto r = layout("<div style='display:flex'><svg id=a width='100%' height='100%' viewBox='0 0 1025 331' style='height:48px;width:auto'></svg></div>"
+                          "<div style='display:flex'><svg id=b width='200' height='100' viewBox='0 0 1025 331' style='height:48px;width:auto'></svg></div>");
+    EXPECT_NEAR(r.box("a").w, 48.0f * 1025 / 331, 0.5);
+    EXPECT_NEAR(r.box("b").w, 96, 0.5);
+}

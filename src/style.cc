@@ -1627,7 +1627,11 @@ bool sizeFrom(const Tokens& v, const LengthContext& c, BackgroundSize& out) {
     for (size_t n = 0; n < starts.size(); ++n) {
         size_t k = starts[n];
         if (!lengthAt(v, k, c, got[n], true)) return false;
-        if (!got[n].is_auto && (got[n].px < 0 || got[n].percent < 0)) return false;
+        // A negative size is wrong, but calc(100% - 1rem) (100% and -16px) isn't one: only
+        // a plain length or percentage is refused for its sign (svelte.dev's logo was such a
+        // size, in the shorthand, and wasn't drawn).
+        const Length& l = got[n];
+        if (!l.is_auto && !l.expr && l.px <= 0 && l.percent <= 0 && (l.px < 0 || l.percent < 0)) return false;
     }
     s.width = got[0];
     s.height = got[1];

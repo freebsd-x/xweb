@@ -3025,3 +3025,58 @@ TEST(Script, ScriptsRunAsTheyCome) {
     EXPECT_TRUE(run());
     EXPECT_EQ(console, "a\ninline\nno b\nc\nd\n");
 }
+
+// A <track> element's TextTrack: its kind, label and language from its attributes,
+// disabled (cues null) unless it's the default, the same object each time, and in its
+// video's textTracks, in order (svelte.dev's video read track.cues and textTracks[0].mode,
+// undefined, and the page showed its error page).
+TEST(Script, TrackElements) {
+    auto doc = parseHtml(R"(<body><video id=v><track id=a kind=captions label=English srclang=en src=a.vtt default>
+        <track id=b src=b.vtt><track id=c kind=nonsense></video><script>
+        const v = document.getElementById('v'), a = document.getElementById('a'), b = document.getElementById('b'), out = [];
+        out.push(a.track.kind + ' ' + a.track.label + ' ' + a.track.language + ' ' + a.track.mode + ' ' + (a.track.cues ? a.track.cues.length : 'none'));
+        out.push(b.track.kind + ' ' + b.track.mode + ' ' + b.track.cues + ' ' + document.getElementById('c').kind);
+        out.push(v.textTracks.length + ' ' + (v.textTracks[0] === a.track) + ' ' + (v.textTracks[1] === b.track) + ' ' + (a.track === a.track));
+        v.textTracks[1].mode = 'showing';
+        out.push(b.track.mode + ' ' + b.track.cues.length + ' ' + (b.track instanceof TextTrack) + ' ' + a.readyState + ' ' + HTMLTrackElement.LOADED + ' ' + a.srclang + ' ' + a.default);
+        setTimeout(() => console.log('got ' + out.join('; ')), 0);
+        </script>)");
+    std::string console;
+    PageScript::Host host;
+    host.url = "https://example.org/page.html";
+    host.base = host.url;
+    host.console = [&console](std::string_view, const std::string& text) { console += text + "\n"; };
+    PageScript script(*doc, host);
+    script.run([](const std::string&) { return std::nullopt; });
+    for (int i = 0; i < 400 && console.find("got") == std::string::npos; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        script.tick();
+    }
+    EXPECT_EQ(console, "got captions English en showing 0; subtitles disabled null metadata; 3 true true true; showing 0 true 0 2 en true\n");
+}
+
+// new Text(data) and new Comment(data) make nodes (deno.com's Fresh runtime made its island
+// markers with new Text("") and threw "Illegal constructor": its headline never showed).
+TEST(Script, TextAndCommentConstructors) {
+    auto doc = parseHtml(R"(<body><div id=d></div><script>
+        const d = document.getElementById('d'), out = [];
+        const t = new Text('hi'), e = new Text(), c = new Comment('note');
+        d.appendChild(t); d.appendChild(c);
+        out.push(t.nodeType + ' ' + t.data + ' [' + e.data + '] ' + (t instanceof Text) + ' ' + (t instanceof Node) + ' ' + d.textContent);
+        out.push(c.nodeType + ' ' + c.data + ' ' + (c instanceof Comment) + ' ' + (Text.prototype.constructor === Text) + ' ' + (t.ownerDocument === document));
+        try { new CharacterData(); out.push('made'); } catch (err) { out.push(err.name); }
+        setTimeout(() => console.log('got ' + out.join('; ')), 0);
+        </script>)");
+    std::string console;
+    PageScript::Host host;
+    host.url = "https://example.org/page.html";
+    host.base = host.url;
+    host.console = [&console](std::string_view, const std::string& text) { console += text + "\n"; };
+    PageScript script(*doc, host);
+    script.run([](const std::string&) { return std::nullopt; });
+    for (int i = 0; i < 400 && console.find("got") == std::string::npos; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        script.tick();
+    }
+    EXPECT_EQ(console, "got 3 hi [] true true hi; 8 note true true true; TypeError\n");
+}

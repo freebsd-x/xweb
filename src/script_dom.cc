@@ -504,6 +504,21 @@ void PageScript::Impl::installDom() {
         if (node_ctor.isObject()) c->prototype = node_ctor.asObject();
         rt.put(g, u"DocumentFragment", Value::object(c));
     }
+    // new Text(data) and new Comment(data): a node of the document's, its data the string
+    // (empty when none). (deno.com's Fresh runtime made its island markers with new Text(""),
+    // threw, and its headline never faded in.)
+    for (const auto& [name, type, proto] : {std::tuple{u"Text", NodeType::Text, proto_text}, std::tuple{u"Comment", NodeType::Comment, proto_comment}}) {
+        const NodeType ty = type;
+        Object* c = rt.newFunction(name, 0, [self, ty](Runtime& rt, const Value&, Args a) {
+            Node* n = self->doc.make(ty);
+            if (!a.empty() && !a[0].isUndefined()) n->data = js::utf8(rt.toStringValue(a[0]));
+            return self->wrap(n);
+        }, true);
+        rt.put(c, u"prototype", Value::object(proto), 0);
+        rt.put(proto, u"constructor", Value::object(c));
+        if (node_ctor.isObject()) c->prototype = node_ctor.asObject();
+        rt.put(g, name, Value::object(c));
+    }
     method(proto_fragment, u"getElementById", 1, [self](Runtime& rt, const Value& t, Args a) {
         const std::string id = js::utf8(rt.toStringValue(arg(a, 0)));
         std::vector<Node*> todo(self->thisNode(t)->children.rbegin(), self->thisNode(t)->children.rend());

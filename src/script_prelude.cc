@@ -3254,6 +3254,28 @@ const char* const kScriptPrelude = R"JS(
     }
     for (const n of ['onaddtrack', 'onremovetrack', 'onchange']) Object.defineProperty(TextTrackList.prototype, n, { get() { return this['_' + n] || null; }, set(f) {
       if (this['_' + n]) this.removeEventListener(n.slice(2), this['_' + n]); this['_' + n] = typeof f === 'function' ? f : null; if (this['_' + n]) this.addEventListener(n.slice(2), this['_' + n]); }, configurable: true, enumerable: true });
+    // A <track> element's TextTrack (its kind, label and language from its attributes;
+    // disabled unless it's the default): made when first asked for, and in its media
+    // element's textTracks (svelte.dev's video read track.cues and textTracks[0].mode:
+    // undefined, the page's render threw and it showed its error page).
+    const elementTracks = new WeakMap();
+    const kinds = ['subtitles', 'captions', 'descriptions', 'chapters', 'metadata'];
+    const elementTrack = (el) => {
+      let t = elementTracks.get(el);
+      if (t) return t;
+      const k = (el.getAttribute('kind') || '').toLowerCase();
+      t = newTrack(kinds.includes(k) ? k : el.hasAttribute('kind') ? 'metadata' : 'subtitles', el.getAttribute('label') || '', el.getAttribute('srclang') || '', null);
+      const slot = trackSlots.get(t);
+      slot.mode = el.hasAttribute('default') ? 'showing' : 'disabled';
+      slot.id = el.id || '';
+      elementTracks.set(el, t);
+      const media = el.parentNode;
+      if (media instanceof HTMLMediaElement) {
+        const list = trackList(media);
+        if (!list._items.includes(t)) { slot.list = list; list._items.push(t); }
+      }
+      return t;
+    };
     const trackList = (el) => {
       const s = S(el);
       if (s.tracks) return s.tracks;
@@ -3266,6 +3288,10 @@ const char* const kScriptPrelude = R"JS(
         has(t, k) { if (typeof k === 'string' && /^(0|[1-9]\d*)$/.test(k)) return +k < t._items.length; return Reflect.has(t, k); },
         getPrototypeOf() { return TextTrackList.prototype; },
       });
+      // Its <track> children's, in order, first.
+      if (typeof HTMLTrackElement === 'function')
+        for (const c of Array.from(el.children)) if (c instanceof HTMLTrackElement) elementTrack(c);
+      return s.tracks;
     };
     const newTrack = (kind, label, language, list) => {
       const t = new EventTarget();
@@ -3275,6 +3301,17 @@ const char* const kScriptPrelude = R"JS(
       return t;
     };
     def('textTracks', function () { return trackList(this); });
+    if (typeof HTMLTrackElement === 'function') {
+      const TP = HTMLTrackElement.prototype;
+      const reflect = (name, attr = name) => { if (!Object.getOwnPropertyDescriptor(TP, name))
+        Object.defineProperty(TP, name, { get() { return this.getAttribute(attr) || ''; }, set(v) { this.setAttribute(attr, String(v)); }, configurable: true, enumerable: true }); };
+      reflect('src'); reflect('srclang'); reflect('label');
+      if (!Object.getOwnPropertyDescriptor(TP, 'kind')) Object.defineProperty(TP, 'kind', { get() { return elementTrack(this).kind; }, set(v) { this.setAttribute('kind', String(v)); }, configurable: true, enumerable: true });
+      if (!Object.getOwnPropertyDescriptor(TP, 'default')) Object.defineProperty(TP, 'default', { get() { return this.hasAttribute('default'); }, set(v) { v ? this.setAttribute('default', '') : this.removeAttribute('default'); }, configurable: true, enumerable: true });
+      Object.defineProperty(TP, 'track', { get() { return elementTrack(this); }, configurable: true, enumerable: true });
+      Object.defineProperty(TP, 'readyState', { get() { return 0; }, configurable: true, enumerable: true });   // (its cues aren't fetched)
+      for (const [n, v] of [['NONE', 0], ['LOADING', 1], ['LOADED', 2], ['ERROR', 3]]) { Object.defineProperty(HTMLTrackElement, n, { value: v, enumerable: true }); Object.defineProperty(TP, n, { value: v, enumerable: true }); }
+    }
     for (const [name, value] of [['TextTrack', TextTrack], ['TextTrackList', TextTrackList], ['TextTrackCue', TextTrackCue], ['VTTCue', VTTCue], ['TextTrackCueList', TextTrackCueList]])
       if (!global[name]) Object.defineProperty(global, name, { value, writable: true, configurable: true, enumerable: false });
     def('srcObject', function () { return S(this).srcObject || null; }, function (v) { S(this).srcObject = v; });

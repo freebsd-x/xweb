@@ -1792,6 +1792,7 @@ private:
         const Node* n = b.node;
         float natural_w = 300, natural_h = 150;
         float shape = 0;   // an SVG's width over height from its viewBox, whatever its size
+        bool sized_svg = false;   // an SVG with a width and height that are lengths (not "100%")
         bool have_natural = true;
         if (n->isHtml("img")) {
             have_natural = false;
@@ -1853,6 +1854,7 @@ private:
                 if (ok && vb[2] > 0 && vb[3] > 0) ratio = vb[2] / vb[3];
             }
             shape = ratio;
+            sized_svg = attr_w && attr_h;
             if (attr_w && attr_h) {
                 natural_w = *attr_w;
                 natural_h = *attr_h;
@@ -1931,7 +1933,7 @@ private:
         // out 485 tall.)
         const bool has_ratio = !(n->isHtml("input") || n->isHtml("textarea") || n->isHtml("select") || n->isHtml("progress") || n->isHtml("meter") ||
                                  n->isHtml("iframe") || n->isHtml("embed") || n->isHtml("object"));
-        float ratio = !has_ratio ? 0 : shape > 0 && !(n->attr("width") && n->attr("height")) ? shape
+        float ratio = !has_ratio ? 0 : shape > 0 && !sized_svg ? shape
                                       : (natural_w > 0 && natural_h > 0) ? natural_w / natural_h : 0;
         // aspect-ratio: the page's shape instead (under `auto`, only for one with none of
         // its own yet: an image still coming).
@@ -4606,6 +4608,25 @@ private:
         float x = 0, y = 0, w = 0, h = 0;
     };
     std::optional<ClipText> clip_text_;
+    // Inline boxes' (a <span> with background-clip: text, vuejs.org's "Progressive"), over all
+    // their lines together: what their fragments' text is filled with. Found in the fragment's
+    // chain of inlines.
+    std::unordered_map<const Box*, ClipText> inline_clip_text_;
+    static ClipText clipTextOf(const ComputedStyle& s, float x, float y, float w, float h) {
+        ClipText ct;
+        ct.color = s.background;
+        if (s.background_layers)
+            for (const BackgroundImage& im : s.background_layers->images)
+                if (im.gradient) {
+                    ct.gradient = im.gradient;
+                    break;
+                }
+        ct.x = x;
+        ct.y = y;
+        ct.w = w;
+        ct.h = h;
+        return ct;
+    }
 
     void paintFrame(const Box& b, float x, float y, float opacity) {
         if (places_only_) return;
@@ -5108,7 +5129,7 @@ private:
     // Inline boxes' backgrounds and borders: on each line, one box around its fragments,
     // as tall as its font plus its padding and borders; the start and end sides only
     // where the box starts and ends. Outer ones first.
-    void paintInlineDecorations(const Box& b, float cx, float cy, const Rect& cb, float opacity) {
+    void paintInlineDecorations(const Box& b, float cx, float cy, const Rect& cb, float opacity, std::vector<const Box*>& clip_text_boxes) {
         const ComputedStyle* lifted_style = b.deferred_inline ? b.style : nullptr;
         struct Span {
             const Box* box;
@@ -5169,6 +5190,16 @@ private:
                 if (sp.last) recordRect(d.node, u.x0, u.y0, u.x1 - u.x0, u.y1 - u.y0);
             }
             const ComputedStyle& ds = *d.style;
+            if (ds.background_clip_text && inline_clip_text_.size() < 10000) {
+                // (Its padding box: all its lines' so far, the last one's being all of them.)
+                const auto& u = unions[&d];
+                const bool united = d.node && d.node->isElement() && !d.synthetic;
+                const float ux = united ? u.x0 : fx, uy = united ? u.y0 : fy;
+                const float uw = united ? u.x1 - u.x0 : frame.outerWidth(), uh = united ? u.y1 - u.y0 : frame.outerHeight();
+                if (inline_clip_text_.find(&d) == inline_clip_text_.end()) clip_text_boxes.push_back(&d);
+                inline_clip_text_[&d] = clipTextOf(ds, ux + d.border[Left], uy + d.border[Top], std::max(0.0f, uw - d.border[Left] - d.border[Right]),
+                                                   std::max(0.0f, uh - d.border[Top] - d.border[Bottom]));
+            }
             const bool bordered = std::any_of(std::begin(frame.border), std::end(frame.border), [](float w) { return w > 0; });
             if (bordered || ds.background.visible() || ds.background_layers || ds.box_shadow || ds.outline)
                 paintFrameOps(frame, fx, fy, opacity * decoOpacity(&d, lifted_style));   // (a box of the moment's: not marked)
@@ -5198,7 +5229,14 @@ private:
     }
 
     void paintFragments(const Box& b, float cx, float cy, const Rect& cb, float block_opacity) {
-        paintInlineDecorations(b, cx, cy, cb, block_opacity);
+        // (Its inlines' clipped-to-text backgrounds: for its fragments' text, gone after.)
+        std::vector<const Box*> clip_text_boxes;
+        paintInlineDecorations(b, cx, cy, cb, block_opacity, clip_text_boxes);
+        struct ForgetClipText {
+            std::unordered_map<const Box*, ClipText>& map;
+            const std::vector<const Box*>& boxes;
+            ~ForgetClipText() { for (const Box* d : boxes) map.erase(d); }
+        } forget_clip_text{inline_clip_text_, clip_text_boxes};
         const ComputedStyle* lifted_style = b.deferred_inline ? b.style : nullptr;
         // A relatively positioned inline with a positive z-index: its text takes its turn
         // among the positioned, not under them with the rest of the line (naver.com's "AI"
@@ -5283,7 +5321,21 @@ private:
             if (f.link) addLink(*f.link, fx, fy, f.w, f.box_h);
             if (s.hidden || places_only_) continue;
             if (f.background.visible()) addRect(fx, fy, f.w, f.box_h, faded(f.background, opacity));
-            if (!f.text.empty()) addText(fx, fy, f.text, s, opacity, f.source);
+            if (!f.text.empty()) {
+                // In an inline whose background is clipped to its text: filled with that.
+                const ClipText* inline_clip = nullptr;
+                if (!inline_clip_text_.empty())
+                    for (const Box* d = f.deco; d && !inline_clip; d = d->deco_parent)
+                        if (const auto it = inline_clip_text_.find(d); it != inline_clip_text_.end()) inline_clip = &it->second;
+                if (inline_clip) {
+                    const std::optional<ClipText> was = clip_text_;
+                    clip_text_ = *inline_clip;
+                    addText(fx, fy, f.text, s, opacity, f.source);
+                    clip_text_ = was;
+                } else {
+                    addText(fx, fy, f.text, s, opacity, f.source);
+                }
+            }
             const float thickness = std::max(1.0f, s.font_size / 14.0f);
             if (s.underline) {
                 const float baseline = fy + text_.ascent(fontOf(s));
@@ -5424,21 +5476,8 @@ private:
         // Its background, clipped to the text: what its text (and its descendants') is filled
         // with. The first gradient layer, over the padding box; or else its colour.
         const std::optional<ClipText> outer_clip_text = clip_text_;
-        if (s.background_clip_text) {
-            ClipText ct;
-            ct.color = s.background;
-            if (s.background_layers)
-                for (const BackgroundImage& im : s.background_layers->images)
-                    if (im.gradient) {
-                        ct.gradient = im.gradient;
-                        break;
-                    }
-            ct.x = x + b.border[Left];
-            ct.y = y + b.border[Top];
-            ct.w = b.width + b.padding[Left] + b.padding[Right];
-            ct.h = b.height + b.padding[Top] + b.padding[Bottom];
-            clip_text_ = ct;
-        }
+        if (s.background_clip_text)
+            clip_text_ = clipTextOf(s, x + b.border[Left], y + b.border[Top], b.width + b.padding[Left] + b.padding[Right], b.height + b.padding[Top] + b.padding[Bottom]);
         struct RestoreClipText {
             std::optional<ClipText>& to;
             const std::optional<ClipText>& was;
