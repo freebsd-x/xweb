@@ -541,6 +541,18 @@ public:
         }
         // (In a page, with what its ancestors there give it: fill: currentColor on a button.)
         apply(&svg, s, natural ? 0 : ~0u);
+        // An image's own opacity, all of it faded together (htmx.org's topo.svg at
+        // .022). In a page, the page's box fades it.
+        if (natural)
+            if (const float opacity = elementOpacity(&svg); opacity < 1) {
+                if (opacity <= 0) return;
+                Canvas layer(canvas_.width(), canvas_.height());
+                ++layers_;
+                children(&svg, s, 0, layer);
+                --layers_;
+                canvas_.composite(layer, opacity, nullptr, BlendMode::Normal);
+                return;
+            }
         children(&svg, s, 0, canvas_);
     }
 

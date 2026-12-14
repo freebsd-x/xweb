@@ -293,6 +293,18 @@ TEST(Svg, ShapesViewBoxAndCurrentColor) {
     EXPECT_EQ(at(r, 15, 10).r, 0);
 }
 
+// An image's own opacity on its <svg> fades all of it (htmx.org's topo.svg at .022).
+TEST(Svg, OpacityOnTheImagesOwnSvg) {
+    const Raster faded = svgOf("<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10' opacity='.5'>"
+                               "<rect width='10' height='10' fill='#fff'/><rect width='5' height='10' fill='#fff'/></svg>", 10, 10);
+    ASSERT_FALSE(faded.empty());
+    EXPECT_NEAR(at(faded, 2, 5).a, 128, 2);   // (the two rects faded together, not each on its own)
+    EXPECT_NEAR(at(faded, 7, 5).a, 128, 2);
+    const Raster gone = svgOf("<svg xmlns='http://www.w3.org/2000/svg' width='4' height='4' opacity='0'><rect width='4' height='4'/></svg>", 4, 4);
+    ASSERT_FALSE(gone.empty());
+    EXPECT_EQ(at(gone, 2, 2).a, 0);
+}
+
 TEST(Svg, UseInheritsFromTheUse) {
     // The symbol's path has no fill of its own: it takes the <use>'s, not its parent's.
     const Raster r = svgOf("<svg width='10' height='10'><defs fill='red'><symbol id='s' viewBox='0 0 1 1'><rect width='1' height='1'/></symbol></defs>"

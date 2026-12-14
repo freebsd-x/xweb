@@ -422,6 +422,15 @@ struct ComputedStyle {
     int order = 0;
     float row_gap = 0, column_gap = 0;
     float row_gap_pct = 0, column_gap_pct = 0;   // percentages of the container's content box (on top)
+    uint16_t row_gap_expr = 0, column_gap_expr = 0;   // a min()/max()/clamp() over them (0: none), as Length::expr
+    // A gap against the container's content box (0 when it has no size yet: the
+    // percentage is then of 0, though clamp(1rem, 3%, 1.5rem) still gives 1rem).
+    [[nodiscard]] float columnGap(float base) const noexcept { return gapOf(column_gap, column_gap_pct, column_gap_expr, base); }
+    [[nodiscard]] float rowGap(float base) const noexcept { return gapOf(row_gap, row_gap_pct, row_gap_expr, base); }
+    [[nodiscard]] static float gapOf(float px, float pct, uint16_t expr, float base) noexcept {
+        const float v = expr ? resolveLengthExpr(expr, base) : px + pct * base / 100.0f;
+        return v > 0 ? v : 0.0f;
+    }
     // Grid
     std::shared_ptr<const GridTrackList> grid_columns, grid_rows;
     std::shared_ptr<const std::vector<GridTrack>> grid_auto_columns, grid_auto_rows;

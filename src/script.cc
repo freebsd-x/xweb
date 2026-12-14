@@ -199,6 +199,8 @@ void PageScript::Impl::installNode() {
         return n->type == NodeType::Document ? Value::null() : self->wrap(self->doc.root());
     });
     accessor(p, u"isConnected", [self](Runtime&, const Value& t, Args) { return Value::boolean(self->connected(self->thisNode(t))); });
+    // Every node's base URL is its document's (remix.run's import maps read a <script>'s).
+    accessor(p, u"baseURI", [self](Runtime&, const Value&, Args) { return str(self->host.base); });
     method(p, u"hasChildNodes", 0, [self](Runtime&, const Value& t, Args) { return Value::boolean(!self->thisNode(t)->children.empty()); });
     method(p, u"appendChild", 1, [self](Runtime& rt, const Value& t, Args a) {
         Node* c = self->node(arg(a, 0));
@@ -2108,6 +2110,19 @@ void PageScript::Impl::install() {
     rt.setModuleLoader([this](const std::string& url, std::function<void(js::ModuleSource)> done) {
         if (std::optional<std::string> got = source ? source(url) : std::nullopt) {
             done(js::ModuleSource{true, std::move(*got), {}});
+            return;
+        }
+        // A blob: URL's module, from the Blob it was made of (remix.run's import-map
+        // polyfill rewrites each module into one).
+        if (url.starts_with("blob:")) {
+            js::ModuleSource src;
+            if (rt.isCallable(blob_lookup)) {
+                const Value url_value = Value::string(js::utf16(url));
+                const Value got = rt.call(blob_lookup, Value::undefined(), std::span<const Value>(&url_value, 1));
+                if (got.isObject() && rt.bufferBytes(rt.get(got, PropertyKey(u"0")), src.source)) src.ok = true;
+            }
+            if (!src.ok) src.error = "no such blob";
+            done(std::move(src));
             return;
         }
         if (!host.fetch_script) {

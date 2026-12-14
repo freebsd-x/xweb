@@ -87,6 +87,7 @@ struct Page {
                 res.headers = std::move(headers);
             };
             if (r.url == "https://example.org/dir/data.json") answer(200, "application/json", R"({"items":[1,2,3],"name":"x"})", {{"x-secret", "s"}});
+            else if (r.url == "https://example.org/dir/model.xml") answer(200, "application/xml", R"(<?xml version="1.0"?><m><p x="1"/><p x="2"/><f/></m>)", {});
             else if (r.url == "https://example.org/api") answer(201, "text/plain", "made " + r.body);
             else if (r.url == "https://example.org/missing") answer(404, "text/html", "nope");
             else if (r.url == "https://api.other.test/open") answer(200, "text/plain", "open data", {{"access-control-allow-origin", "*"}, {"x-shown", "1"}, {"x-hidden", "2"}, {"access-control-expose-headers", "x-shown"}});
@@ -339,6 +340,11 @@ TEST(Script, FetchAndXMLHttpRequest) {
         x.onload = () => console.log('xhr', x.status, x.response.name, x.readyState);
         x.responseType = 'json';
         x.open('GET', 'data.json'); x.send();
+        // crystal-lang.org's logo: its model's points through responseXML.
+        const m = new XMLHttpRequest();
+        m.onreadystatechange = () => { if (m.readyState === 4) console.log('xml', m.responseXML.getElementsByTagName('p').length, m.responseXML.documentElement.nodeName, m.responseXML === m.responseXML); };
+        m.open('GET', 'model.xml'); m.send();
+        console.log('xml before', m.responseXML);
         new Response('{"z":9}').json().then(j => console.log('response', j.z));
         new Blob(['ab', new Uint8Array([99])]).text().then(t => console.log('blob', t));
         </script>)");
@@ -346,7 +352,7 @@ TEST(Script, FetchAndXMLHttpRequest) {
     p.script->tick();
     for (const char* want : {"log:status 200 true application/json\n", "log:json 3 x\n", "log:posted made {\"a\":1}\n", "log:missing 404 false\n",
                              "log:failed TypeError Failed to fetch: unreachable\n", "log:aborted AbortError\n", "log:xhr 200 x 4\n",
-                             "log:response 9\n", "log:blob abc\n"})
+                             "log:response 9\n", "log:blob abc\n", "log:xml 2 m true\n", "log:xml before null\n"})
         EXPECT_NE(p.console.find(want), std::string::npos) << want << "\n" << p.console;
     EXPECT_NE(std::find_if(p.fetched.begin(), p.fetched.end(), [](const std::string& f) { return f.starts_with("POST https://example.org/api application/json {\"a\":1} [content-type=application/json;Origin=https://example.org;Referer=https://example.org/dir/page.html;] cookies=yes"); }), p.fetched.end()) << p.fetched[1];
 }
@@ -3142,4 +3148,90 @@ TEST(Script, IntlCanonicalLocales) {
                     Intl.NumberFormat.supportedLocalesOf('KO-kr').join(), Intl.getCanonicalLocales().length);
         </script>)");
     EXPECT_EQ(p.console, "log:en-US zh-Hant-TW de-u-co-phonebk es-419 ko-KR 0\n") << p.console;
+}
+
+TEST(Script, EveryNodeHasABaseURI) {
+    // remix.run's import-map polyfill resolves against a <script>'s baseURI, once
+    // HTMLScriptElement.supports('importmap') says it may.
+    Page p(R"(<body><script>
+        const s = document.querySelector('script');
+        console.log(s.baseURI === document.baseURI, typeof document.createTextNode('x').baseURI, s.baseURI.length > 0,
+                    HTMLScriptElement.supports.name, HTMLScriptElement.supports('importmap'), HTMLScriptElement.supports('speculationrules'));
+        </script>)");
+    EXPECT_EQ(p.console, "log:true string true supports true false\n") << p.console;
+}
+
+TEST(Script, ModuleFromABlobURL) {
+    // remix.run's import-map polyfill imports each module from a blob: URL.
+    Page p(R"(<body><script>
+        const url = URL.createObjectURL(new Blob(['export default 6 * 7;'], { type: 'text/javascript' }));
+        import(url).then(m => console.log(m.default), e => console.log('failed', e.message));
+        import('blob:null/nothing').then(() => console.log('loaded?'), () => console.log('no blob'));
+        </script>)");
+    EXPECT_NE(p.console.find("log:42\n"), std::string::npos) << p.console;
+    EXPECT_NE(p.console.find("log:no blob\n"), std::string::npos) << p.console;
+}
+
+// XPath, as Chromium answers it (htmx 2 builds one when it loads).
+TEST(Script, XPathEvaluate) {
+    Page p(R"XP(<body><div id="a" hx-on:click="x" class="c"><p lang="en-US">One <b>two</b></p><p>Three</p><!--note--></div><ul><li>1</li><li>2</li><li>3</li></ul>
+<script>
+const out = [];
+const t = (e, type = 0) => { try { const r = document.evaluate(e, document, null, type, null);
+  let v; switch (r.resultType) { case 1: v = r.numberValue; break; case 2: v = JSON.stringify(r.stringValue); break; case 3: v = r.booleanValue; break;
+  case 4: case 5: { const a = []; let n; while (n = r.iterateNext()) a.push(n.nodeName + (n.nodeType === 2 ? '=' + n.value : '')); v = '[' + a.join(',') + ']'; break; }
+  case 6: case 7: { const a = []; for (let i = 0; i < r.snapshotLength; i++) a.push(r.snapshotItem(i).nodeName); v = '{' + a.join(',') + '}'; break; }
+  default: v = r.singleNodeValue && r.singleNodeValue.nodeName; } out.push(e + ' => ' + v); } catch (x) { out.push(e + ' !! ' + x.name); } };
+t('.//*[@*[starts-with(name(), "hx-on:")]]');
+t('//li[2]'); t('//li[last()]'); t('count(//li)'); t('//p[1]/b/text()'); t('string(//p)');
+t('//ul/li[position() > 1]', 7); t('//b/ancestor::*', 7); t('(//li)[1]/following-sibling::li', 7); t('//li[3]/preceding-sibling::li[1]', 9);
+t('//div/@*'); t('//p[lang("en")]', 9); t('sum(//li)'); t('1 + 2 * 3 - 4 div 2'); t('7 mod 3'); t('//comment()'); t('//li = 2'); t('//li != 2');
+t('concat("a", 1, true())'); t('substring("12345", 2, 3)'); t('substring-before("a/b", "/")'); t('translate("abc", "ab", "B")');
+t('normalize-space("  a   b ")'); t('//DIV/P', 7); t('id("a")/p', 7); t('//p | //b', 7); t('not(//nothing)'); t('round(2.5)'); t('-0.5 * 1');
+t('//li[. = "2"]/..', 9); t('name(//div)'); t('local-name(//div/@class)'); t('string-length("héllo")'); t('//*[contains(@class, "c")]', 9);
+t('//li['); t('foo(1)'); t('1 div 0'); t('number("x")'); t('//p[2]/self::p', 9); t('/', 9); t('/descendant::li[2]', 9);
+console.log(out.join('\n'));
+        </script>)XP");
+    EXPECT_EQ(p.console, R"XP(log:.//*[@*[starts-with(name(), "hx-on:")]] => [DIV]
+//li[2] => [LI]
+//li[last()] => [LI]
+count(//li) => 3
+//p[1]/b/text() => [#text]
+string(//p) => "One two"
+//ul/li[position() > 1] => {LI,LI}
+//b/ancestor::* => {HTML,BODY,DIV,P}
+(//li)[1]/following-sibling::li => {LI,LI}
+//li[3]/preceding-sibling::li[1] => LI
+//div/@* => [id=a,hx-on:click=x,class=c]
+//p[lang("en")] => null
+sum(//li) => 6
+1 + 2 * 3 - 4 div 2 => 5
+7 mod 3 => 1
+//comment() => [#comment]
+//li = 2 => true
+//li != 2 => true
+concat("a", 1, true()) => "a1true"
+substring("12345", 2, 3) => "234"
+substring-before("a/b", "/") => "a"
+translate("abc", "ab", "B") => "Bc"
+normalize-space("  a   b ") => "a b"
+//DIV/P => {P,P}
+id("a")/p => {P,P}
+//p | //b => {P,B,P}
+not(//nothing) => true
+round(2.5) => 3
+-0.5 * 1 => -0.5
+//li[. = "2"]/.. => UL
+name(//div) => "div"
+local-name(//div/@class) => "class"
+string-length("héllo") => 5
+//*[contains(@class, "c")] => DIV
+//li[ !! SyntaxError
+foo(1) !! SyntaxError
+1 div 0 => Infinity
+number("x") => NaN
+//p[2]/self::p => P
+/ => #document
+/descendant::li[2] => LI
+)XP") << p.console;
 }

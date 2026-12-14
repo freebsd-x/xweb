@@ -1700,7 +1700,7 @@ private:
             // Side by side, the gaps between them count too: without them a row sized to
             // its content came out short by them, and its items shrank to fit (a label
             // with text-overflow lost its last letter).
-            if (summed && items > 1) total += b.style->column_gap * static_cast<float>(items - 1);
+            if (summed && items > 1) total += b.style->columnGap(0) * static_cast<float>(items - 1);
             return total;
         }
         if (b.isGrid()) return gridIntrinsicWidth(b, max_content);
@@ -2337,8 +2337,8 @@ private:
     void layoutFlex(Box& c, std::optional<float> own_height) {
         const ComputedStyle& s = *c.style;
         const bool row = !s.flex_column;
-        const float column_gap = s.column_gap + s.column_gap_pct * c.width / 100.0f;
-        const float row_gap = s.row_gap + (own_height ? s.row_gap_pct * *own_height / 100.0f : 0.0f);
+        const float column_gap = s.columnGap(c.width);
+        const float row_gap = s.rowGap(own_height.value_or(0));
         const float gap_main = row ? column_gap : row_gap;
         const float gap_cross = row ? row_gap : column_gap;
         const std::optional<float> main_avail = row ? std::optional<float>(c.width) : own_height;
@@ -2389,6 +2389,17 @@ private:
             // Automatic minimum: an item doesn't shrink below its content, unless it says how far.
             if (!min_size.is_auto) {
                 it.min_main = std::max(0.0f, min_size.resolve(base_for_percent) - box_extra);
+            } else if (row && ks.min_width_keyword != ComputedStyle::WidthKeyword::None) {
+                // min-width: max-content and the like, as the keyword says (nixos.org's
+                // download buttons, flex: 0 on one line, not wrapped to their narrowest).
+                switch (ks.min_width_keyword) {
+                    case ComputedStyle::WidthKeyword::MinContent: it.min_main = minContentWidth(k); break;
+                    case ComputedStyle::WidthKeyword::MaxContent: it.min_main = preferredWidth(k); break;
+                    default: {
+                        const float room = main_avail ? *main_avail - it.frame_main : kUnbounded;
+                        it.min_main = std::min(preferredWidth(k), std::max(minContentWidth(k), room));
+                    }
+                }
             } else if (row && !ks.overflow_clip) {
                 it.min_main = minContentWidth(k);
                 if (const auto w = ratioWidth(k)) it.min_main = std::max(it.min_main, *w);   // (its content size suggestion, through the ratio)
@@ -2964,8 +2975,8 @@ private:
     GridPlan gridPlan(Box& c, std::optional<float> width, std::optional<float> height) {
         const ComputedStyle& s = *c.style;
         const GridAreas* areas = s.grid_areas.get();
-        const float column_gap = s.column_gap + (width ? s.column_gap_pct * *width / 100.0f : 0.0f);
-        const float row_gap = s.row_gap + (height ? s.row_gap_pct * *height / 100.0f : 0.0f);
+        const float column_gap = s.columnGap(width.value_or(0));
+        const float row_gap = s.rowGap(height.value_or(0));
         const GridAxis cols = expandAxis(s.grid_columns.get(), s.grid_auto_columns.get(), width, column_gap, areas ? areas->columns : 0);
         const GridAxis rows = expandAxis(s.grid_rows.get(), s.grid_auto_rows.get(), height, row_gap, areas ? areas->rows : 0);
 
@@ -3260,8 +3271,8 @@ private:
 
     float gridIntrinsicWidth(Box& b, bool max_content) {
         GridPlan plan = gridPlan(b, std::nullopt, std::nullopt);
-        sizeTracks(plan.cols, std::nullopt, b.style->column_gap, max_content ? TrackRoom::MaxContent : TrackRoom::MinContent, columnContributions(plan), false);
-        float total = sumGaps(plan.cols, b.style->column_gap, 0, static_cast<int>(plan.cols.size()));
+        sizeTracks(plan.cols, std::nullopt, b.style->columnGap(0), max_content ? TrackRoom::MaxContent : TrackRoom::MinContent, columnContributions(plan), false);
+        float total = sumGaps(plan.cols, b.style->columnGap(0), 0, static_cast<int>(plan.cols.size()));
         for (const SizedTrack& t : plan.cols)
             if (!t.collapsed) total += t.base;
         return total;
@@ -3349,8 +3360,8 @@ private:
 
     void layoutGrid(Box& c, std::optional<float> own_height) {
         // Its gaps, a percentage of its own width (and height, if it has one) on top.
-        const float column_gap = c.style->column_gap + c.style->column_gap_pct * c.width / 100.0f;
-        const float row_gap = c.style->row_gap + (own_height ? c.style->row_gap_pct * *own_height / 100.0f : 0.0f);
+        const float column_gap = c.style->columnGap(c.width);
+        const float row_gap = c.style->rowGap(own_height.value_or(0));
         const ComputedStyle& s = *c.style;
         for (auto& kp : c.kids) {
             if (!kp->outOfFlow()) continue;

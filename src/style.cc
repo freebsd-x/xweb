@@ -4928,8 +4928,8 @@ private:
         if (p == "align-self") { to.align_self = from.align_self; return; }
         if (p == "align-content") { to.align_content = from.align_content; return; }
         // gap: inherit (WordPress's navigation lists take their nav's: techcrunch.com's menu)
-        if (p == "gap" || p == "grid-gap" || p == "row-gap" || p == "grid-row-gap") { to.row_gap = from.row_gap; to.row_gap_pct = from.row_gap_pct; }
-        if (p == "gap" || p == "grid-gap" || p == "column-gap" || p == "grid-column-gap") { to.column_gap = from.column_gap; to.column_gap_pct = from.column_gap_pct; }
+        if (p == "gap" || p == "grid-gap" || p == "row-gap" || p == "grid-row-gap") { to.row_gap = from.row_gap; to.row_gap_pct = from.row_gap_pct; to.row_gap_expr = from.row_gap_expr; }
+        if (p == "gap" || p == "grid-gap" || p == "column-gap" || p == "grid-column-gap") { to.column_gap = from.column_gap; to.column_gap_pct = from.column_gap_pct; to.column_gap_expr = from.column_gap_expr; }
         if (p == "gap" || p == "grid-gap" || p == "row-gap" || p == "column-gap" || p == "grid-row-gap" || p == "grid-column-gap") return;
         if (copyInherited(to, from, p)) return;
         const auto sides = [&](auto& dst, const auto& src, std::string_view base) {
@@ -5691,11 +5691,13 @@ private:
             if (p != "column-gap") {
                 s.row_gap = std::max(0.0f, first.px);
                 s.row_gap_pct = std::max(0.0f, first.percent);
+                s.row_gap_expr = first.expr;   // (clamp(1rem, 3%, 1.5rem): crystal-lang.org's menu)
             }
             if (p != "row-gap") {
                 const Length& col = p == "column-gap" ? first : second;
                 s.column_gap = std::max(0.0f, col.px);
                 s.column_gap_pct = std::max(0.0f, col.percent);
+                s.column_gap_expr = col.expr;
             }
             return;
         }
@@ -6639,6 +6641,10 @@ private:
             }
         }
         finishFontSize(s);
+        // The line height too, before what's computed from it: `height: 1lh` with
+        // a line-height later in the same rule (nixos.org's sliding words).
+        for (const MatchedDecl& m : matched)
+            if (m.decl->name == "line-height") apply(s, parent, "line-height", m.decl->value);
         if (!resolving_pseudo_ && el->parent && el->parent->type == NodeType::Document) {
             lengths_.root_font_size = s.font_size;
             lengths_.root_line_height = s.usedLineHeight();

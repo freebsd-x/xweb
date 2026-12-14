@@ -425,6 +425,33 @@ TEST(Flex, ReverseMarginsAndAspectRatioItems) {
     EXPECT_FLOAT_EQ(r.box("m").x, 270);   // its margin-right between it and the right edge
 }
 
+TEST(Flex, MinWidthKeywordOnAZeroBasisItem) {
+    // nixos.org's download buttons: flex: 0 and min-width: max-content keep their
+    // content on one line, not wrapped to its narrowest; and height: 1lh is of the
+    // element's own line-height, though it comes later in the rule.
+    const auto r = layout("<div style='display:flex;width:400px'><div style='flex:1'></div>"
+                          "<div id=a style='flex:0;width:100%;min-width:max-content'><i style='display:inline-block;width:50px'></i>"
+                          "<i style='display:inline-block;width:50px'></i></div>"
+                          "<div id=b style='flex:0;min-width:min-content'><i style='display:inline-block;width:30px'></i> "
+                          "<i style='display:inline-block;width:30px'></i></div></div>"
+                          "<div id=l style='height:1lh;font-size:10px;line-height:30px'></div>");
+    EXPECT_FLOAT_EQ(r.box("a").w, 100);
+    EXPECT_FLOAT_EQ(r.box("b").w, 30);
+    EXPECT_FLOAT_EQ(r.box("l").h, 30);
+}
+
+TEST(Flex, ClampedPercentGapInAShrinkToFitWidth) {
+    // crystal-lang.org's menu: column-gap: clamp(1rem, 3%, 1.5rem) is 1rem while it's
+    // measured (3% of nothing), not nothing at all, so the menu stays on one line.
+    const auto r = layout("<div id=w style='display:inline-block'><div id=u style='display:flex;flex-wrap:wrap;column-gap:clamp(16px, 3%, 24px)'>"
+                          "<i style='display:block;width:40px;height:10px'></i><i style='display:block;width:40px;height:10px'></i>"
+                          "<i style='display:block;width:40px;height:10px'></i></div></div>"
+                          "<div id=f style='display:flex;width:1000px;column-gap:clamp(16px, 3%, 24px)'><i style='width:10px'></i><i id=s style='width:10px'></i></div>");
+    EXPECT_FLOAT_EQ(r.box("w").w, 152);   // three 40s and two 16px gaps
+    EXPECT_FLOAT_EQ(r.box("u").h, 10);    // one line
+    EXPECT_FLOAT_EQ(r.box("s").x, 34);    // 3% of 1000 is 30, clamped to 24
+}
+
 TEST(Inline, NoBreakBeforeEllipsisOrClosingPunctuation) {
     // joongang.co.kr: Korean breaks between syllables, but never before "…" or "。" nor after "「".
     for (const char* text : {"\xEA\xB0\x80\xEB\x82\x98\xE2\x80\xA6", "\xEA\xB0\x80\xEB\x82\x98\xE3\x80\x82", "\xE3\x80\x8C\xEA\xB0\x80\xEB\x82\x98"}) {
