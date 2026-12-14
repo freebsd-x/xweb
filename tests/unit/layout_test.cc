@@ -2089,3 +2089,30 @@ TEST(Replaced, DimensionAttributesTakeTheirLeadingNumber) {
     EXPECT_FLOAT_EQ(r.box("c").w, 40);
     EXPECT_FLOAT_EQ(r.box("c").h, 20);
 }
+
+// A positioned picture with a shape but no size (an SVG with only a viewBox), height:24px:
+// as wide as its shape says, not 0; and its max-width: 44% of its containing block, not of
+// its own box again (docker.com's logos were 0, then 44% of themselves).
+TEST(Replaced, PositionedPictureKeepsItsShapeAndItsMaxWidth) {
+    struct Shapes : ImageSizes {
+        std::optional<std::pair<float, float>> imageSize(const std::string&) override { return std::nullopt; }
+        std::optional<float> imageRatio(const std::string& src) override {
+            if (src == "logo.svg") return 3.36f;
+            return std::nullopt;
+        }
+    } images;
+    auto doc = parseHtml("<div style='position:relative;width:232px;height:40px'><img id=a src=logo.svg style='position:absolute;top:0;left:0;height:24px'></div>"
+                         "<div style='position:relative;width:232px;height:40px'><img id=b src=logo.svg style='position:absolute;inset:0;margin:auto;height:24px;max-width:44%'></div>"
+                         "<div style='position:relative;width:100px;height:40px'><img id=c src=logo.svg style='position:absolute;top:0;left:0;height:24px;max-width:50%'></div>");
+    StyledDocument styles(*doc, css::MediaContext{400, 300});
+    FixedText measurer;
+    const PageLayout r = layoutPage(*doc, styles, measurer, &images, 400, 300);
+    const auto w = [&](const char* id) {
+        for (const auto& b : r.boxes)
+            if (const std::string* v = b.node->attr("id"); v && *v == id) return b.w;
+        return -1.0f;
+    };
+    EXPECT_NEAR(w("a"), 24 * 3.36f, 0.5);
+    EXPECT_NEAR(w("b"), 24 * 3.36f, 0.5);   // under its max-width (102)
+    EXPECT_NEAR(w("c"), 50, 0.5);           // held to 50% of 100
+}

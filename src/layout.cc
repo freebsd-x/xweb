@@ -1803,11 +1803,16 @@ private:
                     natural_w = size->first;
                     natural_h = size->second;
                     have_natural = true;
-                } else if (const auto ratio = images_->imageRatio(*src); ratio && *ratio > 0 && cb_width < kUnbounded / 2) {
-                    // A shape but no size: as wide as there's room for, as an inline <svg> is.
-                    natural_w = std::max(0.0f, cb_width - b.frameWidth() - b.margin[Left] - b.margin[Right]);
-                    natural_h = natural_w / *ratio;
-                    have_natural = true;
+                } else if (const auto ratio = images_->imageRatio(*src); ratio && *ratio > 0) {
+                    // A shape but no size: its shape kept, whatever room it has (positioned,
+                    // height: 24px, it was 0 wide: docker.com's logos); as wide as there's room
+                    // for, as an inline <svg> is, when that's known.
+                    shape = *ratio;
+                    if (cb_width < kUnbounded / 2) {
+                        natural_w = std::max(0.0f, cb_width - b.frameWidth() - b.margin[Left] - b.margin[Right]);
+                        natural_h = natural_w / *ratio;
+                        have_natural = true;
+                    }
                 }
             }
             if (!have_natural) {
@@ -3740,7 +3745,12 @@ private:
             r.cb_height_hint = b.cb_height_hint;   // the wrapper is the picture: same containing block
             // A width the wrapper resolved (it has the same style) is the picture's too; and a
             // positioned unsized <svg>'s, the room its offsets left (layoutOutOfFlow).
-            const bool fills = !widthIsAuto(*b.style, b.width) || (b.outOfFlow() && unsizedSvg(b.node));
+            // A positioned or floated one's shrink-to-fit width is the picture's size, its
+            // min- and max-width taken against the right containing block: the picture's too
+            // (again against the wrapper, max-width: 44% made docker.com's logos 44% of
+            // themselves).
+            const bool fills = !widthIsAuto(*b.style, b.width) || (b.outOfFlow() && unsizedSvg(b.node)) ||
+                               ((b.outOfFlow() || b.style->float_side != Float::None) && (!b.style->max_width.is_auto || b.style->min_width.hasPercent() || b.style->min_width.px > 0));
             layoutReplaced(r, b.width, fills ? &b.width : nullptr);
             // A positioned one's height came from its own containing block (a picture
             // height:100% in a padding-top ratio box: velog's thumbnails): the picture's too.
