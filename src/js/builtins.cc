@@ -2059,6 +2059,7 @@ void Runtime::installBuiltins() {
         const std::u16string_view s = s_ref.view();
         return Value::number(i >= 0 && i < static_cast<double>(s.size()) ? s[static_cast<size_t>(i)] : std::nan(""));
     });
+    string_char_code_at = get(string_prototype, u"charCodeAt", Value::object(string_prototype)).asObject();
     method(string_prototype, u"codePointAt", 1, [thisString](Runtime& rt, const Value& t, Args a) {
         const JSString s_ref = thisString(rt, t); const std::u16string& s = *s_ref;
         const double d = rt.toIntegerOrInfinity(arg(a, 0));

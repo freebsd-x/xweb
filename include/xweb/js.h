@@ -940,6 +940,10 @@ public:
     Object* array_values_ = nullptr;      // Array.prototype.values, for the fast path
     // %TypedArray%.prototype.length's getter: the VM gives a typed array's length itself.
     Object* typed_array_length_getter = nullptr;
+    Object* string_char_code_at = nullptr;   // String.prototype.charCodeAt, as made (the VM's fast path)
+    // The strings of one code unit below 256, made once: what s[i] gives (a new string each
+    // time was most of a tokenizer's loop).
+    Value one_char_strings[256];
     // The last successful match, for the legacy RegExp.$1 and friends.
     JSString regexp_last_input;   // shared, not copied: a match against a long string was O(its length)
     std::vector<int> regexp_last_caps;

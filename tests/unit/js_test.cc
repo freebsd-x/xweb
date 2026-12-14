@@ -1501,3 +1501,27 @@ TEST(Js, HotCompare) {
 })())X"),
               "all right");
 }
+
+TEST(Js, HotStringCharacters) {
+    // s.charCodeAt(i) and s[i], worked out in the VM (and the JIT's helpers) when hot: the
+    // same answers as the built-in and the property lookup, edge by edge, and the usual way
+    // once String.prototype.charCodeAt is replaced or the index isn't one.
+    EXPECT_EQ(run(R"X((function () {
+  const bad=[];function eq(a,b,m){if(!Object.is(a,b))bad.push(m+': '+String(a)+' not '+String(b))}
+  function cc(s,i){return s.charCodeAt(i)}function at(s,i){return s[i]}
+  const s='abé→😀z';
+  const idx=[0,1,2,3,4,5,6,7,-1,-0,-0.5,1.5,NaN,Infinity,'1',undefined,null,true];
+  const want=idx.map(i=>[String.prototype.charCodeAt.call(s,i),s[i]]);
+  for(let round=0;round<3000;round++)for(let k=0;k<idx.length;k++){
+    if(!Object.is(cc(s,idx[k]),want[k][0])){eq(cc(s,idx[k]),want[k][0],'charCodeAt '+String(idx[k]));round=1e9;break}
+    if(!Object.is(at(s,idx[k]),want[k][1])){eq(at(s,idx[k]),want[k][1],'s[] '+String(idx[k]));round=1e9;break}}
+  eq(at(s,2),'é','one char');eq(at(s,2)+at(s,2),'éé','cached kept');eq(at(s,3),'→','above 255');
+  eq(at('xyz'+'w',3),'w','built');eq(cc('xyz'.slice(1),0),121,'a slice');
+  String.prototype[40]='p';eq(at('abc',40),'p','proto index');delete String.prototype[40];eq(at('abc',40),undefined,'gone');
+  const orig=String.prototype.charCodeAt;String.prototype.charCodeAt=function(){return 'mine'};
+  eq(cc('abc',0),'mine','replaced');String.prototype.charCodeAt=orig;eq(cc('abc',0),97,'restored');
+  eq(cc(new String('hi'),1),105,'a String object');eq(String.prototype.charCodeAt.call(12,0),49,'a number');
+  let h=5381;const t='.sc{color:red}'.repeat(50);for(let r=t.length;r;)h=33*h^t.charCodeAt(--r);eq(h>>>0,(function(){let e=5381;for(let r=t.length;r;)e=33*e^t.codePointAt(--r);return e>>>0})(),'hash');
+  return bad.slice(0,5).join('; ')||'all right';
+})())X"), "all right");
+}

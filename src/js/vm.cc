@@ -2171,6 +2171,45 @@ const jit::Code* compileJit(VmCode& code);
     return compileJit(code);
 }
 
+// s.charCodeAt(i), String.prototype's own, on a string with a number: the code unit (or NaN)
+// worked out here, not through a call to the built-in (BBC's styled-components hashes all
+// its CSS a character at a time, and the calls kept the page from drawing for seconds).
+// o: an OpCall's operands. False: not that, called as usual.
+static bool charCodeAtFast(Runtime& rt, const Object* f, Value* r, const uint32_t* o) noexcept;
+
+// s[i], a string and an index in it: its code unit as a string (those below 256 made once).
+// False: anything else, for the usual way.
+static bool stringElemFast(Runtime& rt, const Value& base, const Value& k, Value& out) {
+    if (!base.isString() || !k.isNumber()) return false;
+    const double d = k.asNumber();
+    const std::u16string_view s = base.stringView();
+    if (!(d >= 0 && d < static_cast<double>(s.size()))) return false;
+    const auto i = static_cast<size_t>(d);
+    if (static_cast<double>(i) != d) return false;
+    const char16_t c = s[i];
+    if (c < 256) {
+        Value& one = rt.one_char_strings[c];
+        if (one.isUndefined()) one = Value::string(std::u16string(1, c));
+        out = one;
+    } else {
+        out = Value::string(std::u16string(1, c));
+    }
+    return true;
+}
+
+static bool charCodeAtFast(Runtime& rt, const Object* f, Value* r, const uint32_t* o) noexcept {
+    if (f != rt.string_char_code_at || !f || o[5] < 1) return false;
+    const Value& t = r[o[3]];
+    const Value& a = r[o[4]];
+    if (!t.isString() || !a.isNumber()) return false;
+    const double d = a.asNumber();
+    const double i = d != d ? 0 : std::trunc(d);   // (as toIntegerOrInfinity)
+    const std::u16string_view s = t.stringView();
+    const double v = i >= 0 && i < static_cast<double>(s.size()) ? static_cast<double>(s[static_cast<size_t>(i)]) : std::nan("");
+    r[o[1]] = Value::number(v);
+    return true;
+}
+
 // The machine code stopped at pc, a fast path's guard saying no: once that's happened
 // often there, compiled again without it (the code to go on in).
 [[gnu::noinline]] const jit::Code* jitMissed(VmCode& code, uint32_t pc, Opc op) {
@@ -2405,7 +2444,19 @@ struct JitHelpers {
         Value* r = c.r;
         const Value& base = r[o[2]];
         const Value& k = r[o[3]];
-        if (!base.isObject()) return false;
+        if (!base.isObject()) {
+            if (!base.isString()) return false;
+            try {
+                Value got;
+                if (!stringElemFast(*c.rt, base, k, got)) return false;
+                r[o[1]] = std::move(got);
+                return true;
+            } catch (...) {   // (out of memory)
+                t_thrown = std::current_exception();
+                c.thrown = true;
+                return false;
+            }
+        }
         if (!k.isNumber()) return lookUp(r, o);
         const Object* a = base.asObject();
         const double d = k.asNumber();
@@ -2839,6 +2890,7 @@ struct JitHelpers {
         const Value& fn = r[o[2]];
         if (!fn.isObject()) return false;
         Object* f = fn.asObject();
+        if (charCodeAtFast(*c.rt, f, r, o)) return true;
         try {
             const std::span<const Value> args(r + o[4], o[5]);
             VmCode* const code = f->class_constructor ? nullptr : compiled(f);
@@ -3489,6 +3541,11 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                                 break;
                             }
                         }
+                        if (Value got; stringElemFast(rt_, base, k, got)) {
+                            r[o[1]] = std::move(got);
+                            pc += 4;
+                            break;
+                        }
                         r[o[1]] = rt_.get(base, rt_.toPropertyKey(k));
                         pc += 4;
                         break;
@@ -3954,6 +4011,10 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                         Node* call = nodes[o[6]];
                         here(call);
                         const Value& fn = r[o[2]];
+                        if (fn.isObject() && charCodeAtFast(rt_, fn.asObject(), r, o)) {
+                            pc += 7;
+                            break;
+                        }
                         // Another compiled function: straight into it.
                         if (fn.isObject()) {
                             Object* fo = fn.asObject();
