@@ -2007,3 +2007,18 @@ TEST(Background, ClippedToTheTextFillsTheText) {
     ASSERT_GE(fills.size(), 1u);
     for (const Color& c : fills) EXPECT_EQ((int)c.r * 65536 + c.g * 256 + c.b, 0xff8000);
 }
+
+TEST(Block, AnInlineHoldingBlocksTakesNoRoomForItsFrame) {
+    // netbsd.org's menu: lists made `display: initial` (inline) in block items, with
+    // padding-bottom: 4.5em, left a big gap after each section; an inline's padding, border
+    // and margins move none of the blocks inside it (Chromium).
+    const auto r = layout("<ul id=o style='margin:0;padding:0 0 40px;list-style:none'><li style='display:block'>Home"
+                          "<ul id=i style='display:initial;margin:0;padding:0 0 40px'><li id=b style='display:block'>one</li></ul></li>"
+                          "<li id=d style='display:block'>About</li></ul>"
+                          "<span id=s style='padding:30px 10px;margin:20px;border-top:5px solid'>x<div id=k>block</div>y</span>");
+    EXPECT_FLOAT_EQ(r.box("b").y, 10);
+    EXPECT_FLOAT_EQ(r.box("d").y, 20);
+    EXPECT_FLOAT_EQ(r.box("o").h, 70);
+    EXPECT_FLOAT_EQ(r.box("k").x, 0);
+    EXPECT_FLOAT_EQ(r.box("k").w, 400);
+}

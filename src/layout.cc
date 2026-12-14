@@ -149,7 +149,12 @@ struct Box {
         }
         return style->display;
     }
-    bool replaced_outer = false;   // a replaced element's box (its picture the one kid inside)
+    bool replaced_outer = false;
+    // An inline holding blocks, laid out as a block: its padding, border and margins take no
+    // room. An inline's above and below never do, and its sides are its line pieces', not the
+    // blocks' inside it, which Chromium doesn't move in (netbsd.org's menu: `display: initial`
+    // lists of block items with padding-bottom: 4.5em, a big gap after each section).
+    bool inline_as_block = false;   // a replaced element's box (its picture the one kid inside)
     [[nodiscard]] bool isTable() const noexcept { return display() == Display::Table || display() == Display::InlineTable; }
     [[nodiscard]] bool isFlex() const noexcept { return display() == Display::Flex || display() == Display::InlineFlex; }
     [[nodiscard]] bool isGrid() const noexcept { return display() == Display::Grid || display() == Display::InlineGrid; }
@@ -900,6 +905,7 @@ private:
         {
             box.kind = BoxKind::Block;
             box.percent_transparent = true;
+            box.inline_as_block = true;
         }
 
         if (box.kind == BoxKind::Block || box.kind == BoxKind::InlineBlock) wrapInlineRuns(box);
@@ -965,6 +971,8 @@ private:
         }
         if (b.quirky_no_top_margin) b.margin[Top] = 0;
         if (b.quirky_no_bottom_margin) b.margin[Bottom] = 0;
+        if (b.inline_as_block)
+            for (int i = 0; i < 4; ++i) b.padding[i] = b.border[i] = b.margin[i] = 0;
     }
 
     float clampWidth(const Box& b, float content, float cb_width) const {
