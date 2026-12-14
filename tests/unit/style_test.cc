@@ -2272,3 +2272,33 @@ TEST(Containers, FontSizeInContainerUnits) {
     EXPECT_FLOAT_EQ(by("h")->font_size, 71);
     EXPECT_FLOAT_EQ(by("e")->font_size, 32);
 }
+
+// Relative colours, rgb(from <colour> r g b / alpha), and a gradient line naming the colour
+// space it's mixed in: nextjs.org's hero fade, linear-gradient(to bottom in srgb,
+// rgb(from var(--bg) r g b / 0), ...), was dropped whole and its outlined logo didn't fade.
+TEST(Values, RelativeColoursAndGradientColourSpaces) {
+    auto s = style(R"(<style>
+        :root { --bg: #fafafa }
+        #a { color: rgb(from var(--bg) r g b / 0.5) }
+        #b { color: rgb(from rgb(10 20 30) calc(r * 2) g 0) }
+        #c { color: rgb(from red b r g / calc(alpha / 4)) }
+        #d { color: rgb(1, 2, 3); color: rgb(from red q g b) }
+        #g { background: linear-gradient(to bottom in srgb, rgb(from var(--bg) r g b / 0), var(--bg) 88%) }
+        #h { background: linear-gradient(in oklch longer hue, red, blue) }
+        #i { background: radial-gradient(circle in srgb at 10px 10px, red, blue) }
+      </style><p id=a></p><p id=b></p><p id=c></p><p id=d></p><div id=g></div><div id=h></div><div id=i></div>)");
+    EXPECT_EQ(s.of("a").color, (Color{250, 250, 250, 128}));
+    EXPECT_EQ(s.of("b").color, (Color{20, 20, 0, 255}));
+    EXPECT_EQ(s.of("c").color, (Color{0, 255, 0, 64}));
+    EXPECT_EQ(s.of("d").color, (Color{1, 2, 3, 255}));   // (an unknown channel name: not a colour)
+    for (const char* id : {"g", "h", "i"}) {
+        ASSERT_TRUE(s.of(id).background_layers != nullptr) << id;
+        const auto& g = s.of(id).background_layers->images.at(0).gradient;
+        ASSERT_TRUE(g != nullptr) << id;
+        EXPECT_EQ(g->stops.size(), 2u) << id;
+    }
+    const auto& g = *s.of("g").background_layers->images.at(0).gradient;
+    EXPECT_EQ(g.stops[0].color, (Color{250, 250, 250, 0}));
+    EXPECT_FLOAT_EQ(g.angle, 180);
+    EXPECT_FLOAT_EQ(s.of("i").background_layers->images.at(0).gradient->center_x.px, 10);
+}

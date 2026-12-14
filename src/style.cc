@@ -545,6 +545,45 @@ bool colorFromTokens(const Tokens& v, size_t& i, const Color& current, Color& ou
     const bool rgb = t.text == "rgb" || t.text == "rgba";
     const bool hsl = t.text == "hsl" || t.text == "hsla";
     if (!rgb && !hsl) return false;
+    // A relative colour, rgb(from <colour> r g b / alpha): the channels' names are the
+    // colour's own, worked out as numbers, in calc() too (nextjs.org's hero fade was
+    // rgb(from var(--background) r g b / 0) and wasn't drawn).
+    if (rgb) {
+        size_t k = i + 1;
+        while (k < v.size() && v[k].type == TokenType::Whitespace) ++k;
+        if (k < v.size() && v[k].type == TokenType::Ident && lower(v[k].text) == "from") {
+            if (depth > 16) return false;
+            size_t end = i + 1;
+            for (int nesting = 1; end < v.size(); ++end) {
+                if (v[end].type == TokenType::Function || v[end].type == TokenType::LeftParen) ++nesting;
+                else if (v[end].type == TokenType::RightParen && --nesting == 0) break;
+            }
+            if (end >= v.size()) return false;
+            ++k;
+            while (k < end && v[k].type == TokenType::Whitespace) ++k;
+            Color origin;
+            if (k >= end || !colorFromTokens(v, k, current, origin, depth + 1) || k > end) return false;
+            Tokens again{v[i]};
+            for (; k <= end; ++k) {
+                Token x = v[k];
+                if (x.type == TokenType::Ident) {
+                    const std::string name = lower(x.text);
+                    const double value = name == "r" ? origin.r : name == "g" ? origin.g : name == "b" ? origin.b
+                                       : name == "alpha" ? origin.a / 255.0 : -1;
+                    if (value < 0) return false;
+                    x.type = TokenType::Number;
+                    x.text.clear();
+                    x.number = value;
+                    x.is_integer = false;
+                }
+                again.push_back(std::move(x));
+            }
+            size_t j = 0;
+            if (!colorFromTokens(again, j, current, out, depth + 1)) return false;
+            i = end + 1;
+            return true;
+        }
+    }
     // (Its channels may be calc()s: JetBrains' buttons are rgb(calc(255 - var(--dark) * 230), ...).)
     size_t close = i + 1;
     Tokens worked;
@@ -1444,6 +1483,23 @@ std::shared_ptr<const Gradient> gradientAt(const Tokens& v, size_t& i, const Len
     std::vector<Tokens> parts = commaParts(v, i + 1, close);
     i = close + 1;
     if (parts.empty()) return nullptr;
+    // The colour space it's mixed in ("to bottom in srgb", "in oklch longer hue"): taken,
+    // and mixed as ever (nextjs.org's hero fade named one and wasn't drawn).
+    {
+        Tokens& head = parts[0];
+        const std::vector<size_t> starts = valueStarts(head);
+        for (size_t n = 0; n < starts.size(); ++n) {
+            if (head[starts[n]].type != TokenType::Ident || lower(head[starts[n]].text) != "in") continue;
+            if (n + 1 >= starts.size() || head[starts[n + 1]].type != TokenType::Ident) return nullptr;
+            size_t last = n + 1;
+            if (n + 3 < starts.size() && head[starts[n + 3]].type == TokenType::Ident && lower(head[starts[n + 3]].text) == "hue") last = n + 3;
+            const size_t from = starts[n], to = last + 1 < starts.size() ? starts[last + 1] : head.size();
+            head.erase(head.begin() + static_cast<std::ptrdiff_t>(from), head.begin() + static_cast<std::ptrdiff_t>(to));
+            if (valueStarts(head).empty()) parts.erase(parts.begin());
+            if (parts.empty()) return nullptr;
+            break;
+        }
+    }
 
     // The first part says how, unless it's already a stop.
     size_t first_stop = 0;
