@@ -72,7 +72,7 @@ textarea { white-space: pre-wrap; }
 input { border: 2px inset gray; padding: 1px 2px; background-color: white; }
 textarea { border: 1px solid gray; padding: 2px; background-color: white; }
 select { border: 1px solid gray; padding: 0; background-color: white; box-sizing: border-box; }
-input[type=checkbox], input[type=radio] { border: none; padding: 0; margin: 3px 3px 3px 4px; }
+input[type=checkbox], input[type=radio] { border: none; padding: 0; margin: 3px 3px 3px 4px; background-color: transparent; }
 input[type=radio] { margin: 3px 3px 0 5px; }
 input[type=submit], input[type=reset], input[type=button] { padding: 1px 6px; border: 2px outset gray; background-color: #efefef; color: black; box-sizing: border-box; text-align: center; }
 button { border: 2px outset gray; padding: 1px 6px; background-color: #efefef; color: black; box-sizing: border-box; text-align: center; }

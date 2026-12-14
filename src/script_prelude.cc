@@ -2630,15 +2630,28 @@ const char* const kScriptPrelude = R"JS(
     }
     // These three may be called without new (Intl.DateTimeFormat().resolvedOptions()).
     const callable = (C) => new Proxy(C, { apply(target, self, args) { return new target(...args); } });
+    // A tag's case as BCP 47 has it: en-US, zh-Hant-TW, de-u-co-phonebk; each once.
+    const canonicalTag = (t) => {
+      let ext = false;
+      return String(t).split(/[-_]/).map((p, i) => {
+        if (i === 0) return p.toLowerCase();
+        if (p.length === 1) ext = true;
+        if (ext) return p.toLowerCase();
+        if (p.length === 4 && /^[a-z]+$/i.test(p)) return p[0].toUpperCase() + p.slice(1).toLowerCase();
+        if ((p.length === 2 && /^[a-z]+$/i.test(p)) || /^\d{3}$/.test(p)) return p.toUpperCase();
+        return p.toLowerCase();
+      }).join('-');
+    };
+    const canonicalList = (l) => [...new Set([].concat(l === undefined || l === null ? [] : l).map(canonicalTag))];
     Object.assign(Intl, { NumberFormat: callable(NumberFormat), DateTimeFormat: callable(DateTimeFormat), RelativeTimeFormat, PluralRules, ListFormat,
                           Collator: callable(Collator), Segmenter, DisplayNames, Locale,
-      getCanonicalLocales: l => [].concat(l || []).map(String), supportedValuesOf: () => [] });
+      getCanonicalLocales: canonicalList, supportedValuesOf: () => [] });
     Object.defineProperty(Intl, Symbol.toStringTag, { value: 'Intl', configurable: true });
     // Each takes whatever locale it's asked for (tving.com's Next.js app asked
     // PluralRules.supportedLocalesOf, which wasn't there, and stopped).
     for (const name of ['NumberFormat', 'DateTimeFormat', 'RelativeTimeFormat', 'PluralRules', 'ListFormat', 'Collator', 'Segmenter', 'DisplayNames'])
       if (Intl[name]) Object.defineProperty(Intl[name], 'supportedLocalesOf', {
-        value: function supportedLocalesOf(l) { return [].concat(l === undefined ? [] : l).map(String); }, writable: true, configurable: true });
+        value: function supportedLocalesOf(l) { return canonicalList(l); }, writable: true, configurable: true });
     // The library's locale-sensitive methods, through the same formats.
     Number.prototype.toLocaleString = function (l, o) { return new NumberFormat(l, o).format(this.valueOf()); };
     // Options that name no fields (a timeZone only, hour12...) get the method's defaults.

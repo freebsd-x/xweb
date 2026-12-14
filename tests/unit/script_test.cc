@@ -3134,3 +3134,12 @@ TEST(Script, Canvas2dCompositeOperations) {
         </script>)");
     EXPECT_EQ(p.console, "log:0,0,0,0 0,0,255,255 0,0,0,0 source-in source-over source-over 0,0,0,0 0,255,0,255 0,0,255,255\n") << p.console;
 }
+
+// Intl.getCanonicalLocales and supportedLocalesOf give tags in BCP 47's case, each once.
+TEST(Script, IntlCanonicalLocales) {
+    Page p(R"(<body><script>
+        console.log(Intl.getCanonicalLocales(['EN-us', 'en-US', 'zh-hant-tw', 'DE-u-CO-phonebk', 'es-419']).join(' '),
+                    Intl.NumberFormat.supportedLocalesOf('KO-kr').join(), Intl.getCanonicalLocales().length);
+        </script>)");
+    EXPECT_EQ(p.console, "log:en-US zh-Hant-TW de-u-co-phonebk es-419 ko-KR 0\n") << p.console;
+}

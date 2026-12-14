@@ -2257,3 +2257,18 @@ TEST(NodeMap, AsUnorderedMap) {
     const NodeMap<int> copy = map;
     EXPECT_EQ(copy.size(), map.size());
 }
+
+// cqw in font-size is the container's width, as in any other length (bun.sh's headline,
+// font-size: min(14.2cqw, 6rem), took the viewport's and ran off the page).
+TEST(Containers, FontSizeInContainerUnits) {
+    auto doc = parseHtml(R"(<!doctype html><style>#c { container-type: inline-size }
+        #p { font-size: 10cqw } #h { font-size: min(14.2cqw, 6rem) } #e { font-size: 2em }</style>
+        <div id=c><p id=p>x</p><h1 id=h>y</h1><b id=e>z</b></div>)");
+    css::ContainerSizes sizes;
+    sizes[elementById(*doc, "c")] = {500, 0};
+    StyledDocument styles(*doc, css::MediaContext{1200, 600, &sizes});
+    const auto by = [&](const char* id) { return styles.styleOf(elementById(*doc, id)); };
+    EXPECT_FLOAT_EQ(by("p")->font_size, 50);
+    EXPECT_FLOAT_EQ(by("h")->font_size, 71);
+    EXPECT_FLOAT_EQ(by("e")->font_size, 32);
+}

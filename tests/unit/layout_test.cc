@@ -2116,3 +2116,22 @@ TEST(Replaced, PositionedPictureKeepsItsShapeAndItsMaxWidth) {
     EXPECT_NEAR(w("b"), 24 * 3.36f, 0.5);   // under its max-width (102)
     EXPECT_NEAR(w("c"), 50, 0.5);           // held to 50% of 100
 }
+
+// A checkbox or radio button with appearance: none draws no box, tick or dot of its own
+// (fedoraproject.org's menu put radio buttons over each link: white circles over the links).
+TEST(Forms, AppearanceNoneCheckboxDrawsNothingOfItsOwn) {
+    const auto parts = [](const char* html) {
+        const auto r = layout(html);
+        int n = 0;
+        for (const PaintOp& op : r.page.ops)
+            if (op.box && (op.box->part == BoxPaint::Part::Radio || op.box->part == BoxPaint::Part::Checkbox)) ++n;
+        return n;
+    };
+    EXPECT_EQ(parts("<input type=radio><input type=checkbox checked>"), 2);
+    EXPECT_EQ(parts("<style>input{appearance:none}</style><input type=radio><input type=checkbox checked>"), 0);
+    EXPECT_EQ(parts("<input type=radio style='-webkit-appearance:none;width:20px;height:20px;background:red'>"), 0);
+    // Nor a white field behind it, unless CSS gives it one (fedoraproject.org's covered its links).
+    const auto r = layout("<style>body{margin:0}input{appearance:none;width:40px;height:20px;margin:0}</style><input type=radio>");
+    for (const PaintOp& op : r.page.ops)
+        EXPECT_FALSE(op.kind == PaintKind::Rect && op.color.r == 255 && op.color.g == 255 && op.color.b == 255 && op.color.a > 0);
+}

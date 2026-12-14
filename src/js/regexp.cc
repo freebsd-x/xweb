@@ -100,7 +100,16 @@ enum class Prop : uint8_t {
     LetterNumber, OtherNumber, Punct, Symbol, MathSymbol, Currency, Separator, SpaceSeparator, LineSeparator, ParaSeparator,
     Other, Control, Format, PrivateUse, WhiteSpace, Alphabetic, Emoji, EmojiPresentation, Pictographic, IdStart, IdContinue,
     Latin, Greek, Cyrillic, Han, Hiragana, Katakana, Hangul, Arabic, Hebrew, Thai, Devanagari, Armenian, Georgian,
+    PatternSyntax, PatternWhiteSpace,
 };
+
+// Pattern_Syntax and Pattern_White_Space (fixed for good by Unicode's stability policy).
+constexpr char32_t kPatternSyntax[][2] = {
+    {0x21, 0x2F}, {0x3A, 0x40}, {0x5B, 0x5E}, {0x60, 0x60}, {0x7B, 0x7E}, {0xA1, 0xA7}, {0xA9, 0xA9}, {0xAB, 0xAC}, {0xAE, 0xAE},
+    {0xB0, 0xB1}, {0xB6, 0xB6}, {0xBB, 0xBB}, {0xBF, 0xBF}, {0xD7, 0xD7}, {0xF7, 0xF7}, {0x2010, 0x2027}, {0x2030, 0x203E},
+    {0x2041, 0x2053}, {0x2055, 0x205E}, {0x2190, 0x245F}, {0x2500, 0x2775}, {0x2794, 0x2BFF}, {0x2E00, 0x2E7F}, {0x3001, 0x3003},
+    {0x3008, 0x3020}, {0x3030, 0x3030}, {0xFD3E, 0xFD3F}, {0xFE45, 0xFE46}};
+constexpr char32_t kPatternWhiteSpace[][2] = {{0x09, 0x0D}, {0x20, 0x20}, {0x85, 0x85}, {0x200E, 0x200F}, {0x2028, 0x2029}};
 
 template <size_t N>
 bool inTable(char32_t c, const char32_t (&t)[N][2]) {
@@ -263,6 +272,8 @@ bool hasProp(Prop p, char32_t c) {
         case Prop::Devanagari: return (c >= 0x900 && c <= 0x97F && c != 0x964 && c != 0x965) || (c >= 0xA8E0 && c <= 0xA8FF);
         case Prop::Armenian: return (c >= 0x531 && c <= 0x58A) || (c >= 0xFB13 && c <= 0xFB17);
         case Prop::Georgian: return (c >= 0x10A0 && c <= 0x10FF) || (c >= 0x2D00 && c <= 0x2D2D) || (c >= 0x1C90 && c <= 0x1CBF);
+        case Prop::PatternSyntax: return inTable(c, kPatternSyntax);
+        case Prop::PatternWhiteSpace: return inTable(c, kPatternWhiteSpace);
     }
     return false;
 }
@@ -291,6 +302,9 @@ Prop propNamed(const std::string& key, const std::string& value) {
         {{"Lowercase", "Lower"}, Prop::Lower}, {{"Emoji"}, Prop::Emoji}, {{"Emoji_Presentation", "EPres"}, Prop::EmojiPresentation},
         {{"Extended_Pictographic", "ExtPict"}, Prop::Pictographic}, {{"ID_Start", "IDS"}, Prop::IdStart},
         {{"ID_Continue", "IDC"}, Prop::IdContinue}, {{"Assigned"}, Prop::Any},
+        // (formatjs's ICU message parser reads argument names with [^\p{White_Space}\p{Pattern_Syntax}]:
+        // matching nothing, joinmastodon.org's "Join {domain}" was shown as it is.)
+        {{"Pattern_Syntax", "Pat_Syn"}, Prop::PatternSyntax}, {{"Pattern_White_Space", "Pat_WS"}, Prop::PatternWhiteSpace},
     };
     static const Entry kScripts[] = {
         {{"Latin", "Latn"}, Prop::Latin}, {{"Greek", "Grek"}, Prop::Greek}, {{"Cyrillic", "Cyrl"}, Prop::Cyrillic},

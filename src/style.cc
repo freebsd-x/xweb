@@ -4233,6 +4233,13 @@ private:
         }
         LengthContext c = lengths_;
         c.font_size = parent;   // em in font-size means the parent's
+        // cqw and the like: the container's, as for any other length (bun.sh's headline,
+        // min(14.2cqw, 6rem), took the viewport's and ran off the page).
+        if (!out_.containers_.empty() && current_element_)
+            if (const auto size = containerSize(current_element_, {})) {
+                c.cq_w = size->first;
+                if (size->second > 0) c.cq_h = size->second;
+            }
         Length l;
         if (lengthAt(v, i, c, l, false)) {
             s.font_keyword = 0;

@@ -4998,6 +4998,9 @@ private:
         const ControlKind kind = controlKind(n);
         const FormState& st = forms();
         if (kind == ControlKind::Checkbox || kind == ControlKind::Radio) {
+            // appearance: none: no box, no tick, no dot; only what CSS draws (fedoraproject.org's
+            // menu: radio buttons over each link, there to be clicked, drawn as white circles).
+            if (s.appearance_none) return;
             auto p = std::make_shared<BoxPaint>();
             p->part = kind == ControlKind::Checkbox ? BoxPaint::Part::Checkbox : BoxPaint::Part::Radio;
             p->w = b.outerWidth();

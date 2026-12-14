@@ -1546,3 +1546,13 @@ TEST(Js, HotSameBits) {
   return bad.slice(0,5).join('; ')||'all right';
 })())X"), "all right");
 }
+
+// \p{Pattern_Syntax} and \p{Pattern_White_Space}: formatjs's ICU message parser reads an
+// argument's name with [^\p{White_Space}\p{Pattern_Syntax}]* (matching nothing, it read
+// "domain}" for {domain}, and joinmastodon.org showed "Join {domain}").
+TEST(Js, PatternSyntaxProperties) {
+    EXPECT_EQ(run("const r = new RegExp('([^\\\\p{White_Space}\\\\p{Pattern_Syntax}]*)', 'yu'); r.lastIndex = 6;"
+                  "[r.exec('Join {domain}')[1], /\\p{Pattern_Syntax}/u.test('{'), /\\p{Pattern_Syntax}/u.test('a'),"
+                  " /\\p{Pat_Syn}/u.test('\\u2190'), /\\p{Pattern_White_Space}/u.test('\\u200E'), /\\p{Pattern_White_Space}/u.test('\\u00A0')].join()"),
+              "domain,true,false,true,true,false");
+}
