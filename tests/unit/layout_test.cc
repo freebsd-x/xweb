@@ -1941,3 +1941,69 @@ TEST(Block, AspectRatioWidthFromHeightWhenShrinkWrapped) {
     EXPECT_FLOAT_EQ(r.box("a").w, 40);
     EXPECT_FLOAT_EQ(r.box("f").w, 30);
 }
+
+TEST(Lines, UnitlessCalcLineHeightIsAFactor) {
+    // Tailwind 4's `--text-base--line-height: calc(1.5)`: so many times the font size,
+    // inherited as the number (nodejs.org's paragraphs were 1.5px a line, overprinted).
+    const auto r = layout("<p id=p style='margin:0;font-size:10px;line-height:calc(1.5)'>a<br>b</p>"
+                          "<div style='line-height:calc(3 / 2)'><p id=q style='margin:0;font-size:20px'>a<br>b</p></div>"
+                          "<p id=r style='margin:0;font-size:10px;line-height:calc(5px * 3)'>a<br>b</p>");
+    EXPECT_FLOAT_EQ(r.box("p").h, 30);
+    EXPECT_FLOAT_EQ(r.box("q").h, 60);
+    EXPECT_FLOAT_EQ(r.box("r").h, 30);
+}
+
+TEST(Grid, KeptWhiteSpaceBetweenItemsIsNoItem) {
+    // nodejs.org's code: a grid <code> in a <pre>, its lines spans with newlines between.
+    // The newlines alone are no rows (each was one, every line twice as tall); text with
+    // something in it still is an item.
+    const auto r = layout("<pre style='margin:0'><code id=g style='display:grid'><span>one</span>\n<span>two</span>\n<span>three</span></code></pre>"
+                          "<pre style='margin:0'><code id=f style='display:flex;flex-direction:column'><span>one</span>\n<span>two</span></code></pre>"
+                          "<pre style='margin:0'><code id=t style='display:grid'><span>one</span> text\n<span>two</span></code></pre>");
+    EXPECT_FLOAT_EQ(r.box("g").h, 30);
+    EXPECT_FLOAT_EQ(r.box("f").h, 20);
+    EXPECT_FLOAT_EQ(r.box("t").h, 30);
+}
+
+TEST(Positioned, UnsizedSvgTakesTheRoomItsOffsetsLeave) {
+    // nodejs.org's backdrop: an <svg> with only a viewBox, `inset: 0; margin: auto`, is as
+    // wide as the room (not 300, its default) and as tall as its shape makes that, centred.
+    const auto r = layout("<div style='position:relative;width:300px;height:300px'>"
+                          "<svg id=s viewBox='0 0 200 100' style='position:absolute;inset:0;margin:auto'></svg>"
+                          "<svg id=m viewBox='0 0 200 100' style='position:absolute;inset:0;margin:auto;max-width:100px'></svg>"
+                          "<svg id=l viewBox='0 0 200 100' style='position:absolute;left:50px;top:0'></svg></div>");
+    EXPECT_FLOAT_EQ(r.box("s").w, 300);
+    EXPECT_FLOAT_EQ(r.box("s").h, 150);
+    EXPECT_FLOAT_EQ(r.box("s").y, 75);
+    EXPECT_FLOAT_EQ(r.box("m").w, 100);
+    EXPECT_FLOAT_EQ(r.box("m").x, 100);
+    EXPECT_FLOAT_EQ(r.box("l").w, 250);
+}
+
+TEST(Background, ClippedToTheTextFillsTheText) {
+    // background-clip: text, the text transparent: no box of the gradient behind it, the
+    // text filled with it (nodejs.org's heading was a dark box). -webkit-text-fill-color
+    // fills text over `color`, and is inherited.
+    const auto r = layout("<h1 id=h style='margin:0;width:200px;background-image:linear-gradient(90deg,red,blue);"
+                          "-webkit-background-clip:text;-webkit-text-fill-color:transparent'>Title <span>more</span></h1>"
+                          "<p style='color:green;-webkit-text-fill-color:#ff8000'>fill <b>bold</b></p>"
+                          "<div style='background:linear-gradient(red,blue)'>plain</div>");
+    int gradients = 0, filled = 0;
+    std::vector<Color> fills;
+    for (const PaintOp& op : r.page.ops) {
+        if (op.kind == PaintKind::Gradient) ++gradients;
+        if (op.kind != PaintKind::Text) continue;
+        if (op.text.find("Title") != std::string::npos || op.text.find("more") != std::string::npos) {
+            ASSERT_TRUE(op.gradient);
+            EXPECT_FLOAT_EQ(op.gw, 200);
+            ++filled;
+        } else if (op.text.find("fill") != std::string::npos || op.text.find("bold") != std::string::npos) {
+            EXPECT_FALSE(op.gradient);
+            fills.push_back(op.color);
+        }
+    }
+    EXPECT_GE(filled, 1);
+    EXPECT_EQ(gradients, 1);   // the plain div's only
+    ASSERT_GE(fills.size(), 1u);
+    for (const Color& c : fills) EXPECT_EQ((int)c.r * 65536 + c.g * 256 + c.b, 0xff8000);
+}

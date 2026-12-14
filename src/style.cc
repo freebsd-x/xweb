@@ -825,6 +825,17 @@ void skipWs(const Tokens& v, size_t& i) {
     while (i < v.size() && v[i].type == TokenType::Whitespace) ++i;
 }
 
+// Whether the value has the keyword (outside any function) anywhere in it.
+static bool anyIdent(const Tokens& v, std::string_view word) {
+    int nesting = 0;
+    for (const Token& t : v) {
+        if (t.type == TokenType::Function || t.type == TokenType::LeftParen) ++nesting;
+        else if (t.type == TokenType::RightParen) nesting = std::max(0, nesting - 1);
+        else if (nesting == 0 && t.type == TokenType::Ident && lower(t.text) == word) return true;
+    }
+    return false;
+}
+
 bool colorArgsWorkedOut(const Tokens& v, size_t from, size_t& close, Tokens& out) {
     size_t k = from;
     while (k < v.size() && v[k].type != TokenType::RightParen) {
@@ -4260,6 +4271,19 @@ private:
             s.line_height = 0;
             return;
         }
+        // A calc() that comes to a number is one: so many times the font size, inherited as
+        // the number (Tailwind 4's `--text-base--line-height: calc(1.5)` was taken as 1.5px,
+        // and nodejs.org's lines were drawn over each other).
+        if (t.type == TokenType::Function && lower(t.text) == "calc") {
+            CalcParser calc(v, i, c);
+            Length l;
+            bool unitless = false;
+            if (calc.sum(l, 0, &unitless) && unitless) {
+                s.line_height_factor = std::max(0.0f, l.px);
+                s.line_height = 0;
+                return;
+            }
+        }
         Length l;
         size_t k = i;
         if (lengthAt(v, k, c, l, false)) {
@@ -4767,6 +4791,7 @@ private:
         else if (p == "text-indent") to.text_indent = from.text_indent;
         else if (p == "text-wrap" || p == "text-wrap-style") to.balance = from.balance;
         else if (p == "letter-spacing") to.letter_spacing = from.letter_spacing;
+        else if (p == "-webkit-text-fill-color") { to.has_text_fill = from.has_text_fill; to.text_fill = from.text_fill; }
         else if (p == "visibility") to.hidden = from.hidden;
         else if (p == "border-spacing") to.border_spacing = from.border_spacing;
         else if (p == "border-collapse") to.border_collapse = from.border_collapse;
@@ -4859,7 +4884,8 @@ private:
         else if (p == "max-width") to.max_width = from.max_width;
         else if (p == "max-height") to.max_height = from.max_height;
         else if (p == "background-color") to.background = from.background;
-        else if (p == "background") { to.background = from.background; to.background_layers = from.background_layers; }
+        else if (p == "background") { to.background = from.background; to.background_layers = from.background_layers; to.background_clip_text = from.background_clip_text; }
+        else if (p == "background-clip" || p == "-webkit-background-clip") { to.background_layers = from.background_layers; to.background_clip_text = from.background_clip_text; }
         else if (p.starts_with("background-")) to.background_layers = from.background_layers;
         else if (p == "mask" || p == "-webkit-mask" || p.starts_with("mask-") || p.starts_with("-webkit-mask-")) { to.mask_layers = from.mask_layers; to.masked = from.masked; to.mask_composite = from.mask_composite; }
         else if (p == "stop-color") to.stop_color = from.stop_color;
@@ -5741,6 +5767,22 @@ private:
             if (!layersFromShorthand(v, c, s.color, false, layers, &color)) return;
             s.background = color;
             s.background_layers = layers.empty() ? nullptr : std::make_shared<BackgroundLayers>(std::move(layers));
+            s.background_clip_text = anyIdent(v, "text");
+            return;
+        }
+        if (p == "background-clip" || p == "-webkit-background-clip") s.background_clip_text = anyIdent(v, "text");
+        if (p == "-webkit-text-fill-color") {
+            Color parsed;
+            if (kw == "currentcolor") s.has_text_fill = false;
+            else if (parseColor(v, s.color, parsed)) {
+                s.has_text_fill = true;
+                s.text_fill = parsed;
+            }
+            return;
+        }
+        if (p == "-webkit-background-clip") {
+            BackgroundLayers layers = s.background_layers ? *s.background_layers : BackgroundLayers{};
+            if (setLayerLonghand("clip", v, c, s.color, layers)) s.background_layers = std::make_shared<BackgroundLayers>(std::move(layers));
             return;
         }
         if (p.starts_with("background-")) {
@@ -6079,6 +6121,8 @@ private:
 
     static void inherit(const ComputedStyle& parent, ComputedStyle& s) {
         s.color = parent.color;
+        s.has_text_fill = parent.has_text_fill;
+        s.text_fill = parent.text_fill;
         s.font_size = parent.font_size;
         s.font_keyword = parent.font_keyword;
         s.font_weight = parent.font_weight;

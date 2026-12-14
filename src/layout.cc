@@ -506,6 +506,8 @@ private:
         ComputedStyle& s = anon.back();
         s.anonymous = true;
         s.color = parent.color;
+        s.has_text_fill = parent.has_text_fill;
+        s.text_fill = parent.text_fill;
         s.font_size = parent.font_size;
         s.font_weight = parent.font_weight;
         s.italic = parent.italic;
@@ -810,11 +812,17 @@ private:
     }
 
     // Wraps runs of kids failing `fits` in new boxes of the given display.
-    void wrapKids(Box& box, Display display, const std::function<bool(const Box&)>& fits, bool drop_blank) {
+    void wrapKids(Box& box, Display display, const std::function<bool(const Box&)>& fits, bool drop_blank, bool drop_white_runs = false) {
         std::vector<std::unique_ptr<Box>> result;
         std::unique_ptr<Box> run;
         const auto finish = [&] {
             if (!run) return;
+            if (drop_white_runs && std::all_of(run->kids.begin(), run->kids.end(), [](const auto& k) {
+                    return k->kind == BoxKind::Text && std::all_of(k->text.begin(), k->text.end(), isSpaceChar);
+                })) {
+                run.reset();
+                return;
+            }
             finishBox(*run);
             result.push_back(std::move(run));
             run.reset();
@@ -861,8 +869,12 @@ private:
             wrapKids(box, Display::Table, [](const Box& k) { return !isTablePart(k) && !isBlankText(k); }, true);
 
         if (d == Display::Flex || d == Display::InlineFlex || d == Display::Grid || d == Display::InlineGrid) {
-            // Each child is an item, and an item is a block; loose text gets one made.
-            wrapKids(box, Display::Block, [](const Box& k) { return k.kind != BoxKind::Text && k.kind != BoxKind::LineBreak; }, true);
+            // Each child is an item, and an item is a block; loose text gets one made. Loose
+            // text that's only white space is none, even where white space is kept (the
+            // newlines between nodejs.org's code lines, spans in a grid in a <pre>, were
+            // each a row, every line twice as tall).
+            wrapKids(box, Display::Block, [](const Box& k) { return k.kind != BoxKind::Text && k.kind != BoxKind::LineBreak; }, true,
+                     /*drop_white_runs=*/true);
             for (auto& k : box.kids) {
                 if (k->outOfFlow()) continue;
                 k->flex_item = true;
@@ -1365,6 +1377,11 @@ private:
         }
     }
 
+    // An <svg> with a shape (a viewBox) but no size of its own: as wide as it's given room for.
+    static bool unsizedSvg(const Node* n) {
+        return n && n->ns == Namespace::Svg && n->name == "svg" && !n->attr("width") && !n->attr("height");
+    }
+
     void layoutOutOfFlow(Box& k, float cb_width, std::optional<float> cb_height = std::nullopt) {
         const ComputedStyle& s = *k.style;
         // A fixed box's containing block is the viewport, known from the start: `inset: 0`
@@ -1386,6 +1403,12 @@ private:
             // width: fit-content between offsets (an open <dialog>, a popover): its content's
             // width, no more than the room, and the auto margins take the rest.
             if (s.width_keyword != ComputedStyle::WidthKeyword::None) width = shrinkToFit(k, std::max(0.0f, width));
+        } else if (replaced && unsizedSvg(k.node)) {
+            // One with a shape but no size (an <svg> with only a viewBox) takes the room its
+            // offsets leave, as in flow (nodejs.org's backdrop, `inset: 0; margin: auto`, was 300
+            // wide, its default, not the 1004 it may be).
+            width = base - (s.offset[Left].is_auto ? 0 : s.offset[Left].resolve(base)) - (s.offset[Right].is_auto ? 0 : s.offset[Right].resolve(base)) -
+                    frame - (s.margin[Left].is_auto ? 0 : k.margin[Left]) - (s.margin[Right].is_auto ? 0 : k.margin[Right]);
         } else if (replaced) {
             width = shrinkToFit(k, kUnbounded);   // its natural width, however little room
         } else {
@@ -3705,8 +3728,9 @@ private:
             // A display:block replaced element is exactly its one box.
             Box& r = *b.kids[0];
             r.cb_height_hint = b.cb_height_hint;   // the wrapper is the picture: same containing block
-            // A width the wrapper resolved (it has the same style) is the picture's too.
-            const bool fills = !widthIsAuto(*b.style, b.width);
+            // A width the wrapper resolved (it has the same style) is the picture's too; and a
+            // positioned unsized <svg>'s, the room its offsets left (layoutOutOfFlow).
+            const bool fills = !widthIsAuto(*b.style, b.width) || (b.outOfFlow() && unsizedSvg(b.node));
             layoutReplaced(r, b.width, fills ? &b.width : nullptr);
             // A positioned one's height came from its own containing block (a picture
             // height:100% in a padding-top ratio box: velog's thumbnails): the picture's too.
@@ -4567,6 +4591,14 @@ private:
     // A box of the tree's own decoration: its ops marked as its, and where they were painted
     // kept, so a change to its decoration alone can paint just them again. (Not with colour
     // filters from what it's in, nor for the canvas's background or a native control.)
+    // A box's background clipped to its text (background-clip: text), while its contents paint.
+    struct ClipText {
+        std::shared_ptr<const Gradient> gradient;
+        Color color;
+        float x = 0, y = 0, w = 0, h = 0;
+    };
+    std::optional<ClipText> clip_text_;
+
     void paintFrame(const Box& b, float x, float y, float opacity) {
         if (places_only_) return;
         const size_t from = out_->ops.size();
@@ -4628,8 +4660,9 @@ private:
             base.styles[i] = s.border_style[i];
         }
 
-        const bool own_background = &b != skip_background_;
-        if (own_background && s.box_shadow) paintShadows(base, x, y, opacity, false, *s.box_shadow);
+        // (background-clip: text: the background's in the text, painted with it.)
+        const bool own_background = &b != skip_background_ && !s.background_clip_text;
+        if (&b != skip_background_ && s.box_shadow) paintShadows(base, x, y, opacity, false, *s.box_shadow);
         if (own_background && s.mask_ring) {
             // Background colour and gradients shown only in a band inside the edge.
             auto p = std::make_shared<BoxPaint>(base);
@@ -4678,6 +4711,7 @@ private:
                 addBoxPaint(x, y, w, h, std::move(p));
             }
         }
+        if (!own_background && &b != skip_background_ && s.box_shadow && !s.mask_ring && !gradient_mask) paintShadows(base, x, y, opacity, true, *s.box_shadow);
         if (own_background && !s.mask_ring && !gradient_mask) {
             if (s.masked) {
                 const Color tint = faded(s.background, opacity);
@@ -4725,7 +4759,23 @@ private:
         op.y = y;
         op.text = text;
         op.font = fontOf(s);
-        op.color = faded(s.color, opacity);
+        const Color fill = s.has_text_fill ? s.text_fill : s.color;
+        op.color = faded(fill, opacity);
+        // background-clip: text (on it or a box it's in), the text not filled over it: the
+        // background shows through the letters (nodejs.org's gradient heading was a box).
+        if (clip_text_ && fill.a < 128) {
+            if (clip_text_->gradient) {
+                op.gradient = clip_text_->gradient;
+                op.gx = clip_text_->x;
+                op.gy = clip_text_->y;
+                op.gw = clip_text_->w;
+                op.gh = clip_text_->h;
+                op.opacity = opacity;
+                op.color = Color{0, 0, 0, 0};
+            } else if (clip_text_->color.visible()) {
+                op.color = faded(clip_text_->color, opacity);
+            }
+        }
         op.w = text_.width(text, op.font);
         op.h = text_.ascent(op.font) + text_.descent(op.font);
         out_->ops.push_back(std::move(op));
@@ -5363,6 +5413,29 @@ private:
         const ComputedStyle& s = *b.style;
         const float opacity = opacity_in * s.opacity;
         paintFrame(b, x, y, opacity);
+        // Its background, clipped to the text: what its text (and its descendants') is filled
+        // with. The first gradient layer, over the padding box; or else its colour.
+        const std::optional<ClipText> outer_clip_text = clip_text_;
+        if (s.background_clip_text) {
+            ClipText ct;
+            ct.color = s.background;
+            if (s.background_layers)
+                for (const BackgroundImage& im : s.background_layers->images)
+                    if (im.gradient) {
+                        ct.gradient = im.gradient;
+                        break;
+                    }
+            ct.x = x + b.border[Left];
+            ct.y = y + b.border[Top];
+            ct.w = b.width + b.padding[Left] + b.padding[Right];
+            ct.h = b.height + b.padding[Top] + b.padding[Bottom];
+            clip_text_ = ct;
+        }
+        struct RestoreClipText {
+            std::optional<ClipText>& to;
+            const std::optional<ClipText>& was;
+            ~RestoreClipText() { to = was; }
+        } restore_clip_text{clip_text_, outer_clip_text};
         max_bottom_ = std::max(max_bottom_, y + b.outerHeight());
         // A link that's a box: all of it can be clicked.
         if (b.node && b.node->isHtml("a"))

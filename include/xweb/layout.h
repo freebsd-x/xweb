@@ -111,7 +111,8 @@ struct PaintOp {
     std::string text;      // Text: the run. Image: its source.
     FontSpec font;
     bool tint = false;     // Image: only its alpha, in `color` (a mask over a background colour)
-    std::shared_ptr<const Gradient> gradient;
+    std::shared_ptr<const Gradient> gradient;   // Gradient. Text: what fills it (background-clip: text)
+    float gx = 0, gy = 0, gw = 0, gh = 0;       // Text with a gradient: the box the gradient's laid over
     const Node* node = nullptr;
     std::shared_ptr<const BoxPaint> box;
     Matrix transform;      // TransformBegin

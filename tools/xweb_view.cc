@@ -2696,9 +2696,46 @@ private:
 
     // One line's text, in the fonts it takes: usually there's only one.
     void text(fbx::xrender::DisplayList& dl, const web::PaintOp& op, float x, float y) {
+        if (op.gradient && op.gw > 0 && op.gh > 0) return gradientText(dl, op, x, y);
         if (op.font.letter_spacing == 0) return plainText(dl, op, x, y);
         for (auto& [piece, at] : spacedPieces(op))
             plainText(dl, piece, x + at, y);
+    }
+    // Filled with a gradient (background-clip: text): letter by letter, each the gradient's
+    // colour where its middle is. (Glyphs can't take a gradient whole here.)
+    void gradientText(fbx::xrender::DisplayList& dl, const web::PaintOp& op, float x, float y) {
+        constexpr uint32_t kW = 128, kH = 32;
+        const web::Raster r = web::renderGradient(*op.gradient, op.gw, op.gh, kW, kH);
+        if (r.empty() || r.rgba.size() < static_cast<size_t>(r.width) * r.height * 4) return;
+        const auto sample = [&](float px, float py) {
+            const auto ix = static_cast<uint32_t>(std::clamp((px - op.gx) / op.gw * static_cast<float>(r.width), 0.0f, static_cast<float>(r.width - 1)));
+            const auto iy = static_cast<uint32_t>(std::clamp((py - op.gy) / op.gh * static_cast<float>(r.height), 0.0f, static_cast<float>(r.height - 1)));
+            const uint8_t* q = &r.rgba[(static_cast<size_t>(iy) * r.width + ix) * 4];
+            return web::Color{q[0], q[1], q[2], static_cast<uint8_t>(std::lround(q[3] * std::clamp(op.opacity, 0.0f, 1.0f)))};
+        };
+        web::PaintOp spaced = op;
+        spaced.gradient.reset();
+        const float mid_y = op.y + op.h / 2;
+        if (spaced.font.letter_spacing == 0) {
+            // As letters, then: spacedPieces splits only what's spaced.
+            const std::vector<std::string_view> letters = web::spacedLetters(op.text);
+            float at = 0;
+            for (const std::string_view l : letters) {
+                const float lw = measurer_.width(l, op.font);
+                if (l != " ") {
+                    web::PaintOp one = spaced;
+                    one.text.assign(l);
+                    one.color = sample(op.x + at + lw / 2, mid_y);
+                    plainText(dl, one, x + at, y);
+                }
+                at += lw;
+            }
+            return;
+        }
+        for (auto& [piece, at] : spacedPieces(spaced)) {
+            piece.color = sample(op.x + at + measurer_.width(piece.text, piece.font) / 2, mid_y);
+            plainText(dl, piece, x + at, y);
+        }
     }
     // With letter-spacing, letter by letter, each with how far along it is.
     std::vector<std::pair<web::PaintOp, float>> spacedPieces(const web::PaintOp& op) {
@@ -3264,6 +3301,14 @@ private:
                 case web::PaintKind::Box: if (op.box) str(boxKey(*op.box)); mix(&op.opacity, sizeof op.opacity); break;
                 case web::PaintKind::Svg: mix(&op.node, sizeof op.node); mix(&op.opacity, sizeof op.opacity); break;
                 case web::PaintKind::Text:
+                    if (op.gradient) {
+                        str(gradientKey(*op.gradient));
+                        mix(&op.gx, sizeof op.gx);
+                        mix(&op.gy, sizeof op.gy);
+                        mix(&op.gw, sizeof op.gw);
+                        mix(&op.gh, sizeof op.gh);
+                        mix(&op.opacity, sizeof op.opacity);
+                    }
                     str(op.font.family);
                     mix(&op.font.size, sizeof op.font.size);
                     mix(&op.font.letter_spacing, sizeof op.font.letter_spacing);

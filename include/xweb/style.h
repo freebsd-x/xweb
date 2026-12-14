@@ -318,10 +318,16 @@ struct ComputedStyle {
     uint8_t stroke_linecap = 0;    // butt, round, square
     uint8_t stroke_linejoin = 0;   // miter, round, bevel
     std::shared_ptr<const std::vector<float>> stroke_dasharray;
+    // -webkit-text-fill-color, when it isn't currentcolor: what text is filled with.
+    bool has_text_fill = false;
+    Color text_fill{0, 0, 0, 0};
 
     // Not inherited, though underlines reach descendants' text
     Color background{0, 0, 0, 0};
     std::shared_ptr<const BackgroundLayers> background_layers;   // null: no images
+    // background-clip: text: the background shows only through the text (in its box and
+    // its descendants'), not behind it.
+    bool background_clip_text = false;
     std::shared_ptr<const BackgroundLayers> mask_layers;
     bool masked = false;   // shaped by a mask we can't draw
     uint8_t mask_composite = 0;   // add, subtract, intersect, exclude
