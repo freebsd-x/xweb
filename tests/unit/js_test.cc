@@ -1525,3 +1525,24 @@ TEST(Js, HotStringCharacters) {
   return bad.slice(0,5).join('; ')||'all right';
 })())X"), "all right");
 }
+
+TEST(Js, HotSameBits) {
+    // The JIT's shortcuts for a string moved or loaded into a register already holding it,
+    // and for === / == / if (a === b) on the same bits (not both numbers): the answers stay
+    // the language's, NaN not equal to itself, a register reused for other strings counted
+    // right, string literals the same however often written.
+    EXPECT_EQ(run(R"X((function () {
+  const bad=[];function eq(a,b,m){if(!Object.is(a,b))bad.push(m+': '+String(a)+' not '+String(b))}
+  const o={},nan=NaN,vals=['abc','abd','',o,{},undefined,null,nan,0,-0,true,Symbol.iterator];
+  function f(a,b){let n=0;if(a===b)n|=1;if(a!==b)n|=2;if(a==b)n|=4;if(a!=b)n|=8;const s=a===b,l=a==b;return n|(s?16:0)|(l?32:0)}
+  const want=(a,b)=>(a===b?1:0)|(a!==b?2:0)|(a==b?4:0)|(a!=b?8:0)|(a===b?16:0)|(a==b?32:0);
+  for(let round=0;round<2000;round++)for(const a of vals)for(const b of vals){const w=want(a,b);if(f(a,b)!==w){eq(f(a,b),w,String(a)+' vs '+String(b));round=1e9}}
+  function lit(t){let n=0,x;for(let i=0;i<t.length;i++){x=i%3?'abc':'xyz';if(x==='abc')n++;else if(x!=='xyz')n+=100}return n}
+  for(let i=0;i<300;i++)if(lit('.'.repeat(30))!==20){eq(lit('.'.repeat(30)),20,'literals');break}
+  function mov(t){let a='p',b,c=0;for(let i=0;i<t;i++){b=a;if(i%5===0)a=a+'q';if(b.length>c)c=b.length}return c}
+  eq(mov(5000),1001,'moves');
+  function self(){let x=NaN,y=x,z=o,w=o;return [x===y,x==y,z===w,z==w,z!==w].join()}
+  for(let i=0;i<3000;i++)self();eq(self(),'false,false,true,true,false','self');
+  return bad.slice(0,5).join('; ')||'all right';
+})())X"), "all right");
+}

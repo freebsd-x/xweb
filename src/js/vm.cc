@@ -411,9 +411,16 @@ private:
         return i;
     }
     uint32_t constant(Value v) {
+        // A string once per function, however often written: then `x = 'a'; ... x === 'a'`
+        // compare the same string, which the JIT sees by its bits without a call.
+        if (v.isString()) {
+            auto [it, fresh] = string_consts_.try_emplace(std::u16string(v.stringView()), static_cast<uint32_t>(code_->consts.size()));
+            if (!fresh) return it->second;
+        }
         code_->consts.push_back(std::move(v));
         return static_cast<uint32_t>(code_->consts.size() - 1);
     }
+    std::unordered_map<std::u16string, uint32_t> string_consts_;
     // A jump whose target comes later: where its target operand is.
     uint32_t jumpFwd(Opc op, std::initializer_list<uint32_t> args = {}) {
         emit(op, args);

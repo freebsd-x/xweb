@@ -813,14 +813,20 @@ private:
                 // keep it alive); a string is the interpreter's.
                 if (o[2] >= consts_.size()) return false;
                 if (consts_[o[2]] >= kCounted) {
-                    // A string: a reference taken, by a helper.
+                    // A string: a reference taken, by a helper; unless the register holds
+                    // that one already, as it does each time round a loop (x === 'a'
+                    // there was a call per turn, most of the loop's time).
                     if (!helpers_.constant) return false;
-                    a_.lea(RDI, RBX, reg(o[1]));
                     a_.movImm(RSI, consts_[o[2]]);
+                    a_.load(RDX, RBX, reg(o[1]));
+                    a_.cmp(RDX, RSI);
+                    const size_t held = a_.jcc(E);
+                    a_.lea(RDI, RBX, reg(o[1]));
                     a_.movImm(RAX, reinterpret_cast<uint64_t>(helpers_.constant));
                     a_.addImm8(RSP, -8);
                     a_.callReg(RAX);
                     a_.addImm8(RSP, 8);
+                    a_.bind(held, a_.pos());
                     return true;
                 }
                 plainDest(o[1]);
@@ -913,12 +919,18 @@ private:
                 a_.cmp(RAX, R14);
                 if (o[0] == OpMov && helpers_.mov) {
                     const size_t plain = a_.jcc(B);
+                    // (The same string there already, as each time round a loop: nothing
+                    // to count.)
+                    a_.load(RDX, RBX, reg(o[1]));
+                    a_.cmp(RDX, RAX);
+                    const size_t held = a_.jcc(E);
                     callOut(helpers_.mov, pc);
                     const size_t done = a_.jmp();
                     a_.bind(plain, a_.pos());
                     plainDest(o[1]);
                     a_.store(RBX, reg(o[1]), RAX);
                     a_.bind(done, a_.pos());
+                    a_.bind(held, a_.pos());
                     return true;
                 }
                 guard(AE);
@@ -1037,12 +1049,23 @@ private:
                 storeFlag(o[1], compare(static_cast<Opc>(o[0])));
                 const size_t done = a_.jmp();
                 for (size_t j : other) a_.bind(j, a_.pos());
+                // Not both numbers, and the same bits: the same string, object or the
+                // like, equal either way (NaN is a number), without the helper.
+                a_.load(RAX, RBX, reg(o[2]));
+                a_.load(RCX, RBX, reg(o[3]));
+                a_.cmp(RAX, RCX);
+                const size_t differ = a_.jcc(NE);
+                a_.movImm(RAX, o[0] == OpBStrictEq || o[0] == OpBEq ? kTrue : kFalse);
+                a_.store(RBX, reg(o[1]), RAX);
+                const size_t same_done = a_.jmp();
+                a_.bind(differ, a_.pos());
                 callRegs(fn, pc);
                 if (!strict) {
                     a_.testAl();
                     guard(E);
                 }
                 a_.bind(done, a_.pos());
+                a_.bind(same_done, a_.pos());
                 return true;
             }
             case OpBLt: case OpBGt: case OpBLe: case OpBGe: {
@@ -1117,10 +1140,19 @@ private:
                 jumpOn(OpBStrictEq, when, o[3]);
                 const size_t done = a_.jmp();
                 for (size_t j : other) a_.bind(j, a_.pos());
+                // The same bits, not both numbers: the same string or object, equal.
+                a_.load(RAX, RBX, reg(o[1]));
+                a_.load(RCX, RBX, reg(o[2]));
+                a_.cmp(RAX, RCX);
+                const size_t differ = a_.jcc(NE);
+                if (when) jumpTo(o[3]);
+                const size_t same_done = a_.jmp();
+                a_.bind(differ, a_.pos());
                 callRegs(helpers_.same, pc);
                 a_.testAl();
                 jumpTo(when ? NE : E, o[3]);
                 a_.bind(done, a_.pos());
+                a_.bind(same_done, a_.pos());
                 return true;
             }
             case OpJRLtT: case OpJRLtF: case OpJRLeT: case OpJRLeF: case OpJRGtT: case OpJRGtF: case OpJRGeT: case OpJRGeF: {
