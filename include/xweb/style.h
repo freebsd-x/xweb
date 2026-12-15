@@ -58,6 +58,17 @@ struct Filter {
     float amount = 0;   // px for blur, degrees for hue-rotate, otherwise a fraction (1 = 100%)
 };
 
+// clip-path's basic shapes other than inset(): of the border box, its lengths' percentages
+// of its width (x) or height (y). A circle's radius: rx; closest-side and farthest-side are
+// auto with px -1 and -2 (a percentage of it is of the box's normalized diagonal).
+struct ClipShape {
+    enum class Kind : uint8_t { Polygon, Circle, Ellipse } kind = Kind::Polygon;
+    bool even_odd = false;
+    std::vector<std::pair<Length, Length>> points;
+    Length rx, ry;
+    Length cx = Length::percentage(50), cy = Length::percentage(50);
+};
+
 enum class Display {
     None, Inline, Block, InlineBlock, ListItem, FlowRoot,
     Table, InlineTable, TableCaption, TableRowGroup, TableRow, TableCell, TableColumn,
@@ -345,6 +356,7 @@ struct ComputedStyle {
     // edges' places from the box's top left; auto: the box's own edge).
     uint8_t clip_kind = 0;   // 0 none, 1 inset, 2 rect
     Length clip_box[4];
+    std::shared_ptr<const ClipShape> clip_shape;   // clip-path: polygon(), circle(), ellipse()
     Length margin[4], padding[4], offset[4] = {Length::autoLength(), Length::autoLength(), Length::autoLength(), Length::autoLength()};
     float border_width[4] = {0, 0, 0, 0};
     Color border_color[4];

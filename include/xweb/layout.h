@@ -117,6 +117,10 @@ struct PaintOp {
     std::shared_ptr<const BoxPaint> box;
     Matrix transform;      // TransformBegin
     float blur = 0;        // TransformBegin: the group blurred, this deviation (px; filter: blur())
+    // TransformBegin: the group kept only inside these (clip-path: polygon() and the like),
+    // in page coordinates before `transform`; filled by the even-odd rule if clip_even_odd.
+    std::shared_ptr<const Contours> clip_shape;
+    bool clip_even_odd = false;
     float opacity = 1;     // Svg, Box: all of it. (An Image's is its colour's alpha, but a tint's.)
     int pin = -1;          // PinBegin: which
     const void* decoration_of = nullptr;   // the box whose own decoration this is (painted again alone, see repaintPage)

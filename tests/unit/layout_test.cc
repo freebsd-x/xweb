@@ -493,6 +493,68 @@ TEST(Paint, AClipPathIsAStackingContext) {
     EXPECT_GT(blue, red);
 }
 
+TEST(Paint, ClipPathShapesAreGroupsCutToThem) {
+    // polygon(), circle() and ellipse(): the box drawn as a group, kept inside the shape
+    // (of its border box, in page coordinates).
+    const auto r = layout("<style>body{margin:0}div{width:100px;height:50px}</style>"
+                          "<div style='clip-path:polygon(evenodd, 10% 0, 100% 0, 90% 100%, 0 100%)'></div>"
+                          "<div style='clip-path:circle(10px at right 20%)'></div>"
+                          "<div style='clip-path:ellipse(closest-side farthest-side at 30px 20px)'></div>"
+                          "<div style='clip-path:polygon(1px 2px)'></div>");
+    std::vector<const PaintOp*> groups;
+    for (const PaintOp& op : r.page.ops)
+        if (op.kind == PaintKind::TransformBegin) groups.push_back(&op);
+    ASSERT_EQ(groups.size(), 3u);   // (a polygon of one point is none)
+    ASSERT_TRUE(groups[0]->clip_shape);
+    EXPECT_TRUE(groups[0]->clip_even_odd);
+    const std::vector<Point>& poly = (*groups[0]->clip_shape)[0];
+    ASSERT_EQ(poly.size(), 4u);
+    EXPECT_FLOAT_EQ(poly[0].x, 10);
+    EXPECT_FLOAT_EQ(poly[2].x, 90);
+    EXPECT_FLOAT_EQ(poly[2].y, 50);
+    // The circle: about (100, 60) with radius 10.
+    float l = 1e9f, rgt = -1e9f, t = 1e9f, btm = -1e9f;
+    for (const Point p : (*groups[1]->clip_shape)[0]) {
+        l = std::min(l, p.x);
+        rgt = std::max(rgt, p.x);
+        t = std::min(t, p.y);
+        btm = std::max(btm, p.y);
+    }
+    EXPECT_NEAR(l, 90, 0.5);
+    EXPECT_NEAR(rgt, 110, 0.5);
+    EXPECT_NEAR(t, 50, 0.5);
+    EXPECT_NEAR(btm, 70, 0.5);
+    // The ellipse: rx the nearer side (30 from the left), ry the farther (30 to the bottom).
+    l = 1e9f, rgt = -1e9f, t = 1e9f, btm = -1e9f;
+    for (const Point p : (*groups[2]->clip_shape)[0]) {
+        l = std::min(l, p.x);
+        rgt = std::max(rgt, p.x);
+        t = std::min(t, p.y);
+        btm = std::max(btm, p.y);
+    }
+    EXPECT_NEAR(l, 0, 0.5);
+    EXPECT_NEAR(rgt, 60, 0.5);
+    EXPECT_NEAR(t, 100 + 20 - 30, 0.5);
+    EXPECT_NEAR(btm, 100 + 20 + 30, 0.5);
+}
+
+TEST(Paint, AnInlineStackingContextPaintsWithPositionedBoxes) {
+    // opensuse.org: an <img> (or inline-block) with opacity or a clip-path after a positioned
+    // ::before goes over it, in tree order, as a block would.
+    const auto r = layout("<style>body{margin:0}.s{position:relative}.s::before{content:'';position:absolute;width:10px;height:10px;background:#f00}</style>"
+                          "<div class=s><span style='display:inline-block;width:10px;height:10px;background:#00f;opacity:.5'></span></div>");
+    int red = -1, blue = -1;
+    for (size_t i = 0; i < r.page.ops.size(); ++i) {
+        const PaintOp& op = r.page.ops[i];
+        if (op.kind != PaintKind::Rect) continue;
+        if (op.color.r == 255 && op.color.b == 0) red = static_cast<int>(i);
+        if (op.color.b == 255 && op.color.r == 0) blue = static_cast<int>(i);
+    }
+    ASSERT_GE(red, 0);
+    ASSERT_GE(blue, 0);
+    EXPECT_GT(blue, red);
+}
+
 TEST(Flex, ClampedPercentGapInAShrinkToFitWidth) {
     // crystal-lang.org's menu: column-gap: clamp(1rem, 3%, 1.5rem) is 1rem while it's
     // measured (3% of nothing), not nothing at all, so the menu stays on one line.

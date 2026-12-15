@@ -3522,9 +3522,19 @@ private:
     // Draws the group from `begin` to `end`; false if it's left to be drawn untransformed.
     // `round`: the clip it's in, if that has rounded corners (the engine's clips are
     // rectangles): a group that covers it is drawn cut to it, its corners rounded.
+    // A clip shape, as a cache key: its points and rule.
+    static std::string shapeKey(const web::PaintOp& op) {
+        std::string k = op.clip_even_odd ? "e" : "n";
+        for (const auto& contour : *op.clip_shape)
+            for (const web::Point p : contour) k += keyNum(p.x) + "," + keyNum(p.y) + ";";
+        return k;
+    }
+
     bool drawTransformed(fbx::xrender::DisplayList& dl, size_t begin, size_t end, Offset at, const web::PaintOp* round = nullptr) {
         // filter: blur(): always drawn as one picture (text too), with room for the blur.
         const float blur = begin < layout_.ops.size() ? layout_.ops[begin].blur : 0;
+        // clip-path: polygon() and the like: always drawn as one picture, cut to the shape.
+        const web::PaintOp* shaped = begin < layout_.ops.size() && layout_.ops[begin].clip_shape ? &layout_.ops[begin] : nullptr;
         bool text = false, plain = true, unshaped = false;
         float l = INFINITY, t = INFINITY, r = -INFINITY, b = -INFINITY;
         eachTransformed(begin, end, [&](const web::PaintOp& op, const web::Matrix& m) {
@@ -3567,8 +3577,8 @@ private:
             r = round->x + round->w;
             b = round->y + round->h;
         }
-        if (text && (plain || unshaped) && blur == 0) return false;
-        if (!text && !rounded && blur == 0 && drawScaled(dl, begin, end, at)) return true;
+        if (text && (plain || unshaped) && blur == 0 && !shaped) return false;
+        if (!text && !rounded && blur == 0 && !shaped && drawScaled(dl, begin, end, at)) return true;
         if (!(r > l && b > t) || !std::isfinite(l) || !std::isfinite(t) || !std::isfinite(r) || !std::isfinite(b)) return true;
         if (text) {
             // Only what can be seen, in steps of 512 px: sharp text of a whole page turned
@@ -3593,7 +3603,7 @@ private:
         // anew on the CPU for each layout, which was most of what the browser spent.
         const float rx = rounded ? round->radius : 0, ry = rounded ? (round->radius_y > 0 ? round->radius_y : round->radius) : 0;
         const std::string key = "t:" + groupKey(begin, end) + ":" + keyNum(l) + "," + keyNum(t) + ":" + keyNum(pw) + "x" + keyNum(ph) +
-                                (rounded ? ":r" + keyNum(rx) + "," + keyNum(ry) : std::string());
+                                (rounded ? ":r" + keyNum(rx) + "," + keyNum(ry) : std::string()) + (shaped ? ":s" + shapeKey(*shaped) : std::string());
         const web::Matrix to_canvas = web::Matrix::scaling(static_cast<float>(pw) / (r - l), static_cast<float>(ph) / (b - t)).after(web::Matrix::translate(-l, -t));
         const float shown_w = r - l, shown_h = b - t;
         const CachedRaster* drawn = cached(key, [&, pw = pw, ph = ph] {
@@ -3602,6 +3612,18 @@ private:
                 web::applyFilters(out, {web::Filter{web::Filter::Kind::Blur, blur}}, static_cast<float>(out.width) / shown_w);
             if (rx > 0 && out.width > 0 && out.height > 0)
                 web::roundCorners(out, rx * static_cast<float>(out.width) / shown_w, ry * static_cast<float>(out.height) / shown_h);
+            if (shaped && out.width > 0 && out.height > 0) {
+                // The shape through the group's own transform, onto this picture; what's
+                // outside it is let go.
+                const web::Matrix m = to_canvas.after(shaped->transform);
+                web::Contours mapped = *shaped->clip_shape;
+                for (auto& contour : mapped)
+                    for (web::Point& p : contour) p = m.apply(p);
+                const web::Canvas mask = web::Canvas::coverage(out.width, out.height, mapped, shaped->clip_even_odd);
+                const std::vector<float>& cover = mask.pixels();
+                for (size_t i = 0, n = static_cast<size_t>(out.width) * out.height; i < n; ++i)
+                    out.rgba[i * 4 + 3] = static_cast<uint8_t>(std::lround(out.rgba[i * 4 + 3] * std::clamp(cover[i * 4 + 3], 0.0f, 1.0f)));
+            }
             return out;
         });
         if (drawn) drawRaster(dl, *drawn, l + at.x_, t + at.y_, r - l, b - t);

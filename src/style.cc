@@ -868,6 +868,92 @@ void skipWs(const Tokens& v, size_t& i) {
     while (i < v.size() && v[i].type == TokenType::Whitespace) ++i;
 }
 
+// A position's x or y keyword as a percentage, or a length: one part of a basic shape's
+// `at` (left, center, right; top, bottom).
+bool positionPartAt(const Tokens& v, size_t& i, const LengthContext& c, Length& out, bool& vertical_kw) {
+    vertical_kw = false;
+    if (i < v.size() && v[i].type == TokenType::Ident) {
+        const std::string k = lower(v[i].text);
+        if (k == "left" || k == "top") out = Length::percentage(0);
+        else if (k == "center") out = Length::percentage(50);
+        else if (k == "right" || k == "bottom") out = Length::percentage(100);
+        else return false;
+        vertical_kw = k == "top" || k == "bottom";
+        ++i;
+        return true;
+    }
+    return lengthAt(v, i, c, out, false);
+}
+
+// polygon(), circle() or ellipse() at v[i] (a function token), or nothing.
+std::optional<ClipShape> clipShapeAt(const Tokens& v, size_t i, const LengthContext& c) {
+    const std::string name = lower(v[i].text);
+    ClipShape out;
+    size_t j = i + 1;
+    const auto ws = [&] { skipWs(v, j); };
+    const auto end = [&] { ws(); return j >= v.size() || v[j].type == TokenType::RightParen; };
+    const auto comma = [&] {
+        ws();
+        if (j < v.size() && v[j].type == TokenType::Comma) { ++j; return true; }
+        return false;
+    };
+    if (name == "polygon") {
+        ws();
+        if (j < v.size() && v[j].type == TokenType::Ident) {
+            const std::string rule = lower(v[j].text);
+            if (rule != "nonzero" && rule != "evenodd") return std::nullopt;
+            out.even_odd = rule == "evenodd";
+            ++j;
+            if (!comma()) return std::nullopt;
+        }
+        while (!end() && out.points.size() < 10000) {
+            Length x, y;
+            if (!lengthAt(v, j, c, x, false)) return std::nullopt;
+            ws();
+            if (!lengthAt(v, j, c, y, false)) return std::nullopt;
+            out.points.emplace_back(x, y);
+            if (!comma()) break;
+        }
+        if (!end() || out.points.size() < 3) return std::nullopt;
+        return out;
+    }
+    if (name != "circle" && name != "ellipse") return std::nullopt;
+    out.kind = name == "circle" ? ClipShape::Kind::Circle : ClipShape::Kind::Ellipse;
+    const auto radius = [&](Length& r) {
+        ws();
+        if (j < v.size() && v[j].type == TokenType::Ident) {
+            const std::string k = lower(v[j].text);
+            if (k == "closest-side" || k == "farthest-side") {
+                r = Length::autoLength();
+                r.px = k == "closest-side" ? -1 : -2;
+                ++j;
+                return true;
+            }
+            return false;
+        }
+        return lengthAt(v, j, c, r, false);
+    };
+    out.rx = Length::autoLength();
+    out.rx.px = -1;
+    out.ry = out.rx;
+    if (radius(out.rx) && out.kind == ClipShape::Kind::Ellipse && !radius(out.ry)) return std::nullopt;
+    ws();
+    if (j < v.size() && v[j].type == TokenType::Ident && lower(v[j].text) == "at") {
+        ++j;
+        ws();
+        Length a, b = Length::percentage(50);
+        bool a_vertical = false, b_vertical = false;
+        if (!positionPartAt(v, j, c, a, a_vertical)) return std::nullopt;
+        ws();
+        (void)positionPartAt(v, j, c, b, b_vertical);
+        if (a_vertical) std::swap(a, b);   // "top", "top left": the y first
+        out.cx = a;
+        out.cy = b;
+    }
+    if (!end()) return std::nullopt;
+    return out;
+}
+
 // Whether the value has the keyword (outside any function) anywhere in it.
 static bool anyIdent(const Tokens& v, std::string_view word) {
     int nesting = 0;
@@ -5641,6 +5727,7 @@ private:
             std::string url;
             s.clip_path.clear();
             s.clip_kind = 0;
+            s.clip_shape.reset();
             // Any clip-path makes a stacking context, painted in turn with positioned boxes,
             // even one not drawn yet (polygon()): opensuse.org's screenshot went under its
             // frame's positioned ::before.
@@ -5665,6 +5752,10 @@ private:
                     s.clip_kind = 1;
                 }
                 return;
+            }
+            if (k < v.size() && v[k].type == TokenType::Function) {
+                if (auto shape = clipShapeAt(v, k, c)) s.clip_shape = std::make_shared<const ClipShape>(std::move(*shape));
+                if (s.clip_shape) return;
             }
             if (urlAt(v, k, url) && url.find('#') != std::string::npos) s.clip_path = url.substr(url.find('#'));
             return;

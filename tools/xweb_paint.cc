@@ -2,6 +2,7 @@
 // the CPU: boxes, borders, images, SVG, gradients and masks, but no text (glyphs are the
 // compositor's). scripts/xweb-pixels.py checks it against Chromium's, with text hidden.
 
+#include <deque>
 #include <png.h>
 
 #include <cmath>
@@ -93,8 +94,11 @@ int main(int argc, char** argv) {
             if (op.kind != PaintKind::Text)
                 std::fprintf(stderr, "%s %.1f %.1f %.1f %.1f %s%s\n", kNames[static_cast<int>(op.kind)], op.x, op.y, op.w, op.h, op.text.substr(0, 60).c_str(), op.tint ? " (tint)" : "");
     }
-    Canvas canvas(w, h);
-    canvas.fillRect(0, 0, static_cast<float>(w), static_cast<float>(h), page.canvas);
+    Canvas page_canvas(w, h);
+    // What's drawn on: the page, or a clip-path's group's own layer (masked by its shape when it ends).
+    std::deque<Canvas> layers;
+    Canvas* cv = &page_canvas;
+    cv->fillRect(0, 0, static_cast<float>(w), static_cast<float>(h), page.canvas);
     std::vector<PaintOp> clips;
     const auto applyClip = [&] {
         float l = 0, t = 0, r = static_cast<float>(w), b = static_cast<float>(h);
@@ -105,25 +109,49 @@ int main(int argc, char** argv) {
             r = std::min(r, c.x + c.w);
             b = std::min(b, c.y + c.h);
         }
-        canvas.setClip(l, t, std::max(0.0f, r - l), std::max(0.0f, b - t));
+        cv->setClip(l, t, std::max(0.0f, r - l), std::max(0.0f, b - t));
     };
     // Transforms in force: what's drawn goes through the innermost.
     std::vector<Matrix> transforms;
+    struct Group {
+        std::shared_ptr<const Contours> shape;
+        bool even_odd = false;
+        Matrix to_page;
+    };
+    std::vector<Group> groups;
     const auto draw = [&](const Raster& r, float x, float y, float rw, float rh, float opacity = 1, const Color* tint = nullptr) {
         if (transforms.empty()) {
-            canvas.drawRaster(r, x, y, rw, rh, opacity, tint);
+            cv->drawRaster(r, x, y, rw, rh, opacity, tint);
             return;
         }
         const Matrix place = Matrix::translate(x, y).after(Matrix::scaling(rw / static_cast<float>(std::max(1u, r.width)), rh / static_cast<float>(std::max(1u, r.height))));
-        canvas.drawRaster(r, transforms.back().after(place), opacity, tint);
+        cv->drawRaster(r, transforms.back().after(place), opacity, tint);
     };
     for (const PaintOp& raw : page.ops) {
         if (raw.kind == PaintKind::TransformBegin) {
             transforms.push_back(transforms.empty() ? raw.transform : transforms.back().after(raw.transform));
+            groups.push_back({raw.clip_shape, raw.clip_even_odd, transforms.back()});
+            if (raw.clip_shape) {
+                layers.emplace_back(w, h);
+                cv = &layers.back();
+                applyClip();
+            }
             continue;
         }
         if (raw.kind == PaintKind::TransformEnd) {
             if (!transforms.empty()) transforms.pop_back();
+            if (groups.empty()) continue;
+            const Group g = groups.back();
+            groups.pop_back();
+            if (!g.shape || layers.empty()) continue;
+            Contours mapped = *g.shape;
+            for (auto& contour : mapped)
+                for (Point& p : contour) p = g.to_page.apply(p);
+            const Canvas mask = Canvas::coverage(w, h, mapped, g.even_odd);
+            const Canvas layer = std::move(layers.back());
+            layers.pop_back();
+            cv = layers.empty() ? &page_canvas : &layers.back();
+            cv->composite(layer, 1.0f, &mask);
             continue;
         }
         // The compositor fills a quad's pixels whose centres are inside it, so square
@@ -145,8 +173,8 @@ int main(int argc, char** argv) {
                 break;
             case PaintKind::ClipEnd: if (!clips.empty()) clips.pop_back(); applyClip(); break;
             case PaintKind::Rect:
-                if (transforms.empty()) canvas.fillRect(op.x, op.y, op.w, op.h, op.color, op.radius);
-                else canvas.fill(transformed(roundedRect(op.x, op.y, op.w, op.h, op.radius, op.radius), transforms.back()), false, Paint{op.color, nullptr, 1});
+                if (transforms.empty()) cv->fillRect(op.x, op.y, op.w, op.h, op.color, op.radius);
+                else cv->fill(transformed(roundedRect(op.x, op.y, op.w, op.h, op.radius, op.radius), transforms.back()), false, Paint{op.color, nullptr, 1});
                 break;
             case PaintKind::Text: break;
             case PaintKind::TransformBegin: case PaintKind::TransformEnd: break;
@@ -234,7 +262,7 @@ int main(int argc, char** argv) {
             }
         }
     }
-    const bool ok = writePng(argv[4], canvas.toRaster());
+    const bool ok = writePng(argv[4], page_canvas.toRaster());
     fbx::xrender::FontManager::cleanup();
     return ok ? 0 : 1;
 }

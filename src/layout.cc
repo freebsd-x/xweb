@@ -5327,9 +5327,13 @@ private:
         // too, as positioned boxes paint after their context's flow, in tree order
         // (news.naver.com's header icons went under an absolute ::before painting the
         // header's colour, which comes earlier in the tree).
+        // So is one that's a stacking context of its own (opacity, a transform, a clip-path),
+        // as a block is: opensuse.org's clip-path'd screenshot went under its frame's ::before.
         const auto lifted_atomic = [&](const Box::Fragment& f) {
-            return !b.deferred_inline && f.atomic && f.atomic->node != b.node && f.atomic->style &&
-                   f.atomic->style->position == Position::Relative && f.atomic->style->z_index >= 0 && transforms_.empty();
+            if (b.deferred_inline || !f.atomic || f.atomic->node == b.node || !f.atomic->style || !transforms_.empty()) return false;
+            const ComputedStyle& as = *f.atomic->style;
+            if (as.position == Position::Relative) return as.z_index >= 0;
+            return as.position == Position::Static && (as.makes_stacking_context || as.opacity < 1 || as.linearlyTransformed());
         };
         for (const auto& f : b.fragments) {
             if (lifted(f)) continue;
@@ -5759,6 +5763,40 @@ private:
         if (transformed) endTransform();
     }
 
+    // A clip-path's basic shape, of the border box at (x, y), as polygons in page coordinates
+    // (an empty one, if it has no area: then nothing of the box shows).
+    static std::shared_ptr<const Contours> clipShapeContours(const ClipShape& c, float x, float y, float w, float h) {
+        auto out = std::make_shared<Contours>();
+        if (c.kind == ClipShape::Kind::Polygon) {
+            std::vector<Point> pts;
+            pts.reserve(c.points.size());
+            for (const auto& [px, py] : c.points) pts.push_back({x + px.resolve(w), y + py.resolve(h)});
+            out->push_back(std::move(pts));
+            return out;
+        }
+        const float cx = c.cx.resolve(w), cy = c.cy.resolve(h);
+        // A radius keyword: the nearest or farthest side from the centre, that way.
+        const auto side = [](const Length& r, float centre, float size, float of) {
+            if (!r.is_auto) return r.resolve(of);
+            const float a = std::abs(centre), b = std::abs(size - centre);
+            return r.px == -2 ? std::max(a, b) : std::min(a, b);
+        };
+        float rx, ry;
+        if (c.kind == ClipShape::Kind::Circle) {
+            if (c.rx.is_auto) {
+                const float a = side(c.rx, cx, w, w), b = side(c.rx, cy, h, h);
+                rx = ry = c.rx.px == -2 ? std::max(a, b) : std::min(a, b);
+            } else {
+                rx = ry = c.rx.resolve(std::sqrt((w * w + h * h) / 2));   // (% of the normalized diagonal)
+            }
+        } else {
+            rx = side(c.rx, cx, w, w);
+            ry = side(c.ry, cy, h, h);
+        }
+        if (rx > 0 && ry > 0) *out = ellipse(x + cx, y + cy, rx, ry, 1);
+        return out;
+    }
+
     // rotate, scale, then transform's own rotations, scales and skews, about the origin.
     bool beginTransform(const Box& b, float x, float y) {
         const ComputedStyle& s = *b.style;
@@ -5768,8 +5806,9 @@ private:
         if (s.filter && b.kind != BoxKind::Replaced)
             for (const Filter& f : *s.filter)
                 if (f.kind == Filter::Kind::Blur && f.amount > 0) blur = std::sqrt(blur * blur + f.amount * f.amount);
-        if (!s.linearlyTransformed() && blur == 0) return false;
         const float w = b.outerWidth(), h = b.outerHeight();
+        std::shared_ptr<const Contours> shape = s.clip_shape ? clipShapeContours(*s.clip_shape, x, y, w, h) : nullptr;
+        if (!s.linearlyTransformed() && blur == 0 && !shape) return false;
         const float ox = x + s.transform_origin[0].resolve(w), oy = y + s.transform_origin[1].resolve(h);
         const double r = s.rotate_deg * M_PI / 180.0;
         const Matrix rotate{static_cast<float>(std::cos(r)), static_cast<float>(std::sin(r)), static_cast<float>(-std::sin(r)), static_cast<float>(std::cos(r)), 0, 0};
@@ -5784,6 +5823,10 @@ private:
         op.h = h;
         op.transform = m;
         op.blur = blur;
+        if (shape) {
+            op.clip_shape = std::move(shape);
+            op.clip_even_odd = s.clip_shape->even_odd;
+        }
         out_->ops.push_back(std::move(op));
         transforms_.push_back(transforms_.empty() ? m : transforms_.back().after(m));
         transform_clips_.push_back(clip_stack_);
