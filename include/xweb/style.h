@@ -48,14 +48,20 @@ struct Length {
     static Length pixels(float v) noexcept { Length l; l.px = v; return l; }
     static Length percentage(float v) noexcept { Length l; l.percent = v; return l; }
 };
-// The comparison of `args` (min, max: two; clamp: three) as an expression, 0 if the table is full.
+// The comparison of `args` (min, max: two; clamp: three) as an expression, 0 if the table is full;
+// `add`, a length added to it (calc(var(--b) + clamp(1rem, 3%, 1.5rem)): crystal-lang.org's buttons).
 enum class LengthOp : uint8_t { Min = 1, Max, Clamp };
-[[nodiscard]] uint16_t lengthExpr(LengthOp op, const Length* args, size_t count) noexcept;
+[[nodiscard]] uint16_t lengthExpr(LengthOp op, const Length* args, size_t count, Length add = {}) noexcept;
+// `expr` with `add` added to it, 0 if the table is full.
+[[nodiscard]] uint16_t lengthExprPlus(uint16_t expr, Length add) noexcept;
 
 // One function of a filter: list (filter: blur(4px) grayscale(1) ...).
 struct Filter {
-    enum class Kind : uint8_t { Blur, Brightness, Contrast, Grayscale, Invert, Opacity, Saturate, Sepia, HueRotate } kind;
-    float amount = 0;   // px for blur, degrees for hue-rotate, otherwise a fraction (1 = 100%)
+    enum class Kind : uint8_t { Blur, Brightness, Contrast, Grayscale, Invert, Opacity, Saturate, Sepia, HueRotate, DropShadow } kind;
+    float amount = 0;   // px for blur, degrees for hue-rotate, otherwise a fraction (1 = 100%);
+                        // drop-shadow: its blur radius (px)
+    float dx = 0, dy = 0;   // drop-shadow: its offset (px)
+    Color color{};          // drop-shadow: its colour
 };
 
 // clip-path's basic shapes other than inset(): of the border box, its lengths' percentages

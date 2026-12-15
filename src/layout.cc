@@ -3086,6 +3086,11 @@ private:
         int from = 0, to = 0;
         float automatic = 0;   // its minimum: where a track's own minimum is `auto`
         float min = 0, max = 0;
+        // Its minimum instead when it spans more than one track and one of them is flexible
+        // (§6.6: no automatic minimum then, only its frame); negative: `automatic` still (a
+        // min-width of its own). crystal-lang.org's icons across `minmax(0, min-content) 1fr`
+        // made that 1fr as wide as them, and the other 1fr nothing.
+        float automatic_across_fr = -1;
     };
 
     // The track sizing algorithm (11), one axis at a time.
@@ -3119,6 +3124,11 @@ private:
             }
             const float gaps = sumGaps(t, gap, it.from, it.to);
             float automatic = it.automatic;
+            if (any_fr && it.automatic_across_fr >= 0) {
+                int spanned = 0;
+                for (int i = it.from; i < it.to; ++i) spanned += t[static_cast<size_t>(i)].collapsed ? 0 : 1;
+                if (spanned > 1) automatic = std::min(automatic, it.automatic_across_fr);
+            }
             if (all_fixed_max) automatic = std::min(automatic, fixed_max + gaps);
 
             // Base sizes.
@@ -3297,6 +3307,7 @@ private:
             } else {
                 // (A min-width of 0 is one: none of its content's.)
                 c.automatic = ks.overflow_clip || !ks.min_width.is_auto ? k.frameWidth() + k.margin[Left] + k.margin[Right] : c.min;
+                if (ks.min_width.is_auto) c.automatic_across_fr = k.frameWidth() + k.margin[Left] + k.margin[Right];
             }
             out.push_back(c);
         }
@@ -3432,6 +3443,7 @@ private:
             ask.to = it.row1;
             ask.min = ask.max = outer;
             ask.automatic = ks.overflow_clip ? k.frameHeight() + k.margin[Top] + k.margin[Bottom] : outer;
+            if (ks.min_height.is_auto) ask.automatic_across_fr = k.frameHeight() + k.margin[Top] + k.margin[Bottom];
             row_asks.push_back(ask);
         }
 
@@ -4382,7 +4394,9 @@ private:
         if (s.filter)
             for (const Filter& f : *s.filter)
                 if (f.kind == Filter::Kind::Blur) all->push_back(f);
-        for (auto it = color_filters_.rbegin(); it != color_filters_.rend(); ++it) all->insert(all->end(), (*it)->begin(), (*it)->end());
+        for (auto it = color_filters_.rbegin(); it != color_filters_.rend(); ++it)
+            for (const Filter& f : **it)
+                if (f.kind != Filter::Kind::DropShadow) all->push_back(f);   // (the group it's in casts that)
         return all;
     }
 
@@ -5879,12 +5893,18 @@ private:
         // filter: blur() on anything but a picture (which blurs itself): the element is a
         // group, drawn and then blurred. (Several blurs: one of their combined deviation.)
         float blur = 0;
+        std::shared_ptr<std::vector<Filter>> shadows;   // drop-shadow(): cast by the group, in order
         if (s.filter && b.kind != BoxKind::Replaced)
-            for (const Filter& f : *s.filter)
+            for (const Filter& f : *s.filter) {
                 if (f.kind == Filter::Kind::Blur && f.amount > 0) blur = std::sqrt(blur * blur + f.amount * f.amount);
+                if (f.kind == Filter::Kind::DropShadow && f.color.a > 0) {
+                    if (!shadows) shadows = std::make_shared<std::vector<Filter>>();
+                    shadows->push_back(f);
+                }
+            }
         const float w = b.outerWidth(), h = b.outerHeight();
         std::shared_ptr<const Contours> shape = s.clip_shape ? clipShapeContours(*s.clip_shape, x, y, w, h) : nullptr;
-        if (!s.linearlyTransformed() && blur == 0 && !shape) return false;
+        if (!s.linearlyTransformed() && blur == 0 && !shape && !shadows) return false;
         const float ox = x + s.transform_origin[0].resolve(w), oy = y + s.transform_origin[1].resolve(h);
         const double r = s.rotate_deg * M_PI / 180.0;
         const Matrix rotate{static_cast<float>(std::cos(r)), static_cast<float>(std::sin(r)), static_cast<float>(-std::sin(r)), static_cast<float>(std::cos(r)), 0, 0};
@@ -5899,6 +5919,7 @@ private:
         op.h = h;
         op.transform = m;
         op.blur = blur;
+        op.shadows = std::move(shadows);
         if (shape) {
             op.clip_shape = std::move(shape);
             op.clip_even_odd = s.clip_shape->even_odd;

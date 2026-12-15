@@ -817,6 +817,24 @@ TEST(Grid, FixedFrAndGaps) {
     EXPECT_FLOAT_EQ(r.box("g").h, 70);
 }
 
+TEST(Grid, AnItemAcrossAFlexibleTrackDoesNotSizeIt) {
+    // crystal-lang.org's header: icons across `minmax(0, min-content) 1fr` made that 1fr
+    // their width, and the other 1fr nothing (everything under it 36px to the left).
+    const auto r = layout("<div style='display:grid;width:1200px;grid-template-columns:1fr minmax(min-content, 1110px) minmax(0, min-content) 1fr;"
+                          "grid-template-areas:\". m u u\" \". i i .\"'>"
+                          "<div style=grid-area:m>m</div><div style='grid-area:u;display:flex;gap:16px;justify-self:end'>"
+                          "<b style=display:block;width:20px;height:20px></b><b style=display:block;width:20px;height:20px></b>"
+                          "<b style=display:block;width:20px;height:20px></b></div><div id=i style=grid-area:i>i</div></div>", 1200);
+    EXPECT_FLOAT_EQ(r.box("i").x, 45);
+    EXPECT_FLOAT_EQ(r.box("i").w, 1110);
+}
+
+TEST(Grid, ClampPlusALengthResolvesAgainstTheWidth) {
+    // calc(5px + clamp(1rem, 3%, 1.5rem)): its minimum, 16px, at 300px (was 3% of it).
+    const auto r = layout("<div style=width:300px><span id=p style='display:inline-block;padding:0 calc(5px + clamp(1rem, 3%, 1.5rem))'></span></div>");
+    EXPECT_FLOAT_EQ(r.box("p").w, 42);
+}
+
 TEST(Grid, NamedAreasPlaceItems) {
     const auto r = layout("<!doctype html><style>body{margin:0}#g{display:grid;grid-template:'h h' 10px 'n m' 20px / 50px 1fr}"
                           "#m{grid-area:m}#h{grid-area:h}#n{grid-area:n}</style><div id=g><div id=m></div><div id=n></div><div id=h></div></div>", 300);
@@ -1021,6 +1039,28 @@ TEST(Paint, FiltersColourWhatsInThem) {
     EXPECT_EQ(rects[2], (Color{255, 0, 0, 255}));   // not in a filter
     ASSERT_EQ(texts.size(), 1u);
     EXPECT_EQ(texts[0], (Color{255, 255, 255, 255}));
+}
+
+// filter: drop-shadow(): a group casting it, which is a stacking context (crystal-lang.org's
+// hexagon, a z-index:-1 ::before, had gone under the header's background), its colours
+// left alone.
+TEST(Paint, ADropShadowIsAGroupAndAStackingContext) {
+    const auto r = layout("<style>body{margin:0}</style><div style='background:#222;padding:10px'>"
+                          "<a id=h style='position:relative;display:block;width:50px;height:20px;filter:drop-shadow(0 0 1px white)'>"
+                          "<i style='position:absolute;inset:0;z-index:-1;background:#ff0000'></i></a></div>");
+    const PaintOp* group = nullptr;
+    size_t group_at = 0, header_at = 0, red_at = 0;
+    for (size_t i = 0; i < r.page.ops.size(); ++i) {
+        const PaintOp& op = r.page.ops[i];
+        if (op.kind == PaintKind::TransformBegin && op.shadows && !group) { group = &op; group_at = i; }
+        if (op.kind == PaintKind::Rect && op.color == (Color{0x22, 0x22, 0x22, 255})) header_at = i;
+        if (op.kind == PaintKind::Rect && op.color == (Color{255, 0, 0, 255})) red_at = i;
+    }
+    ASSERT_TRUE(group);
+    ASSERT_EQ(group->shadows->size(), 1u);
+    EXPECT_FLOAT_EQ((*group->shadows)[0].amount, 1);
+    EXPECT_GT(red_at, header_at);   // over the header's background, not under it
+    EXPECT_GT(red_at, group_at);    // inside the group
 }
 
 // filter: blur() on a box (not a picture): a group carrying the blur, untransformed.

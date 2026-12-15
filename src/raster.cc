@@ -456,6 +456,33 @@ void applyFilters(Raster& image, const std::vector<Filter>& filters, float scale
             blurImage(image, f.amount * scale);
             continue;
         }
+        if (f.kind == K::DropShadow) {
+            // Its alpha in the shadow's colour, blurred (the length is the Gaussian's
+            // deviation, unlike box-shadow's radius), moved, and the picture over it.
+            Raster shadow = image;
+            for (size_t i = 0; i + 3 < shadow.rgba.size(); i += 4) {
+                shadow.rgba[i] = f.color.r;
+                shadow.rgba[i + 1] = f.color.g;
+                shadow.rgba[i + 2] = f.color.b;
+                shadow.rgba[i + 3] = static_cast<uint8_t>((shadow.rgba[i + 3] * f.color.a + 127) / 255);
+            }
+            if (f.amount > 0) blurImage(shadow, f.amount * scale);
+            const long ox = std::lround(f.dx * scale), oy = std::lround(f.dy * scale);
+            const long w = image.width, h = image.height;
+            for (long y = 0; y < h; ++y)
+                for (long x = 0; x < w; ++x) {
+                    const long sx = x - ox, sy = y - oy;
+                    if (sx < 0 || sy < 0 || sx >= w || sy >= h) continue;
+                    const size_t s = static_cast<size_t>(sy * w + sx) * 4, d = static_cast<size_t>(y * w + x) * 4;
+                    const float sa = shadow.rgba[s + 3] / 255.0f, da = image.rgba[d + 3] / 255.0f;
+                    if (sa <= 0 || da >= 1) continue;
+                    const float a = da + sa * (1 - da);
+                    for (int c = 0; c < 3; ++c)
+                        image.rgba[d + c] = static_cast<uint8_t>(std::lround((image.rgba[d + c] * da + shadow.rgba[s + c] * sa * (1 - da)) / a));
+                    image.rgba[d + 3] = static_cast<uint8_t>(std::lround(a * 255));
+                }
+            continue;
+        }
         // A colour matrix (rows: r, g, b) and an offset, on straight colour; or alpha.
         float m[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
         float add = 0, alpha = 1;
@@ -496,7 +523,7 @@ void applyFilters(Raster& image, const std::vector<Filter>& filters, float scale
                 std::memcpy(m, g, sizeof m);
                 break;
             }
-            case K::Blur: break;
+            case K::Blur: case K::DropShadow: break;
         }
         for (size_t i = 0; i + 3 < image.rgba.size(); i += 4) {
             const float in[3] = {image.rgba[i] / 255.0f, image.rgba[i + 1] / 255.0f, image.rgba[i + 2] / 255.0f};
@@ -515,7 +542,7 @@ Color filterColor(Color c, const std::vector<Filter>& filters) {
     one.rgba = {c.r, c.g, c.b, c.a};
     std::vector<Filter> colour;
     for (const Filter& f : filters)
-        if (f.kind != Filter::Kind::Blur) colour.push_back(f);
+        if (f.kind != Filter::Kind::Blur && f.kind != Filter::Kind::DropShadow) colour.push_back(f);
     applyFilters(one, colour, 1);
     return Color{one.rgba[0], one.rgba[1], one.rgba[2], one.rgba[3]};
 }

@@ -121,6 +121,7 @@ struct PaintOp {
     // in page coordinates before `transform`; filled by the even-odd rule if clip_even_odd.
     std::shared_ptr<const Contours> clip_shape;
     bool clip_even_odd = false;
+    std::shared_ptr<const std::vector<Filter>> shadows;   // TransformBegin: drop-shadow()s the group casts
     float opacity = 1;     // Svg, Box: all of it. (An Image's is its colour's alpha, but a tint's.)
     int pin = -1;          // PinBegin: which
     const void* decoration_of = nullptr;   // the box whose own decoration this is (painted again alone, see repaintPage)

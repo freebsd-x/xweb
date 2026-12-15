@@ -655,8 +655,29 @@ TEST(Filter, FunctionsInOrder) {
     EXPECT_FALSE(s.of("b").filter);
     EXPECT_FALSE(s.of("c").filter);               // a function it doesn't know drops the declaration
     ASSERT_TRUE(s.of("d").filter);
-    ASSERT_EQ(s.of("d").filter->size(), 1u);      // drop-shadow skipped; sepia clamped
-    EXPECT_FLOAT_EQ((*s.of("d").filter)[0].amount, 1);
+    ASSERT_EQ(s.of("d").filter->size(), 2u);      // a drop-shadow, then sepia clamped
+    const Filter& shadow = (*s.of("d").filter)[0];
+    EXPECT_EQ(shadow.kind, Filter::Kind::DropShadow);
+    EXPECT_FLOAT_EQ(shadow.amount, 2);
+    EXPECT_EQ(shadow.color, (Color{255, 0, 0, 255}));
+    EXPECT_FLOAT_EQ((*s.of("d").filter)[1].amount, 1);
+}
+
+TEST(Filter, DropShadowEitherWayRound) {
+    // Colour first or last, two lengths or three; without one, the element's colour.
+    const auto s = style("<div id=a style='filter: drop-shadow(rgb(0 0 255 / 50%) 3px -4px 5px)'></div>"
+                         "<div id=b style='color: lime; filter: drop-shadow(1px 2px)'></div>"
+                         "<div id=c style='filter: drop-shadow(1px)'></div>");
+    ASSERT_TRUE(s.of("a").filter);
+    const Filter& a = (*s.of("a").filter)[0];
+    EXPECT_FLOAT_EQ(a.dx, 3);
+    EXPECT_FLOAT_EQ(a.dy, -4);
+    EXPECT_FLOAT_EQ(a.amount, 5);
+    EXPECT_EQ(a.color, (Color{0, 0, 255, 128}));
+    ASSERT_TRUE(s.of("b").filter);
+    EXPECT_EQ((*s.of("b").filter)[0].color, (Color{0, 255, 0, 255}));
+    EXPECT_FLOAT_EQ((*s.of("b").filter)[0].amount, 0);
+    EXPECT_FALSE(s.of("c").filter);   // one length: not a shadow, the declaration dropped
 }
 
 TEST(Selectors, HasLooksInsideAndAfter) {

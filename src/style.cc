@@ -28,6 +28,7 @@ namespace {
 struct LengthExprEntry {
     LengthOp op;
     Length args[3];
+    Length add;
 };
 constexpr size_t kMaxLengthExprs = 16384;
 LengthExprEntry* lengthExprTable() {
@@ -36,7 +37,7 @@ LengthExprEntry* lengthExprTable() {
 }
 }  // namespace
 
-uint16_t lengthExpr(LengthOp op, const Length* args, size_t count) noexcept {
+uint16_t lengthExpr(LengthOp op, const Length* args, size_t count, Length add) noexcept {
     static std::mutex mu;
     static std::atomic<size_t> used{0};
     static std::unordered_map<std::string, uint16_t> known;
@@ -45,6 +46,9 @@ uint16_t lengthExpr(LengthOp op, const Length* args, size_t count) noexcept {
         key.append(reinterpret_cast<const char*>(&args[k].px), sizeof(float));
         key.append(reinterpret_cast<const char*>(&args[k].percent), sizeof(float));
     }
+    key.push_back('+');
+    key.append(reinterpret_cast<const char*>(&add.px), sizeof(float));
+    key.append(reinterpret_cast<const char*>(&add.percent), sizeof(float));
     std::lock_guard<std::mutex> lock(mu);
     if (const auto it = known.find(key); it != known.end()) return it->second;
     const size_t n = used.load(std::memory_order_relaxed) + 1;
@@ -52,18 +56,30 @@ uint16_t lengthExpr(LengthOp op, const Length* args, size_t count) noexcept {
     LengthExprEntry& e = lengthExprTable()[n];
     e.op = op;
     for (size_t k = 0; k < count && k < 3; ++k) e.args[k] = args[k];
+    e.add = Length{};
+    e.add.px = add.px;
+    e.add.percent = add.percent;
     used.store(n, std::memory_order_release);
     known.emplace(std::move(key), static_cast<uint16_t>(n));
     return static_cast<uint16_t>(n);
 }
 
+uint16_t lengthExprPlus(uint16_t expr, Length add) noexcept {
+    const LengthExprEntry& e = lengthExprTable()[expr];
+    Length sum;
+    sum.px = e.add.px + add.px;
+    sum.percent = e.add.percent + add.percent;
+    return lengthExpr(e.op, e.args, e.op == LengthOp::Clamp ? 3 : 2, sum);
+}
+
 float resolveLengthExpr(uint16_t expr, float base) noexcept {
     const LengthExprEntry& e = lengthExprTable()[expr];
     const auto at = [&](int k) { return e.args[k].px + e.args[k].percent * base / 100.0f; };
+    const float add = e.add.px + e.add.percent * base / 100.0f;
     switch (e.op) {
-        case LengthOp::Min: return std::min(at(0), at(1));
-        case LengthOp::Max: return std::max(at(0), at(1));
-        default: return std::max(at(0), std::min(at(1), at(2)));
+        case LengthOp::Min: return add + std::min(at(0), at(1));
+        case LengthOp::Max: return add + std::max(at(0), at(1));
+        default: return add + std::max(at(0), std::min(at(1), at(2)));
     }
 }
 
@@ -680,9 +696,17 @@ public:
                 bool rhs_number = false;
                 if (!product(rhs, depth, rhs_number)) return false;
                 all_numbers = all_numbers && rhs_number;
-                out.px += minus ? -rhs.px : rhs.px;
-                out.percent += minus ? -rhs.percent : rhs.percent;
-                out.expr = 0;   // (a sum with a min()/max() in it: its preferred argument, as before)
+                // A min()/max()/clamp() over the base plus a length stays whole, the length
+                // added to it; two of them, or one taken away: its preferred argument, as before.
+                uint16_t expr = 0;
+                Length signed_rhs;
+                signed_rhs.px = minus ? -rhs.px : rhs.px;
+                signed_rhs.percent = minus ? -rhs.percent : rhs.percent;
+                if (out.expr && !rhs.expr) expr = lengthExprPlus(out.expr, signed_rhs);
+                else if (rhs.expr && !out.expr && !minus) expr = lengthExprPlus(rhs.expr, out);
+                out.px += signed_rhs.px;
+                out.percent += signed_rhs.percent;
+                out.expr = expr;
                 continue;
             }
             if (unitless) *unitless = all_numbers;
@@ -1028,7 +1052,7 @@ static bool stopsAtFull(Filter::Kind k) {
 
 // filter: none, or functions in order. False if any isn't understood (the declaration is
 // then dropped, as a browser does with what it can't parse; drop-shadow() we skip instead).
-bool filterFrom(const Tokens& v, size_t i, const LengthContext& c, std::vector<Filter>& out) {
+bool filterFrom(const Tokens& v, size_t i, const LengthContext& c, std::vector<Filter>& out, Color current) {
     skipWs(v, i);
     if (i < v.size() && v[i].type == TokenType::Ident && lower(v[i].text) == "none") return true;
     while (i < v.size()) {
@@ -1050,7 +1074,41 @@ bool filterFrom(const Tokens& v, size_t i, const LengthContext& c, std::vector<F
         const bool none = a >= close;
         using K = Filter::Kind;
         Filter f{K::Blur, 0};
-        if (name == "drop-shadow" || name == "url") continue;   // not drawn
+        if (name == "url") continue;   // not drawn
+        if (name == "drop-shadow") {
+            // A colour and two or three lengths, either way round (crystal-lang.org's
+            // buttons, outlined by a faint white one on its dark page).
+            f.kind = K::DropShadow;
+            f.color = current;
+            bool coloured = false;
+            float lengths[3] = {0, 0, 0};
+            int count = 0;
+            size_t k = a;
+            while (true) {
+                while (k < close && v[k].type == TokenType::Whitespace) ++k;
+                if (k >= close) break;
+                Length l;
+                size_t at = k;
+                if (count < 3 && lengthAt(v, at, c, l, false)) {
+                    lengths[count++] = l.px;
+                    k = at;
+                    continue;
+                }
+                at = k;
+                if (!coloured && colorFromTokens(v, at, current, f.color) && at <= close) {
+                    coloured = true;
+                    k = at;
+                    continue;
+                }
+                return false;
+            }
+            if (count < 2) return false;
+            f.dx = lengths[0];
+            f.dy = lengths[1];
+            f.amount = std::max(0.0f, lengths[2]);
+            if (out.size() < 32) out.push_back(f);
+            continue;
+        }
         if (name == "blur") {
             f.kind = K::Blur;
             if (!none) {
@@ -5892,7 +5950,7 @@ private:
         }
         if (p == "filter") {
             std::vector<Filter> fs;
-            if (filterFrom(v, i, c, fs)) s.filter = fs.empty() ? nullptr : std::make_shared<const std::vector<Filter>>(std::move(fs));
+            if (filterFrom(v, i, c, fs, s.color)) s.filter = fs.empty() ? nullptr : std::make_shared<const std::vector<Filter>>(std::move(fs));
             return;
         }
         if (p == "rotate") {
