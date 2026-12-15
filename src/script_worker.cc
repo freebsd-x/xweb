@@ -80,7 +80,8 @@ constexpr const char* kWorkerScope = R"JS(
   for (const k of ['__xwebWorkerToParent', '__xwebWorkerClose', '__xwebWorkerName']) delete global[k];
   // Not a window: what only a window has goes (code tells where it runs by these).
   for (const k of ['window', 'document', 'top', 'parent', 'frames', 'opener', 'frameElement', 'localStorage', 'sessionStorage',
-                   'alert', 'confirm', 'prompt', 'print', 'open', 'history', 'customElements', 'visualViewport', 'screen',
+                   'alert', 'confirm', 'prompt', 'print', 'open', 'history', 'customElements', 'visualViewport', 'screen', 'History', 'Screen',
+                   'ScreenOrientation', 'VisualViewport',
                    'innerWidth', 'innerHeight', 'outerWidth', 'outerHeight', 'devicePixelRatio', 'scrollX', 'scrollY',
                    'pageXOffset', 'pageYOffset', 'requestAnimationFrame', 'cancelAnimationFrame'])
     try { delete global[k]; } catch (e) {}

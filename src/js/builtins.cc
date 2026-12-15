@@ -242,6 +242,7 @@ void defineFromDescriptor(Runtime& rt, Object* o, const PropertyKey& key, const 
             }
         } else if (present & (16 | kWritable)) {
             if (merged.flags & kAccessor) merged = Property{Value::undefined(), nullptr, nullptr, static_cast<uint8_t>(merged.flags & (kEnumerable | kConfigurable))};
+            merged.getter = merged.setter = nullptr;   // (one shown as an accessor is a value now)
             if (present & 16) merged.value = p.value;
             if (present & kWritable) merged.flags = (merged.flags & ~kWritable) | (p.flags & kWritable);
         }
@@ -254,7 +255,9 @@ void defineFromDescriptor(Runtime& rt, Object* o, const PropertyKey& key, const 
 
 Value fromDescriptor(Runtime& rt, const Property& p) {
     Object* d = rt.newObject();
-    if (p.flags & kAccessor) {
+    // (A value with a getter beside it, window.document, is shown as the accessor pages
+    // expect; kept as a value, as it's read all the time.)
+    if ((p.flags & kAccessor) || p.getter) {
         rt.put(d, u"get", p.getter ? Value::object(p.getter) : Value::undefined(), kDefaultFlags);
         rt.put(d, u"set", p.setter ? Value::object(p.setter) : Value::undefined(), kDefaultFlags);
     } else {

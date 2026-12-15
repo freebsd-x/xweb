@@ -148,6 +148,68 @@ struct Page {
 
 }  // namespace
 
+// Interfaces: their members are on the prototypes, where consent scripts look (pytorch.org).
+TEST(Interfaces, GettersAreOnThePrototypes) {
+    Page p("<!DOCTYPE html><body><p id=a title=t>x</p><script>"
+           "const has = (t, k) => !!Object.getOwnPropertyDescriptor(t.prototype, k)?.get;"
+           "console.log(has(Request, 'url'), has(XMLHttpRequest, 'readyState'), has(Attr, 'ownerElement'), has(Document, 'doctype'),"
+           "  has(HTMLCollection, 'length'), has(HTMLElement, 'dataset'), has(Navigator, 'languages'), typeof History.prototype.go);"
+           "console.log(String(navigator), String(history), document.doctype.name, document.body.children.length);"
+           "console.log(Object.getOwnPropertyDescriptor(window, 'document').get.call(window) === document, "
+           "  Object.getOwnPropertyDescriptor(window, 'closed').get.call(window)); window.name = 'n';"
+           "Object.defineProperty(window, 'navigator', {value: 5, configurable: true}); console.log(name, navigator, Object.getOwnPropertyDescriptor(window, 'navigator').value);"
+           "try { new Navigator } catch (e) { console.log(e.name) }</script>");
+    EXPECT_EQ(p.console, "log:true true true true true true true function\n"
+                         "log:[object Navigator] [object History] html 2\nlog:true false\nlog:n 5 5\nlog:TypeError\n");
+}
+
+TEST(Interfaces, EachEventHasItsOwnType) {
+    Page p("<body><p id=a>x</p><script>"
+           "const e = new MouseEvent('click', {clientX: 5, bubbles: true});"
+           "console.log(e instanceof UIEvent, e instanceof KeyboardEvent, e.clientX, e.clientY, e.ctrlKey, e.detail, e.view);"
+           "class Mine extends Event { constructor() { super('mine'); this.detail = 7; } }"
+           "console.log(new Mine().detail, new Mine() instanceof Mine, new CustomEvent('x').detail);"
+           "a.addEventListener('click', e => console.log(e instanceof PointerEvent, e.returnValue, e.srcElement === a)); a.click();"
+           "const c = document.createEvent('MouseEvents'); c.initMouseEvent('x', true, true, window, 1, 0, 0, 7, 8);"
+           "console.log(c instanceof MouseEvent, c.type, c.clientX);</script>");
+    EXPECT_EQ(p.console, "log:true false 5 0 false 0 null\nlog:7 true null\nlog:true true true\nlog:true x 7\n");
+}
+
+TEST(Interfaces, TablesRowsAndCells) {
+    Page p("<body><table id=t><tr id=a><td>1<td id=c>2</table><script>"
+           "const rows = t.rows, row = t.insertRow(0); row.insertCell().textContent = 'n';"
+           "console.log(rows.length, row.rowIndex, a.rowIndex, c.cellIndex, c.colSpan, row.cells.length);"
+           "while (rows.length) t.deleteRow(0);"
+           "t.createTHead().insertRow(); t.createCaption();"
+           "console.log(t.outerHTML); try { t.insertRow(9) } catch (e) { console.log(e.name) }</script>");
+    EXPECT_EQ(p.console, "log:2 0 1 1 1 1\nlog:<table id=\"t\"><caption></caption><thead><tr></tr></thead><tbody></tbody></table>\nlog:IndexSizeError\n");
+}
+
+TEST(Interfaces, FieldsSelectionsAndNumbers) {
+    Page p("<body><label id=l for=i>a</label><input id=i value=hello maxlength=9><input id=n type=number min=1 max=9 step=2 value=4>"
+           "<button type=button id=go onclick='console.log(i.selectionStart); i.setSelectionRange(4, 4)'>g</button><script>"
+           "i.setSelectionRange(1, 3); i.setRangeText('XY!'); console.log(i.value, i.selectionStart, i.selectionEnd);"
+           "i.select(); console.log(i.selectionStart, i.selectionEnd, i.maxLength, i.labels[0] === l, l.control === i);"
+           "n.stepUp(); const up = n.value; n.stepDown(9); console.log(up, n.value, n.valueAsNumber, n.selectionStart);</script>");
+    EXPECT_EQ(p.console, "log:hXY!lo 1 4\nlog:0 6 9 true true\nlog:5 1 1 null\n");
+    // A caret moved by a script is the field's own.
+    p.forms.focused = p.byId("i");
+    p.forms.caret = 2;
+    p.console.clear();
+    p.script->click(p.byId("go"), 0, 0);
+    EXPECT_EQ(p.console, "log:2\n");
+    EXPECT_EQ(p.forms.caret, 4u);
+}
+
+TEST(Interfaces, AttributeNodesAreLive) {
+    Page p("<body><a id=a href=/q>x</a><script>"
+           "const h = a.getAttributeNode('href'); h.value = '/z'; console.log(a.getAttribute('href'), h === a.attributes.href, h.ownerElement === a);"
+           "a.removeAttributeNode(h); console.log(a.hasAttribute('href'), h.ownerElement, h.value);"
+           "const n = document.createAttribute('rel'); n.value = 'me'; a.attributes.setNamedItem(n); console.log(a.rel, a.ariaLabel);"
+           "a.ariaLabel = 'x'; console.log(a.getAttribute('aria-label'));</script>");
+    EXPECT_EQ(p.console, "log:/z true true\nlog:false null /z\nlog:me null\nlog:x\n");
+}
+
 TEST(Script, ChangesTheTree) {
     Page p(R"(<body><ul id=list><li>one</li></ul><p id=t class="a b">x</p>
         <script>

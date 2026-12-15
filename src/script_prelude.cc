@@ -508,7 +508,7 @@ const char* const kScriptPrelude = R"JS(
       let at = 0;
       for (const c of chunks) { out.set(c, at); at += c.length; }
       this[bytes] = out;
-      this.type = options.type ? String(options.type).toLowerCase() : '';
+      this._type = options.type ? String(options.type).toLowerCase() : '';
     }
     get size() { return this[bytes].length; }
     slice(start, end, type) { const b = new Blob([], { type }); b[bytes] = this[bytes].slice(start, end); return b; }
@@ -518,7 +518,7 @@ const char* const kScriptPrelude = R"JS(
     get [Symbol.toStringTag]() { return 'Blob'; }
   }
   class File extends Blob {
-    constructor(parts, name, options = {}) { super(parts, options); this.name = String(name); this.lastModified = options.lastModified ?? Date.now(); }
+    constructor(parts, name, options = {}) { super(parts, options); this._name = String(name); this._lastModified = options.lastModified ?? Date.now(); }
     get [Symbol.toStringTag]() { return 'File'; }
   }
   // blob: URLs for Blobs, which fetch() answers from here until they're revoked.
@@ -642,15 +642,15 @@ const char* const kScriptPrelude = R"JS(
     constructor(input, init = {}) {
       super();
       const from = input instanceof Request ? input : null;
-      this.url = from ? from.url : new URL(String(input), document.baseURI).href;
-      this.method = String(init.method || (from && from.method) || 'GET').toUpperCase();
-      this.headers = new Headers(init.headers || (from && from.headers) || undefined);
-      this.signal = init.signal || (from && from.signal) || null;
-      this.credentials = init.credentials || 'same-origin';
-      this.mode = init.mode || 'cors';
-      this.cache = init.cache || 'default';
-      this.redirect = init.redirect || 'follow';
-      this.referrer = 'about:client';
+      this._url = from ? from.url : new URL(String(input), document.baseURI).href;
+      this._method = String(init.method || (from && from.method) || 'GET').toUpperCase();
+      this._headers = new Headers(init.headers || (from && from.headers) || undefined);
+      this._signal = init.signal || (from && from.signal) || null;
+      this._credentials = init.credentials || 'same-origin';
+      this._mode = init.mode || 'cors';
+      this._cache = init.cache || 'default';
+      this._redirect = init.redirect || 'follow';
+      this._referrer = 'about:client';
       const [b, type] = extractBody(init.body !== undefined ? init.body : from ? from._source : undefined);
       if (b !== null && (this.method === 'GET' || this.method === 'HEAD')) throw new TypeError('a GET or HEAD request can\'t have a body');
       this._source = b;
@@ -658,6 +658,7 @@ const char* const kScriptPrelude = R"JS(
       this[bodyData] = b === null ? null : toBytes(b);
     }
     clone() { return new Request(this); }
+    get destination() { return ''; } get referrerPolicy() { return ''; } get integrity() { return ''; } get keepalive() { return false; }
     get [Symbol.toStringTag]() { return 'Request'; }
   }
   const statusTexts = { 200: 'OK', 201: 'Created', 204: 'No Content', 301: 'Moved Permanently', 302: 'Found', 304: 'Not Modified',
@@ -667,18 +668,18 @@ const char* const kScriptPrelude = R"JS(
       super();
       const status = init.status === undefined ? 200 : Number(init.status);
       if (status < 200 || status > 599) throw new RangeError('a status must be from 200 to 599');
-      this.status = status;
-      this.statusText = init.statusText !== undefined ? String(init.statusText) : '';
-      this.headers = new Headers(init.headers);
+      this._status = status;
+      this._statusText = init.statusText !== undefined ? String(init.statusText) : '';
+      this._headers = new Headers(init.headers);
       const [b, type] = extractBody(body);
       if (type && !this.headers.has('content-type')) this.headers.set('content-type', type);
       this[bodyData] = b === null ? null : toBytes(b);
-      this.url = ''; this.redirected = false; this.type = 'default';
+      this._url = ''; this._redirected = false; this._type = 'default';
     }
-    get ok() { return this.status >= 200 && this.status < 300; }
-    clone() { if (this._used) throw new TypeError('the body has already been read'); const r = new Response(null, this); r[bodyData] = this[bodyData]; r.url = this.url; r.type = this.type; r.redirected = this.redirected; return r; }
+    get ok() { return this._status >= 200 && this.status < 300; }
+    clone() { if (this._used) throw new TypeError('the body has already been read'); const r = new Response(null, this); r[bodyData] = this[bodyData]; r._url = this.url; r._type = this.type; r._redirected = this.redirected; return r; }
     static json(data, init = {}) { const h = new Headers(init.headers); if (!h.has('content-type')) h.set('content-type', 'application/json'); return new Response(JSON.stringify(data), { ...init, headers: h }); }
-    static error() { const r = new Response(null, { status: 200 }); r.status = 0; r.type = 'error'; return r; }
+    static error() { const r = new Response(null, { status: 200 }); r._status = 0; r._type = 'error'; return r; }
     static redirect(url, status = 302) { return new Response(null, { status, headers: { location: new URL(url, document.baseURI).href } }); }
     get [Symbol.toStringTag]() { return 'Response'; }
   }
@@ -693,16 +694,16 @@ const char* const kScriptPrelude = R"JS(
       if (!blob || req.method !== 'GET') return Promise.reject(new TypeError('Failed to fetch'));
       const res = new Response(null, { status: 200, headers: blob.type ? { 'content-type': blob.type } : {} });
       res[bodyData] = blob[bytes].slice();
-      res.url = req.url;
+      res._url = req.url;
       return Promise.resolve(res);
     }
     const done = native(req.url, req.method, [...req.headers], req._source, req.mode, req.credentials).then(([status, url, type, buf, headers, kind]) => {
       if (req.signal && req.signal.aborted) throw abortError(req.signal);
       const res = new Response(null, { status: 200, headers });
-      res.status = status;
-      res.statusText = statusTexts[status] || '';
+      res._status = status;
+      res._statusText = statusTexts[status] || '';
       res[bodyData] = new Uint8Array(buf);
-      res.url = url; res.redirected = kind !== 'opaque' && url !== req.url.split('#')[0]; res.type = kind;
+      res._url = url; res._redirected = kind !== 'opaque' && url !== req.url.split('#')[0]; res._type = kind;
       return res;
     });
     if (!req.signal) return done;
@@ -711,102 +712,127 @@ const char* const kScriptPrelude = R"JS(
       done.then(resolve, reject);
     });
   } };
+  // (Private: wrappers keep notes of their own on a request, _url and _method by name.)
   class XMLHttpRequest extends EventTarget {
+    #aborted; #bytes; #credentials; #headers; #method; #override; #parsed; #readyState; #response; #responseHeaders; #responseType; #responseURL; #status; #statusText; #sync; #timeout; #type; #upload; #url;
     constructor() {
       super();
-      this.readyState = 0; this.status = 0; this.statusText = ''; this.responseType = ''; this.responseURL = '';
-      this.timeout = 0; this._credentials = false; this.upload = new EventTarget();
-      this._headers = new Headers(); this._response = null; this._type = '';
+      this.#readyState = 0; this.#status = 0; this.#statusText = ''; this.#responseType = ''; this.#responseURL = '';
+      this.#timeout = 0; this.#credentials = false; this.#upload = new EventTarget();
+      this.#headers = new Headers(); this.#response = null; this.#type = '';
       for (const n of ['onreadystatechange', 'onload', 'onerror', 'onabort', 'onloadend', 'onloadstart', 'onprogress', 'ontimeout']) this[n] = null;
     }
     // (dispatchEvent calls the on<type> property too: calling it here as well ran
     // Angular's onload twice, the second time after it had let go of the request.)
-    _fire(type) { this.dispatchEvent(new Event(type)); }
+    #fire(type) { this.dispatchEvent(new Event(type)); }
     // (On the prototype, as in a browser: github-buttons asks `"withCredentials" in
     // XMLHttpRequest.prototype` before it draws its buttons in a shadow root.)
-    get withCredentials() { return this._credentials; }
-    set withCredentials(v) { this._credentials = !!v; }
-    _state(n) { this.readyState = n; this._fire('readystatechange'); }
-    open(method, url, async = true) {
-      this._method = String(method).toUpperCase(); this._url = new URL(String(url), document.baseURI).href;
-      this._headers = new Headers(); this._aborted = false; this._response = null; this.status = 0;
-      this._sync = async === false;
-      this._state(1);
+    get withCredentials() { return this.#credentials; }
+    set withCredentials(v) { this.#credentials = !!v; }
+    get readyState() { return this.#readyState; }
+    get status() { return this.#status; }
+    get statusText() { return this.#statusText; }
+    get responseURL() { return this.#responseURL; }
+    get upload() { return this.#upload; }
+    get timeout() { return this.#timeout; }
+    set timeout(v) { this.#timeout = v >>> 0; }
+    get responseType() { return this.#responseType; }
+    set responseType(v) {
+      v = String(v);
+      if (['', 'arraybuffer', 'blob', 'document', 'json', 'text'].includes(v)) this.#responseType = v;
     }
-    setRequestHeader(k, v) { if (this.readyState !== 1) throw new Error('InvalidStateError'); this._headers.append(k, v); }
-    getResponseHeader(k) { return this._responseHeaders ? this._responseHeaders.get(k) : null; }
-    getAllResponseHeaders() { return this._responseHeaders ? [...this._responseHeaders].map(([k, v]) => k + ': ' + v + '\r\n').join('') : ''; }
-    overrideMimeType(t) { this._override = t; }
+    #state(n) { this.#readyState = n; this.#fire('readystatechange'); }
+    open(method, url, async = true) {
+      this.#method = String(method).toUpperCase(); this.#url = new URL(String(url), document.baseURI).href;
+      this.#headers = new Headers(); this.#aborted = false; this.#response = null; this.#status = 0;
+      this.#sync = async === false;
+      this.#state(1);
+    }
+    setRequestHeader(k, v) { if (this.readyState !== 1) throw new Error('InvalidStateError'); this.#headers.append(k, v); }
+    getResponseHeader(k) { return this.#responseHeaders ? this.#responseHeaders.get(k) : null; }
+    getAllResponseHeaders() { return this.#responseHeaders ? [...this.#responseHeaders].map(([k, v]) => k + ': ' + v + '\r\n').join('') : ''; }
+    overrideMimeType(t) { this.#override = t; }
     send(body) {
       if (this.readyState !== 1) throw new Error('InvalidStateError');
-      const [b, type] = extractBody(this._method === 'GET' || this._method === 'HEAD' ? null : body);
-      this._fire('loadstart');
-      if (type && !this._headers.has('content-type')) this._headers.set('content-type', type);
+      const [b, type] = extractBody(this.#method === 'GET' || this.#method === 'HEAD' ? null : body);
+      this.#fire('loadstart');
+      if (type && !this.#headers.has('content-type')) this.#headers.set('content-type', type);
       const done = ([status, url, ctype, buf, headers]) => {
-        if (this._aborted) return;
-        this.status = status; this.statusText = statusTexts[status] || ''; this.responseURL = url; this._type = ctype;
-        this._responseHeaders = new Headers(headers);
-        this._bytes = new Uint8Array(buf); this._parsed = undefined;
-        this._state(2); this._state(3); this._state(4);
-        this._fire('load'); this._fire('loadend');
+        if (this.#aborted) return;
+        this.#status = status; this.#statusText = statusTexts[status] || ''; this.#responseURL = url; this.#type = ctype;
+        this.#responseHeaders = new Headers(headers);
+        this.#bytes = new Uint8Array(buf); this.#parsed = undefined;
+        this.#state(2); this.#state(3); this.#state(4);
+        this.#fire('load'); this.#fire('loadend');
       };
       const failed = () => {
-        if (this._aborted) return;
-        this._state(4); this._fire('error'); this._fire('loadend');
+        if (this.#aborted) return;
+        this.#state(4); this.#fire('error'); this.#fire('loadend');
       };
       const credentials = this.withCredentials ? 'include' : 'same-origin';
-      if (this._sync) {
+      if (this.#sync) {
         // Waited for, as old pages (jQuery's async: false) read the answer on the next line.
         let parts;
-        try { parts = native(this._url, this._method, [...this._headers], b, 'cors', credentials, true); } catch (e) { failed(); throw domException('Failed to execute \'send\' on \'XMLHttpRequest\'', 'NetworkError'); }
+        try { parts = native(this.#url, this.#method, [...this.#headers], b, 'cors', credentials, true); } catch (e) { failed(); throw domException('Failed to execute \'send\' on \'XMLHttpRequest\'', 'NetworkError'); }
         if (!(parts instanceof Promise)) { done(parts); return; }
         parts.then(done, failed);   // (no waiting here: sent the usual way)
         return;
       }
-      native(this._url, this._method, [...this._headers], b, 'cors', credentials).then(done, failed);
+      native(this.#url, this.#method, [...this.#headers], b, 'cors', credentials).then(done, failed);
     }
-    abort() { this._aborted = true; if (this.readyState > 0 && this.readyState < 4) { this._state(4); this._fire('abort'); this._fire('loadend'); } this.readyState = 0; }
+    abort() { this.#aborted = true; if (this.readyState > 0 && this.readyState < 4) { this.#state(4); this.#fire('abort'); this.#fire('loadend'); } this.#readyState = 0; }
     // Text in the charset the response (or overrideMimeType) names: Nate's EUC-KR keywords.
-    _text() {
-      const m = /charset\s*=\s*"?([^";\s]+)/i.exec(this._override || this._type || '');
-      try { return new TextDecoder(m ? m[1] : 'utf-8').decode(this._bytes); } catch (e) { return new TextDecoder().decode(this._bytes); }
+    #text() {
+      const m = /charset\s*=\s*"?([^";\s]+)/i.exec(this.#override || this.#type || '');
+      try { return new TextDecoder(m ? m[1] : 'utf-8').decode(this.#bytes); } catch (e) { return new TextDecoder().decode(this.#bytes); }
     }
     get responseText() {
       if (this.responseType !== '' && this.responseType !== 'text') throw new Error('InvalidStateError');
-      return this._bytes ? this._text() : '';
+      return this.#bytes ? this.#text() : '';
     }
     get response() {
-      if (!this._bytes) return this.responseType === '' || this.responseType === 'text' ? '' : null;
+      if (!this.#bytes) return this.responseType === '' || this.responseType === 'text' ? '' : null;
       switch (this.responseType) {
-        case 'json': try { return JSON.parse(new TextDecoder().decode(this._bytes)); } catch (e) { return null; }
-        case 'arraybuffer': return this._bytes.slice().buffer;
-        case 'blob': { const b = new Blob([], { type: this._type }); b[bytes] = this._bytes.slice(); return b; }
-        case 'document': return this._document();
-        default: return this._text();
+        case 'json': try { return JSON.parse(new TextDecoder().decode(this.#bytes)); } catch (e) { return null; }
+        case 'arraybuffer': return this.#bytes.slice().buffer;
+        case 'blob': { const b = new Blob([], { type: this.#type }); b[bytes] = this.#bytes.slice(); return b; }
+        case 'document': return this.#document();
+        default: return this.#text();
       }
     }
     get responseXML() {
       if (this.responseType !== '' && this.responseType !== 'document') throw new DOMException('responseXML is only for documents', 'InvalidStateError');
-      return this._document();
+      return this.#document();
     }
     // The response as a document, once it's all here: XML by its type (crystal-lang.org's
     // logo, an icosahedron's points as XML), HTML only when responseType asks for one.
-    _document() {
-      if (this.readyState !== 4 || !this._bytes || typeof DOMParser !== 'function') return null;
-      if (this._parsed !== undefined) return this._parsed;
-      const type = String(this._override || this._type || '').split(';')[0].trim().toLowerCase();
+    #document() {
+      if (this.readyState !== 4 || !this.#bytes || typeof DOMParser !== 'function') return null;
+      if (this.#parsed !== undefined) return this.#parsed;
+      const type = String(this.#override || this.#type || '').split(';')[0].trim().toLowerCase();
       const xml = type === 'text/xml' || type === 'application/xml' || type.endsWith('+xml');
       const html = type === 'text/html' && this.responseType === 'document';
       let doc = null;
       if (xml || html || (type === '' && this.responseType === 'document')) {
-        try { doc = new DOMParser().parseFromString(this._text(), html ? 'text/html' : 'application/xml'); } catch (e) { doc = null; }
+        try { doc = new DOMParser().parseFromString(this.#text(), html ? 'text/html' : 'application/xml'); } catch (e) { doc = null; }
       }
-      return this._parsed = doc;
+      return this.#parsed = doc;
     }
   }
   for (const [k, v] of [['UNSENT', 0], ['OPENED', 1], ['HEADERS_RECEIVED', 2], ['LOADING', 3], ['DONE', 4]]) {
     XMLHttpRequest[k] = v; XMLHttpRequest.prototype[k] = v;
   }
+
+  // What's read of them is on their prototypes, as in a browser (consent scripts take the
+  // getters from there: pytorch.org's).
+  const getters = (type, names) => {
+    for (const name of names)
+      Object.defineProperty(type.prototype, name, { get: { get() { return this['_' + name]; } }.get, configurable: true, enumerable: true });
+  };
+  getters(Request, ['url', 'method', 'headers', 'signal', 'credentials', 'mode', 'cache', 'redirect', 'referrer']);
+  getters(Response, ['status', 'statusText', 'headers', 'url', 'redirected', 'type']);
+  getters(Blob, ['type']);
+  getters(File, ['name', 'lastModified']);
 
   // structuredClone: the structured clone algorithm's common cases, cycles included.
   function structuredClone(value, options) {
@@ -1157,6 +1183,7 @@ const char* const kScriptPrelude = R"JS(
   // Live lists: childNodes, children and getElementsBy* follow the tree as it changes
   // (for (; list.length; ) frag.appendChild(list[0]) must end). Each is a view, kept for
   // its node, whose contents are looked up again once the tree has changed.
+  let liveList = (node, key, compute) => compute();
   if (global.__xwebDomVersion && typeof Node === 'function') {
     const version = global.__xwebDomVersion;
     delete global.__xwebDomVersion;
@@ -1214,6 +1241,7 @@ const char* const kScriptPrelude = R"JS(
       if (P !== DocumentFragment.prototype) { liveMethod(P, 'getElementsByTagName'); liveMethod(P, 'getElementsByClassName'); }
     }
     liveMethod(Document.prototype, 'getElementsByName');
+    liveList = (node, key, compute) => keptFor(node, key, () => live(compute));
   }
 
   // Streams (WHATWG): a ReadableStream with its default controller and reader, tee, pipes
@@ -1973,32 +2001,66 @@ const char* const kScriptPrelude = R"JS(
       if (typeof global[name] !== 'function') Object.defineProperty(global, name, { value, writable: true, configurable: true });
   }
 
-  // Attr nodes by name, as old jQuery reads attributes (melon.com: getAttributeNode).
-  if (typeof Element === 'function' && !Element.prototype.getAttributeNode) {
-    const attrNode = (el, name) => {
-      if (!el.hasAttribute(name)) return null;
-      return {
-        nodeType: 2, name, localName: name, nodeName: name, specified: true, namespaceURI: null, prefix: null, ownerElement: el,
-        get value() { return el.getAttribute(name); }, set value(v) { el.setAttribute(name, v); },
-        get nodeValue() { return el.getAttribute(name); }, set nodeValue(v) { el.setAttribute(name, v); },
-        get textContent() { return el.getAttribute(name); },
-      };
+  // Attr nodes: those of the element's attributes map, by name (old jQuery, melon.com), or
+  // made by createAttribute and no element's yet.
+  if (typeof Element === 'function' && typeof Attr === 'function' && !Element.prototype.getAttributeNode) {
+    const value = { get() { return this.ownerElement ? this.ownerElement.getAttribute(this.name) ?? this._v : this._v; },
+                    set(v) { v = String(v); if (this.ownerElement) this.ownerElement.setAttribute(this.name, v); else this._v = v; },
+                    configurable: true, enumerable: true };
+    for (const k of ['value', 'nodeValue', 'textContent']) Object.defineProperty(Attr.prototype, k, value);
+    // (The rest are each Attr's own, and read through these from the prototype.)
+    for (const k of ['name', 'localName', 'prefix', 'namespaceURI', 'specified', 'ownerElement'])
+      Object.defineProperty(Attr.prototype, k, { get() { return Object.getOwnPropertyDescriptor(this, k)?.value ?? null; }, configurable: true, enumerable: true });
+    const make = (name, v) => {
+      const a = Object.create(Attr.prototype);
+      for (const k of ['name', 'nodeName']) Object.defineProperty(a, k, { value: name, enumerable: true });
+      Object.defineProperty(a, 'localName', { value: name.slice(name.indexOf(':') + 1), enumerable: true });
+      Object.defineProperty(a, 'prefix', { value: name.includes(':') ? name.slice(0, name.indexOf(':')) : null, enumerable: true });
+      Object.defineProperty(a, 'nodeType', { value: 2, enumerable: true });
+      Object.defineProperty(a, 'specified', { value: true, enumerable: true });
+      Object.defineProperty(a, 'namespaceURI', { value: null, enumerable: true });
+      Object.defineProperty(a, 'ownerElement', { value: null, writable: true, configurable: true, enumerable: true });
+      Object.defineProperty(a, '_v', { value: v, writable: true, configurable: true });
+      return a;
     };
-    Object.defineProperty(Element.prototype, 'getAttributeNode', { value: function getAttributeNode(n) { return attrNode(this, String(n).toLowerCase()); }, writable: true, configurable: true });
-    Object.defineProperty(Element.prototype, 'getAttributeNodeNS', { value: function getAttributeNodeNS(ns, n) { return attrNode(this, String(n)); }, writable: true, configurable: true });
-    Object.defineProperty(Element.prototype, 'setAttributeNode', { value: function setAttributeNode(a) {
-      const old = attrNode(this, a.name);
-      const prev = old && { name: old.name, value: old.value };
-      this.setAttribute(a.name, a.value);
-      return prev;
-    }, writable: true, configurable: true });
-    Object.defineProperty(Element.prototype, 'removeAttributeNode', { value: function removeAttributeNode(a) { this.removeAttribute(a.name); return a; }, writable: true, configurable: true });
-    if (typeof Document === 'function' && !Document.prototype.createAttribute)
-      Object.defineProperty(Document.prototype, 'createAttribute', { value: function createAttribute(n) {
-        let v = '';
-        return { nodeType: 2, name: String(n).toLowerCase(), localName: String(n).toLowerCase(), nodeName: String(n).toLowerCase(), specified: true, ownerElement: null,
-                 get value() { return v; }, set value(x) { v = String(x); }, get nodeValue() { return v; }, set nodeValue(x) { v = String(x); } };
-      }, writable: true, configurable: true });
+    const nodeOf = (el, name) => (el.hasAttribute(name) && Array.prototype.find.call(el.attributes, a => a.name === name)) || null;
+    const put = (el, a) => {
+      if (!(a instanceof Attr)) throw new TypeError("parameter 1 is not of type 'Attr'");
+      if (a.ownerElement === el) return a;
+      if (a.ownerElement) throw new DOMException('The attribute is in use by another element.', 'InUseAttributeError');
+      const old = nodeOf(el, a.name), was = old && make(old.name, old.value);
+      el.setAttribute(a.name, a._v);
+      a.ownerElement = el;
+      return was;
+    };
+    const take = (el, name) => {
+      const a = nodeOf(el, name);
+      if (!a) throw new DOMException("No item with name '" + name + "' was found.", 'NotFoundError');
+      el.removeAttribute(name);
+      return a;
+    };
+    const low = (el, n) => (el.namespaceURI === 'http://www.w3.org/1999/xhtml' ? String(n).toLowerCase() : String(n));
+    const local = (el, n) => el.getAttributeNames().find(a => a === n || a.endsWith(':' + n)) ?? n;
+    const def = (type, methods) => { for (const k in methods) Object.defineProperty(type.prototype, k, { value: methods[k], writable: true, configurable: true, enumerable: true }); };
+    def(Element, {
+      getAttributeNode(n) { return nodeOf(this, low(this, n)); },
+      getAttributeNodeNS(ns, n) { return nodeOf(this, local(this, String(n))); },
+      setAttributeNode(a) { return put(this, a); },
+      setAttributeNodeNS(a) { return put(this, a); },
+      removeAttributeNode(a) { take(this, a.name); a.ownerElement = null; return a; },
+    });
+    def(Document, {
+      createAttribute(n) { return make(String(n).toLowerCase(), ''); },
+      createAttributeNS(ns, n) { return make(String(n), ''); },
+    });
+    // (A map's element is its _el.)
+    def(NamedNodeMap, {
+      getNamedItemNS(ns, n) { return nodeOf(this._el, local(this._el, String(n))); },
+      setNamedItem(a) { return put(this._el, a); },
+      setNamedItemNS(a) { return put(this._el, a); },
+      removeNamedItem(n) { return take(this._el, low(this._el, n)); },
+      removeNamedItemNS(ns, n) { return take(this._el, local(this._el, String(n))); },
+    });
   }
 
   // document.all: every element, by index, id or name, and callable; and, as browsers have
@@ -6545,6 +6607,617 @@ const char* const kScriptPrelude = R"JS(
       value: function supports(type) { return ['classic', 'module', 'importmap'].includes(String(type)); },
       writable: true, configurable: true,
     });
+
+  // ── The interfaces' members, where a browser has them: on the prototypes ──
+  // (Consent scripts take methods and getters from there before a page can change them:
+  // pytorch.org's notice never came up.)
+  const define = (proto, name, get, set) => Object.defineProperty(proto, name, { get, set, configurable: true, enumerable: true });
+  const methodsOn = (proto, methods) => {
+    for (const k of Object.keys(methods)) Object.defineProperty(proto, k, { value: methods[k], writable: true, configurable: true, enumerable: true });
+  };
+  const illegal = (name) => ({ [name]: function () { throw new TypeError('Illegal constructor'); } })[name];
+  const globalType = (name, value) => Object.defineProperty(global, name, { value, writable: true, configurable: true, enumerable: false });
+
+  // Events: an event's values are its own; these are what it has when it wasn't given them.
+  if (typeof Event === 'function') {
+    const slot = (proto, name, otherwise) => define(proto, name, function () {
+      const d = Object.getOwnPropertyDescriptor(this, name);
+      if (d && 'value' in d) return d.value;
+      return typeof otherwise === 'function' ? otherwise.call(this) : otherwise;
+    });
+    const slots = (type, values) => { for (const k of Object.keys(values)) slot(global[type].prototype, k, values[k]); };
+    const constants = (type, values) => {
+      for (const k of Object.keys(values))
+        for (const o of [global[type], global[type].prototype]) Object.defineProperty(o, k, { value: values[k], enumerable: true });
+    };
+    for (const name of ['Event', 'CustomEvent', 'UIEvent', 'MouseEvent', 'KeyboardEvent', 'FocusEvent', 'InputEvent', 'CompositionEvent', 'TouchEvent',
+                        'PointerEvent', 'WheelEvent', 'DragEvent', 'PromiseRejectionEvent', 'ErrorEvent', 'MessageEvent', 'ProgressEvent', 'PopStateEvent',
+                        'HashChangeEvent', 'StorageEvent', 'TransitionEvent', 'AnimationEvent', 'SubmitEvent', 'ClipboardEvent', 'PageTransitionEvent',
+                        'BeforeUnloadEvent', 'ToggleEvent', 'FormDataEvent', 'SecurityPolicyViolationEvent'])
+      Object.defineProperty(global[name].prototype, Symbol.toStringTag, { value: name, configurable: true });
+    slots('Event', { type: '', target: null, currentTarget: null, eventPhase: 0, bubbles: false, cancelable: false, defaultPrevented: false,
+                     composed: false, timeStamp: 0, srcElement() { return this.target; } });
+    define(Event.prototype, 'returnValue', function () { return !this.defaultPrevented; }, function (v) { if (!v) this.preventDefault(); });
+    const stopped = new WeakSet();
+    define(Event.prototype, 'cancelBubble', function () { return stopped.has(this); },
+           function (v) { if (v) { stopped.add(this); this.stopPropagation(); } });
+    constants('Event', { NONE: 0, CAPTURING_PHASE: 1, AT_TARGET: 2, BUBBLING_PHASE: 3 });
+    slots('CustomEvent', { detail: null });
+    const modifiers = { ctrlKey: false, shiftKey: false, altKey: false, metaKey: false };
+    const getModifierState = function getModifierState(key) {
+      return !!({ Control: this.ctrlKey, Shift: this.shiftKey, Alt: this.altKey, Meta: this.metaKey })[String(key)];
+    };
+    slots('UIEvent', { view: null, detail: 0, sourceCapabilities: null, which: 0 });
+    const inTarget = (e, side, at) => {
+      const t = e.target;
+      return t && typeof t.getBoundingClientRect === 'function' ? at - t.getBoundingClientRect()[side] : at;
+    };
+    slots('MouseEvent', { screenX: 0, screenY: 0, clientX: 0, clientY: 0, ...modifiers, button: 0, buttons: 0, relatedTarget: null,
+                          pageX() { return this.clientX + (global.scrollX || 0); }, pageY() { return this.clientY + (global.scrollY || 0); },
+                          x() { return this.clientX; }, y() { return this.clientY; }, movementX: 0, movementY: 0,
+                          offsetX() { return inTarget(this, 'left', this.clientX); }, offsetY() { return inTarget(this, 'top', this.clientY); },
+                          layerX() { return this.pageX; }, layerY() { return this.pageY; }, which() { return this.button + 1; },
+                          fromElement() { return /(over|enter)$/.test(this.type) ? this.relatedTarget : this.target; },
+                          toElement() { return /(out|leave)$/.test(this.type) ? this.relatedTarget : this.target; } });
+    methodsOn(MouseEvent.prototype, { getModifierState });
+    slots('PointerEvent', { pointerId: 0, width: 1, height: 1, pressure: 0, tangentialPressure: 0, tiltX: 0, tiltY: 0, twist: 0,
+                            altitudeAngle: Math.PI / 2, azimuthAngle: 0, pointerType: '', isPrimary: false });
+    methodsOn(PointerEvent.prototype, { getCoalescedEvents() { return this.isTrusted ? [this] : []; }, getPredictedEvents() { return []; } });
+    slots('WheelEvent', { deltaX: 0, deltaY: 0, deltaZ: 0, deltaMode: 0, wheelDeltaX() { return -this.deltaX; }, wheelDeltaY() { return -this.deltaY; },
+                          wheelDelta() { return -(this.deltaY || this.deltaX); } });
+    constants('WheelEvent', { DOM_DELTA_PIXEL: 0, DOM_DELTA_LINE: 1, DOM_DELTA_PAGE: 2 });
+    slots('DragEvent', { dataTransfer: null });
+    slots('KeyboardEvent', { key: '', code: '', location: 0, ...modifiers, repeat: false, isComposing: false, charCode: 0, keyCode: 0,
+                             which() { return this.keyCode || this.charCode; } });
+    methodsOn(KeyboardEvent.prototype, { getModifierState });
+    constants('KeyboardEvent', { DOM_KEY_LOCATION_STANDARD: 0, DOM_KEY_LOCATION_LEFT: 1, DOM_KEY_LOCATION_RIGHT: 2, DOM_KEY_LOCATION_NUMPAD: 3 });
+    slots('FocusEvent', { relatedTarget: null });
+    slots('InputEvent', { data: null, isComposing: false, inputType: '', dataTransfer: null });
+    methodsOn(InputEvent.prototype, { getTargetRanges() { return []; } });
+    slots('CompositionEvent', { data: '' });
+    slots('TouchEvent', { touches() { return []; }, targetTouches() { return []; }, changedTouches() { return []; }, ...modifiers });
+    slots('ErrorEvent', { message: '', filename: '', lineno: 0, colno: 0, error: null });
+    slots('MessageEvent', { data: null, origin: '', lastEventId: '', source: null, ports() { return []; } });
+    slots('ProgressEvent', { lengthComputable: false, loaded: 0, total: 0 });
+    slots('PromiseRejectionEvent', { promise: undefined, reason: undefined });
+    slots('PopStateEvent', { state: null, hasUAVisualTransition: false });
+    slots('HashChangeEvent', { oldURL: '', newURL: '' });
+    slots('StorageEvent', { key: null, oldValue: null, newValue: null, url: '', storageArea: null });
+    slots('TransitionEvent', { propertyName: '', elapsedTime: 0, pseudoElement: '' });
+    slots('AnimationEvent', { animationName: '', elapsedTime: 0, pseudoElement: '' });
+    slots('SubmitEvent', { submitter: null });
+    slots('ClipboardEvent', { clipboardData: null });
+    slots('PageTransitionEvent', { persisted: false });
+    slots('ToggleEvent', { oldState: '', newState: '' });
+    slots('FormDataEvent', { formData: null });
+    slots('SecurityPolicyViolationEvent', { documentURI: '', referrer: '', blockedURI: '', effectiveDirective: '', violatedDirective: '',
+                                            originalPolicy: '', disposition: 'enforce', sourceFile: '', sample: '', statusCode: 0, lineNumber: 0, columnNumber: 0 });
+  }
+
+  const caretOf = global.__xwebCaret, rectProto = global.__xwebRectProto;
+  delete global.__xwebCaret;
+  delete global.__xwebRectProto;
+
+  // DOMRect: what getBoundingClientRect gives, too.
+  if (rectProto && typeof global.DOMRect !== 'function') {
+    const own = (o, x, y, w, h) => {
+      [['x', x], ['y', y], ['width', w], ['height', h]].forEach(([k, v]) =>
+        Object.defineProperty(o, k, { value: v === undefined ? 0 : Number(v), writable: true, configurable: true, enumerable: true }));
+      return o;
+    };
+    function DOMRectReadOnly(x, y, width, height) {
+      if (!new.target) throw new TypeError("Constructor DOMRectReadOnly requires 'new'");
+      return own(Object.create(new.target.prototype), x, y, width, height);
+    }
+    function DOMRect(x, y, width, height) {
+      if (!new.target) throw new TypeError("Constructor DOMRect requires 'new'");
+      return own(Object.create(new.target.prototype), x, y, width, height);
+    }
+    const R = DOMRectReadOnly.prototype;
+    for (const k of ['x', 'y', 'width', 'height']) define(R, k, function () { return Object.getOwnPropertyDescriptor(this, k)?.value ?? 0; });
+    define(R, 'left', function () { return Math.min(this.x, this.x + this.width); });
+    define(R, 'right', function () { return Math.max(this.x, this.x + this.width); });
+    define(R, 'top', function () { return Math.min(this.y, this.y + this.height); });
+    define(R, 'bottom', function () { return Math.max(this.y, this.y + this.height); });
+    methodsOn(R, { toJSON() {
+      const { x, y, width, height, top, right, bottom, left } = this;
+      return { x, y, width, height, top, right, bottom, left };
+    } });
+    Object.setPrototypeOf(rectProto, R);
+    Object.defineProperty(DOMRect, 'prototype', { value: rectProto, writable: false });
+    Object.defineProperty(rectProto, 'constructor', { value: DOMRect, writable: true, configurable: true });
+    Object.setPrototypeOf(DOMRect, DOMRectReadOnly);
+    for (const C of [DOMRectReadOnly, DOMRect]) {
+      C.fromRect = (r = {}) => new C(r.x, r.y, r.width, r.height);
+      Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
+      globalType(C.name, C);
+    }
+  }
+
+  if (typeof HTMLElement === 'function') {
+    const protoOf = (name) => (typeof global[name] === 'function' ? global[name].prototype : null);
+    // Attributes as properties. Each kind: how it's read, and written.
+    const integer = (v) => { const m = /^[ \t\n\f\r]*([+-]?\d+)/.exec(v ?? ''); return m ? Number(m[1]) : NaN; };
+    const kinds = {
+      text: (a) => [function () { return this.getAttribute(a) ?? ''; }, function (v) { this.setAttribute(a, v === null && a === 'bgcolor' ? '' : String(v)); }],
+      flag: (a) => [function () { return this.hasAttribute(a); }, function (v) { this.toggleAttribute(a, !!v); }],
+      link: (a) => [function () {
+        const v = this.getAttribute(a);
+        if (v === null) return '';
+        try { return new URL(v, this.ownerDocument.baseURI).href; } catch (e) { return v; }
+      }, function (v) { this.setAttribute(a, String(v)); }],
+      int: (a, otherwise) => [function () { const n = integer(this.getAttribute(a)); return Number.isNaN(n) ? otherwise : n; },
+                              function (v) { this.setAttribute(a, String(v | 0)); }],
+      count: (a, otherwise, least = 0) => [function () { const n = integer(this.getAttribute(a)); return n >= least ? n : otherwise; },
+        function (v) { v = v >>> 0; if (least === 1 && v === 0) throw new DOMException('The value provided is 0, which is an invalid size.', 'IndexSizeError'); this.setAttribute(a, String(v)); }],
+      limit: (a) => [function () { const n = integer(this.getAttribute(a)); return n >= 0 ? n : -1; },
+        function (v) { v = v | 0; if (v < 0) throw new DOMException('The value provided (' + v + ') is negative.', 'IndexSizeError'); this.setAttribute(a, String(v)); }],
+      oneOf: (a, otherwise, ...values) => [function () {
+        const v = (this.getAttribute(a) ?? '').toLowerCase();
+        return values.includes(v) ? v : otherwise;
+      }, function (v) { this.setAttribute(a, String(v)); }],
+    };
+    // Names are the attribute's, in the property's case, unless given as property:attribute.
+    const reflect = (names, kind, list, ...more) => {
+      for (const name of names.split(' ')) {
+        const proto = protoOf('HTML' + name + 'Element');
+        if (!proto) continue;
+        for (const entry of list.split(' ')) {
+          const [prop, attr = prop.toLowerCase()] = entry.split(':');
+          if (Object.getOwnPropertyDescriptor(proto, prop)) continue;
+          define(proto, prop, ...kinds[kind](attr, ...more));
+        }
+      }
+    };
+    const encodings = ['application/x-www-form-urlencoded', 'multipart/form-data', 'text/plain'];
+    reflect('Form', 'oneOf', 'enctype encoding:enctype', encodings[0], ...encodings);
+    reflect('Form', 'oneOf', 'method', 'get', 'get', 'post', 'dialog');
+    reflect('Form', 'text', 'acceptCharset:accept-charset');
+    reflect('Form', 'flag', 'noValidate');
+    reflect('Input Button', 'text', 'formTarget');
+    reflect('Input Button', 'flag', 'formNoValidate');
+    reflect('Input Button', 'oneOf', 'formMethod', '', 'get', 'post', 'dialog');
+    reflect('Input Button', 'oneOf', 'formEnctype', '', ...encodings);
+    for (const p of [protoOf('HTMLInputElement'), protoOf('HTMLButtonElement')])
+      define(p, 'formAction', function () { return new URL(this.getAttribute('formaction') || this.ownerDocument.URL, this.ownerDocument.baseURI).href; },
+             function (v) { this.setAttribute('formaction', String(v)); });
+    reflect('Input', 'text', 'min max step defaultValue:value dirName align useMap');
+    reflect('Input', 'flag', 'defaultChecked:checked');
+    reflect('Input TextArea', 'limit', 'maxLength minLength');
+    reflect('Input', 'count', 'size', 20, 1);
+    reflect('TextArea', 'count', 'cols', 20, 1);
+    reflect('TextArea', 'count', 'rows', 2, 1);
+    reflect('TextArea', 'text', 'dirName');
+    reflect('Select', 'count', 'size', 0);
+    reflect('Label', 'text', 'htmlFor:for');
+    reflect('IFrame', 'text', 'srcdoc width height align scrolling frameBorder marginHeight marginWidth');
+    reflect('IFrame Image', 'link', 'longDesc');
+    reflect('IFrame', 'flag', 'credentialless');
+    reflect('Image Object', 'text', 'align border useMap');
+    reflect('Image Object', 'count', 'hspace vspace', 0);
+    reflect('Image', 'flag', 'isMap');
+    reflect('Object', 'link', 'data');
+    reflect('Object Embed', 'text', 'width height');
+    reflect('Video Source', 'count', 'width height', 0);
+    reflect('OList', 'flag', 'reversed');
+    reflect('OList', 'int', 'start', 1);
+    reflect('LI', 'int', 'value', 0);
+    reflect('OptGroup', 'text', 'label');
+    reflect('Details', 'text', 'name');
+    reflect('Div Paragraph Heading HR Table TableCell TableRow TableSection TableCol TableCaption Legend', 'text', 'align');
+    reflect('HR', 'text', 'color size width');
+    reflect('HR', 'flag', 'noShade');
+    reflect('BR', 'text', 'clear');
+    reflect('Body', 'text', 'text link vLink aLink bgColor');
+    reflect('Body', 'link', 'background');
+    reflect('Table TableCell TableRow', 'text', 'bgColor');
+    reflect('Table TableCell TableCol', 'text', 'width');
+    reflect('Table', 'text', 'border frame rules summary cellPadding cellSpacing');
+    reflect('TableCell', 'text', 'height axis');
+    reflect('TableCell', 'flag', 'noWrap');
+    reflect('TableCell TableRow TableSection TableCol', 'text', 'vAlign ch:char chOff:charoff');
+    reflect('TableCell', 'count', 'colSpan', 1, 1);
+    reflect('TableCell', 'count', 'rowSpan', 1);
+    reflect('TableCol', 'count', 'span', 1, 1);
+    reflect('UList OList DList Menu', 'flag', 'compact');
+    reflect('UList LI', 'text', 'type');
+    reflect('Script', 'text', 'htmlFor:for event');
+    reflect('Link', 'text', 'imageSrcset imageSizes charset rev target');
+    reflect('Anchor Area', 'text', 'coords shape');
+    reflect('Anchor', 'text', 'charset rev');
+
+    // Every HTML element's.
+    const H = HTMLElement.prototype;
+    const here = (name, get, set) => { if (!(name in H)) define(H, name, get, set); };
+    here('inert', ...kinds.flag('inert'));
+    here('autocapitalize', ...kinds.text('autocapitalize'));
+    here('draggable', function () {
+      const v = (this.getAttribute('draggable') ?? '').toLowerCase();
+      return v === 'true' || (v !== 'false' && (this.localName === 'img' || (this.localName === 'a' && this.hasAttribute('href'))));
+    }, function (v) { this.setAttribute('draggable', String(!!v)); });
+    // (Said by the nearest element around it that says.)
+    const inherited = (el, attr, means, otherwise) => {
+      for (let e = el; e; e = e.parentElement) {
+        const v = means[(e.getAttribute(attr) ?? '-').toLowerCase()];
+        if (v !== undefined) return v;
+      }
+      return otherwise;
+    };
+    here('spellcheck', function () { return inherited(this, 'spellcheck', { 'true': true, '': true, 'false': false }, true); },
+         function (v) { this.setAttribute('spellcheck', String(!!v)); });
+    here('translate', function () { return inherited(this, 'translate', { yes: true, '': true, no: false }, true); },
+         function (v) { this.setAttribute('translate', v ? 'yes' : 'no'); });
+    here('contentEditable', function () {
+      const v = (this.getAttribute('contenteditable') ?? 'inherit').toLowerCase();
+      return v === '' ? 'true' : ['true', 'false', 'plaintext-only'].includes(v) ? v : 'inherit';
+    }, function (v) {
+      v = String(v).toLowerCase();
+      if (!['true', 'false', 'plaintext-only', 'inherit'].includes(v)) throw new DOMException("The value provided ('" + v + "') is not one of 'true', 'false', 'plaintext-only', or 'inherit'.", 'SyntaxError');
+      if (v === 'inherit') this.removeAttribute('contenteditable'); else this.setAttribute('contenteditable', v);
+    });
+    here('outerText', function () { return this.innerText; }, function (v) { this.replaceWith(document.createTextNode(String(v))); });
+
+    // ARIA attributes: null when there's none.
+    const E = Element.prototype;
+    for (const name of ('Atomic AutoComplete Busy BrailleLabel BrailleRoleDescription Checked ColCount ColIndex ColIndexText ColSpan Current Description ' +
+                        'Disabled Expanded HasPopup Hidden Invalid KeyShortcuts Label Level Live Modal MultiLine MultiSelectable Orientation Placeholder ' +
+                        'PosInSet Pressed ReadOnly Relevant Required RoleDescription RowCount RowIndex RowIndexText RowSpan Selected SetSize Sort ValueMax ' +
+                        'ValueMin ValueNow ValueText').split(' ')) {
+      const attr = 'aria-' + name.toLowerCase();
+      if (!(('aria' + name) in E))
+        define(E, 'aria' + name, function () { return this.getAttribute(attr); },
+               function (v) { if (v === null || v === undefined) this.removeAttribute(attr); else this.setAttribute(attr, String(v)); });
+    }
+    for (const [name, side] of [['clientTop', 'borderTopWidth'], ['clientLeft', 'borderLeftWidth']])
+      if (!(name in E)) define(E, name, function () { return Math.round(parseFloat(getComputedStyle(this)[side])) || 0; });
+
+    // Labels and what they're for.
+    const labelable = (el) => /^(button|input|meter|output|progress|select|textarea)$/.test(el.localName) && el.type !== 'hidden';
+    const controlOf = (label) => {
+      if (!label.hasAttribute('for')) return Array.prototype.find.call(label.querySelectorAll('button,input,meter,output,progress,select,textarea'), labelable) || null;
+      const id = label.getAttribute('for'), root = label.getRootNode();
+      const el = id && root.getElementById ? root.getElementById(id) : null;
+      return el && labelable(el) ? el : null;
+    };
+    define(HTMLLabelElement.prototype, 'control', function () { return controlOf(this); });
+    for (const name of ['Button', 'Input', 'Meter', 'Output', 'Progress', 'Select', 'TextArea'])
+      define(protoOf('HTML' + name + 'Element'), 'labels', function () {
+        if (!labelable(this)) return null;
+        const el = this;
+        return liveList(el, 'labels', () => Array.prototype.filter.call(el.getRootNode().querySelectorAll('label'), l => controlOf(l) === el));
+      });
+
+    // Tables.
+    const kids = (el, ...names) => Array.prototype.filter.call(el.children, c => names.includes(c.localName) && c.namespaceURI === el.namespaceURI);
+    const make = (el, name) => el.ownerDocument.createElement(name);
+    const rowsOf = (t) => {
+      const sections = (name) => kids(t, name).flatMap(s => kids(s, 'tr'));
+      return [...sections('thead'), ...Array.prototype.flatMap.call(t.children, c => (c.localName === 'tr' ? [c] : c.localName === 'tbody' ? kids(c, 'tr') : [])), ...sections('tfoot')];
+    };
+    const outside = (i, n) => new DOMException('The index provided (' + i + ') is outside the range [-1, ' + n + '].', 'IndexSizeError');
+    const insertAt = (el, list, name, i) => {
+      i = i === undefined ? -1 : i | 0;
+      if (i < -1 || i > list.length) throw outside(i, list.length);
+      const made = make(el, name);
+      el.insertBefore(made, i === -1 || i === list.length ? null : list[i]);
+      return made;
+    };
+    const removeAt = (list, i) => {
+      i = i | 0;
+      if (i < -1 || i >= list.length) throw outside(i, list.length);
+      const gone = list[i === -1 ? list.length - 1 : i];
+      if (gone) gone.remove();
+    };
+    const T = HTMLTableElement.prototype;
+    const listOn = (proto, name, compute) => define(proto, name, function () { const el = this; return liveList(el, name, () => compute(el)); });
+    listOn(T, 'rows', rowsOf);
+    listOn(T, 'tBodies', t => kids(t, 'tbody'));
+    const first = (t, name) => kids(t, name)[0] || null;
+    const placed = { caption: (t) => t.firstChild, thead: (t) => Array.prototype.find.call(t.children, c => c.localName !== 'caption' && c.localName !== 'colgroup') || null, tfoot: () => null };
+    for (const [prop, name] of [['caption', 'caption'], ['tHead', 'thead'], ['tFoot', 'tfoot']]) {
+      const set = (t, v) => {
+        if (v !== null && (!(v instanceof Element) || v.localName !== name)) throw new (v instanceof Element ? DOMException : TypeError)('Not a <' + name + '>.', 'HierarchyRequestError');
+        first(t, name)?.remove();
+        if (v) t.insertBefore(v, placed[name](t));
+      };
+      define(T, prop, function () { return first(this, name); }, function (v) { set(this, v ?? null); });
+      const called = prop[0].toUpperCase() + prop.slice(1);
+      methodsOn(T, {
+        ['create' + called]() { const had = first(this, name); if (had) return had; const made = make(this, name); set(this, made); return made; },
+        ['delete' + called]() { first(this, name)?.remove(); },
+      });
+    }
+    methodsOn(T, {
+      createTBody() {
+        const made = make(this, 'tbody'), last = kids(this, 'tbody').pop();
+        this.insertBefore(made, last ? last.nextSibling : null);
+        return made;
+      },
+      insertRow(index) {
+        const i = index === undefined ? -1 : index | 0, rows = rowsOf(this);
+        if (i < -1 || i > rows.length) throw outside(i, rows.length);
+        const row = make(this, 'tr');
+        if (!rows.length) (kids(this, 'tbody').pop() || this.createTBody()).appendChild(row);
+        else if (i === -1 || i === rows.length) rows[rows.length - 1].parentNode.appendChild(row);
+        else rows[i].parentNode.insertBefore(row, rows[i]);
+        return row;
+      },
+      deleteRow(index) { removeAt(rowsOf(this), index); },
+    });
+    const section = HTMLTableSectionElement.prototype, row = HTMLTableRowElement.prototype;
+    listOn(section, 'rows', s => kids(s, 'tr'));
+    methodsOn(section, { insertRow(i) { return insertAt(this, kids(this, 'tr'), 'tr', i); }, deleteRow(i) { removeAt(kids(this, 'tr'), i); } });
+    listOn(row, 'cells', r => kids(r, 'td', 'th'));
+    methodsOn(row, { insertCell(i) { return insertAt(this, kids(this, 'td', 'th'), 'td', i); }, deleteCell(i) { removeAt(kids(this, 'td', 'th'), i); } });
+    define(row, 'rowIndex', function () { const t = this.closest('table'); return t ? rowsOf(t).indexOf(this) : -1; });
+    define(row, 'sectionRowIndex', function () { const p = this.parentElement; return p ? kids(p, 'tr').indexOf(this) : -1; });
+    define(HTMLTableCellElement.prototype, 'cellIndex', function () { const p = this.parentElement; return p && p.localName === 'tr' ? kids(p, 'td', 'th').indexOf(this) : -1; });
+
+    // Numbers in meters and progress bars.
+    const number = (el, name, otherwise) => { const s = el.getAttribute(name), n = s === null || s.trim() === '' ? NaN : Number(s); return Number.isFinite(n) ? n : otherwise; };
+    const numberSet = (name) => function (v) { v = Number(v); if (!Number.isFinite(v)) throw new TypeError('The provided double value is non-finite.'); this.setAttribute(name, String(v)); };
+    const M = HTMLMeterElement.prototype, between = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
+    define(M, 'min', function () { return number(this, 'min', 0); }, numberSet('min'));
+    define(M, 'max', function () { return Math.max(number(this, 'max', 1), this.min); }, numberSet('max'));
+    define(M, 'value', function () { return between(number(this, 'value', 0), this.min, this.max); }, numberSet('value'));
+    define(M, 'low', function () { return between(number(this, 'low', this.min), this.min, this.max); }, numberSet('low'));
+    define(M, 'high', function () { return between(number(this, 'high', this.max), this.low, this.max); }, numberSet('high'));
+    define(M, 'optimum', function () { return between(number(this, 'optimum', (this.min + this.max) / 2), this.min, this.max); }, numberSet('optimum'));
+    const P = HTMLProgressElement.prototype;
+    define(P, 'max', function () { const n = number(this, 'max', 1); return n > 0 ? n : 1; }, numberSet('max'));
+    define(P, 'value', function () { return between(number(this, 'value', 0), 0, this.max); }, numberSet('value'));
+    define(P, 'position', function () { return this.hasAttribute('value') ? this.value / this.max : -1; });
+
+    // Fields: what's selected in them, and their values as numbers and dates. (There's no
+    // selection drawn in a field yet, only a caret: a range is kept, with the caret at its end.)
+    const I = HTMLInputElement.prototype, A = HTMLTextAreaElement.prototype;
+    const ranges = new WeakMap();
+    const selectable = (el) => el.localName === 'textarea' || /^(text|search|url|tel|password)$/.test(el.type);
+    const rangeOf = (el) => {
+      const n = el.value.length, caret = caretOf ? caretOf(el) : null, r = ranges.get(el);
+      if (r && r.end <= n && (caret === null || caret === r.end)) return r;
+      const at = caret ?? (el.value === el.defaultValue ? 0 : n);   // (typed since: what there was is gone)
+      return { start: at, end: at, direction: 'none' };
+    };
+    const setRange = (el, start, end, direction) => {
+      const n = el.value.length;
+      end = Math.min(end >>> 0, n);
+      start = Math.min(start >>> 0, end);
+      ranges.set(el, { start, end, direction: direction === 'forward' || direction === 'backward' ? direction : 'none' });
+      if (caretOf) caretOf(el, end);
+    };
+    const refuse = (what) => { throw new DOMException("The input element's type does not support " + what + '.', 'InvalidStateError'); };
+    for (const proto of [I, A]) {
+      define(proto, 'selectionStart', function () { return selectable(this) ? rangeOf(this).start : null; },
+             function (v) { if (!selectable(this)) refuse('selection'); const r = rangeOf(this); setRange(this, v, Math.max(v >>> 0, r.end), r.direction); });
+      define(proto, 'selectionEnd', function () { return selectable(this) ? rangeOf(this).end : null; },
+             function (v) { if (!selectable(this)) refuse('selection'); const r = rangeOf(this); setRange(this, r.start, v, r.direction); });
+      define(proto, 'selectionDirection', function () { return selectable(this) ? rangeOf(this).direction : null; },
+             function (v) { if (!selectable(this)) refuse('selection'); const r = rangeOf(this); setRange(this, r.start, r.end, v); });
+      methodsOn(proto, {
+        select() { if (selectable(this)) { setRange(this, 0, this.value.length, 'none'); this.dispatchEvent(new Event('select', { bubbles: true })); } },
+        setSelectionRange(start, end, direction) { if (!selectable(this)) refuse('selection'); setRange(this, start, end, direction); },
+        setRangeText(text, start, end, mode = 'preserve') {
+          if (!selectable(this)) refuse('selection');
+          text = String(text);
+          const r = rangeOf(this), v = this.value;
+          if (start === undefined) { start = r.start; end = r.end; }
+          if (start > end) throw new DOMException('The start is after the end.', 'IndexSizeError');
+          start = Math.min(start, v.length); end = Math.min(end, v.length);
+          this.value = v.slice(0, start) + text + v.slice(end);
+          const after = start + text.length, shift = (at) => (at > end ? at + text.length - (end - start) : at > start ? (at === r.end ? after : start) : at);
+          if (mode === 'select') setRange(this, start, after);
+          else if (mode === 'start') setRange(this, start, start);
+          else if (mode === 'end') setRange(this, after, after);
+          else setRange(this, shift(r.start), shift(r.end), r.direction);
+        },
+      });
+    }
+    define(A, 'defaultValue', function () { return this.textContent; }, function (v) { this.textContent = String(v); });
+    define(A, 'textLength', function () { return this.value.length; });
+    define(HTMLOutputElement.prototype, 'defaultValue', function () { return this.textContent; }, function (v) { this.textContent = String(v); });
+    const mixed = new WeakSet();
+    define(I, 'indeterminate', function () { return mixed.has(this); }, function (v) { if (v) mixed.add(this); else mixed.delete(this); });
+    define(I, 'files', function () { return this.type === 'file' && typeof FileList === 'function' ? this._files || (this._files = new FileList()) : null; }, function () {});
+    const DAY = 86400000;
+    const toNumber = { number: Number, range: Number, date: (v) => Date.parse(v + 'T00:00Z'), 'datetime-local': (v) => Date.parse(v + 'Z'),
+                       time: (v) => Date.parse('1970-01-01T' + v + 'Z'), week: (v) => {
+                         const m = /^(\d{4,})-W(\d\d)$/.exec(v);
+                         if (!m) return NaN;
+                         const jan4 = Date.UTC(+m[1], 0, 4);
+                         return jan4 - ((new Date(jan4).getUTCDay() + 6) % 7) * DAY + (m[2] - 1) * 7 * DAY;
+                       }, month: (v) => { const m = /^(\d{4,})-(\d\d)$/.exec(v); return m ? (m[1] - 1970) * 12 + (m[2] - 1) : NaN; } };
+    const clock = (d) => d.toISOString().slice(11, 23).replace(/:00\.000$|\.000$/, '');
+    const fromNumber = { number: String, range: String, date: (n) => new Date(n).toISOString().slice(0, 10), time: (n) => clock(new Date(((n % DAY) + DAY) % DAY)),
+                         'datetime-local': (n) => new Date(n).toISOString().slice(0, 11) + clock(new Date(n)),
+                         month: (n) => String(1970 + Math.floor(n / 12)).padStart(4, '0') + '-' + String(((n % 12) + 12) % 12 + 1).padStart(2, '0'),
+                         week: (n) => {
+                           const thursday = new Date(n + (3 - (new Date(n).getUTCDay() + 6) % 7) * DAY), y = thursday.getUTCFullYear();
+                           return String(y).padStart(4, '0') + '-W' + String(1 + Math.floor((thursday - Date.UTC(y, 0, 1)) / (7 * DAY))).padStart(2, '0');
+                         } };
+    const numeric = (el) => (el.value.trim() === '' || !toNumber[el.type] ? NaN : toNumber[el.type](el.value));
+    define(I, 'valueAsNumber', function () { return numeric(this); }, function (v) {
+      if (!fromNumber[this.type]) refuse('valueAsNumber');
+      v = Number(v);
+      if (v === Infinity || v === -Infinity) throw new TypeError('The value provided is infinite.');
+      this.value = Number.isNaN(v) ? '' : fromNumber[this.type](v);
+    });
+    const dated = (el) => ['date', 'month', 'week', 'time'].includes(el.type);
+    define(I, 'valueAsDate', function () {
+      const n = dated(this) ? numeric(this) : NaN;
+      return Number.isNaN(n) ? null : this.type === 'month' ? new Date(Date.UTC(1970, n)) : new Date(n);
+    }, function (v) {
+      if (!dated(this)) refuse('valueAsDate');
+      if (v === null || Number.isNaN(v.getTime())) this.value = '';
+      else this.value = fromNumber[this.type](this.type === 'month' ? (v.getUTCFullYear() - 1970) * 12 + v.getUTCMonth() : v.getTime());
+    });
+    const steps = { number: 1, range: 1, date: DAY, 'datetime-local': 1000, time: 1000, week: 7 * DAY, month: 1 };
+    const usual = { 'datetime-local': 60, time: 60 };
+    const step = (el, by) => {
+      if (!steps[el.type]) refuse('stepping');
+      if ((el.getAttribute('step') ?? '').toLowerCase() === 'any') refuse('stepping when its step is "any"');
+      const given = Number(el.getAttribute('step')), unit = (given > 0 ? given : usual[el.type] || 1) * steps[el.type];
+      const limit = (name) => (el.getAttribute(name) ? toNumber[el.type](el.getAttribute(name)) : NaN);
+      const lo = limit('min'), hi = limit('max'), base = Number.isNaN(lo) ? 0 : lo;
+      const from = numeric(el), at = Number.isNaN(from) ? 0 : from, off = (at - base) / unit, whole = Math.abs(off - Math.round(off)) < 1e-9;
+      let k = whole ? Math.round(off) + by : by > 0 ? Math.ceil(off) + by - 1 : Math.floor(off) + by + 1;
+      if (!Number.isNaN(hi)) k = Math.min(k, Math.floor((hi - base) / unit + 1e-9));
+      if (!Number.isNaN(lo)) k = Math.max(k, 0);
+      if (by > 0 ? base + k * unit < at : base + k * unit > at) return;
+      el.value = fromNumber[el.type](Number((base + k * unit).toPrecision(15)));
+    };
+    methodsOn(I, { stepUp(n = 1) { if (n | 0) step(this, n | 0); }, stepDown(n = 1) { if (n | 0) step(this, -(n | 0)); } });
+    define(HTMLFormElement.prototype, 'length', function () { return this.elements.length; });
+    for (const [name, side, by] of [['x', 'left', 'scrollX'], ['y', 'top', 'scrollY']])
+      define(HTMLImageElement.prototype, name, function () { return Math.round(this.getBoundingClientRect()[side] + (global[by] || 0)); });
+
+    // What's kept on Element for every element, on the types pages look for it on too.
+    const down = (names, keys) => {
+      for (const name of names) {
+        const proto = protoOf(name);
+        for (const key of proto ? keys : []) {
+          const d = Object.getOwnPropertyDescriptor(E, key);
+          if (d && !Object.getOwnPropertyDescriptor(proto, key)) Object.defineProperty(proto, key, d);
+        }
+      }
+    };
+    down(['HTMLAnchorElement', 'HTMLAreaElement', 'HTMLBaseElement', 'HTMLLinkElement'], ['href']);
+    down(['HTMLImageElement', 'HTMLScriptElement', 'HTMLIFrameElement', 'HTMLEmbedElement', 'HTMLSourceElement', 'HTMLTrackElement', 'HTMLInputElement', 'HTMLMediaElement'], ['src']);
+    down(['HTMLElement', 'SVGElement'], ['dataset']);
+
+    // Lists, whose own length this is.
+    define(HTMLCollection.prototype, 'length', function () {
+      if (!Array.isArray(this)) throw new TypeError('Illegal invocation');
+      return this.length;
+    });
+
+    // Namespaces, looked up as the DOM standard does.
+    const namespaceFor = (n, prefix) => {
+      for (n = n.nodeType === 9 ? n.documentElement : n.nodeType === 2 ? n.ownerElement : n.nodeType === 1 ? n : n.parentElement; n; n = n.parentElement) {
+        if (n.namespaceURI !== null && (n.prefix || null) === prefix) return n.namespaceURI;
+        const v = n.getAttribute(prefix === null ? 'xmlns' : 'xmlns:' + prefix);
+        if (v !== null) return v || null;
+      }
+      return prefix === 'xml' ? 'http://www.w3.org/XML/1998/namespace' : prefix === 'xmlns' ? 'http://www.w3.org/2000/xmlns/' : null;
+    };
+    methodsOn(Node.prototype, {
+      lookupNamespaceURI(prefix) { return namespaceFor(this, prefix === undefined || prefix === null || prefix === '' ? null : String(prefix)); },
+      isDefaultNamespace(ns) { return namespaceFor(this, null) === (ns || null); },
+      lookupPrefix(ns) {
+        for (let n = this.nodeType === 9 ? this.documentElement : this.nodeType === 1 ? this : this.parentElement; ns && n; n = n.parentElement) {
+          if (n.namespaceURI === ns && n.prefix) return n.prefix;
+          for (const a of n.getAttributeNames()) if (a.startsWith('xmlns:') && n.getAttribute(a) === ns) return a.slice(6);
+        }
+        return null;
+      },
+    });
+
+    // The document's.
+    const D = Document.prototype;
+    const on = (name, get, set) => { if (!(name in D)) define(D, name, get, set); };
+    on('doctype', function () { return Array.prototype.find.call(this.childNodes, n => n.nodeType === 10) || null; });
+    for (const k of ['xmlVersion', 'xmlEncoding']) on(k, function () { return null; });
+    on('xmlStandalone', function () { return false; });
+    on('inputEncoding', function () { return this.characterSet; });
+    const loadedAt = new Date(), two = (n) => String(n).padStart(2, '0');
+    on('lastModified', function () {
+      const d = loadedAt;
+      return two(d.getMonth() + 1) + '/' + two(d.getDate()) + '/' + d.getFullYear() + ' ' + two(d.getHours()) + ':' + two(d.getMinutes()) + ':' + two(d.getSeconds());
+    });
+    on('dir', function () { return this.documentElement ? this.documentElement.dir : ''; }, function (v) { if (this.documentElement) this.documentElement.dir = v; });
+    on('designMode', function () { return 'off'; }, function () {});
+    for (const [name, what] of [['embeds', 'embed'], ['plugins', 'embed'], ['anchors', 'a[name]'], ['applets', '']])
+      on(name, function () { const d = this; return liveList(d, name, () => (what ? Array.from(d.querySelectorAll(what)) : [])); });
+    for (const k of ['fullscreenEnabled', 'fullscreen', 'pictureInPictureEnabled', 'wasDiscarded', 'prerendering']) on(k, function () { return false; });
+    for (const k of ['fullscreenElement', 'pointerLockElement', 'pictureInPictureElement']) on(k, function () { return null; });
+    // Editing commands: none are done here, and they say so (a copy button can try something else).
+    for (const [name, value] of [['execCommand', false], ['queryCommandSupported', false], ['queryCommandEnabled', false], ['queryCommandState', false], ['queryCommandIndeterm', false], ['queryCommandValue', '']])
+      if (!(name in D)) methodsOn(D, { [name]() { return value; } });
+    if (typeof global.DOMImplementation !== 'function' && document.implementation) {
+      const type = illegal('DOMImplementation'), it = document.implementation;
+      for (const key of Reflect.ownKeys(it)) {
+        const d = Object.getOwnPropertyDescriptor(it, key);
+        if (d.configurable) { Object.defineProperty(type.prototype, key, d); delete it[key]; }
+      }
+      Object.defineProperty(type.prototype, Symbol.toStringTag, { value: 'DOMImplementation', configurable: true });
+      Object.setPrototypeOf(it, type.prototype);
+      globalType('DOMImplementation', type);
+      define(D, 'implementation', function () { return it; });
+    }
+
+    // The window's.
+    const given = (o, name, get) => { if (!(name in o)) Object.defineProperty(o, name, { get, set(v) { Object.defineProperty(this, name, { value: v, writable: true, configurable: true, enumerable: true }); }, configurable: true, enumerable: true }); };
+    for (const k of ['screenX', 'screenY', 'screenLeft', 'screenTop']) given(global, k, () => 0);
+    given(global, 'crossOriginIsolated', () => false);
+    const bar = { visible: true };
+    for (const k of ['locationbar', 'menubar', 'personalbar', 'scrollbars', 'statusbar', 'toolbar']) given(global, k, () => bar);
+    if (!('stop' in global)) methodsOn(global, { stop() {} });
+    if (!('find' in global)) methodsOn(global, { find() { return false; } });
+    if (typeof global.reportError !== 'function')
+      methodsOn(global, { reportError(error) {
+        const e = new ErrorEvent('error', { message: 'Uncaught ' + String(error), error, cancelable: true });
+        if (global.dispatchEvent(e)) console.error(error);
+      } });
+    for (const [k, of] of [['availWidth', 'width'], ['availHeight', 'height'], ['pixelDepth', 'colorDepth']]) given(screen, k, function () { return screen[of]; });
+    for (const k of ['availLeft', 'availTop']) given(screen, k, () => 0);
+    given(screen, 'isExtended', () => false);
+    if (!('orientation' in screen)) {
+      class ScreenOrientation extends EventTarget {
+        get type() { return screen.width >= screen.height ? 'landscape-primary' : 'portrait-primary'; }
+        get angle() { return 0; }
+        lock() { return Promise.reject(new DOMException('screen.orientation.lock() is not available on this device.', 'NotSupportedError')); }
+        unlock() {}
+      }
+      const orientation = new ScreenOrientation();
+      orientation.onchange = null;
+      globalType('ScreenOrientation', ScreenOrientation);
+      given(screen, 'orientation', () => orientation);
+    }
+    if (!('visualViewport' in global)) {
+      class VisualViewport extends EventTarget {
+        get width() { return document.documentElement ? document.documentElement.clientWidth : global.innerWidth; }
+        get height() { return global.innerHeight; }
+        get offsetLeft() { return 0; } get offsetTop() { return 0; } get scale() { return 1; }
+        get pageLeft() { return global.scrollX; } get pageTop() { return global.scrollY; }
+      }
+      const viewport = new VisualViewport();
+      viewport.onresize = viewport.onscroll = viewport.onscrollend = null;
+      global.addEventListener('resize', () => viewport.dispatchEvent(new Event('resize')));
+      globalType('VisualViewport', VisualViewport);
+      given(global, 'visualViewport', () => viewport);
+    }
+    let restoration = 'auto';
+    if (!('scrollRestoration' in history)) define(history, 'scrollRestoration', () => restoration, (v) => { if (v === 'auto' || v === 'manual') restoration = v; });
+  }
+  if (typeof navigator === 'object')
+    for (const [k, v] of [['appCodeName', 'Mozilla'], ['product', 'Gecko'], ['productSub', '20030107'], ['vendorSub', ''], ['doNotTrack', null]])
+      if (!(k in navigator)) define(navigator, k, { get() { return v; } }.get);
+  if (typeof performance === 'object' && !performance.toJSON)
+    methodsOn(performance, { toJSON() { return { timeOrigin: this.timeOrigin, timing: this.timing, navigation: this.navigation }; } });
+
+  // The types of the window's objects, with their members.
+  for (const [name, key, above] of [['Navigator', 'navigator'], ['History', 'history'], ['Performance', 'performance', 'EventTarget'],
+                                    ['Crypto', 'crypto'], ['Screen', 'screen', 'EventTarget'], ['Location', 'location']]) {
+    const it = global[key];
+    if (typeof it !== 'object' || !it || typeof global[name] === 'function') continue;
+    const type = illegal(name);
+    if (above) {
+      Object.setPrototypeOf(type, global[above]);
+      Object.setPrototypeOf(type.prototype, global[above].prototype);
+    }
+    Object.defineProperty(type.prototype, 'constructor', { value: type, writable: true, configurable: true, enumerable: false });
+    Object.defineProperty(type.prototype, Symbol.toStringTag, { value: name, configurable: true });
+    // (A location's members are its own, as the standard has it.)
+    for (const k of name === 'Location' ? [] : Reflect.ownKeys(it)) {
+      const d = Object.getOwnPropertyDescriptor(it, k);
+      if (!d.configurable || typeof k !== 'string' || /^on[a-z]/.test(k)) continue;
+      if ('value' in d && typeof d.value !== 'function') define(type.prototype, k, { get() { return d.value; } }.get);
+      else Object.defineProperty(type.prototype, k, { ...d, enumerable: true });
+      delete it[k];
+    }
+    Object.setPrototypeOf(it, type.prototype);
+    globalType(name, type);
+  }
 })(this);
 )JS";
 

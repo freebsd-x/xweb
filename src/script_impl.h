@@ -286,10 +286,11 @@ struct PageScript::Impl {
         for (auto& [id, fn] : running_frames) roots.push_back(fn);
         for (Object* p : pending_fetches) roots.push_back(Value::object(p));
         roots.push_back(blob_lookup);
-        for (Object* p : {proto_target, proto_node, proto_element, proto_document, proto_nodelist, proto_text, proto_event, proto_style, proto_classlist, proto_attrmap, proto_attr,
+        for (Object* p : {proto_target, proto_node, proto_element, proto_document, proto_nodelist, proto_text, proto_event, proto_rect, proto_style, proto_classlist, proto_attrmap, proto_attr,
                           proto_html_element, proto_svg_element, proto_unknown, proto_fragment, proto_shadow_root})
             if (p) roots.push_back(Value::object(p));
         for (auto& [name, p] : interface_protos) roots.push_back(Value::object(p));
+        for (auto& [name, p] : event_protos) roots.push_back(Value::object(p));
         for (auto& [d, f] : frame_scopes) {
             roots.push_back(Value::object(f.window));
             roots.push_back(Value::object(f.events));
@@ -318,6 +319,8 @@ struct PageScript::Impl {
     Object* proto_nodelist = nullptr;   // NodeList.prototype (and HTMLCollection's): an Array.prototype below
     Object* proto_text = nullptr;
     Object* proto_event = nullptr;
+    Object* proto_rect = nullptr;   // DOMRect.prototype
+    std::map<std::u16string, Object*> event_protos;   // each event type's prototype, by its name
     Object* proto_style = nullptr;
     Object* proto_classlist = nullptr;
     // NamedNodeMap.prototype (an element's attributes: an array below, item() and
@@ -932,6 +935,7 @@ struct PageScript::Impl {
         if (!m.map) {
             m.map = rt.newArray({});
             if (proto_attrmap) m.map->prototype = proto_attrmap;   // item() and getNamedItem() there
+            rt.put(m.map, u"_el", wrap(el), 0);
         }
         for (const auto& [name, attr] : m.attrs)
             if (name != "length") rt.deleteProperty(m.map, PropertyKey(js::utf16(name)));
@@ -948,12 +952,15 @@ struct PageScript::Impl {
                 rt.put(o, u"nodeType", Value::number(2), js::kEnumerable);
                 rt.put(o, u"specified", Value::boolean(true), js::kEnumerable);
                 rt.put(o, u"namespaceURI", Value::null(), js::kEnumerable);
-                rt.put(o, u"ownerElement", wrap(el), js::kEnumerable);
+                rt.put(o, u"ownerElement", wrap(el), js::kEnumerable | js::kConfigurable | js::kWritable);
             }
-            rt.put(o, u"value", Value::string(js::utf16(at.value)), js::kEnumerable | js::kWritable);
-            rt.put(o, u"nodeValue", Value::string(js::utf16(at.value)), js::kEnumerable);
+            // (Its value property is the prelude's, on Attr.prototype: setting it sets the attribute.)
+            rt.put(o, u"_v", Value::string(js::utf16(at.value)), js::kWritable | js::kConfigurable);
             now.emplace_back(at.name, o);
         }
+        for (const auto& [name, attr] : m.attrs)   // (one that's gone is no element's)
+            if (std::none_of(now.begin(), now.end(), [attr = attr](const auto& k) { return k.second == attr; }))
+                rt.put(attr, u"ownerElement", Value::null(), js::kEnumerable | js::kConfigurable | js::kWritable);
         m.map->elements.clear();   // by index: the array's own elements
         for (const auto& [name, attr] : now) m.map->elements.push_back(Value::object(attr));
         for (const auto& [name, attr] : now) {
@@ -1210,9 +1217,28 @@ struct PageScript::Impl {
         return !rt.toBoolean(rt.get(Value::object(event), u"defaultPrevented"));
     }
 
+    // Which type of event a browser's own `type` event is.
+    static const char16_t* eventInterface(const std::u16string& type, const Node* target) {
+        static const std::unordered_map<std::u16string, const char16_t*> kinds = {
+            {u"click", u"PointerEvent"}, {u"auxclick", u"PointerEvent"}, {u"contextmenu", u"PointerEvent"}, {u"dblclick", u"MouseEvent"},
+            {u"wheel", u"WheelEvent"}, {u"focus", u"FocusEvent"}, {u"blur", u"FocusEvent"}, {u"focusin", u"FocusEvent"},
+            {u"focusout", u"FocusEvent"}, {u"input", u"InputEvent"}, {u"beforeinput", u"InputEvent"}, {u"submit", u"SubmitEvent"},
+            {u"toggle", u"ToggleEvent"}, {u"beforetoggle", u"ToggleEvent"}, {u"unhandledrejection", u"PromiseRejectionEvent"},
+            {u"message", u"MessageEvent"}, {u"popstate", u"PopStateEvent"}, {u"hashchange", u"HashChangeEvent"}, {u"resize", u"UIEvent"}};
+        if (const auto it = kinds.find(type); it != kinds.end()) return it->second;
+        if (type.starts_with(u"pointer")) return u"PointerEvent";
+        if (type.starts_with(u"mouse")) return u"MouseEvent";
+        if (type.starts_with(u"key")) return u"KeyboardEvent";
+        if (type.starts_with(u"touch")) return u"TouchEvent";
+        if (type.starts_with(u"transition")) return u"TransitionEvent";
+        if (type.starts_with(u"animation")) return u"AnimationEvent";
+        return type == u"error" && !target ? u"ErrorEvent" : u"Event";
+    }
+
     bool fire(const Node* target, const std::u16string& type, bool bubbles, bool cancelable,
               const std::function<void(Object*)>& more = nullptr) {
         Object* e = makeEvent(type, bubbles, cancelable);
+        if (const auto it = event_protos.find(eventInterface(type, target)); it != event_protos.end()) e->prototype = it->second;
         if (more) more(e);
         return dispatch(target ? wrap(target).asObject() : rt.global(), e);
     }

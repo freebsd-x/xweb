@@ -674,7 +674,7 @@ void PageScript::Impl::installElement() {
     method(p, u"getBoundingClientRect", 0, [self, rectOf](Runtime& rt, const Value& t, Args) {
         const ElementRect r = rectOf(t);
         const float sy = self->scrolledAt(self->thisElement(t));
-        Object* o = rt.newObject();
+        Object* o = rt.newObject(self->proto_rect);
         rt.put(o, u"x", Value::number(r.x), js::kDefaultFlags);
         rt.put(o, u"y", Value::number(r.y - sy), js::kDefaultFlags);
         rt.put(o, u"left", Value::number(r.x), js::kDefaultFlags);
@@ -1341,15 +1341,13 @@ void PageScript::Impl::installDocument() {
         return self->wrap(n);
     });
     method(p, u"createDocumentFragment", 0, [self](Runtime&, const Value&, Args) { return self->wrap(self->doc.make(NodeType::Fragment)); });
-    method(p, u"createEvent", 1, [self](Runtime&, const Value&, Args) {
+    method(p, u"createEvent", 1, [self](Runtime& rt, const Value&, Args a) {
         Object* e = self->makeEvent(u"", false, false);
-        self->rt.method(e, u"initEvent", 3, [](Runtime& rt, const Value& t, Args a) {
-            Object* o = t.asObject();
-            rt.put(o, u"type", Value::string(rt.toString(arg(a, 0))), js::kEnumerable);
-            rt.put(o, u"bubbles", Value::boolean(rt.toBoolean(arg(a, 1))), js::kEnumerable);
-            rt.put(o, u"cancelable", Value::boolean(rt.toBoolean(arg(a, 2))), js::kEnumerable);
-            return Value::undefined();
-        });
+        // By the interface's name, in any case, or an old name for it (MouseEvents).
+        std::string want = lower(js::utf8(rt.toStringValue(arg(a, 0))));
+        if (want.ends_with("events")) want.pop_back();
+        for (const auto& [name, proto] : self->event_protos)
+            if (lower(js::utf8(name)) == want) e->prototype = proto;
         return Value::object(e);
     });
     accessor(p, u"readyState", [self](Runtime&, const Value&, Args) { return str(self->ready_state); });
@@ -1984,6 +1982,14 @@ void PageScript::Impl::installWindow() {
         });
     }
     // Event and friends.
+    method(proto_event, u"initEvent", 3, [](Runtime& rt, const Value& t, Args a) {
+        if (!t.isObject()) return Value::undefined();
+        Object* o = t.asObject();
+        rt.put(o, u"type", Value::string(rt.toString(arg(a, 0))), js::kEnumerable);
+        rt.put(o, u"bubbles", Value::boolean(rt.toBoolean(arg(a, 1))), js::kEnumerable);
+        rt.put(o, u"cancelable", Value::boolean(rt.toBoolean(arg(a, 2))), js::kEnumerable);
+        return Value::undefined();
+    });
     method(proto_event, u"preventDefault", 0, [self](Runtime&, const Value& t, Args) {
         if (t.isObject()) self->preventDefault(t.asObject());
         return Value::undefined();
@@ -1997,11 +2003,24 @@ void PageScript::Impl::installWindow() {
         return Value::undefined();
     });
     method(proto_event, u"composedPath", 0, [](Runtime& rt, const Value&, Args) { return Value::object(rt.newArray()); });
-    for (const char16_t* name : {u"Event", u"CustomEvent", u"MouseEvent", u"KeyboardEvent", u"FocusEvent", u"InputEvent", u"UIEvent", u"PointerEvent",
-                                 u"PromiseRejectionEvent", u"ErrorEvent", u"MessageEvent", u"ProgressEvent", u"PopStateEvent", u"HashChangeEvent",
-                                 u"StorageEvent", u"TransitionEvent", u"AnimationEvent", u"WheelEvent", u"TouchEvent", u"SubmitEvent"}) {
-        Object* c = rt.newFunction(name, 1, [self](Runtime& rt, const Value&, Args a) {
+    // Each type of event has a prototype of its own, on the one it's a kind of (a click isn't
+    // `instanceof KeyboardEvent`, and MouseEvent.prototype has clientX). What's on them is
+    // the prelude's.
+    for (auto [name, above] : std::initializer_list<std::pair<const char16_t*, const char16_t*>>{
+             {u"Event", nullptr}, {u"CustomEvent", u"Event"}, {u"UIEvent", u"Event"}, {u"MouseEvent", u"UIEvent"}, {u"KeyboardEvent", u"UIEvent"},
+             {u"FocusEvent", u"UIEvent"}, {u"InputEvent", u"UIEvent"}, {u"CompositionEvent", u"UIEvent"}, {u"TouchEvent", u"UIEvent"},
+             {u"PointerEvent", u"MouseEvent"}, {u"WheelEvent", u"MouseEvent"}, {u"DragEvent", u"MouseEvent"}, {u"PromiseRejectionEvent", u"Event"},
+             {u"ErrorEvent", u"Event"}, {u"MessageEvent", u"Event"}, {u"ProgressEvent", u"Event"}, {u"PopStateEvent", u"Event"},
+             {u"HashChangeEvent", u"Event"}, {u"StorageEvent", u"Event"}, {u"TransitionEvent", u"Event"}, {u"AnimationEvent", u"Event"},
+             {u"SubmitEvent", u"Event"}, {u"ClipboardEvent", u"Event"}, {u"PageTransitionEvent", u"Event"}, {u"BeforeUnloadEvent", u"Event"},
+             {u"ToggleEvent", u"Event"}, {u"FormDataEvent", u"Event"}, {u"SecurityPolicyViolationEvent", u"Event"}}) {
+        Object* proto = above ? rt.newObject(event_protos[above]) : proto_event;
+        event_protos[name] = proto;
+        Object* c = rt.newFunction(name, 1, [self, proto](Runtime& rt, const Value&, Args a) {
             Object* e = self->makeEvent(rt.toStringValue(arg(a, 0)), false, false);
+            e->prototype = proto;
+            if (Object* nt = rt.construct_target)   // (a class that extends it)
+                if (const Value p = rt.get(Value::object(nt), u"prototype"); p.isObject()) e->prototype = p.asObject();
             rt.put(e, u"isTrusted", Value::boolean(false), js::kEnumerable);
             if (arg(a, 1).isObject()) {
                 Object* init = rt.toObject(arg(a, 1));
@@ -2009,9 +2028,27 @@ void PageScript::Impl::installWindow() {
             }
             return Value::object(e);
         }, true);
-        rt.put(c, u"prototype", Value::object(proto_event), 0);
-        rt.put(g, name, Value::object(c));
+        rt.put(c, u"prototype", Value::object(proto), 0);
+        rt.put(proto, u"constructor", Value::object(c), js::kWritable | js::kConfigurable);
+        if (above) c->prototype = rt.get(Value::object(g), above).asObject();
+        rt.put(g, name, Value::object(c), js::kWritable | js::kConfigurable);
     }
+    // Where the caret is in a field, in UTF-16 units, or null when it isn't in this one;
+    // with a number, it goes there. (The prelude's selectionStart and the rest.)
+    method(g, u"__xwebCaret", 2, [self](Runtime& rt, const Value&, Args a) -> Value {
+        FormState* forms = self->host.forms;
+        Node* n = self->node(arg(a, 0));
+        if (!forms || !n || forms->focused != n || !isTypedInto(controlKind(n))) return Value::null();
+        const std::string text = forms->value(n);
+        if (arg(a, 1).isUndefined()) return Value::number(static_cast<double>(js::utf16(text.substr(0, std::min(forms->caret, text.size()))).size()));
+        std::u16string wide = js::utf16(text);
+        size_t at = static_cast<size_t>(std::clamp(rt.toIntegerOrInfinity(arg(a, 1)), 0.0, static_cast<double>(wide.size())));
+        if (at > 0 && at < wide.size() && wide[at] >= 0xDC00 && wide[at] < 0xE000) --at;   // (not inside a pair)
+        wide.resize(at);
+        forms->caret = js::utf8(wide).size();
+        if (self->inDocument(n)) self->dirty.attribute(n);
+        return Value::undefined();
+    });
     // Constructors for instanceof checks; they can't be called.
     const auto iface = [&](const char16_t* name, Object* proto) {
         Object* c = rt.newFunction(name, 0, [](Runtime& rt, const Value&, Args) -> Value { rt.throwError("TypeError", "Illegal constructor"); }, true);
@@ -2092,6 +2129,8 @@ void PageScript::Impl::install() {
     proto_document = rt.newObject(proto_node);
     proto_text = rt.newObject(proto_node);
     proto_event = rt.newObject();
+    proto_rect = rt.newObject();
+    rt.put(rt.global(), u"__xwebRectProto", Value::object(proto_rect), js::kConfigurable);
     proto_style = rt.newObject();
     proto_classlist = rt.newObject();
     rt.setConsole([this](std::string_view level, const std::string& text) {
@@ -2155,6 +2194,27 @@ void PageScript::Impl::install() {
     // What's written in JavaScript itself (URL, URLSearchParams).
     const Runtime::Result prelude = rt.evaluate(kScriptPrelude, "prelude");
     if (!prelude.ok) report("the script prelude failed: " + prelude.error);
+    // The window's values are accessors to pages that ask (Transcend's consent manager, on
+    // pytorch.org, takes document's and closed's getters). They're kept as values, read all
+    // the time, with the getter beside them.
+    if (!host.worker) {
+        Object* g = rt.global();
+        for (const char16_t* name : {u"window", u"self", u"document", u"top", u"parent", u"frames", u"opener", u"frameElement", u"closed", u"origin",
+                                     u"isSecureContext", u"name", u"history", u"navigator", u"screen", u"performance", u"crypto"}) {
+            js::Property* own = g->own(PropertyKey(name));
+            if (!own || (own->flags & js::kAccessor)) continue;
+            js::Property p = *own;
+            p.getter = rt.newFunction(u"get " + std::u16string(name), 0, [name](Runtime& rt, const Value& t, Args) {
+                return rt.get(t.isObject() ? t : Value::object(rt.global()), name);
+            });
+            if (p.flags & js::kWritable)
+                p.setter = rt.newFunction(u"set " + std::u16string(name), 1, [name](Runtime& rt, const Value& t, Args a) {
+                    rt.put(t.isObject() ? t.asObject() : rt.global(), name, arg(a, 0));
+                    return Value::undefined();
+                });
+            g->define(PropertyKey(name), p);
+        }
+    }
     // XWEB_EARLY=<script>: for finding what a page does, run before any of its own.
     // (XWEB_FRAME_EARLY: the same in its frames.)
     if (const char* early = host.worker ? nullptr : std::getenv(host.framed ? "XWEB_FRAME_EARLY" : "XWEB_EARLY")) {
