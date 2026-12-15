@@ -1796,7 +1796,7 @@ private:
         bool have_natural = true;
         if (n->isHtml("img")) {
             have_natural = false;
-            const std::optional<std::string> chosen = imageSourceOf(n, {vw_, vh_});
+            const std::optional<std::string> chosen = imgSource(b);
             const std::string* src = chosen ? &*chosen : nullptr;
             if (src && images_) {
                 if (const auto size = images_->imageSize(*src)) {
@@ -4889,6 +4889,13 @@ private:
         out_->images_wanted_at.emplace_back(x, y);
     }
 
+    // An <img>'s picture: content: url(...) on it replaces its own source, as browsers
+    // do (voidlinux.org's logo is an <img> with no src and its picture in the style).
+    [[nodiscard]] std::optional<std::string> imgSource(const Box& b) const {
+        if (b.style && !b.style->content_image.empty() && b.node && b.node->isHtml("img") && !b.synthetic) return b.style->content_image;
+        return imageSourceOf(b.node, {vw_, vh_});
+    }
+
     void paintReplaced(const Box& b, float x, float y, float opacity) {
         if (places_only_) return;
         const ComputedStyle& s = *b.style;
@@ -4897,10 +4904,10 @@ private:
             // Not shown, but fetched all the same, as browsers do: a page that hides each
             // picture until its load event (musinsa.com's banners) would wait forever.
             if (b.node->isHtml("img") && images_ && loadsLazily(b.node)) {
-                if (const std::optional<std::string> src = imageSourceOf(b.node, {vw_, vh_}); src && !src->empty() && !images_->imageSize(*src) && out_->lazy_images.size() < 10000)
+                if (const std::optional<std::string> src = imgSource(b); src && !src->empty() && !images_->imageSize(*src) && out_->lazy_images.size() < 10000)
                     out_->lazy_images.push_back({*src, y, b.height, x, b.width});
             } else if (b.node->isHtml("img") && images_)
-                if (const std::optional<std::string> src = imageSourceOf(b.node, {vw_, vh_}); src && !src->empty() && !images_->imageSize(*src))
+                if (const std::optional<std::string> src = imgSource(b); src && !src->empty() && !images_->imageSize(*src))
                     wantImage(*src, x, y);
             return;
         }
@@ -4941,7 +4948,7 @@ private:
         // A picture: an <img>'s source, or a <video>'s poster (all of a video we show).
         const bool is_img = n->isHtml("img");
         if (is_img || n->isHtml("video")) {
-            std::optional<std::string> chosen = is_img ? imageSourceOf(n, {vw_, vh_}) : std::nullopt;
+            std::optional<std::string> chosen = is_img ? imgSource(b) : std::nullopt;
             if (!is_img && images_)
                 if (std::string frame = videoSource(n); images_->imageSize(frame)) chosen = std::move(frame);   // its frame, once it has one
             const std::string* src = chosen ? &*chosen : is_img ? nullptr : n->attr("poster");
@@ -6164,7 +6171,9 @@ uint64_t Layouter::printOf(const Node* el) {
                 h = mix(h, std::hash<std::string>{}(a.value));
             }
             if (n->isHtml("img")) {
-                if (const auto src = imageSourceOf(n, {vw_, vh_})) picture(*src);
+                // (content: url(...) on it is its picture instead: voidlinux.org's logo.)
+                if (st && !st->content_image.empty()) picture(st->content_image);
+                else if (const auto src = imageSourceOf(n, {vw_, vh_})) picture(*src);
             } else if (n->ns == Namespace::Html) {
                 for (const char* name : {"src", "poster", "data"})
                     if (const std::string* v = n->attr(name)) picture(*v);

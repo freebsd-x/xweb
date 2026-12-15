@@ -1373,6 +1373,37 @@ TEST(Paint, OpacityReachesPicturesSvgControlsAndInlines) {
     EXPECT_EQ(texts, 3);
 }
 
+TEST(Inline, QuoteMarksRoundAQ) {
+    // elm-lang.org's testimonials: a <q> made by script, its quote marks from the
+    // user agent's sheet.
+    const auto r = layout("<p><q>hi</q></p>");
+    std::string all;
+    for (const std::string& t : r.texts()) all += t;
+    EXPECT_EQ(all, "\xE2\x80\x9Chi\xE2\x80\x9D");
+}
+
+TEST(Images, ContentUrlOnAnImgIsItsPicture) {
+    // voidlinux.org's logo: an <img> with no src, its picture in content: url(...).
+    struct Sizes : ImageSizes {
+        std::optional<std::pair<float, float>> imageSize(const std::string& src) override {
+            if (src == "fg.png") return std::pair<float, float>{80, 40};
+            return std::nullopt;
+        }
+    } sizes;
+    auto doc = parseHtml("<!doctype html><style>.fg{content:url(fg.png)} .later{content:url(later.png)}</style><body style='margin:0'>"
+                         "<img class=fg alt='void logo'><img class=later alt='later'><img src=plain.png>");
+    const StyledDocument styles(*doc, css::MediaContext{800, 600});
+    FixedText text;
+    const PageLayout page = layoutPage(*doc, styles, text, &sizes, 800, 600);
+    bool drawn = false;
+    for (const PaintOp& op : page.ops) {
+        if (op.kind == PaintKind::Image && op.text == "fg.png") drawn = op.w == 80 && op.h == 40;
+        EXPECT_NE(op.text, "void logo");
+    }
+    EXPECT_TRUE(drawn);
+    EXPECT_EQ(page.images_wanted, (std::vector<std::string>{"later.png", "plain.png"}));
+}
+
 TEST(Images, LazyOnesAreForWhenTheyComeNear) {
     struct None : ImageSizes {
         std::optional<std::pair<float, float>> imageSize(const std::string&) override { return std::nullopt; }

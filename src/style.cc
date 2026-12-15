@@ -2617,6 +2617,7 @@ public:
         auto ua_rules = std::make_shared<ScopeRules>(), doc_rules = std::make_shared<ScopeRules>();
         made->ua->rules = ua_rules;
         made->doc->rules = doc_rules;
+        rankLayers();
         for (const SheetUse& use : uses_) {
             target_ = use.to_ua ? ua_rules.get() : doc_rules.get();
             applySheet(use.sheet, use.origin, use.url);
@@ -3223,6 +3224,34 @@ private:
         }
         if (recording_) uses_.push_back({std::move(parsed), origin, url, to_ua_});
         else applySheet(std::move(parsed), origin, url);
+    }
+
+    // Every @layer's place, all the sheets' names first: in the order they're first
+    // named, each layer's sublayers before its own rules (rescript-lang.org's
+    // utilities.components under the utilities layer's own .text-gray-60).
+    void rankLayers() {
+        layer_ranks_.clear();
+        std::vector<std::string> roots;
+        std::unordered_map<std::string, std::vector<std::string>> kids;
+        std::unordered_set<std::string> seen;
+        const std::function<void(const std::string&)> name = [&](const std::string& full) {
+            if (seen.count(full) || seen.size() >= 4000) return;
+            const size_t dot = full.rfind('.');
+            if (dot != std::string::npos) name(full.substr(0, dot));   // (its parent first)
+            if (!seen.insert(full).second) return;
+            if (dot == std::string::npos) roots.push_back(full);
+            else kids[full.substr(0, dot)].push_back(full);
+        };
+        for (const SheetUse& use : uses_)
+            for (const std::string& n : use.sheet->layer_names) name(n);
+        uint16_t next = 0;
+        const std::function<void(const std::string&, int)> place = [&](const std::string& n, int depth) {
+            if (depth < 64)
+                if (const auto it = kids.find(n); it != kids.end())
+                    for (const std::string& k : it->second) place(k, depth + 1);
+            layer_ranks_.emplace(n, static_cast<uint16_t>(std::min<int>(++next, 4000)));
+        };
+        for (const std::string& r : roots) place(r, 0);
     }
 
     // A sheet's font faces taken, and its rules indexed into target_.

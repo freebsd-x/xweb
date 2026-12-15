@@ -2276,6 +2276,22 @@ TEST(Containers, FontSizeInContainerUnits) {
 // Relative colours, rgb(from <colour> r g b / alpha), and a gradient line naming the colour
 // space it's mixed in: nextjs.org's hero fade, linear-gradient(to bottom in srgb,
 // rgb(from var(--bg) r g b / 0), ...), was dropped whole and its outlined logo didn't fade.
+TEST(Cascade, ALayersOwnRulesBeatItsSublayers) {
+    // rescript-lang.org: .hl-1 in utilities.components, .text-gray-60 in utilities
+    // itself, which wins, whatever the order the second sheet names them in.
+    auto s = style(R"(<style>
+        @layer base, components, utilities;
+        @layer utilities { .g { color: rgb(1, 2, 3) } }
+      </style><style>
+        @layer utilities { @layer components { .h { color: rgb(9, 9, 9) } } .k { color: rgb(4, 4, 4) } }
+        @layer components { .k { color: rgb(7, 7, 7) } .m { color: rgb(5, 5, 5) } }
+        @layer utilities.inner { .m { color: rgb(6, 6, 6) } }
+      </style><p id=a class="h g"></p><p id=b class="k"></p><p id=c class="m"></p>)");
+    EXPECT_EQ(s.of("a").color, (Color{1, 2, 3, 255}));
+    EXPECT_EQ(s.of("b").color, (Color{4, 4, 4, 255}));   // utilities over components
+    EXPECT_EQ(s.of("c").color, (Color{6, 6, 6, 255}));   // a sublayer of utilities still over components
+}
+
 TEST(Values, RelativeColoursAndGradientColourSpaces) {
     auto s = style(R"(<style>
         :root { --bg: #fafafa }

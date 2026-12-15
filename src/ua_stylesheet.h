@@ -27,6 +27,8 @@ dialog:modal { position: fixed; inset-block: 0; max-width: calc(100% - 6px - 2em
 [popover]:not(:popover-open) { display: none; }
 [popover] { position: fixed; inset: 0; width: fit-content; height: fit-content; margin: auto; border: solid; padding: 0.25em;
             overflow: auto; color: black; background-color: white; }
+q::before { content: open-quote; }
+q::after { content: close-quote; }
 li { display: list-item; }
 details > summary:first-of-type { display: list-item; list-style-type: disclosure-closed; }
 details[open] > summary:first-of-type { list-style-type: disclosure-open; }
