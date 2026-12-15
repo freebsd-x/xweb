@@ -66,6 +66,16 @@ TEST(Cascade, ColorMixWeightsMayBeCalcs) {
     EXPECT_EQ(s.of("b").background.g, 101);
 }
 
+TEST(Cascade, UnderlinesStopAtInlineBlocks) {
+    const auto s = style("<style>a{text-decoration:underline}</style><a><b id=b>x</b><button id=c>x</button>"
+                         "<i id=i style='display:inline-block'>x</i><i id=f style='float:left'>x</i><i id=p style='position:absolute'>x</i></a>");
+    EXPECT_TRUE(s.of("b").underline);
+    EXPECT_FALSE(s.of("c").underline);
+    EXPECT_FALSE(s.of("i").underline);
+    EXPECT_FALSE(s.of("f").underline);
+    EXPECT_FALSE(s.of("p").underline);
+}
+
 TEST(Cascade, ZIndexTakesACalcOfNumbers) {
     // nodejs.org's glow: `z-index: calc(-10)`, behind the page, not over its code tabs.
     const auto s = style("<div id=a style='position:absolute;z-index:calc(-10)'></div><div id=b style='position:absolute;z-index:calc(2 * 3 - 4.6)'></div>");

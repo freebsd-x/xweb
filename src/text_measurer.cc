@@ -4,6 +4,7 @@
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include FT_MULTIPLE_MASTERS_H
+#include FT_TRUETYPE_TABLES_H
 
 #include <algorithm>
 #include <array>
@@ -593,6 +594,21 @@ float XrenderTextMeasurer::descent(const FontSpec& font) {
 float XrenderTextMeasurer::lineGap(const FontSpec& font) {
     const FT_Face face = faceFor(font);
     return face ? std::round(std::max(0.0f, scaled(static_cast<FT_Short>(face->height - face->ascender + face->descender), face, font.size))) : 0.0f;
+}
+
+float XrenderTextMeasurer::averageCharWidth(const FontSpec& font) {
+    const FT_Face face = faceFor(font);
+    const auto* os2 = face ? static_cast<const TT_OS2*>(FT_Get_Sfnt_Table(face, FT_SFNT_OS2)) : nullptr;
+    if (!os2 || os2->xAvgCharWidth <= 0) return 0.0f;
+    // Rounded when that makes it wider, as Chromium's comes out.
+    const float w = scaled(os2->xAvgCharWidth, face, font.size);
+    return std::max(w, std::round(w));
+}
+
+float XrenderTextMeasurer::maxCharWidth(const FontSpec& font) {
+    const FT_Face face = faceFor(font);
+    if (!face || !FT_IS_SCALABLE(face)) return 0.0f;
+    return std::round(std::max(0.0f, scaled(face->bbox.xMax, face, font.size) - scaled(face->bbox.xMin, face, font.size)));
 }
 
 }  // namespace fbx::xweb

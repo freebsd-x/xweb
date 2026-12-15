@@ -70,7 +70,7 @@ nobr { white-space: nowrap; }
 img, video, canvas, iframe, embed, object, svg { display: inline-block; }
 video { object-fit: contain; }
 input, textarea, select, button { display: inline-block; font: 13.3333px sans-serif; line-height: normal; text-align: start; text-indent: 0; text-transform: none; white-space: normal; letter-spacing: normal; }
-textarea { white-space: pre-wrap; }
+textarea { white-space: pre-wrap; font-family: monospace; }
 input { border: 2px inset gray; padding: 1px 2px; background-color: white; }
 textarea { border: 1px solid gray; padding: 2px; background-color: white; }
 select { border: 1px solid gray; padding: 0; background-color: white; box-sizing: border-box; }
@@ -85,6 +85,9 @@ input[type=hidden i] { display: none !important; }
 // A page with no doctype: what old pages were written against.
 inline constexpr const char* kQuirksStyle = R"css(
 table { font-weight: initial; font-style: initial; font-size: initial; line-height: initial; white-space: initial; text-align: initial; }
+form { margin-block-end: 1em; }
+img[align=left i] { margin-right: 3px; }
+img[align=right i] { margin-left: 3px; }
 )css";
 
 }  // namespace fbx::xweb::detail

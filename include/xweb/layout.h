@@ -39,6 +39,10 @@ public:
     [[nodiscard]] virtual float descent(const FontSpec& font) = 0;
     // The font's own extra space between lines, part of line-height: normal.
     [[nodiscard]] virtual float lineGap(const FontSpec& font) { (void)font; return 0; }
+    // The font's average letter's width and how wide its widest is, which text controls
+    // are sized by (size="", cols=""); 0 when they aren't known.
+    [[nodiscard]] virtual float averageCharWidth(const FontSpec& font) { (void)font; return 0; }
+    [[nodiscard]] virtual float maxCharWidth(const FontSpec& font) { (void)font; return 0; }
 };
 
 class ImageSizes {

@@ -47,6 +47,8 @@ public:
     [[nodiscard]] float ascent(const FontSpec& font) override;
     [[nodiscard]] float descent(const FontSpec& font) override;
     [[nodiscard]] float lineGap(const FontSpec& font) override;
+    [[nodiscard]] float averageCharWidth(const FontSpec& font) override;
+    [[nodiscard]] float maxCharWidth(const FontSpec& font) override;
 
 private:
     [[nodiscard]] float plainWidth(std::string_view utf8, const FontSpec& font);

@@ -211,6 +211,7 @@ struct Bfc {
 struct Flow {
     Bfc* bfc = nullptr;
     float ox = 0, oy = 0;
+    float percent_of = -1;   // what the next box's percentage width is of, when it's beside floats in less
 };
 
 float collapse(float a, float b) {
@@ -713,6 +714,8 @@ private:
             auto* marker = const_cast<ComputedStyle*>(anonymousStyle(style, Display::Inline));
             marker->font_family = "DejaVu Sans";
             marker->letter_spacing = 0;
+            marker->line_height = 0.01f;   // its font is ours, not the page's: the line is as tall without it
+            marker->line_height_factor = 0;
             t->text = style.list_style == ListStyle::DisclosureOpen ? "\xE2\x96\xBC" : "\xE2\x96\xB6";   // ▼ ▶
             marker->letter_spacing = std::max(0.0f, style.font_size * 1.0594f - text_.width(t->text, fontOf(*marker)));
             t->style = marker;
@@ -823,7 +826,7 @@ private:
                 last = k.get();
             }
             if (first && first->style->ua_margin_top && first->node) first->quirky_no_top_margin = true;
-            if (last && last->style->ua_margin_bottom && last->node) last->quirky_no_bottom_margin = true;
+            if (last && last->style->ua_margin_bottom && last->node && !last->node->isHtml("form")) last->quirky_no_bottom_margin = true;
         }
         return box;
     }
@@ -1046,6 +1049,7 @@ private:
         const ComputedStyle& s = *b.style;
         resolveSpacing(b, cb_width);
         const float frame = b.frameWidth();
+        const float percent_of = std::exchange(flow.percent_of, -1.0f);
 
         // Width (10.3.3). A table takes what its content wants, not all there is; so does a
         // <button> made a block or a flex box (developer.mozilla.org's search button, centred
@@ -1054,7 +1058,7 @@ private:
         const bool width_auto = s.width.is_auto;
         const bool fits = b.isTable() || s.width_keyword != ComputedStyle::WidthKeyword::None || (b.node && b.node->isHtml("button"));
         if (!width_auto) {
-            content = s.width.resolve(cb_width);
+            content = s.width.resolve(percent_of >= 0 ? percent_of : cb_width);
             if (s.border_box) content -= frame;
             content = std::max(0.0f, content);
         } else if (fits) {
@@ -1248,8 +1252,8 @@ private:
                 float cb_w = b.width, shift = 0;
                 float est = std::max(topFor(own_margin(k)), clear_to);
                 // A box with its own formatting context doesn't go under floats: it fits
-                // beside them.
-                if (establishesBfc(k) && !flow.bfc->floats.empty()) {
+                // beside them. Nor does a table (one after a floated picture lay over it).
+                if ((establishesBfc(k) || k.isTable()) && !flow.bfc->floats.empty()) {
                     // Where there's room for it (its width, or the least its content takes):
                     // below a float too wide to go beside (CSS 2.1 9.5; weather.go.kr's
                     // full-width floated tabs).
@@ -1260,8 +1264,9 @@ private:
                     // overflowing as Chrome has it (coolenjoy.net's one-line notice titles beside
                     // their dates), so long as there's room at all.
                     const float min_w = k.style->min_width.is_auto ? 0.0f : k.style->min_width.resolve(b.width);
-                    const float needs = !widthIsAuto(*k.style, b.width) ? k.style->width.resolve(b.width) + (k.style->border_box ? 0 : frame)
+                    float needs = !widthIsAuto(*k.style, b.width) ? k.style->width.resolve(b.width) + (k.style->border_box ? 0 : frame)
                                                                        : std::max(1.0f, frame + min_w);
+                    if (k.isTable()) needs = std::max(needs, frame + minContentWidth(k));   // (it's never narrower)
                     // (A first child's margins still to collapse with ours: the floats are
                     // placed with them already.)
                     float at = (first && top_open) ? collapse(through_top, own_margin(k)) : est;
@@ -1281,6 +1286,7 @@ private:
                 const size_t floats_before = flow.bfc->floats.size();
                 Flow child = flow;
                 child.ox += shift;
+                if (cb_w < b.width) child.percent_of = b.width;
                 layoutBlock(k, cb_w, percent_base, child, est);
                 k.x = k.margin[Left] + shift;
 
@@ -1602,7 +1608,8 @@ private:
     // worked out with one containing block height don't hold for another (etnews.com's
     // headline picture, measured before the height was known, stayed its natural 690px).
     static void checkIntrinsicHint(Box& b) {
-        if ((b.kind != BoxKind::Replaced && !b.replaced_outer) || !b.style || !b.style->height.hasPercent()) return;   // (or its block, when it's one)
+        if ((b.kind != BoxKind::Replaced && !b.replaced_outer) || !b.style) return;   // (or its block, when it's one)
+        if (!b.style->height.hasPercent() && !b.style->min_height.hasPercent() && !b.style->max_height.hasPercent()) return;
         if (b.intrinsic_hint != b.cb_height_hint) {
             b.pref_width = b.min_content = -1;
             b.intrinsic_hint = b.cb_height_hint;
@@ -1654,7 +1661,12 @@ private:
         resolveSpacing(k, 0);
         float w = max_content ? preferredWidth(k) : minContentWidth(k);
         const ComputedStyle& s = *k.style;
-        if (!s.width.is_auto && !s.width.hasPercent()) w = s.border_box ? std::max(0.0f, s.width.px - k.frameWidth()) : s.width.px;
+        if (!s.width.is_auto && !s.width.hasPercent()) {
+            w = s.border_box ? std::max(0.0f, s.width.px - k.frameWidth()) : s.width.px;
+            // A table is never narrower than its columns' least, whatever width it's given
+            // (vim.org's sidebar, a 180px table round a 208px search form, lay over the page).
+            if (k.isTable()) w = std::max(w, minContentWidth(k));
+        }
         // min-width and max-width bound what it contributes, as they bound it: a link with
         // min-width wider than its content made its floated list item too narrow for it.
         // (Percentages of the unknown width count as none.)
@@ -1938,16 +1950,21 @@ private:
                     const float v = std::strtof(size->c_str(), nullptr);
                     if (v > 0 && v < 10000) chars = v;
                 }
-                natural_w = chars * s.font_size * 0.7425f;   // Chromium's 20 characters of the default font here
-                natural_h = lineHeightOf(s);
                 const FontSpec font = fontOf(s);
+                // That many average letters, and the rest of one as wide as the font's widest
+                // (Chromium's; llvm.org's size=11 search box was 17px narrow).
+                if (const float avg = text_.averageCharWidth(font); avg > 0)
+                    natural_w = std::ceil(avg * chars + std::max(0.0f, text_.maxCharWidth(font) - avg) - 0.01f);
+                else
+                    natural_w = chars * s.font_size * 0.7425f;
+                natural_h = lineHeightOf(s);
                 b.last_baseline = text_.ascent(font) + (natural_h - text_.ascent(font) - text_.descent(font)) / 2;
                 const std::string shown = controlText(n);
                 if (ty && (*ty == "submit" || *ty == "button" || *ty == "reset"))
                     natural_w = text_.width(shown.empty() ? "Submit" : shown, fontOf(s));
             }
         } else if (n->isHtml("textarea")) {
-            natural_w = 20 * s.font_size * 0.73f;
+            float columns = 20;
             natural_h = lineHeightOf(s) * 2;
             if (const std::string* rows = n->attr("rows")) {
                 const float v = std::strtof(rows->c_str(), nullptr);
@@ -1955,8 +1972,11 @@ private:
             }
             if (const std::string* cols = n->attr("cols")) {
                 const float v = std::strtof(cols->c_str(), nullptr);
-                if (v > 0 && v < 10000) natural_w = v * s.font_size * 0.73f;
+                if (v > 0 && v < 10000) columns = v;
             }
+            // And its scroll bar's room, there or not (Chromium's).
+            const float avg = text_.averageCharWidth(fontOf(s));
+            natural_w = avg > 0 ? std::ceil(avg * columns - 0.01f) + 15 : columns * s.font_size * 0.73f;
         } else if (n->isHtml("select")) {
             const FontSpec font = fontOf(s);
             float widest = 0;
@@ -2009,6 +2029,21 @@ private:
         if (!fill && cb_width == 0 && s.max_width.hasPercent() && measuring_cells_ == 0) w = 0;
         // max-width: 100% on an image keeps its shape.
         if (w != auto_w && !has_h && ratio > 0) h = w / ratio;
+        // min-height and max-height, a percentage when its block's height is known; a picture
+        // whose width is auto keeps its shape (10.4's table: numpy.org's logo, max-height:
+        // .8em, was as large as it had room for).
+        {
+            const float extra = s.border_box ? b.frameHeight() : 0;
+            const auto known = [&b](const Length& l) { return !l.hasPercent() || b.cb_height_hint >= 0; };
+            const float of = std::max(0.0f, b.cb_height_hint);
+            float bounded = std::max(0.0f, h);
+            if (!s.max_height.is_auto && known(s.max_height)) bounded = std::min(bounded, std::max(0.0f, s.max_height.resolve(of) - extra));
+            if (!s.min_height.is_auto && known(s.min_height)) bounded = std::max(bounded, std::max(0.0f, s.min_height.resolve(of) - extra));
+            if (bounded != h) {
+                h = bounded;
+                if (!has_w && ratio > 0 && w > 0) w = clampWidth(b, h * ratio, cb_width);
+            }
+        }
         b.width = w;
         b.height = std::max(0.0f, h);
     }
@@ -2440,6 +2475,18 @@ private:
         return std::max(0.0f, h);
     }
 
+    // A picture with a shape but no size (an SVG with only a viewBox) and no width or height
+    // given: as a flex item, as wide as the row has room for, within its own limits.
+    std::optional<float> shapeOnlyWidth(Box& k, float room) {
+        Box* r = k.kind == BoxKind::Replaced ? &k : k.replaced_outer && k.kids.size() == 1 && k.kids[0]->kind == BoxKind::Replaced ? k.kids[0].get() : nullptr;
+        if (!r || !r->node || !r->node->isHtml("img") || !images_ || !r->style->width.is_auto || !r->style->height.is_auto) return std::nullopt;
+        const std::optional<std::string> src = imgSource(*r);
+        if (!src || images_->imageSize(*src) || images_->imageRatio(*src).value_or(0) <= 0) return std::nullopt;
+        r->cb_height_hint = k.cb_height_hint;
+        layoutReplaced(*r, room);
+        return r->width;
+    }
+
     void layoutFlex(Box& c, std::optional<float> own_height) {
         const ComputedStyle& s = *c.style;
         const bool row = !s.flex_column;
@@ -2474,6 +2521,7 @@ private:
             const Length& min_size = row ? ks.min_width : ks.min_height;
             const Length& max_size = row ? ks.max_width : ks.max_height;
             const float base_for_percent = main_avail.value_or(0);
+            bool shape_only = false;
 
             if (!ks.flex_basis.is_auto && (!ks.flex_basis.hasPercent() || main_avail)) {
                 it.base = ks.flex_basis.resolve(base_for_percent) - box_extra;
@@ -2483,6 +2531,9 @@ private:
                 // aspect-ratio and a definite height: the width it makes (theverge.com's
                 // thumbnails, whose only content is an absolutely positioned picture).
                 it.base = *ratioWidth(k);
+            } else if (const auto shaped = row ? shapeOnlyWidth(k, c.width) : std::nullopt) {
+                it.base = *shaped;   // (numpy.org's logo, beside its name)
+                shape_only = true;
             } else if (row) {
                 it.base = preferredWidth(k);
             } else {
@@ -2506,6 +2557,8 @@ private:
                         it.min_main = std::min(preferredWidth(k), std::max(minContentWidth(k), room));
                     }
                 }
+            } else if (shape_only) {
+                it.min_main = it.base;
             } else if (row && !ks.overflow_clip) {
                 it.min_main = minContentWidth(k);
                 if (const auto w = ratioWidth(k)) it.min_main = std::max(it.min_main, *w);   // (its content size suggestion, through the ratio)
@@ -4382,8 +4435,10 @@ private:
             const FontSpec strut_font = fontOf(container);
             const float strut_a = l_.text_.ascent(strut_font);
             const float strut_d = l_.text_.descent(strut_font);
-            const float strut_half = (l_.lineHeightOf(container) - (strut_a + strut_d)) / 2;
-            float above = strut_a + strut_half, below = strut_d + strut_half;
+            // Half the leading goes above, down to a whole pixel, and the rest below
+            // (Chromium's: text of two sizes in a line made it half a pixel too tall).
+            const float strut_line = l_.lineHeightOf(container);
+            float above = strut_a + std::floor((strut_line - (strut_a + strut_d)) / 2), below = strut_line - above;
             if (line_.empty() && !forced) above = below = 0;
             // The line height quirk (quirks and limited quirks): a line of only atomics, no
             // text, has no strut, nor the empty inlines around them: it's as tall as they are
@@ -4425,7 +4480,10 @@ private:
                 return total;
             };
             const auto textShiftOf = [&](const Box::Fragment& f) {
-                return f.deco ? parentsShift(f) : textShift(*f.style);
+                if (f.deco) return parentsShift(f);
+                // (A block's or cell's own vertical-align isn't its text's: loose text beside
+                // a block in a <td>, middle by default, was 2px low and its line 2px taller.)
+                return f.style->display == Display::Inline ? textShift(*f.style) : 0.0f;
             };
             const auto parentStyle = [](const Box::Fragment& f) -> const ComputedStyle* { return f.deco ? f.deco->style : nullptr; };
             // An atomic's: its parents', and its own super or sub (middle is in its baseline).
@@ -4453,10 +4511,11 @@ private:
                 if (textless) continue;
                 const FontSpec font = fontOf(*f.style);
                 const float a = l_.text_.ascent(font), d = l_.text_.descent(font);
-                const float half = (l_.lineHeightOf(*f.style) - (a + d)) / 2;
+                const float line = l_.lineHeightOf(*f.style);
+                const float over = a + std::floor((line - (a + d)) / 2);
                 const float shift = textShiftOf(f);
-                above = std::max(above, a + half - shift);
-                below = std::max(below, d + half + shift);
+                above = std::max(above, over - shift);
+                below = std::max(below, line - over + shift);
             }
 
             for (const auto& f : line_)

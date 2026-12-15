@@ -6983,9 +6983,14 @@ private:
         // and its box, background and outline went missing.
         if (s.display == Display::Inline && el && el->isHtml("button")) s.display = Display::InlineBlock;
 
-        // Lines drawn by an ancestor run through its descendants' text regardless.
-        s.underline = s.underline || parent.underline;
-        s.line_through = s.line_through || parent.line_through;
+        // Lines drawn by an ancestor run through its descendants' text regardless, but not
+        // into inline-blocks and the like, floats or positioned boxes (CSS Text Decoration
+        // 2.1; numpy.org's button in a link).
+        const bool apart = s.display == Display::InlineBlock || s.display == Display::InlineFlex || s.display == Display::InlineGrid ||
+                           s.display == Display::InlineTable || s.float_side != Float::None || s.position == Position::Absolute ||
+                           s.position == Position::Fixed;
+        s.underline = s.underline || (parent.underline && !apart);
+        s.line_through = s.line_through || (parent.line_through && !apart);
     }
 
     void resolvePseudo(const Node* el, const ComputedStyle& s, const Buckets& ua, const Buckets& buckets, const Node* host,

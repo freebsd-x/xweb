@@ -2157,6 +2157,70 @@ TEST(Positioned, AbsolutePictureMinHeightPercent) {
     EXPECT_FLOAT_EQ(r.box("i").h, 300);
 }
 
+// min-height and max-height bound a picture in the flow, which keeps its shape when its
+// width is auto (numpy.org's logo, max-height: .8em, was as large as it had room for).
+TEST(Replaced, MinAndMaxHeightBoundAPicture) {
+    // wide.png is 200 by 100.
+    const auto r = layout("<style>body{margin:0}</style><div>"
+                          "<img id=a src=wide.png style='max-height:20px'>"
+                          "<img id=b src=wide.png style='min-height:150px'>"
+                          "<img id=c src=wide.png style='width:100px;max-height:20px'>"
+                          "<img id=d src=wide.png style='max-width:50px;min-height:40px'></div>"
+                          "<div style='height:80px'><img id=e src=wide.png style='max-height:50%'></div>"
+                          "<div><img id=f src=wide.png style='max-height:50%'></div>");
+    EXPECT_FLOAT_EQ(r.box("a").w, 40);
+    EXPECT_FLOAT_EQ(r.box("a").h, 20);
+    EXPECT_FLOAT_EQ(r.box("b").w, 300);
+    EXPECT_FLOAT_EQ(r.box("b").h, 150);
+    EXPECT_FLOAT_EQ(r.box("c").w, 100);   // a width given: not kept in shape
+    EXPECT_FLOAT_EQ(r.box("c").h, 20);
+    EXPECT_FLOAT_EQ(r.box("d").w, 50);
+    EXPECT_FLOAT_EQ(r.box("d").h, 40);
+    EXPECT_FLOAT_EQ(r.box("e").w, 80);
+    EXPECT_FLOAT_EQ(r.box("e").h, 40);
+    EXPECT_FLOAT_EQ(r.box("f").h, 100);   // of a height that isn't known: none
+}
+
+// A table given a width is still as wide as its columns need, for the cell it's in too
+// (vim.org's sidebar lay over the page).
+TEST(Table, ANestedTableIsAtLeastItsContent) {
+    const auto r = layout("<style>body{margin:0}table{border-spacing:0}td{padding:0}</style><table style='width:600px'><tr>"
+                          "<td id=a><table style='width:100px'><tr><td><div style='width:150px'>x</div></td></tr></table></td>"
+                          "<td id=b style='width:100%'>y</td></tr></table>");
+    EXPECT_FLOAT_EQ(r.box("a").w, 150);
+    EXPECT_FLOAT_EQ(r.box("b").x, 150);
+}
+
+// A cell's vertical-align is not its loose text's.
+TEST(Table, MiddleCellsLooseTextStaysOnItsLine) {
+    const auto r = layout("<style>body{margin:0}table{border-spacing:0}td{padding:0;line-height:20px;vertical-align:middle}</style>"
+                          "<table><tr><td id=a>a<div id=b>x</div></td></tr></table>");
+    EXPECT_FLOAT_EQ(r.box("b").y, 20);
+    EXPECT_FLOAT_EQ(r.box("a").h, 40);
+}
+
+// A table after a float goes beside it, or below when it doesn't fit there.
+TEST(Table, GoesBesideAFloat) {
+    const auto r = layout("<style>body{margin:0}table{border-spacing:0}td{padding:0}</style>"
+                          "<div style='width:300px'><div style='float:left;width:100px;height:50px'></div>"
+                          "<table id=a><tr><td>x</td></tr></table></div>"
+                          "<div style='clear:both;width:300px'><div style='float:left;width:100px;height:50px'></div>"
+                          "<table id=b style='width:250px'><tr><td>x</td></tr></table></div>");
+    EXPECT_FLOAT_EQ(r.box("a").x, 100);
+    EXPECT_FLOAT_EQ(r.box("a").y, 0);
+    EXPECT_FLOAT_EQ(r.box("b").x, 0);
+    EXPECT_FLOAT_EQ(r.box("b").y, 100);
+}
+
+// The half of the leading above a line's text is a whole number of pixels, the rest is
+// below it (xfce.org's news items were half a pixel too tall).
+TEST(Inline, LeadingAboveIsWholePixels) {
+    const auto r = layout("<style>body{margin:0}</style><div id=a style='font-size:16px;line-height:22px'>a<span style='font-size:12px;line-height:23px'>b</span></div>");
+    // 16px in 22: 12 and 3 above, 7 below; 12px in 23: 9 and 5 (of 5.5) above, 9 below.
+    // 15 above and 9 below (23.5 with the halves kept).
+    EXPECT_FLOAT_EQ(r.box("a").h, 24);
+}
+
 // A box that's a stacking context without being positioned (a transform, opacity) paints
 // with the positioned ones, in tree order: over an earlier positioned sibling's content
 // (gsshop.com's banner text, moved over its picture by translate3d(-100%)).
