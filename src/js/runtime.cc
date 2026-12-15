@@ -408,7 +408,7 @@ std::vector<PropertyKey> Object::ownKeys() const {
         out.insert(out.begin(), chars.begin(), chars.end());
     }
     forEachOwn([&](const PropertyKey& k, const Property&) {
-        if (!k.isSymbol() && arrayIndex(k.name) < 0) out.push_back(k);
+        if (!k.isSymbol() && arrayIndex(k.name) < 0 && !isPrivateKey(k)) out.push_back(k);
     });
     forEachOwn([&](const PropertyKey& k, const Property&) {
         if (k.isSymbol()) out.push_back(k);
@@ -599,11 +599,36 @@ Value Runtime::get(Object* o, const PropertyKey& key, const Value& receiver) {
             }
         }
         if (const Property* p = cur->own(key)) {
-            if (p->flags & kAccessor) return p->getter ? call(Value::object(p->getter), receiver, {}) : Value::undefined();
+            if (p->flags & kAccessor) {
+                if (p->getter) return call(Value::object(p->getter), receiver, {});
+                if (isPrivateKey(key)) throwError("TypeError", shownKey(key) + " has no getter");
+                return Value::undefined();
+            }
             return p->value;
         }
     }
+    if (isPrivateKey(key)) throwError("TypeError", "can't read private member " + shownKey(key) + " of an object whose class didn't declare it");
     return Value::undefined();
+}
+
+std::string shownKey(const PropertyKey& k) {
+    if (k.isSymbol()) return "symbol";
+    if (isPrivateKey(k)) {
+        const std::u16string& s = k.name.get();
+        return utf8(s.substr(1, s.find(kPrivateMark, 1) - 1));
+    }
+    return utf8(k.name);
+}
+
+// A class's field, put on its new object (or on the class itself).
+void defineField(Object* o, const PropertyKey& key, const Value& v) {
+    if (!isPrivateKey(key)) {
+        o->define(key, {v});
+        return;
+    }
+    // (There already: from the same class's code run twice, a mixin put on itself. The names
+    // are one class's text's, so it's the later's; the standard has two.)
+    o->define(key, {v, nullptr, nullptr, kWritable});
 }
 
 Value Runtime::get(const Value& base, const PropertyKey& key) {
@@ -619,7 +644,7 @@ Value Runtime::get(const Value& base, const PropertyKey& key) {
         case Value::Type::Symbol: return get(symbol_prototype, key, base);
         case Value::Type::BigInt: return get(bigint_prototype, key, base);
         default:
-            throwError("TypeError", "can't read property '" + (key.isSymbol() ? std::string("symbol") : utf8(key.name)) + "' of " +
+            throwError("TypeError", "can't read property '" + shownKey(key) + "' of " +
                                         (base.isNull() ? "null" : "undefined"));
     }
 }
@@ -727,6 +752,7 @@ bool Runtime::set(Object* o, const PropertyKey& key, const Value& v, const Value
     }
     if (!receiver.isObject()) return false;
     Object* r = receiver.asObject();
+    if (isPrivateKey(key) && !r->own(key)) throwError("TypeError", "can't write private member " + shownKey(key) + " of an object whose class didn't declare it");
     if (r != o && r->cls == ObjectClass::Proxy) {
         // The receiver is a proxy (Reflect.set, or a proxy in a prototype chain): define
         // the property on it through its handler.
@@ -763,13 +789,13 @@ void Runtime::set(const Value& base, const PropertyKey& key, const Value& v, boo
     if (base.isObject()) {
         ok = set(base.asObject(), key, v, base);
     } else if (base.isNullish()) {
-        throwError("TypeError", "can't set property '" + (key.isSymbol() ? std::string("symbol") : utf8(key.name)) + "' of " +
+        throwError("TypeError", "can't set property '" + shownKey(key) + "' of " +
                                     (base.isNull() ? "null" : "undefined"));
     } else {
         Object* proto = base.isString() ? string_prototype : base.isNumber() ? number_prototype : base.isBoolean() ? boolean_prototype : symbol_prototype;
         ok = set(proto, key, v, base);
     }
-    if (!ok && strict) throwError("TypeError", "can't assign to read-only property '" + (key.isSymbol() ? std::string("symbol") : utf8(key.name)) + "'");
+    if (!ok && strict) throwError("TypeError", "can't assign to read-only property '" + shownKey(key) + "'");
 }
 
 bool Runtime::deleteProperty(Object* o, const PropertyKey& key) {
@@ -2234,6 +2260,7 @@ Value evalCode(Runtime& rt, const std::u16string& source, Env* env, bool strict,
     key += ctx.new_target ? u'n' : u'-';
     key += ctx.super_property ? u'p' : u'-';
     key += ctx.super_call ? u'c' : u'-';
+    for (const auto& [name, its] : ctx.privates) key += its;
     std::shared_ptr<Program> prog;
     if (const auto it = rt.eval_cache_.find(key); it != rt.eval_cache_.end()) {
         prog = it->second;
@@ -2413,7 +2440,7 @@ Env* Interpreter::prepareCall(Object* f, const Value& this_value, std::span<cons
             Env* fenv = fieldEnv(env->function, env->this_value);
             const PropertyKey key = (field->flags & kComputed) ? rt_.toPropertyKey(eval(field->a, fenv, true)) : PropertyKey(field->str);
             const Value v = field->b ? eval(field->b, fenv, true) : Value::undefined();
-            obj->define(key, {v});
+            defineField(obj, key, v);
         }
     }
     return env;
@@ -2850,6 +2877,7 @@ Object* Interpreter::classDefinition(Node* n, Env* env) {
     Env* class_env = newEnv(env);
     const std::u16string& name = n->str.empty() ? n->fn->name : n->str;
     if (!n->str.empty()) class_env->vars[n->str] = Binding{Value::undefined(), false, false};
+    for (const auto& [own, key] : n->fn->eval_privates) class_env->vars[own] = Binding{Value::string(key), false, true};
     Object* parent_proto = rt_.object_prototype;
     Object* parent_ctor = rt_.function_prototype;
     if (n->a) {
@@ -2895,7 +2923,8 @@ Object* Interpreter::classDefinition(Node* n, Env* env) {
             else p.setter = fn;
             target->define(key, p);
         } else {
-            target->define(key, {Value::object(fn), nullptr, nullptr, kWritable | kConfigurable});
+            // (A private method can't be assigned to.)
+            target->define(key, {Value::object(fn), nullptr, nullptr, static_cast<uint8_t>(isPrivateKey(key) ? kConfigurable : kWritable | kConfigurable)});
         }
     }
     if (!n->str.empty()) {
@@ -2916,7 +2945,7 @@ Object* Interpreter::classDefinition(Node* n, Env* env) {
         fenv->home = ctor;
         fenv->field_init = true;
         const Value v = m->b ? eval(m->b, fenv, true) : Value::undefined();
-        ctor->define(key, {v});
+        defineField(ctor, key, v);
     }
     return ctor;
 }
@@ -3465,7 +3494,7 @@ Value Interpreter::evalCall(Node* n, Env* env, bool strict) {
             Env* fenv = fieldEnv(f->function, result);
             const PropertyKey key = (field->flags & kComputed) ? rt_.toPropertyKey(eval(field->a, fenv, true)) : PropertyKey(field->str);
             const Value v = field->b ? eval(field->b, fenv, true) : Value::undefined();
-            obj->define(key, {v});
+            defineField(obj, key, v);
         }
         return result;
     }
@@ -3557,7 +3586,7 @@ Value Interpreter::evalUnary(Node* n, Env* env, bool strict) {
                 const PropertyKey key = memberKey(t, env, strict);
                 Object* o = rt_.toObject(base);
                 const bool ok = rt_.deleteProperty(o, key);
-                if (!ok && strict) rt_.throwError("TypeError", "can't delete property '" + (key.isSymbol() ? std::string("symbol") : utf8(key.name)) + "'");
+                if (!ok && strict) rt_.throwError("TypeError", "can't delete property '" + shownKey(key) + "'");
                 return Value::boolean(ok);
             }
             if (t->kind == N::Identifier) {

@@ -1475,6 +1475,31 @@ TEST(Js, HotMakes) {
               "all right");
 }
 
+// #x is its class's alone: not a property anyone else sees, and not another class's #x.
+TEST(Js, PrivateMembersArePrivate) {
+    const std::string A = "class A { #x = 1; k = 2; #m() { return 3 } static has(o) { return #x in o } static read(o) { return o.#x } "
+                          "inc() { return ++this.#x } m() { return this.#m() } bad() { this.#m = 1 } } const a = new A; ";
+    EXPECT_EQ(run(A + "JSON.stringify([Object.keys(a), Object.getOwnPropertyNames(a), a, '#x' in a, a['#x']])"), "[[\"k\"],[\"k\"],{\"k\":2},false,null]");
+    EXPECT_EQ(run(A + "class B extends A { #x = 10; mine() { return this.#x } } const b = new B; b.inc(); [b.inc(), b.mine(), b.m()].join()"), "3,10,3");
+    EXPECT_EQ(run(A + "Object.freeze(a); a.inc(); a.inc()"), "3");
+    EXPECT_EQ(run(A + "[A.has(a), A.has({}), A.has(new Proxy(a, {}))].join()"), "true,false,false");
+    EXPECT_EQ(run(A + "A.read({})"), "throws: TypeError: can't read private member #x of an object whose class didn't declare it");
+    EXPECT_EQ(run(A + "a.bad()"), "throws: TypeError: can't assign to read-only property '#m'");
+    // Where the code's been compiled, too.
+    EXPECT_EQ(run(A + "let t = 0; for (let i = 0; i < 20000; i++) t += A.read(a); try { A.read({}); } catch (e) { t += e.name } t"), "20000TypeError");
+    EXPECT_EQ(run("const M = B => class extends B { #x = 1; x() { return this.#x } }; new (M(M(Object)))().x()"), "1");
+    EXPECT_EQ(run("class O { #a = 1; m() { class I { #b = 2; r(o) { return o.#a + this.#b } } return new I().r(this) } } new O().m()"), "3");
+    // An eval in the class is in the class.
+    EXPECT_EQ(run("class C { #a = 4; b = eval('this.#a + 1'); m() { return eval('(() => this.#a)()') } } const c = new C; [c.b, c.m()].join()"), "5,4");
+    EXPECT_EQ(run("class C { #a; m(s) { try { return eval(s) } catch (e) { return e.name } } } new C().m('this.#b')"), "SyntaxError");
+    for (const char* bad : {"class C { m() { this.#q } }", "class C { #a; #a }", "class C { #a; m() { delete this.#a } }", "({ #a: 1 })", "class C { #constructor }"})
+        EXPECT_NE(run(bad).find("SyntaxError"), std::string::npos) << bad;
+}
+
+TEST(Js, ClassesExtendObject) {
+    EXPECT_EQ(run("class C extends Object { x() { return 1 } } const c = new C(5); [c instanceof C, c.x(), typeof Object(5)].join()"), "true,1,object");
+}
+
 TEST(Js, HotCompare) {
     EXPECT_EQ(run(R"X((function () {
   const bad=[];function eq(a,b,m){if(!Object.is(a,b))bad.push(m+': '+String(a)+' not '+String(b))}

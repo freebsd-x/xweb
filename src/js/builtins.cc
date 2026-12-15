@@ -767,6 +767,11 @@ void Runtime::installBuiltins() {
 
     // ── Object ──
     Object* object_ctor = ctor(u"Object", 1, [](Runtime& rt, const Value&, Args a) {
+        // For a class that extends it, one of that class's.
+        if (Object* nt = rt.construct_target; nt && !nt->native) {
+            const Value p = rt.get(Value::object(nt), u"prototype");
+            return Value::object(rt.newObject(p.isObject() ? p.asObject() : rt.object_prototype));
+        }
         const Value v = arg(a, 0);
         if (v.isNullish()) return Value::object(rt.newObject());
         return Value::object(rt.toObject(v));

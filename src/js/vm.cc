@@ -2287,6 +2287,8 @@ bool fillGet(VmCode::PropCache& c, Object* o, const PropertyKey& key) {
         if (!cur->shape() || cur->ownLater()) return false;
         shapes[d] = cur->shape();
         if (const ptrdiff_t at = cur->shape()->find(key, h); at >= 0) {
+            // (A private accessor with no getter is an error, Runtime::get's to give.)
+            if (const Property& p = cur->slot(static_cast<size_t>(at)); (p.flags & kAccessor) && !p.getter && isPrivateKey(key)) return false;
             c.shape = shapes[0];
             c.up1 = shapes[1];
             c.up2 = shapes[2];
@@ -2427,6 +2429,7 @@ bool plainLookup(Object* o, const PropertyKey& key, bool want_value, Value* out,
             return true;
         }
     }
+    if (want_value && isPrivateKey(key)) return false;   // (an error, Runtime::get's to give)
     found = false;
     if (out) *out = Value::undefined();
     return true;
@@ -3207,7 +3210,7 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
             Env* fe = fieldEnv(f, obj_value);
             const PropertyKey key = (field->flags & kComputed) ? rt_.toPropertyKey(eval(field->a, fe, true)) : PropertyKey(field->str);
             const Value v = field->b ? eval(field->b, fe, true) : Value::undefined();
-            obj->define(key, {v});
+            defineField(obj, key, v);
         }
     };
     if (new_target && !derived_ctor && info->is_class_constructor && !from) initFields(this_value);
@@ -3636,7 +3639,7 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                         else key = rt_.toPropertyKey(r[o[3]]);
                         Object* obj = rt_.toObject(r[o[2]]);
                         const bool ok = rt_.deleteProperty(obj, key);
-                        if (!ok && strict) rt_.throwError("TypeError", "can't delete property '" + (key.isSymbol() ? std::string("symbol") : utf8(key.name)) + "'");
+                        if (!ok && strict) rt_.throwError("TypeError", "can't delete property '" + shownKey(key) + "'");
                         r[o[1]].setBoolean(ok);
                         pc += 4;
                         break;
@@ -4457,7 +4460,7 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                             Env* fe2 = fieldEnv(ctor, result);
                             const PropertyKey key = (field->flags & kComputed) ? rt_.toPropertyKey(eval(field->a, fe2, true)) : PropertyKey(field->str);
                             const Value v = field->b ? eval(field->b, fe2, true) : Value::undefined();
-                            obj->define(key, {v});
+                            defineField(obj, key, v);
                         }
                         r[o[1]] = result;
                         pc += 5;

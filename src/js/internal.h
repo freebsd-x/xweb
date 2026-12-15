@@ -253,6 +253,7 @@ bool proxyGetOwnProperty(Runtime& rt, Object* p, const PropertyKey& key, Propert
 bool proxyDefineOwnProperty(Runtime& rt, Object* p, const PropertyKey& key, const Value& desc);
 bool proxyHas(Runtime& rt, Object* p, const PropertyKey& key);
 Value proxyGet(Runtime& rt, Object* p, const PropertyKey& key, const Value& receiver);
+void defineField(Object* o, const PropertyKey& key, const Value& v);
 bool proxySet(Runtime& rt, Object* p, const PropertyKey& key, const Value& v, const Value& receiver);
 bool proxyDelete(Runtime& rt, Object* p, const PropertyKey& key);
 std::vector<PropertyKey> proxyOwnKeys(Runtime& rt, Object* p);

@@ -3,6 +3,8 @@
 // the spec's cover grammars describe: parsed as expressions, then reinterpreted.
 
 #include <algorithm>
+#include <atomic>
+#include <map>
 #include <unordered_set>
 #include <stdexcept>
 #include <unordered_map>
@@ -41,6 +43,7 @@ public:
         if (e.new_target) non_arrow_depth_ = 1;
         super_property_ok_ = e.super_property;
         super_call_ok_ = e.super_call;
+        eval_privates_ = e.privates;
     }
 
     Node* program() {
@@ -1136,6 +1139,7 @@ private:
             n->a = leftHandSide();
         }
         expect(u"{");
+        private_scopes_.emplace_back();
         FunctionInfo* ctor = nullptr;
         while (!eat(u"}")) {
             if (eat(u";")) continue;
@@ -1171,7 +1175,9 @@ private:
                     advance();
                 }
             }
+            const bool is_private = cur_.type == Tok::PrivateName;
             propertyName(m);
+            if (is_private) declarePrivate(m, is(u"("));
             if (is(u"(")) {
                 const bool is_ctor = !(m->flags & (kStatic | kComputed)) && eq(m->str, u"constructor") && m->a == nullptr;
                 derived_ctor_next_ = is_ctor && n->a != nullptr;
@@ -1206,6 +1212,7 @@ private:
             semicolon();
             n->kids.push_back(m);
         }
+        auto for_eval = endPrivateScope();
         if (!ctor) {
             ctor = newFunction();
             ctor->body = p_.make(N::Block, n->line);
@@ -1234,8 +1241,64 @@ private:
         for (Node* m : n->kids)
             if ((m->flags & kField) && !(m->flags & kStatic)) ctor->fields.push_back(m);
         ctor->source = src_.substr(begin, prev_end_ - begin);
+        ctor->eval_privates = std::move(for_eval);
         n->fn = ctor;
         strict_ = saved_strict;
+    }
+
+    // Private names. What's used in a class may be declared further on in it, or by a class
+    // around it, so each use is kept until its class ends; there it's given the key of the
+    // class that has it (PropertyKey's isPrivateKey), or handed to the one around.
+    struct PrivateScope {
+        std::vector<Node*> uses;
+        bool eval = false;   // an eval is named in it
+        std::map<std::u16string, int> declared;   // which kinds: 1 a getter, 2 a setter, 4 static, 8 anything else
+    };
+    std::vector<PrivateScope> private_scopes_;
+    std::vector<std::pair<std::u16string, std::u16string>> eval_privates_;   // EvalContext's
+    // In none of the classes here: one around the eval this is, or a mistake.
+    void outerPrivate(Node* n) {
+        for (const auto& [name, key] : eval_privates_)
+            if (name == n->str) {
+                n->str = key;
+                return;
+            }
+        fail("private name " + utf8(n->str) + " isn't declared by a class around it");
+    }
+
+    void privateName(Node* n) {
+        n->str = u"#" + cur_.value;
+        if (private_scopes_.empty()) outerPrivate(n);
+        else private_scopes_.back().uses.push_back(n);
+    }
+    void declarePrivate(const Node* m, bool method) {
+        if (eq(m->str, u"#constructor")) fail("a class can't have a private #constructor");
+        const int what = (method && (m->flags & kGetter) ? 1 : method && (m->flags & kSetter) ? 2 : 8) | (m->flags & kStatic ? 4 : 0);
+        auto [it, fresh] = private_scopes_.back().declared.try_emplace(m->str, what);
+        if (fresh) return;
+        // (A getter and a setter may share one, if both are static or neither is.)
+        if ((it->second | what) & 8 || (it->second & what & 3) || ((it->second ^ what) & 4)) fail("private name " + utf8(m->str) + " is declared twice");
+        it->second |= what;
+    }
+    std::vector<std::pair<std::u16string, std::u16string>> endPrivateScope() {
+        static std::atomic<uint64_t> classes{0};
+        PrivateScope scope = std::move(private_scopes_.back());
+        private_scopes_.pop_back();
+        std::u16string mark;
+        for (Node* n : scope.uses) {
+            if (scope.declared.contains(n->str)) {
+                if (mark.empty()) mark = kPrivateMark + utf16(std::to_string(++classes));
+                n->str = kPrivateMark + n->str + mark;
+            } else if (!private_scopes_.empty()) {
+                private_scopes_.back().uses.push_back(n);
+            } else {
+                outerPrivate(n);
+            }
+        }
+        std::vector<std::pair<std::u16string, std::u16string>> for_eval;
+        if (scope.eval)
+            for (const auto& [name, what] : scope.declared) for_eval.emplace_back(name, kPrivateMark + name + mark);
+        return for_eval;
     }
 
     // A property's name, into n->str (or n->a for a computed one).
@@ -1249,7 +1312,8 @@ private:
         if (cur_.type == Tok::Identifier || cur_.type == Tok::Keyword || cur_.type == Tok::String) {
             n->str = cur_.value;
         } else if (cur_.type == Tok::PrivateName) {
-            n->str = u"#" + cur_.value;
+            if (n->kind != N::Method) fail("a private name belongs in a class");
+            privateName(n);
         } else if (cur_.type == Tok::Number) {
             n->str = Runtime::numberToString(cur_.number);
         } else {
@@ -1531,6 +1595,7 @@ private:
         const Token saved = cur_;
         const uint32_t saved_end = prev_end_;
         const bool saved_started = started_;
+        const size_t saved_scopes = private_scopes_.size(), saved_uses = saved_scopes ? private_scopes_.back().uses.size() : 0;
         FunctionInfo* fn = newFunction();
         fn->arrow = true;
         fn->is_async = is_async;
@@ -1557,6 +1622,8 @@ private:
             cur_ = saved;
             prev_end_ = saved_end;
             started_ = saved_started;
+            private_scopes_.resize(saved_scopes);
+            if (saved_scopes) private_scopes_.back().uses.resize(saved_uses);
             return nullptr;
         }
         fn_ = outer;
@@ -1807,6 +1874,10 @@ private:
             n->op = op;
             n->a = unary();
             if (op == Op::Delete && strict_ && n->a->kind == N::Identifier) fail("can't delete a name in strict code");
+            if (op == Op::Delete) {
+                const Node* of = n->a->kind == N::OptionalChain ? n->a->a : n->a;
+                if (of->kind == N::Member && !(of->flags & kComputed) && !of->str.empty() && of->str[0] == u'#') fail("private members can't be deleted");
+            }
             return n;
         }
         Node* e = leftHandSide();
@@ -1922,7 +1993,8 @@ private:
                 advance();
                 Node* m = p_.make(N::Member, line);
                 m->a = e;
-                if (cur_.type == Tok::PrivateName) m->str = u"#" + cur_.value;
+                if (cur_.type == Tok::PrivateName && e->kind == N::Super) fail("super has no private members");
+                if (cur_.type == Tok::PrivateName) privateName(m);
                 else if (cur_.type == Tok::Identifier || cur_.type == Tok::Keyword) m->str = cur_.value;
                 else fail("expected a property name after .");
                 // A function reading its own `name.arguments` (old cookie helpers do):
@@ -1955,7 +2027,7 @@ private:
                     m->a = e;
                     m->flags |= kOptional;
                     if (cur_.type == Tok::Identifier || cur_.type == Tok::Keyword) m->str = cur_.value;
-                    else if (cur_.type == Tok::PrivateName) m->str = u"#" + cur_.value;
+                    else if (cur_.type == Tok::PrivateName) privateName(m);
                     else fail("expected a property name after ?.");
                     advance();
                     e = m;
@@ -2056,6 +2128,8 @@ private:
                 return n;
             }
             case Tok::Identifier: {
+                if (!private_scopes_.empty() && eq(cur_.value, u"eval"))
+                    for (PrivateScope& s : private_scopes_) s.eval = true;
                 if (isIdent(u"async") && peekIsFunctionAfterAsync()) return functionExpression();
                 checkName(cur_.value, false);
                 Node* n = p_.make(N::Identifier, line);
@@ -2101,8 +2175,9 @@ private:
             case Tok::PrivateName: {
                 // `#x in obj`
                 Node* n = p_.make(N::String, line);
-                n->str = u"#" + cur_.value;
+                privateName(n);
                 advance();
+                if (!isKw(u"in")) fail("a private name on its own is for `in`");
                 return n;
             }
             case Tok::Punct: {

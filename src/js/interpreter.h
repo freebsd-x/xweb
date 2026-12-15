@@ -160,6 +160,10 @@ public:
             ctx.new_target = true;
             ctx.super_property = f->home != nullptr;
         }
+        for (Env* e = env; e; e = e->outer)
+            for (size_t i = 0; i < e->vars.size(); ++i)
+                if (const auto& [name, b] = *e->vars.entryAt(static_cast<uint32_t>(i)); !name.empty() && name[0] == u'#')
+                    ctx.privates.emplace_back(name, b.value.asString());   // (FunctionInfo::eval_privates)
         return ctx;
     }
     Env* varScopeOf(Env* env) {

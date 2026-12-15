@@ -157,7 +157,9 @@ bool proxyDefineOwnProperty(Runtime& rt, Object* p, const PropertyKey& key, cons
     return true;
 }
 
+// (Private members aren't the handler's, nor the target's: a proxy has its own, if any.)
 bool proxyHas(Runtime& rt, Object* p, const PropertyKey& key) {
+    if (isPrivateKey(key)) return p->own(key) != nullptr;
     auto [handler, target] = parts(rt, p);
     const Value t = trap(rt, handler, u"has");
     if (t.isUndefined()) return rt.has(target, key);
@@ -173,6 +175,14 @@ bool proxyHas(Runtime& rt, Object* p, const PropertyKey& key) {
 }
 
 Value proxyGet(Runtime& rt, Object* p, const PropertyKey& key, const Value& receiver) {
+    if (isPrivateKey(key)) {
+        if (const Property* own = p->own(key)) {
+            if (!(own->flags & kAccessor)) return own->value;
+            if (own->getter) return rt.call(Value::object(own->getter), receiver, {});
+            rt.throwError("TypeError", shownKey(key) + " has no getter");
+        }
+        rt.throwError("TypeError", "can't read private member " + shownKey(key) + " of a proxy, whose class didn't declare it");
+    }
     auto [handler, target] = parts(rt, p);
     const Value t = trap(rt, handler, u"get");
     if (t.isUndefined()) return rt.get(target, key, receiver);
@@ -188,6 +198,17 @@ Value proxyGet(Runtime& rt, Object* p, const PropertyKey& key, const Value& rece
 }
 
 bool proxySet(Runtime& rt, Object* p, const PropertyKey& key, const Value& v, const Value& receiver) {
+    if (isPrivateKey(key)) {
+        Property* own = p->own(key);
+        if (!own) rt.throwError("TypeError", "can't write private member " + shownKey(key) + " of a proxy, whose class didn't declare it");
+        if (own->flags & kAccessor) {
+            if (own->setter) (void)rt.call(Value::object(own->setter), receiver, std::span(&v, 1));
+            return own->setter != nullptr;
+        }
+        if (!(own->flags & kWritable)) return false;
+        own->value = v;
+        return true;
+    }
     auto [handler, target] = parts(rt, p);
     const Value t = trap(rt, handler, u"set");
     if (t.isUndefined()) return rt.set(target, key, v, receiver);

@@ -156,6 +156,9 @@ struct FunctionNames {
 
 struct FunctionInfo {
     std::u16string name;
+    // A class's constructor's, if there's an eval in the class: its private names and their
+    // keys, for what's evaluated there.
+    std::vector<std::pair<std::u16string, std::u16string>> eval_privates;
     std::vector<Node*> params;        // patterns
     Node* body = nullptr;             // a Block, or an arrow's expression
     bool arrow = false;
@@ -276,6 +279,7 @@ struct EvalContext {
     bool new_target = false;
     bool super_property = false;
     bool super_call = false;
+    std::vector<std::pair<std::u16string, std::u16string>> privates;   // the classes' around it, inner first: #x, its key
 };
 // Works out what compiling its functions will ask of them (FunctionInfo::names).
 void surveyNames(Program& prog);

@@ -281,6 +281,16 @@ struct PropertyKey {
     [[nodiscard]] bool isSymbol() const noexcept { return symbol != nullptr; }
 };
 
+// Private names (#x) are keys of their own: "\xDFFF#x\xDFFF" and which class's, made by the
+// parser. A page's strings aren't like that, so nothing outside the class finds one, and
+// ownKeys() doesn't list them; two classes' #x are two names.
+inline constexpr char16_t kPrivateMark = 0xDFFF;
+[[nodiscard]] inline bool isPrivateKey(const PropertyKey& k) noexcept {
+    return !k.symbol && k.name.size() > 2 && k.name[0] == kPrivateMark && k.name[1] == u'#';
+}
+// As the code has it, for messages: #x.
+[[nodiscard]] std::string shownKey(const PropertyKey& k);
+
 struct PropertyKeyHash {
     size_t operator()(const PropertyKey& k) const noexcept {
         return k.symbol ? std::hash<const void*>{}(k.symbol) : std::hash<std::u16string>{}(k.name);
