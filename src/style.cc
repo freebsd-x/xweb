@@ -640,16 +640,20 @@ bool dimensionPx(const Token& t, const LengthContext& c, float& out) {
     else if (u == "cm") out = v * 96.0f / 2.54f;
     else if (u == "mm") out = v * 96.0f / 25.4f;
     else if (u == "q") out = v * 96.0f / 101.6f;
-    else if (u == "vw") out = v * c.viewport_w / 100.0f;
-    else if (u == "vh" || u == "dvh" || u == "svh" || u == "lvh") out = v * c.viewport_h / 100.0f;
+    // (The small, large and dynamic viewports are all the one viewport here: matrix.org's
+    // "Try Matrix" button padded by clamp(1em, 3dvw, 2em) had none.)
+    else if (u == "vw" || u == "dvw" || u == "svw" || u == "lvw" || u == "vi" || u == "dvi" || u == "svi" || u == "lvi")
+        out = v * c.viewport_w / 100.0f;
+    else if (u == "vh" || u == "dvh" || u == "svh" || u == "lvh" || u == "vb" || u == "dvb" || u == "svb" || u == "lvb")
+        out = v * c.viewport_h / 100.0f;
     else if (u == "cqw" || u == "cqi") out = v * (c.cq_w >= 0 ? c.cq_w : c.viewport_w) / 100.0f;
     else if (u == "cqh" || u == "cqb") out = v * (c.cq_h >= 0 ? c.cq_h : c.viewport_h) / 100.0f;
     else if (u == "cqmin" || u == "cqmax") {
         const float w = c.cq_w >= 0 ? c.cq_w : c.viewport_w, h = c.cq_h >= 0 ? c.cq_h : c.viewport_h;
         out = v * (u == "cqmin" ? std::min(w, h) : std::max(w, h)) / 100.0f;
     }
-    else if (u == "vmin") out = v * std::min(c.viewport_w, c.viewport_h) / 100.0f;
-    else if (u == "vmax") out = v * std::max(c.viewport_w, c.viewport_h) / 100.0f;
+    else if (u == "vmin" || u == "dvmin" || u == "svmin" || u == "lvmin") out = v * std::min(c.viewport_w, c.viewport_h) / 100.0f;
+    else if (u == "vmax" || u == "dvmax" || u == "svmax" || u == "lvmax") out = v * std::max(c.viewport_w, c.viewport_h) / 100.0f;
     else return false;
     // (As far as Chrome's go: 3.40282e38px is a pill's radius in Tailwind's.)
     out = std::clamp(out, -33554432.0f, 33554432.0f);
@@ -5637,6 +5641,10 @@ private:
             std::string url;
             s.clip_path.clear();
             s.clip_kind = 0;
+            // Any clip-path makes a stacking context, painted in turn with positioned boxes,
+            // even one not drawn yet (polygon()): opensuse.org's screenshot went under its
+            // frame's positioned ::before.
+            if (k < v.size() && !(v[k].type == TokenType::Ident && kw == "none")) s.makes_stacking_context = true;
             // inset(t [r [b [l]]] [round ...]): a rectangle in from the border box's edges.
             if (k < v.size() && v[k].type == TokenType::Function && lower(v[k].text) == "inset") {
                 std::vector<Length> ins;

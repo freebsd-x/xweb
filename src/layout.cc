@@ -486,6 +486,7 @@ private:
 
     std::deque<ComputedStyle>& anonStyles();
     std::deque<Node>& syntheticNodes();
+    bool percent_as_auto_ = false;   // measuring a min-content: an inline-block's percentage width is auto
     int measuring_cells_ = 0;   // a table's cells' min-content being measured (pictures keep their % max-width out)
     void startKeeping(const Node* root_el);
     void keepFor(std::unique_ptr<Box> root);
@@ -883,6 +884,13 @@ private:
             for (auto& k : box.kids) {
                 if (k->outOfFlow()) continue;
                 k->flex_item = true;
+                // An inline with a block in it, made a block as it was built: an item's a
+                // real block, its padding, borders and margins its own (matrix.org's menu
+                // labels, each with its arrow's <div>, had none).
+                if (k->inline_as_block) {
+                    k->inline_as_block = false;
+                    k->percent_transparent = false;
+                }
                 if (k->kind == BoxKind::Replaced) {
                     auto inner = std::make_unique<Box>();
                     inner->node = k->node;
@@ -1710,7 +1718,12 @@ private:
             const float saved = b.width;
             b.width = max_content ? kUnbounded : 0.0f;
             Bfc scratch;
+            // Measured at no width, an inline-block's percentage width is as auto, as for the
+            // whole of it: its content's (nextcloud.com's width: 100% buttons came out as
+            // just their padding, and the box they're in that narrow).
+            const bool outer_percent_as_auto = std::exchange(percent_as_auto_, !max_content);
             (void)layoutInline(b, Flow{&scratch, 0, 0});
+            percent_as_auto_ = outer_percent_as_auto;
             for (const auto& f : b.fragments)
                 if (f.x + f.w < kUnbounded / 2) result = std::max(result, f.x + f.w);
             if (b.inline_extent < kUnbounded / 2) result = std::max(result, b.inline_extent);
@@ -1763,7 +1776,9 @@ private:
         resolveSpacing(b, cb_width);
         const float frame = b.frameWidth();
         float width;
-        if (!widthIsAuto(s, cb_width)) {
+        const bool percent_as_auto_was = std::exchange(percent_as_auto_, false);   // (not for what's in it)
+        const bool percent_as_auto = percent_as_auto_was && cb_width <= 0 && s.width.hasPercent();
+        if (!widthIsAuto(s, cb_width) && !percent_as_auto) {
             width = s.width.resolve(cb_width);
             if (s.border_box) width -= frame;
         } else {
@@ -1782,6 +1797,7 @@ private:
             own = ratioHeight(b);
         }
         layoutContents(b, own, Flow{});
+        percent_as_auto_ = percent_as_auto_was;
     }
 
     // `fill`: the content width it must be, when a block wrapping it already sized itself
@@ -3474,6 +3490,7 @@ private:
         const Node* link = nullptr;
         const Box* deco = nullptr;
         const Node* source = nullptr;   // a text item's text node
+        const ComputedStyle* around = nullptr;   // an atomic's: what it's in (whether a line may end before it)
     };
 
     struct InlineContext {
@@ -3542,6 +3559,7 @@ private:
                     InlineItem it;
                     it.kind = InlineItem::Atomic;
                     it.style = k.style;
+                    it.around = box.style;
                     it.atomic = &k;
                     it.link = ctx.link;
                     it.deco = ctx.deco;
@@ -3812,7 +3830,7 @@ private:
                 case InlineItem::Atomic:
                     flushRun();
                     addSpaceIfPending();
-                    pushChunk(Chunk{Chunk::Atomic, {}, marginBoxWidth(*it.atomic), it.style, {0, 0, 0, 0}, it.link, it.atomic, it.deco});
+                    pushChunk(Chunk{Chunk::Atomic, {}, marginBoxWidth(*it.atomic), it.style, {0, 0, 0, 0}, it.link, it.atomic, it.deco, nullptr, it.around});
                     flushRun();
                     after_space_ = false;
                     line_has_content_ = true;
@@ -3862,6 +3880,7 @@ private:
             Box* atomic = nullptr;
             const Box* deco = nullptr;
             const Node* source = nullptr;
+            const ComputedStyle* around = nullptr;   // an atomic's: what it's in
         };
 
         // The free span for a line starting at y_, floats taken out.
@@ -3956,8 +3975,12 @@ private:
             float run_w = 0;
             for (const Chunk& c : run_) run_w += c.width;
             const float space_w = has_line_space_ ? line_space_.width : 0;
+            // An atomic's own white-space is for what's inside it: whether a line may end
+            // before it is what it's in's (nextcloud.com's two nowrap buttons, each as wide
+            // as their box, were side by side).
             const bool wrap_allowed = std::all_of(run_.begin(), run_.end(), [](const Chunk& c) {
-                return !c.style || canWrap(c.style->white_space);
+                const ComputedStyle* st = c.kind == Chunk::Atomic && c.around ? c.around : c.style;
+                return !st || canWrap(st->white_space);
             });
             // A box sized to fit exactly must not wrap on a rounding error.
             if (wrap_allowed && (!line_.empty() || line_has_content_) && x_ + space_w + run_w > line_right_ + kFitSlack) {

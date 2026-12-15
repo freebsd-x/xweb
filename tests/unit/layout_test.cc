@@ -440,6 +440,59 @@ TEST(Flex, MinWidthKeywordOnAZeroBasisItem) {
     EXPECT_FLOAT_EQ(r.box("l").h, 30);
 }
 
+TEST(Flex, AnInlineItemWithABlockInItKeepsItsPadding) {
+    // matrix.org's menu: a <label> flex item with its arrow's <div> in it is a block of
+    // its own, padded, not an inline made a block with no edges.
+    const auto r = layout("<div style='display:flex'><label id=a style='padding:8px 20px'><a>F</a> <div>x</div></label>"
+                          "<span id=b style='padding:0 10px;border-left:2px solid'><div style='width:30px'>y</div></span></div>");
+    EXPECT_GT(r.box("a").w, 40.0f);   // its content and 20px padding each side
+    EXPECT_FLOAT_EQ(r.box("b").x, r.box("a").x + r.box("a").w);
+    EXPECT_FLOAT_EQ(r.box("b").w, 30 + 20 + 2);
+}
+
+TEST(Inline, ALineMayEndBeforeANowrapButton) {
+    // nextcloud.com's cookie banner: two nowrap buttons, each width: 100% of their box.
+    // The space between is their box's, which wraps; and measured at no width, their
+    // percentage widths are as auto (their content's), not nothing.
+    const auto r = layout("<div style='display:flex;width:300px'><div style='flex:1 1 400px'>x</div>"
+                          "<div id=b><span id=p style='display:inline-block;width:100%;white-space:nowrap'><i style='display:inline-block;width:80px'></i></span> "
+                          "<span id=q style='display:inline-block;width:100%;white-space:nowrap'><i style='display:inline-block;width:50px'></i></span></div></div>");
+    EXPECT_FLOAT_EQ(r.box("b").w, 80);   // its widest button: no narrower
+    EXPECT_FLOAT_EQ(r.box("q").x, r.box("p").x);
+    EXPECT_GT(r.box("q").y, r.box("p").y);   // below the first
+}
+
+TEST(Values, EveryViewportUnit) {
+    // matrix.org's "Try Matrix" button: padding-inline: clamp(1em, 3dvw, 2em).
+    const auto r = layout("<style>body{margin:0}</style><div id=a style='width:10dvw'></div><div id=b style='width:10svw'></div>"
+                          "<div id=c style='width:10lvi'></div><div id=d style='height:10dvb'></div><div id=e style='width:10dvmin'></div>"
+                          "<span id=f style='display:inline-block;padding-inline:clamp(1em, 3dvw, 2em)'></span>",
+                          1000);   // (the viewport's 300 high)
+    EXPECT_FLOAT_EQ(r.box("a").w, 100);
+    EXPECT_FLOAT_EQ(r.box("b").w, 100);
+    EXPECT_FLOAT_EQ(r.box("c").w, 100);
+    EXPECT_FLOAT_EQ(r.box("d").h, 30);
+    EXPECT_FLOAT_EQ(r.box("e").w, 30);
+    EXPECT_FLOAT_EQ(r.box("f").w, 40);   // 3dvw is 30, clamped to 2em (20) each side
+}
+
+TEST(Paint, AClipPathIsAStackingContext) {
+    // opensuse.org's screenshot: an <img> with a clip-path after its frame's positioned
+    // ::before goes over it, painted in turn with positioned boxes.
+    const auto r = layout("<style>body{margin:0}.s{position:relative}.s::before{content:'';position:absolute;width:10px;height:10px;background:#f00}</style>"
+                          "<div class=s><div style='width:10px;height:10px;background:#00f;clip-path:polygon(0 0,100% 0,100% 100%,0 100%)'></div></div>");
+    int red = -1, blue = -1;
+    for (size_t i = 0; i < r.page.ops.size(); ++i) {
+        const PaintOp& op = r.page.ops[i];
+        if (op.kind != PaintKind::Rect) continue;
+        if (op.color == Color{255, 0, 0, 255}) red = static_cast<int>(i);
+        if (op.color == Color{0, 0, 255, 255}) blue = static_cast<int>(i);
+    }
+    ASSERT_GE(red, 0);
+    ASSERT_GE(blue, 0);
+    EXPECT_GT(blue, red);
+}
+
 TEST(Flex, ClampedPercentGapInAShrinkToFitWidth) {
     // crystal-lang.org's menu: column-gap: clamp(1rem, 3%, 1.5rem) is 1rem while it's
     // measured (3% of nothing), not nothing at all, so the menu stays on one line.

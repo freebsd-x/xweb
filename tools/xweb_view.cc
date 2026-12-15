@@ -161,6 +161,17 @@ struct Resource {
     uint32_t http_status = 0;
 };
 
+// Whether a stylesheet's response is one, as HTML has it: an ok status, and text/css (or
+// no type at all; or anything from the page's own site, in quirks mode). fortran-lang.org
+// links href="True", a 404's HTML page, and its rules shrank every link in the header.
+bool sheetUsable(const Resource& got, const std::string& page_url, bool quirks) {
+    if (!got.ok || (got.http_status != 0 && (got.http_status < 200 || got.http_status >= 300))) return false;
+    std::string type = got.content_type.substr(0, got.content_type.find(';'));
+    std::erase_if(type, [](char c) { return c == ' ' || c == '\t'; });
+    for (char& c : type) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return type.empty() || type == "text/css" || (quirks && web::sameSite(page_url, got.final_url.empty() ? page_url : got.final_url));
+}
+
 // The folder of the local page we were started on, opened before the sandbox: pages in
 // it can reach what's beside them, and capability mode keeps them from leaving it.
 int g_local_root = -1;
@@ -560,7 +571,7 @@ void loadSheets(Page& page, const std::atomic<uint64_t>& generation, uint64_t mi
         fetched += wave.size();
         std::vector<Resource> got = loadAll(wave, page.url, generation, mine);
         for (size_t i = 0; i < wave.size(); ++i) {
-            std::string css = got[i].ok ? web::decodeToUtf8(got[i].body, got[i].content_type) : std::string{};
+            std::string css = sheetUsable(got[i], page.url, page.doc && page.doc->quirks) ? web::decodeToUtf8(got[i].body, got[i].content_type) : std::string{};
             for (const std::string& ref : web::css::parseStylesheet(css).imports) queue.push_back(web::resolveUrl(wave[i], ref));
             page.sheets[wave[i]] = std::move(css);
         }
@@ -3947,7 +3958,7 @@ public:
                     queue.pop_front();
                     if (!seen.insert(url).second) continue;
                     Resource got = load(url, web::sameSite(page->url, url), referrerFor(page->url, url));
-                    const bool ok = got.ok && got.http_status < 400;
+                    const bool ok = sheetUsable(got, page->url, page->doc && page->doc->quirks);
                     std::string css = ok ? web::decodeToUtf8(got.body, got.content_type) : std::string{};
                     for (const std::string& ref : web::css::parseStylesheet(css).imports) queue.push_back(web::resolveUrl(url, ref));
                     got_sheets.emplace_back(std::move(url), ok ? std::move(css) : std::string("\x01" "failed"));

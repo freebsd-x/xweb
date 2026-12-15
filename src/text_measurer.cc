@@ -3,6 +3,7 @@
 #include <cstring>
 #include <ft2build.h>
 #include FT_FREETYPE_H
+#include FT_MULTIPLE_MASTERS_H
 
 #include <algorithm>
 #include <array>
@@ -41,7 +42,17 @@ constexpr size_t kMaxWantedFaces = 32;
 struct FontData {
     uint32_t id = 0;
     std::shared_ptr<const std::string> bytes;
+    float opsz_min = 0, opsz_max = 0;   // its optical-size axis's range (none: both 0)
 };
+
+// Some font with an optical-size axis has come: then which faces draw a font depend on its
+// size too (Inter 4's narrower at 60px than at 14px: signal.org's "Speak Freely" fitted
+// on one line in Chromium and took two here).
+bool g_any_optical = false;
+
+// What a font's optical size is at this size, in CSS pixels (as Chromium's
+// font-optical-sizing: auto has it), to the nearest pixel: 0 if none would be.
+int opticalKey(float size) { return g_any_optical ? static_cast<int>(std::lround(std::clamp(size, 1.0f, 1000.0f))) : 0; }
 
 std::vector<WebFontFace> g_faces;
 std::map<std::string, std::vector<size_t>> g_families;   // lower-case name to indexes in g_faces
@@ -117,13 +128,19 @@ const FontData* dataFor(const WebFontFace& f) {
 }
 
 // This face as the font manager has it, opened for this weight and style.
-std::string webFaceFamily(const WebFontFace& f, const FontData& data, int weight, bool italic, uint32_t cp) {
+std::string webFaceFamily(const WebFontFace& f, const FontData& data, int weight, bool italic, int optical, uint32_t cp) {
     // The weight its axis is set to: the one asked for, within the face's range. One
     // variable font under several families each of a weight (tistory.com's Pretendard-Black
     // is PretendardVariable at 900) is a face for each: the name says which.
     const int axis = std::clamp(weight, f.weight_min, f.weight_max);
-    const std::string name = "xweb:" + std::to_string(data.id) + (axis != weight ? "@" + std::to_string(axis) : "");
-    const auto* face = FontManager::addMemoryFace(name, weightOf(weight), styleOf(italic), data.bytes, weightOf(axis));
+    std::string name = "xweb:" + std::to_string(data.id) + (axis != weight ? "@" + std::to_string(axis) : "");
+    // A face for each optical size it has, within its axis's range.
+    float opsz = 0;
+    if (data.opsz_max > 0 && optical > 0) {
+        opsz = std::clamp(static_cast<float>(optical), data.opsz_min, data.opsz_max);
+        name += "#" + std::to_string(static_cast<int>(std::lround(opsz)));
+    }
+    const auto* face = FontManager::addMemoryFace(name, weightOf(weight), styleOf(italic), data.bytes, weightOf(axis), opsz);
     if (!face || !FT_Get_Char_Index(face->ft_face_, cp)) return {};
     return name;
 }
@@ -197,15 +214,20 @@ struct SpecRuns {
     std::string family;
     int weight = 0;
     bool italic = false;
+    int optical = 0;
     std::unordered_map<uint32_t, uint32_t> drawn;   // by code point
 };
 std::unordered_map<std::string, std::unique_ptr<SpecRuns>> g_spec_runs;
 SpecRuns* g_last_spec = nullptr;
 
 SpecRuns& specRuns(const FontSpec& spec) {
-    if (g_last_spec && g_last_spec->weight == spec.weight && g_last_spec->italic == spec.italic && g_last_spec->family == spec.family) return *g_last_spec;
-    std::unique_ptr<SpecRuns>& at = g_spec_runs[spec.family + '\x01' + std::to_string(spec.weight) + (spec.italic ? 'i' : 'n')];
-    if (!at) at = std::make_unique<SpecRuns>(SpecRuns{spec.family, spec.weight, spec.italic, {}});
+    const int optical = opticalKey(spec.size);
+    if (g_last_spec && g_last_spec->weight == spec.weight && g_last_spec->italic == spec.italic && g_last_spec->optical == optical &&
+        g_last_spec->family == spec.family)
+        return *g_last_spec;
+    std::unique_ptr<SpecRuns>& at =
+        g_spec_runs[spec.family + '\x01' + std::to_string(spec.weight) + (spec.italic ? 'i' : 'n') + (optical ? "@" + std::to_string(optical) : "")];
+    if (!at) at = std::make_unique<SpecRuns>(SpecRuns{spec.family, spec.weight, spec.italic, optical, {}});
     g_last_spec = at.get();
     return *at;
 }
@@ -225,7 +247,7 @@ uint32_t drawnForCodePoint(const FontSpec& spec, SpecRuns& runs, uint32_t cp) {
                 const WebFontFace& f = g_faces[*it];
                 if (!coversCodePoint(f, cp)) continue;
                 const FontData* data = dataFor(f);
-                if (data) found = webFaceFamily(f, *data, spec.weight, spec.italic, cp);
+                if (data) found = webFaceFamily(f, *data, spec.weight, spec.italic, runs.optical, cp);
             }
             if (!found.empty()) break;
         } else if (std::optional<std::string> ordinary = ordinaryFamily(name)) {
@@ -282,18 +304,21 @@ FT_Face faceFor(const FontSpec& f) {
         std::string family;
         int weight = 0;
         bool italic = false;
+        int optical = 0;
         uint64_t generation = 0;
         FT_Face face = nullptr;
     };
     thread_local std::array<Recent, 8> recent;
     thread_local size_t next = 0;
+    const int optical = opticalKey(f.size);
     for (const Recent& r : recent)
-        if (r.generation == g_fonts_generation && r.weight == f.weight && r.italic == f.italic && r.family == f.family) return r.face;
+        if (r.generation == g_fonts_generation && r.weight == f.weight && r.italic == f.italic && r.optical == optical && r.family == f.family)
+            return r.face;
     // A line's metrics come from the first font available, as judged by a space.
     const std::string family = g_faces.empty() ? fontFamilyFor(f.family) : familyForCodePoint(f, ' ');
     auto* face = FontManager::getFace(family, weightOf(f.weight), styleOf(f.italic));
     Recent& slot = recent[next++ % recent.size()];
-    slot = {f.family, f.weight, f.italic, g_fonts_generation, face ? face->ft_face_ : nullptr};
+    slot = {f.family, f.weight, f.italic, optical, g_fonts_generation, face ? face->ft_face_ : nullptr};
     return slot.face;
 }
 
@@ -393,13 +418,41 @@ bool webFontUsable(const std::shared_ptr<const std::string>& bytes) {
     return ok;
 }
 
+// A font's optical-size axis's range, if it's a variable font with one.
+static void opticalRange(const std::string& bytes, float& lo, float& hi) {
+    lo = hi = 0;
+    FT_Library lib = nullptr;
+    if (FT_Init_FreeType(&lib)) return;
+    FT_Face face = nullptr;
+    if (!FT_New_Memory_Face(lib, reinterpret_cast<const FT_Byte*>(bytes.data()), static_cast<FT_Long>(bytes.size()), 0, &face) &&
+        FT_HAS_MULTIPLE_MASTERS(face)) {
+        FT_MM_Var* mm = nullptr;
+        if (!FT_Get_MM_Var(face, &mm)) {
+            for (FT_UInt i = 0; i < mm->num_axis; ++i)
+                if (mm->axis[i].tag == FT_MAKE_TAG('o', 'p', 's', 'z') && mm->axis[i].maximum > mm->axis[i].minimum) {
+                    lo = static_cast<float>(mm->axis[i].minimum) / 65536.0f;
+                    hi = static_cast<float>(mm->axis[i].maximum) / 65536.0f;
+                }
+            FT_Done_MM_Var(lib, mm);
+        }
+    }
+    if (face) FT_Done_Face(face);
+    FT_Done_FreeType(lib);
+}
+
 bool haveWebFontData(const std::string& url) { return g_font_data.count(url) != 0; }
 
 bool addWebFontData(const std::string& url, std::shared_ptr<const std::string> bytes) {
     if (!bytes || g_font_data.count(url)) return true;
     if (g_font_bytes + bytes->size() > kMaxFontBytes) return false;
     g_font_bytes += bytes->size();
-    g_font_data[url] = FontData{g_next_font_data++, std::move(bytes)};
+    FontData data{g_next_font_data++, std::move(bytes)};
+    opticalRange(*data.bytes, data.opsz_min, data.opsz_max);
+    if (data.opsz_max > 0 && !g_any_optical) {
+        g_any_optical = true;
+        forgetRuns();   // (each kept under no size, now one)
+    }
+    g_font_data[url] = std::move(data);
     // What it may draw is looked for again; the rest is drawn as it was.
     std::vector<const WebFontFace*> its;
     for (const WebFontFace& f : g_faces)
