@@ -122,6 +122,8 @@ struct PaintOp {
     std::shared_ptr<const Contours> clip_shape;
     bool clip_even_odd = false;
     std::shared_ptr<const std::vector<Filter>> shadows;   // TransformBegin: drop-shadow()s the group casts
+    // TransformBegin: mask-image gradients over its box (x, y, w, h), the group kept by their alpha.
+    std::shared_ptr<const std::vector<std::shared_ptr<const Gradient>>> masks;
     float opacity = 1;     // Svg, Box: all of it. (An Image's is its colour's alpha, but a tint's.)
     int pin = -1;          // PinBegin: which
     const void* decoration_of = nullptr;   // the box whose own decoration this is (painted again alone, see repaintPage)

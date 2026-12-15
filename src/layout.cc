@@ -66,6 +66,10 @@ struct Box {
     bool anonymous_table_part = false;
     bool quirky_no_top_margin = false, quirky_no_bottom_margin = false;
     float static_y = 0;            // where an absolutely positioned box would have gone
+    // A grid item that's a column subgrid: the tracks it spans in its grid (sizes and line
+    // names, its own frame taken off the ends) and that grid's column gap, once known.
+    std::shared_ptr<const GridTrackList> subgrid_columns;
+    float subgrid_gap = 0;
     float static_x = 0;            // across, for one that was inline-level (else 0)
     float pref_width = -1;         // max-content width, once computed
     float intrinsic_hint = -1;     // the cb_height_hint those were worked out with (a picture of a percentage height)
@@ -1446,7 +1450,11 @@ private:
         } else if (replaced) {
             width = shrinkToFit(k, kUnbounded);   // its natural width, however little room
         } else {
-            width = shrinkToFit(k, base - frame);
+            // Shrink-to-fit in the room its containing block leaves past its offset
+            // (10.3.7).
+            const float room = base - (s.offset[Left].is_auto ? 0 : s.offset[Left].resolve(base)) - (s.offset[Right].is_auto ? 0 : s.offset[Right].resolve(base)) -
+                               frame - (s.margin[Left].is_auto ? 0 : k.margin[Left]) - (s.margin[Right].is_auto ? 0 : k.margin[Right]);
+            width = shrinkToFit(k, std::max(0.0f, room));
         }
         k.width = clampWidth(k, std::max(0.0f, width), base);
         std::optional<float> own;
@@ -1513,7 +1521,17 @@ private:
                               s.offset[Left].hasPercent() || s.margin[Left].hasPercent() || s.padding[Left].hasPercent();
         const bool width_changed = std::abs(k.laid_out_for.first - cb.w) > 0.01f;
         const bool height_changed = std::abs(k.laid_out_for.second - cb.h) > 0.01f;
-        if ((by_height && height_changed) || (by_width && width_changed)) layoutOutOfFlow(k, cb.w, cb.h);
+        // Shrink-to-fit, and the room it had then held it in (or this one is less): it was
+        // first laid out in its parent, not its containing block (edaily.co.kr's date, in a
+        // 0px wide wrapper, came out a word a line).
+        bool squeezed = false;
+        if (width_changed && widthIsAuto(s, cb.w) && (s.offset[Left].is_auto || s.offset[Right].is_auto)) {
+            const float left = s.offset[Left].is_auto ? 0 : s.offset[Left].resolve(k.laid_out_for.first);
+            const float right = s.offset[Right].is_auto ? 0 : s.offset[Right].resolve(k.laid_out_for.first);
+            const float had = k.laid_out_for.first - left - right - k.margin[Left] - k.margin[Right];
+            squeezed = k.outerWidth() >= had - 1 || cb.w < k.laid_out_for.first;
+        }
+        if ((by_height && height_changed) || (by_width && width_changed) || squeezed) layoutOutOfFlow(k, cb.w, cb.h);
     }
 
     void layoutFloat(Box& k, float cb_width) {
@@ -2222,6 +2240,27 @@ private:
                     widths[k] = mins[k];
                 }
             }
+            // Room still over and no auto column to take it: the columns given a width
+            // take it, by their widths, else the percentage ones, by their percentages
+            // (Chromium's; inkscape.org's four `width: 1%` cards stayed narrow in a
+            // full-width table, and a 600px table's 10% and 20% cells at 60 and 120).
+            float taken = 0;
+            for (const float w : widths) taken += w;
+            const float over = inner - taken;
+            if (over > 0.01f && auto_cols == 0) {
+                float fixed_sum = 0, pct_sum = 0;
+                for (size_t k = 0; k < grid.columns; ++k) {
+                    if (fixed_col[k] && percent[k] <= 0) fixed_sum += widths[k];
+                    if (percent[k] > 0) pct_sum += percent[k];
+                }
+                for (size_t k = 0; k < grid.columns; ++k) {
+                    if (fixed_sum > 0) {
+                        if (fixed_col[k] && percent[k] <= 0) widths[k] += over * widths[k] / fixed_sum;
+                    } else if (pct_sum > 0 && percent[k] > 0) {
+                        widths[k] += over * percent[k] / pct_sum;
+                    }
+                }
+            }
         }
         float used = gaps;
         for (const float w : widths) used += w;
@@ -2773,7 +2812,21 @@ private:
     struct GridPlan {
         std::vector<SizedTrack> cols, rows;
         std::vector<GridPlacedItem> items;
+        std::vector<std::vector<std::string>> col_names;   // of each column line, as placed
     };
+
+    // A column subgrid's tracks, if it is one in a grid (else what it says, or none).
+    static const GridTrackList* columnList(const Box& c) {
+        const GridTrackList* list = c.style->grid_columns.get();
+        if (list && list->subgrid) return c.subgrid_columns.get();
+        return list;
+    }
+    // Its column gap: a subgrid's is its grid's, unless it gives its own.
+    static float columnGapOf(const Box& c, float width) {
+        const float own = c.style->columnGap(width);
+        if (c.style->grid_columns && c.style->grid_columns->subgrid && c.subgrid_columns && own == 0) return c.subgrid_gap;
+        return own;
+    }
 
     enum class TrackRoom { Definite, MaxContent, MinContent };
 
@@ -2880,16 +2933,32 @@ private:
         const std::optional<int> end = resolveLine(b, axis, areas, rows, false);
         const int span_a = std::min(a.span, kMaxGridSpan), span_b = std::min(b.span, kMaxGridSpan);
         set = true;
+        // `span name`: to the nth line by that name past the other end; short of them, on
+        // into the implicit lines beyond the explicit grid, each of which has every name
+        // (libreoffice.org's headline, `grid-column: 1 / span fr`, crossed both columns).
+        const int lines = static_cast<int>(axis.names.size());
+        const auto named_span = [&](const GridLine& l, int from_line, int step) {
+            int want = std::max(1, std::min(l.span, kMaxGridSpan));
+            int at = from_line;
+            while (want > 0) {
+                at += step;
+                if (at < 0 || at >= lines) break;
+                const auto& names = axis.names[static_cast<size_t>(at)];
+                if (std::find(names.begin(), names.end(), l.name) != names.end()) --want;
+            }
+            if (want == 0) return at;
+            return step > 0 ? std::max(at, lines - 1) + want : std::min(at, 0) - want;
+        };
         if (start && end) {
             from = std::min(*start, *end);
             to = std::max(*start, *end);
             if (from == to) to = from + 1;
         } else if (start) {
             from = *start;
-            to = from + std::max(1, span_b);
+            to = b.span && !b.name.empty() ? std::clamp(named_span(b, from, 1), from + 1, kMaxGridLine) : from + std::max(1, span_b);
         } else if (end) {
             to = *end;
-            from = to - std::max(1, span_a);
+            from = a.span && !a.name.empty() ? std::clamp(named_span(a, to, -1), -kMaxGridLine, to - 1) : to - std::max(1, span_a);
         } else {
             set = false;
             from = 0;
@@ -3009,9 +3078,9 @@ private:
     GridPlan gridPlan(Box& c, std::optional<float> width, std::optional<float> height) {
         const ComputedStyle& s = *c.style;
         const GridAreas* areas = s.grid_areas.get();
-        const float column_gap = s.columnGap(width.value_or(0));
+        const float column_gap = columnGapOf(c, width.value_or(0));
         const float row_gap = s.rowGap(height.value_or(0));
-        const GridAxis cols = expandAxis(s.grid_columns.get(), s.grid_auto_columns.get(), width, column_gap, areas ? areas->columns : 0);
+        const GridAxis cols = expandAxis(columnList(c), s.grid_auto_columns.get(), width, column_gap, areas ? areas->columns : 0);
         const GridAxis rows = expandAxis(s.grid_rows.get(), s.grid_auto_rows.get(), height, row_gap, areas ? areas->rows : 0);
 
         GridPlan plan;
@@ -3057,6 +3126,8 @@ private:
         }
         plan.cols = gridTracks(cols, col_min, col_min + col_last);
         plan.rows = gridTracks(rows, row_min, row_min + row_last);
+        for (int line = col_min; line <= col_min + col_last; ++line)
+            plan.col_names.push_back(line >= 0 && static_cast<size_t>(line) < cols.names.size() ? cols.names[static_cast<size_t>(line)] : std::vector<std::string>{});
 
         // auto-fit: repeats with nothing in them aren't there.
         const auto collapse_empty = [&](std::vector<SizedTrack>& tracks, const GridAxis& axis, int shift, auto span_of) {
@@ -3405,7 +3476,7 @@ private:
 
     void layoutGrid(Box& c, std::optional<float> own_height) {
         // Its gaps, a percentage of its own width (and height, if it has one) on top.
-        const float column_gap = c.style->columnGap(c.width);
+        const float column_gap = columnGapOf(c, c.width);
         const float row_gap = c.style->rowGap(own_height.value_or(0));
         const ComputedStyle& s = *c.style;
         for (auto& kp : c.kids) {
@@ -3424,6 +3495,32 @@ private:
         // Columns come first, as a row's height depends on how wide things in it are.
         sizeTracks(plan.cols, c.width, column_gap, TrackRoom::Definite, columnContributions(plan),
                    justify_content == FlexAlign::Auto || justify_content == FlexAlign::Stretch);
+
+        // Column subgrids in it: the columns they span, as they came out (libreoffice.org
+        // centres all it has on the page's twelve columns this way).
+        for (GridPlacedItem& it : plan.items) {
+            Box& k = *it.box;
+            const GridTrackList* own = k.style->grid_columns.get();
+            if (!own || !own->subgrid || it.col1 <= it.col0) {
+                k.subgrid_columns.reset();
+                continue;
+            }
+            resolveSpacing(k, areaSize(plan.cols, column_gap, it.col0, it.col1));
+            auto list = std::make_shared<GridTrackList>();
+            for (int i = it.col0; i < it.col1; ++i) {
+                float w = plan.cols[static_cast<size_t>(i)].collapsed ? 0 : plan.cols[static_cast<size_t>(i)].base;
+                if (i == it.col0) w -= k.margin[Left] + k.border[Left] + k.padding[Left];
+                if (i == it.col1 - 1) w -= k.margin[Right] + k.border[Right] + k.padding[Right];
+                GridTrack t;
+                t.min.kind = t.max.kind = GridSize::Fixed;
+                t.min.length = t.max.length = Length::pixels(std::max(0.0f, w));
+                list->tracks.push_back(t);
+            }
+            for (int line = it.col0; line <= it.col1; ++line)
+                list->names.push_back(static_cast<size_t>(line) < plan.col_names.size() ? plan.col_names[static_cast<size_t>(line)] : std::vector<std::string>{});
+            k.subgrid_columns = std::move(list);
+            k.subgrid_gap = column_gap;
+        }
 
         std::vector<TrackContribution> row_asks;
         row_asks.reserve(plan.items.size());
@@ -3962,12 +4059,19 @@ private:
             const Box* inner = &a;
             float origin = a.margin[Top] + a.border[Top] + a.padding[Top];
             while (inner->last_baseline < 0) {
-                // A flex container or a table goes by its first line, a block by its last.
+                // A flex container or an inline-table goes by its first line, a block by its
+                // last; a table in a block has no lines of its own to give (CSS 2.1's "last
+                // line box in the normal flow", as Chromium has it): the line before it, else
+                // the bottom edge (gimp.org's title, rows of a table beside "GIMP", sat 67px low).
                 const Box* next = nullptr;
-                const bool from_start = inner->isFlex() || inner->isGrid() || inner->isTable() || inner->display() == Display::TableRowGroup ||
-                                        inner->display() == Display::TableRow;
+                const auto tabular = [](const Box& b) {
+                    return b.isTable() || b.display() == Display::TableRowGroup || b.display() == Display::TableRow;
+                };
+                const bool from_start = inner->isFlex() || inner->isGrid() || (inner == &a && tabular(*inner)) ||
+                                        (inner != &a && tabular(*inner));
                 for (const auto& k : inner->kids) {
                     if (!k->inFlowBlock() || k->collapses_through) continue;
+                    if (!from_start && tabular(*k)) continue;
                     next = k.get();
                     if (from_start) break;
                 }
@@ -4805,7 +4909,8 @@ private:
         // Gradients for a mask, each over the whole box (a ring around a countdown): the
         // background and its gradients through them. (Not with images among either.)
         bool gradient_mask = false;
-        if (own_background && s.mask_layers && !s.masked && !s.mask_ring && !s.mask_layers->images.empty()) {
+        const bool group_masked = groupMask(b);   // (the group it begins is masked instead)
+        if (own_background && s.mask_layers && !s.masked && !s.mask_ring && !s.mask_layers->images.empty() && !group_masked) {
             const BackgroundLayers& L = *s.mask_layers;
             gradient_mask = true;
             for (size_t i = 0; i < L.images.size() && gradient_mask; ++i) {
@@ -5888,6 +5993,22 @@ private:
     }
 
     // rotate, scale, then transform's own rotations, scales and skews, about the origin.
+    // mask-image of gradients alone (each over the whole border box) on a box with
+    // something in it: the box and all in it a group, through those gradients' alpha
+    // (wireshark.org's screenshot, faded in from its left). Its own background then isn't
+    // masked again on its own.
+    static bool groupMask(const Box& b) {
+        const ComputedStyle& s = *b.style;
+        if (!s.mask_layers || s.masked || s.mask_ring || s.mask_layers->images.empty() || b.kids.empty() || b.kind == BoxKind::Replaced) return false;
+        if (s.mask_layers->images.size() > 1 && s.mask_composite != 0) return false;
+        const BackgroundLayers& L = *s.mask_layers;
+        for (size_t i = 0; i < L.images.size(); ++i) {
+            const BackgroundSize& sz = L.sizes[i % L.sizes.size()];
+            if (!L.images[i].gradient || sz.kind != BackgroundSize::Kind::Explicit || !sz.width.is_auto || !sz.height.is_auto) return false;
+        }
+        return true;
+    }
+
     bool beginTransform(const Box& b, float x, float y) {
         const ComputedStyle& s = *b.style;
         // filter: blur() on anything but a picture (which blurs itself): the element is a
@@ -5904,7 +6025,12 @@ private:
             }
         const float w = b.outerWidth(), h = b.outerHeight();
         std::shared_ptr<const Contours> shape = s.clip_shape ? clipShapeContours(*s.clip_shape, x, y, w, h) : nullptr;
-        if (!s.linearlyTransformed() && blur == 0 && !shape && !shadows) return false;
+        std::shared_ptr<std::vector<std::shared_ptr<const Gradient>>> masks;
+        if (groupMask(b)) {
+            masks = std::make_shared<std::vector<std::shared_ptr<const Gradient>>>();
+            for (const BackgroundImage& im : s.mask_layers->images) masks->push_back(im.gradient);
+        }
+        if (!s.linearlyTransformed() && blur == 0 && !shape && !shadows && !masks) return false;
         const float ox = x + s.transform_origin[0].resolve(w), oy = y + s.transform_origin[1].resolve(h);
         const double r = s.rotate_deg * M_PI / 180.0;
         const Matrix rotate{static_cast<float>(std::cos(r)), static_cast<float>(std::sin(r)), static_cast<float>(-std::sin(r)), static_cast<float>(std::cos(r)), 0, 0};
@@ -5920,6 +6046,7 @@ private:
         op.transform = m;
         op.blur = blur;
         op.shadows = std::move(shadows);
+        op.masks = std::move(masks);
         if (shape) {
             op.clip_shape = std::move(shape);
             op.clip_even_odd = s.clip_shape->even_odd;

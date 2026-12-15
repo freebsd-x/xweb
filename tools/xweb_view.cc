@@ -3575,6 +3575,36 @@ private:
         return k;
     }
 
+    // The group's picture kept by its mask gradients' alpha (added, as mask-composite's
+    // default), each over the group's box; outside the box, nothing.
+    static void applyGradientMask(web::Raster& out, const web::PaintOp& op, const web::Matrix& to_canvas) {
+        const web::Matrix m = to_canvas.after(op.transform);
+        const web::Point p0 = m.apply(web::Point{op.x, op.y}), p1 = m.apply(web::Point{op.x + op.w, op.y + op.h});
+        const float bx0 = std::min(p0.x, p1.x), by0 = std::min(p0.y, p1.y), bx1 = std::max(p0.x, p1.x), by1 = std::max(p0.y, p1.y);
+        const uint32_t gw = static_cast<uint32_t>(std::clamp(std::lround(bx1 - bx0), 1L, 8192L));
+        const uint32_t gh = static_cast<uint32_t>(std::clamp(std::lround(by1 - by0), 1L, 8192L));
+        std::vector<float> keep(static_cast<size_t>(gw) * gh, 0.0f);
+        for (const auto& g : *op.masks) {
+            if (!g) continue;
+            const web::Raster r = web::renderGradient(*g, op.w, op.h, gw, gh);
+            if (r.width != gw || r.height != gh) continue;
+            for (size_t i = 0; i < keep.size(); ++i) {
+                const float a = r.rgba[i * 4 + 3] / 255.0f;
+                keep[i] = keep[i] + a * (1 - keep[i]);
+            }
+        }
+        for (uint32_t y = 0; y < out.height; ++y)
+            for (uint32_t x = 0; x < out.width; ++x) {
+                const float fx = (static_cast<float>(x) + 0.5f - bx0) * static_cast<float>(gw) / std::max(bx1 - bx0, 1e-3f);
+                const float fy = (static_cast<float>(y) + 0.5f - by0) * static_cast<float>(gh) / std::max(by1 - by0, 1e-3f);
+                float k = 0;
+                if (fx >= 0 && fy >= 0 && fx < static_cast<float>(gw) && fy < static_cast<float>(gh))
+                    k = keep[static_cast<size_t>(fy) * gw + static_cast<size_t>(fx)];
+                uint8_t& a = out.rgba[(static_cast<size_t>(y) * out.width + x) * 4 + 3];
+                a = static_cast<uint8_t>(std::lround(a * k));
+            }
+    }
+
     bool drawTransformed(fbx::xrender::DisplayList& dl, size_t begin, size_t end, Offset at, const web::PaintOp* round = nullptr) {
         // filter: blur(): always drawn as one picture (text too), with room for the blur.
         const float blur = begin < layout_.ops.size() ? layout_.ops[begin].blur : 0;
@@ -3586,6 +3616,8 @@ private:
         const bool spread = blur > 0 || shadows;
         // clip-path: polygon() and the like: always drawn as one picture, cut to the shape.
         const web::PaintOp* shaped = begin < layout_.ops.size() && layout_.ops[begin].clip_shape ? &layout_.ops[begin] : nullptr;
+        // mask-image gradients: drawn as one picture too, kept by their alpha.
+        const web::PaintOp* masked = begin < layout_.ops.size() && layout_.ops[begin].masks && !layout_.ops[begin].masks->empty() ? &layout_.ops[begin] : nullptr;
         bool text = false, plain = true, unshaped = false;
         float l = INFINITY, t = INFINITY, r = -INFINITY, b = -INFINITY;
         eachTransformed(begin, end, [&](const web::PaintOp& op, const web::Matrix& m) {
@@ -3620,7 +3652,7 @@ private:
         // Covering a rounded clip (toss.im's hero video, scaled down into its round-cornered
         // box): drawn as one picture of the clip's area, its corners rounded like the box's.
         constexpr float kSlack = 0.5f;
-        const bool rounded = round && !text && !spread && l <= round->x + kSlack && t <= round->y + kSlack && r >= round->x + round->w - kSlack &&
+        const bool rounded = round && !text && !spread && !masked && l <= round->x + kSlack && t <= round->y + kSlack && r >= round->x + round->w - kSlack &&
                              b >= round->y + round->h - kSlack && round->w > 0 && round->h > 0;
         if (rounded) {
             l = round->x;
@@ -3628,8 +3660,8 @@ private:
             r = round->x + round->w;
             b = round->y + round->h;
         }
-        if (text && (plain || unshaped) && !spread && !shaped) return false;
-        if (!text && !rounded && !spread && !shaped && drawScaled(dl, begin, end, at)) return true;
+        if (text && (plain || unshaped) && !spread && !shaped && !masked) return false;
+        if (!text && !rounded && !spread && !shaped && !masked && drawScaled(dl, begin, end, at)) return true;
         if (!(r > l && b > t) || !std::isfinite(l) || !std::isfinite(t) || !std::isfinite(r) || !std::isfinite(b)) return true;
         if (text) {
             // Only what can be seen, in steps of 512 px: sharp text of a whole page turned
@@ -3654,7 +3686,8 @@ private:
         // anew on the CPU for each layout, which was most of what the browser spent.
         const float rx = rounded ? round->radius : 0, ry = rounded ? (round->radius_y > 0 ? round->radius_y : round->radius) : 0;
         const std::string key = "t:" + groupKey(begin, end) + ":" + keyNum(l) + "," + keyNum(t) + ":" + keyNum(pw) + "x" + keyNum(ph) +
-                                (rounded ? ":r" + keyNum(rx) + "," + keyNum(ry) : std::string()) + (shaped ? ":s" + shapeKey(*shaped) : std::string());
+                                (rounded ? ":r" + keyNum(rx) + "," + keyNum(ry) : std::string()) + (shaped ? ":s" + shapeKey(*shaped) : std::string()) +
+                                (masked ? ":m" + keyNum(static_cast<float>(reinterpret_cast<uintptr_t>(masked->masks.get()) & 0xffffff)) + "," + keyNum(masked->x) + "," + keyNum(masked->y) + "," + keyNum(masked->w) + "," + keyNum(masked->h) : std::string());
         const web::Matrix to_canvas = web::Matrix::scaling(static_cast<float>(pw) / (r - l), static_cast<float>(ph) / (b - t)).after(web::Matrix::translate(-l, -t));
         const float shown_w = r - l, shown_h = b - t;
         const CachedRaster* drawn = cached(key, [&, pw = pw, ph = ph] {
@@ -3676,6 +3709,7 @@ private:
                 for (size_t i = 0, n = static_cast<size_t>(out.width) * out.height; i < n; ++i)
                     out.rgba[i * 4 + 3] = static_cast<uint8_t>(std::lround(out.rgba[i * 4 + 3] * std::clamp(cover[i * 4 + 3], 0.0f, 1.0f)));
             }
+            if (masked && out.width > 0 && out.height > 0) applyGradientMask(out, *masked, to_canvas);
             return out;
         });
         if (drawn) drawRaster(dl, *drawn, l + at.x_, t + at.y_, r - l, b - t);

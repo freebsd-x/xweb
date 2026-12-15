@@ -835,6 +835,41 @@ TEST(Grid, ClampPlusALengthResolvesAgainstTheWidth) {
     EXPECT_FLOAT_EQ(r.box("p").w, 42);
 }
 
+TEST(Grid, ColumnSubgridTakesItsGridsColumns) {
+    // libreoffice.org: everything on the page's columns through `grid-template-columns:
+    // subgrid`, and a named span past the explicit grid (`1 / span fr`) crossing them all.
+    const auto r = layout("<div style='display:grid;width:600px;grid-template-columns:[full-start] 50px [col-start] 1fr 1fr [col-end] 50px [full-end];column-gap:20px'>"
+                          "<div style='grid-column:full;display:grid;grid-template-columns:subgrid'><div id=c style=grid-column:col>c</div>"
+                          "<div id=s style='grid-column:2 / span 1'>s</div></div></div>"
+                          "<div style='display:grid;width:300px;grid-template-columns:auto 1fr'><p id=h style='grid-column:1 / span fr;margin:0'>h</p></div>");
+    EXPECT_FLOAT_EQ(r.box("c").x, 70);
+    EXPECT_FLOAT_EQ(r.box("c").w, 460);
+    EXPECT_FLOAT_EQ(r.box("s").x, 70);
+    EXPECT_FLOAT_EQ(r.box("s").w, 220);
+    EXPECT_FLOAT_EQ(r.box("h").w, 300);
+}
+
+TEST(Table, SpareWidthGoesToPercentColumnsWithNoAutoOnes) {
+    // inkscape.org's `width: 1%` cards in a full-width table; a 600px table's 10% and 20%.
+    const auto r = layout("<table style='width:600px;border-spacing:0'><tr><td id=a style='width:10%;padding:0'>a</td><td id=b style='width:20%;padding:0'>b</td></tr></table>");
+    EXPECT_NEAR(r.box("a").w, 200, 0.5f);
+    EXPECT_NEAR(r.box("b").w, 400, 0.5f);
+}
+
+TEST(Positioned, ShrinkToFitInItsContainingBlockNotItsParent) {
+    // edaily.co.kr's date, absolutely positioned in a 0px wide wrapper: a word a line.
+    const auto r = layout("<div style='position:relative;width:500px'><div style=width:0><div id=d style='position:absolute;left:10px'>aa bb cc</div></div></div>");
+    EXPECT_GT(r.box("d").w, 30);
+    EXPECT_LT(r.box("d").h, 25);
+}
+
+TEST(Inline, AnInlineBlockEndingInATableSitsOnItsBottomEdge) {
+    // gimp.org's title: rows of a table, in an inline-block beside "GIMP". A table's lines
+    // aren't the inline-block's: the line before it, else its bottom edge, is its baseline.
+    const auto r = layout("<div id=l style='font-size:10px;line-height:10px'>x<span id=ib style=display:inline-block><span style=display:table-row>a</span><span style=display:table-row>b</span></span></div>");
+    EXPECT_FLOAT_EQ(r.box("ib").y + r.box("ib").h, r.box("l").y + r.box("l").h - (r.box("l").h - r.box("ib").h));
+}
+
 TEST(Grid, NamedAreasPlaceItems) {
     const auto r = layout("<!doctype html><style>body{margin:0}#g{display:grid;grid-template:'h h' 10px 'n m' 20px / 50px 1fr}"
                           "#m{grid-area:m}#h{grid-area:h}#n{grid-area:n}</style><div id=g><div id=m></div><div id=n></div><div id=h></div></div>", 300);
@@ -1061,6 +1096,19 @@ TEST(Paint, ADropShadowIsAGroupAndAStackingContext) {
     EXPECT_FLOAT_EQ((*group->shadows)[0].amount, 1);
     EXPECT_GT(red_at, header_at);   // over the header's background, not under it
     EXPECT_GT(red_at, group_at);    // inside the group
+}
+
+// mask-image gradients on a box with things in it: a group kept by their alpha
+// (wireshark.org's screenshot, faded in from the left), its own background not masked twice.
+TEST(Paint, AGradientMaskIsAGroup) {
+    const auto r = layout("<style>body{margin:0}</style><div id=m style='width:100px;height:50px;background:#00f;"
+                          "mask-image:linear-gradient(to right, transparent, black)'><img style=width:10px;height:10px></div>");
+    const PaintOp* group = nullptr;
+    for (const PaintOp& op : r.page.ops)
+        if (op.kind == PaintKind::TransformBegin && op.masks) group = &op;
+    ASSERT_TRUE(group);
+    EXPECT_EQ(group->masks->size(), 1u);
+    EXPECT_FLOAT_EQ(group->w, 100);
 }
 
 // filter: blur() on a box (not a picture): a group carrying the blur, untransformed.

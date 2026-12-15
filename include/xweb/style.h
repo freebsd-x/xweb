@@ -115,6 +115,9 @@ struct GridTrackList {
     std::vector<std::string> names_after_repeat;
     size_t repeat_at = 0;
     bool auto_fit = false;
+    // `subgrid`: the tracks of the grid it's in, those it spans (columns only, so far);
+    // where it isn't in one, none.
+    bool subgrid = false;
 };
 
 struct GridAreaRect { int row_start = 0, row_end = 0, column_start = 0, column_end = 0; };

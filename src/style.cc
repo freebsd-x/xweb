@@ -4748,6 +4748,15 @@ private:
         bool ok = false;
         if (p == "grid-template-columns" || p == "grid-template-rows") {
             auto& into = p == "grid-template-rows" ? s.grid_rows : s.grid_columns;
+            size_t first = 0;
+            skipWs(v, first);
+            if (p == "grid-template-columns" && first < v.size() && v[first].type == TokenType::Ident && lower(v[first].text) == "subgrid") {
+                // (Its own line names after it aren't kept.)
+                auto list = std::make_shared<GridTrackList>();
+                list->subgrid = true;
+                into = std::move(list);
+                return true;
+            }
             if (kw == "none" || kw == "subgrid" || kw == "masonry") {
                 into.reset();
                 return true;

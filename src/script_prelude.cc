@@ -2921,6 +2921,21 @@ const char* const kScriptPrelude = R"JS(
     global.Animation = Animation;
   }
 
+  // An input's list: the <datalist> its list attribute names, in its own tree, or null
+  // (libreoffice.org's language picker read list.id, and its script stopped there).
+  if (typeof HTMLInputElement === 'function' && !('list' in HTMLInputElement.prototype)) {
+    Object.defineProperty(HTMLInputElement.prototype, 'list', {
+      get() {
+        const id = this.getAttribute('list');
+        if (!id) return null;
+        const root = this.getRootNode();
+        const found = root && typeof root.getElementById === 'function' ? root.getElementById(id) : document.getElementById(id);
+        return found && found.localName === 'datalist' ? found : null;
+      },
+      configurable: true, enumerable: true,
+    });
+  }
+
   // Constraint validation: validity, setCustomValidity, checkValidity, for the form
   // controls, and ElementInternals for form-associated custom elements.
   if (typeof Element === 'function' && typeof HTMLInputElement === 'function' && !HTMLInputElement.prototype.setCustomValidity) {

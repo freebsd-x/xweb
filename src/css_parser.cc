@@ -738,7 +738,7 @@ bool declarationSupported(const std::string& name, const std::vector<Token>& val
         if (t.type == TokenType::Function) {
             for (const char* f : {"conic-gradient", "linear-gradient", "radial-gradient", "anchor", "image-set"})
                 if (text == f) return false;
-        } else if (t.type == TokenType::Ident && (text == "subgrid" || text == "masonry" || text == "sticky" || text == "from")) {
+        } else if (t.type == TokenType::Ident && (text == "masonry" || text == "sticky" || text == "from")) {
             return false;
         }
     }

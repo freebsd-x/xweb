@@ -555,6 +555,13 @@ TEST(Script, CryptoAndIntl) {
         EXPECT_NE(p.console.find(want), std::string::npos) << want << "\n" << p.console;
 }
 
+TEST(Script, AnInputsListIsItsDatalist) {
+    Page p(R"(<body><datalist id=d><option value=a></datalist><input id=i list=d><input id=j list=nope><input id=k><div id=x></div><input id=m list=x>
+        <script>const g = id => document.getElementById(id).list;
+        console.log('list', g('i') && g('i').id, g('j'), g('k'), g('m'));</script>)");
+    EXPECT_NE(p.console.find("log:list d null null null\n"), std::string::npos) << p.console;
+}
+
 TEST(Script, RelativeTimesShortAndNarrowAsChromeWritesThem) {
     // eleventy's "1w" badge (narrow) came out "1 wk."; the strings are Chromium's.
     Page p(R"(<body><script>
