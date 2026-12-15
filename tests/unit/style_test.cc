@@ -592,6 +592,31 @@ TEST(Selectors, CheckedFollowsTheControlsState) {
     EXPECT_NE(styled.styleOf(find("o1"))->color, kBlue);
 }
 
+TEST(Selectors, PlaceholderShownWhileTheFieldIsEmpty) {
+    // htmx.org's search box: narrow till typed in (.search-box:not(:placeholder-shown)).
+    auto doc = parseHtml("<style>input, textarea{color:red} :placeholder-shown{color:blue}</style>"
+                         "<input id=a placeholder=x><input id=b placeholder=x value=v><input id=c><textarea id=d placeholder=y></textarea>"
+                         "<input id=e placeholder=x>");
+    const auto find = [&](const char* id) {
+        std::vector<Node*> todo{doc->root()};
+        while (!todo.empty()) {
+            Node* n = todo.back();
+            todo.pop_back();
+            if (const std::string* v = n->attr("id"); v && *v == id) return n;
+            for (Node* c : n->children) todo.push_back(c);
+        }
+        return static_cast<Node*>(nullptr);
+    };
+    FormState forms;
+    forms.setValue(find("e"), "typed");
+    const StyledDocument styled(*doc, css::MediaContext{800, 600}, {}, {}, &forms);
+    EXPECT_EQ(styled.styleOf(find("a"))->color, kBlue);
+    EXPECT_EQ(styled.styleOf(find("b"))->color, kRed);
+    EXPECT_EQ(styled.styleOf(find("c"))->color, kRed);
+    EXPECT_EQ(styled.styleOf(find("d"))->color, kBlue);
+    EXPECT_EQ(styled.styleOf(find("e"))->color, kRed);
+}
+
 TEST(Pseudo, PlaceholderHasItsOwnStyle) {
     auto doc = parseHtml("<style>.t::placeholder{color:transparent} .o::placeholder{opacity:0} .f::placeholder{font-style:italic}</style>"
                          "<input id=a placeholder=x class=t><textarea id=b placeholder=y class=o></textarea><input id=c placeholder=z class=f><input id=d>");

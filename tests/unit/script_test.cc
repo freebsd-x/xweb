@@ -555,6 +555,19 @@ TEST(Script, CryptoAndIntl) {
         EXPECT_NE(p.console.find(want), std::string::npos) << want << "\n" << p.console;
 }
 
+TEST(Script, RelativeTimesShortAndNarrowAsChromeWritesThem) {
+    // eleventy's "1w" badge (narrow) came out "1 wk."; the strings are Chromium's.
+    Page p(R"(<body><script>
+        const f = (style, numeric) => new Intl.RelativeTimeFormat('en', {style, numeric});
+        console.log('rel', [f('narrow').format(-1, 'week'), f('narrow').format(2, 'hours'), f('narrow').format(-3, 'days'), f('narrow').format(1, 'year'),
+                            f('short').format(-3, 'quarter'), f('short').format(1, 'quarter'), f('short').format(-2, 'day'),
+                            f('narrow', 'auto').format(1, 'week'), f('short', 'auto').format(-1, 'year'), f('long', 'auto').format(0, 'quarter'),
+                            f('narrow', 'auto').format(-1, 'day'), f('narrow', 'auto').format(-1, 'hour')].join('|'));
+        </script>)");
+    EXPECT_NE(p.console.find("log:rel 1w ago|in 2h|3d ago|in 1y|3 qtrs. ago|in 1 qtr.|2 days ago|next wk.|last yr.|this quarter|yesterday|1h ago\n"),
+              std::string::npos) << p.console;
+}
+
 TEST(Script, IntlInKoreanWhenAskedFor) {
     // A Korean page's own dates, as Chrome writes them (yna.co.kr's "2026.11.28 (토)" came
     // out "(Sat)"). The expected strings are Node's (the same ICU data as Chrome).

@@ -2348,7 +2348,7 @@ struct PartRule {
 // The rules of one tree: the user agent's, the document's, or a shadow root's. A shadow
 // tree's rules only reach into it, and to its host through :host.
 struct ScopeRules {
-    Buckets normal, before, after, placeholder, backdrop;
+    Buckets normal, before, after, placeholder, backdrop, marker;
     std::vector<IndexedSelector> host;      // rules whose subject is :host(...)
     std::deque<SlottedRule> slotted;
     std::deque<PartRule> parts;             // aimed at shadow trees of this tree's elements
@@ -2763,6 +2763,7 @@ public:
         out_.after_ = previous.after_;
         out_.placeholder_ = previous.placeholder_;
         out_.backdrop_ = previous.backdrop_;
+        out_.marker_ = previous.marker_;
         moveKept();
         out_.keys_ = previous.keys_;
         out_.has_prints_ = previous.has_prints_;
@@ -2802,6 +2803,7 @@ public:
             out_.after_.erase(e);
             out_.placeholder_.erase(e);
             out_.backdrop_.erase(e);
+            out_.marker_.erase(e);
             out_.has_prints_.erase(e);
             todo.insert(todo.end(), e->children.begin(), e->children.end());
         }
@@ -2933,6 +2935,7 @@ public:
                         out_.after_.erase(e);
                         out_.placeholder_.erase(e);
                         out_.backdrop_.erase(e);
+                        out_.marker_.erase(e);
                         out_.has_prints_.erase(e);
                     }
                     todo.insert(todo.end(), e->children.begin(), e->children.end());
@@ -3097,6 +3100,7 @@ public:
         out_.after_ = previous.after_;
         out_.placeholder_ = previous.placeholder_;
         out_.backdrop_ = previous.backdrop_;
+        out_.marker_ = previous.marker_;
         out_.keys_ = previous.keys_;
         out_.has_prints_ = previous.has_prints_;
         out_.uses_counters_ = previous.uses_counters_;
@@ -3409,6 +3413,7 @@ private:
             else if (s.name == "after") buckets = &target_->after;
             else if (s.name == "placeholder") buckets = &target_->placeholder;
             else if (s.name == "backdrop") buckets = &target_->backdrop;
+            else if (s.name == "marker") buckets = &target_->marker;
             else if (s.name == "slotted" && target_host_) {
                 SlottedRule r{sel, &s, &rule, origin, ++order_};
                 auto& simple = r.slot_side.parts.back().simple;
@@ -3435,7 +3440,7 @@ private:
                 target_->parts.push_back(std::move(r));
                 return;
             } else {
-                return;   // ::marker, ::placeholder and so on: nothing to style yet
+                return;   // ::selection, ::first-line and so on: nothing to style yet
             }
         }
         IndexedSelector entry{&sel, &rule, origin, ++order_};
@@ -3857,6 +3862,7 @@ private:
             }
             return el->attr("checked") != nullptr || el->attr("selected") != nullptr;
         }
+        if (n == "placeholder-shown") return placeholderShown(el, out_.forms_);   // (htmx.org's search box, narrow till typed in)
         if (n == "disabled") return el->attr("disabled") != nullptr;
         if (n == "enabled") return (el->isHtml("input") || el->isHtml("button") || el->isHtml("select") || el->isHtml("textarea")) && !el->attr("disabled");
         if (n == "lang") {
@@ -6949,6 +6955,7 @@ private:
             }
             const ControlKind k = controlKind(el);
             if (k == ControlKind::Checkbox || k == ControlKind::Radio) h = mix(h, f->checked(el) ? 2 : 3);
+            if (isTypedInto(k) && el->attr("placeholder")) h = mix(h, placeholderShown(el, f) ? 5 : 6);   // (:placeholder-shown)
             if (el->isHtml("option")) {
                 const Node* sel = el->parent;
                 if (sel && sel->isHtml("optgroup")) sel = sel->parent;
@@ -7568,7 +7575,7 @@ private:
                 lengths_.root_line_height = kept->usedLineHeight();
             }
             for (auto [from, to] : {std::pair{&previous_->before_, &out_.before_}, std::pair{&previous_->after_, &out_.after_},
-                                    std::pair{&previous_->placeholder_, &out_.placeholder_}, std::pair{&previous_->backdrop_, &out_.backdrop_}})
+                                    std::pair{&previous_->placeholder_, &out_.placeholder_}, std::pair{&previous_->backdrop_, &out_.backdrop_}, std::pair{&previous_->marker_, &out_.marker_}})
                 if (const auto it = from->find(el); it != from->end()) (*to)[el] = keep(it->second);
         }
         static const bool dbg = std::getenv("XWEB_DEBUG_RESTYLE") != nullptr;
@@ -7614,6 +7621,9 @@ private:
                 resolvePseudo(el, s, ua_p_->rules->placeholder, scope->rules->placeholder, scope->host_el, out_.placeholder_, false);
             if (el->dialog_modal)
                 resolvePseudo(el, s, ua_p_->rules->backdrop, scope->rules->backdrop, scope->host_el, out_.backdrop_, false);
+            // A list item's ::marker, if a rule styles it (its colour, its content).
+            if (s.display == Display::ListItem)
+                resolvePseudo(el, s, ua_p_->rules->marker, scope->rules->marker, scope->host_el, out_.marker_, false);
         }
         lengths_.ch_asked = outer_asked;
         if (kept && previous_->font_users_.count(el)) font_asked = true;
@@ -7634,6 +7644,7 @@ private:
             out_.after_.erase(el);
             out_.placeholder_.erase(el);
             out_.backdrop_.erase(el);
+            out_.marker_.erase(el);
             out_.has_prints_.erase(el);
         }
         const size_t kept_before = dbg_kept_;
@@ -7707,7 +7718,7 @@ private:
     // The styles as copied from the earlier document, where they're let go.
     void moveKept() {
         if (moving_.empty()) return;
-        for (auto* map : {&out_.styles_, &out_.before_, &out_.after_, &out_.placeholder_, &out_.backdrop_})
+        for (auto* map : {&out_.styles_, &out_.before_, &out_.after_, &out_.placeholder_, &out_.backdrop_, &out_.marker_})
             for (auto& [el, style] : *map) style = moved(style);
     }
     // Holds the storage of those it keeps styles from; past kKeptGenerations of them, the
@@ -7908,7 +7919,7 @@ bool showsAsBefore(const std::vector<const Node*>& roots, const StyledDocument& 
         const ComputedStyle *a = before.styleOf(n), *b = now.styleOf(n);
         if (!a != !b) return false;
         if (a && a != b && (a->display != b->display || a->position != b->position || a->float_side != b->float_side)) return false;
-        if (!before.beforeOf(n) != !now.beforeOf(n) || !before.afterOf(n) != !now.afterOf(n)) return false;
+        if (!before.beforeOf(n) != !now.beforeOf(n) || !before.afterOf(n) != !now.afterOf(n) || !before.markerOf(n) != !now.markerOf(n)) return false;
         if (!a) continue;   // (not shown: nor anything in it)
         todo.insert(todo.end(), n->children.begin(), n->children.end());
     }
@@ -8047,6 +8058,11 @@ const ComputedStyle* StyledDocument::beforeOf(const Node* element) const {
         if (const auto o = overlay_[1].find(element); o != overlay_[1].end()) return o->second.get();
     const auto it = before_.find(element);
     return it == before_.end() ? nullptr : it->second;
+}
+
+const ComputedStyle* StyledDocument::markerOf(const Node* element) const {
+    const auto it = marker_.find(element);
+    return it == marker_.end() ? nullptr : it->second;
 }
 
 const ComputedStyle* StyledDocument::backdropOf(const Node* element) const {

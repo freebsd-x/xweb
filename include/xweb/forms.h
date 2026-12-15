@@ -32,6 +32,9 @@ enum class ControlKind {
 
 [[nodiscard]] ControlKind controlKind(const Node* n);
 [[nodiscard]] inline bool isTypedInto(ControlKind k) { return k == ControlKind::Text || k == ControlKind::Password || k == ControlKind::TextArea; }
+class FormState;
+// :placeholder-shown: a field typed into, with a placeholder, and nothing in it now.
+[[nodiscard]] bool placeholderShown(const Node* control, const FormState* forms);
 // Disabled itself, or inside a disabled <fieldset> (but not in its first <legend>).
 [[nodiscard]] bool isDisabled(const Node* control);
 // The form it belongs to: its form="" attribute's, or the nearest <form> around it.

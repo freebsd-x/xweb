@@ -2506,14 +2506,18 @@ const char* const kScriptPrelude = R"JS(
           const word = { second: '초', minute: '분', hour: '시간', day: '일', week: '주', month: '개월', quarter: '분기', year: '년' }[unit] || unit;
           return new NumberFormat().format(Math.abs(v)) + word + (v < 0 || Object.is(v, -0) ? ' 전' : ' 후');
         }
+        // CLDR's English, as Chromium has it: short "3 wk. ago", narrow "3w ago" (eleventy's
+        // news badge "1w"); last, this and next by the short names in both.
+        const long = this._style === 'long', narrow = this._style === 'narrow';
         if (this._numeric === 'auto') {
-          const words = { day: { '-1': 'yesterday', '0': 'today', '1': 'tomorrow' }, year: { '-1': 'last year', '0': 'this year', '1': 'next year' },
-                          month: { '-1': 'last month', '0': 'this month', '1': 'next month' }, week: { '-1': 'last week', '0': 'this week', '1': 'next week' },
-                          second: { '0': 'now' }, minute: { '0': 'this minute' }, hour: { '0': 'this hour' } };
+          const near = long ? { year: 'year', quarter: 'quarter', month: 'month', week: 'week' } : { year: 'yr.', quarter: 'qtr.', month: 'mo.', week: 'wk.' };
+          if (near[unit] && (v === -1 || v === 0 || v === 1)) return ['last ', 'this ', 'next '][v + 1] + near[unit];
+          const words = { day: { '-1': 'yesterday', '0': 'today', '1': 'tomorrow' }, second: { '0': 'now' }, minute: { '0': 'this minute' }, hour: { '0': 'this hour' } };
           if (words[unit] && words[unit][String(v)] !== undefined) return words[unit][String(v)];
         }
-        const n = Math.abs(v), label = n === 1 ? unit : unit + 's';
-        const shown = new NumberFormat().format(n) + ' ' + (this._style === 'long' ? label : { second: 'sec.', minute: 'min.', hour: 'hr.', day: n === 1 ? 'day' : 'days', week: 'wk.', month: 'mo.', year: 'yr.', quarter: 'qtr.' }[unit] || label);
+        const n = Math.abs(v), label = n === 1 ? unit : unit + 's', number = new NumberFormat().format(n);
+        const shown = narrow ? number + ({ second: 's', minute: 'm', hour: 'h', day: 'd', week: 'w', month: 'mo', year: 'y', quarter: 'q' }[unit] || ' ' + label) :
+          number + ' ' + (long ? label : { second: 'sec.', minute: 'min.', hour: 'hr.', day: n === 1 ? 'day' : 'days', week: 'wk.', month: 'mo.', year: 'yr.', quarter: n === 1 ? 'qtr.' : 'qtrs.' }[unit] || label);
         return v < 0 || Object.is(v, -0) ? shown + ' ago' : 'in ' + shown;
       }
       formatToParts(v, unit) { return [{ type: 'literal', value: this.format(v, unit) }]; }

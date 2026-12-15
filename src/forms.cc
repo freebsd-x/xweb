@@ -101,6 +101,16 @@ bool isSubmitButton(ControlKind k) { return k == ControlKind::Submit || k == Con
 
 }  // namespace
 
+bool placeholderShown(const Node* control, const FormState* forms) {
+    if (!control || !isTypedInto(controlKind(control))) return false;
+    const std::string* placeholder = control->attr("placeholder");
+    if (!placeholder || placeholder->empty()) return false;
+    if (forms) return forms->value(control).empty();
+    if (control->isHtml("textarea")) return control->textContent().empty();
+    const std::string* value = control->attr("value");
+    return !value || value->empty();
+}
+
 ControlKind controlKind(const Node* n) {
     if (!n || !n->isElement() || n->ns != Namespace::Html) return ControlKind::None;
     if (n->name == "textarea") return ControlKind::TextArea;

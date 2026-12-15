@@ -222,8 +222,37 @@ TEST(Lists, CssCounters) {
 TEST(Lists, Markers) {
     const auto r = layout("<ul><li>a<li>b</ul><ol start=4><li>c<li value=9>d<li>e</ol><ol style=list-style-type:upper-roman><li>f</ol><ul style=list-style:none><li>g</ul>");
     const auto t = r.texts();
-    const std::vector<std::string> expected{"\xE2\x80\xA2", "a", "\xE2\x80\xA2", "b", "4.", "c", "9.", "d", "10.", "e", "I.", "f", "g"};
+    const std::vector<std::string> expected{"a", "b", "4.", "c", "9.", "d", "10.", "e", "I.", "f", "g"};
     EXPECT_EQ(t, expected);
+    // Discs are drawn, round, as Blink draws them: not the • glyph, half their size.
+    int discs = 0;
+    for (const PaintOp& op : r.page.ops)
+        if (op.kind == PaintKind::Rect && op.radius > 0 && op.w == op.h && op.radius == op.w / 2) ++discs;
+    EXPECT_EQ(discs, 2);
+}
+
+TEST(Lists, MarkersSitOutsideTheBorderBoxAndTakeTheirOwnStyle) {
+    // Outside the item's border box, whatever its padding (Chromium's); a ::marker's
+    // content and colour (jquery.com's grey "●"), its end right against that edge.
+    const auto r = layout("<style>.m li::marker{content:'*';color:red}</style>"
+                          "<ul style=padding-left:40px><li id=p style=padding-left:30px>a</ul>"
+                          "<ul class=m style=padding-left:40px><li id=q style=padding-left:12px>b</ul>");
+    const auto p = r.box("p"), q = r.box("q");
+    bool disc = false, star = false;
+    for (const PaintOp& op : r.page.ops) {
+        if (op.kind == PaintKind::Rect && op.radius > 0 && op.y < p.y + p.h) {
+            disc = true;
+            EXPECT_LT(op.x + op.w, p.x);
+            EXPECT_GT(op.x + op.w, p.x - 12);
+        }
+        if (op.kind == PaintKind::Text && op.text == "*") {
+            star = true;
+            EXPECT_FLOAT_EQ(op.x + 5, q.x);   // (5px a character here)
+            EXPECT_EQ(op.color, (Color{255, 0, 0, 255}));
+        }
+    }
+    EXPECT_TRUE(disc);
+    EXPECT_TRUE(star);
 }
 
 TEST(Positioned, OutOfFlow) {
@@ -930,9 +959,11 @@ TEST(Forms, BorderBoxInputsInFlexAndGridKeepTheirWidth) {
 
 TEST(Inline, DetailsShowsOnlyItsSummaryUntilOpen) {
     const auto closed = layout("<details><summary>Sum</summary><p>Body</p></details>");
-    EXPECT_EQ(closed.texts(), (std::vector<std::string>{"\xE2\x96\xB8 Sum"}));
+    EXPECT_EQ(closed.texts(), (std::vector<std::string>{"\xE2\x96\xB6", "Sum"}));   // (▶, Chromium's size: see addChildren)
     const auto open = layout("<details open><summary>Sum</summary><p>Body</p></details>");
-    EXPECT_EQ(open.texts(), (std::vector<std::string>{"\xE2\x96\xBE Sum", "Body"}));
+    EXPECT_EQ(open.texts(), (std::vector<std::string>{"\xE2\x96\xBC", "Sum", "Body"}));
+    const auto own = layout("<style>summary::marker{content:'+ '}</style><details><summary>Sum</summary></details>");
+    EXPECT_EQ(own.texts(), (std::vector<std::string>{"+ ", "Sum"}));   // (its ::marker's content in place of ▶)
     // A summary laid out as something else has no marker.
     const auto flex = layout("<details><summary style=display:flex>Sum</summary>x</details>");
     EXPECT_EQ(flex.texts(), (std::vector<std::string>{"Sum"}));

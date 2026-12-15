@@ -690,11 +690,28 @@ private:
     void addChildren(const Node* el, const ComputedStyle& style, Box& box, int depth, int& counter) {
         const size_t counter_mark = counter_scopes_.size();
         // A disclosure marker sits inside, on the line, as text would, before ::before.
-        if (style.display == Display::ListItem && isDisclosure(style.list_style)) {
+        // As Chromium draws it: a triangle two thirds of the font size on a side, on the
+        // baseline, in a space 1.0594em wide whatever the font (its ▸ was a small glyph
+        // of whichever font had it, and the text right up against it). DejaVu's ▶ and ▼
+        // are that triangle; letter-spacing makes up the rest.
+        const ComputedStyle* own_marker = style.display == Display::ListItem ? styles_.markerOf(el) : nullptr;
+        if (own_marker && own_marker->has_content && isDisclosure(style.list_style)) {
+            if (!own_marker->content.empty()) {
+                auto t = std::make_unique<Box>();
+                t->kind = BoxKind::Text;
+                t->style = own_marker;
+                t->text = own_marker->content;
+                box.kids.push_back(std::move(t));
+            }
+        } else if (style.display == Display::ListItem && isDisclosure(style.list_style)) {
             auto t = std::make_unique<Box>();
             t->kind = BoxKind::Text;
-            t->style = &style;
-            t->text = markerText(style.list_style, 0) + " ";
+            auto* marker = const_cast<ComputedStyle*>(anonymousStyle(style, Display::Inline));
+            marker->font_family = "DejaVu Sans";
+            marker->letter_spacing = 0;
+            t->text = style.list_style == ListStyle::DisclosureOpen ? "\xE2\x96\xBC" : "\xE2\x96\xB6";   // ▼ ▶
+            marker->letter_spacing = std::max(0.0f, style.font_size * 1.0594f - text_.width(t->text, fontOf(*marker)));
+            t->style = marker;
             box.kids.push_back(std::move(t));
         }
         if (const ComputedStyle* before = styles_.beforeOf(el)) box.kids.push_back(pseudoBox(*before));
@@ -5483,10 +5500,14 @@ private:
         const ComputedStyle& s = *b.style;
         if (s.display != Display::ListItem || s.hidden || places_only_) return;
         if (isDisclosure(s.list_style)) return;   // inside, as text
-        const std::string marker = markerText(s.list_style, b.list_number);
+        // Its ::marker: its own content (a string, with no space after it as the list
+        // style's have) and colour and font (jquery.com's grey "●").
+        const ComputedStyle* ms = b.node ? styles_.markerOf(b.node) : nullptr;
+        const bool own = ms && ms->has_content;
+        const std::string marker = own ? ms->content : markerText(s.list_style, b.list_number);
         if (marker.empty()) return;
-        const FontSpec font = fontOf(s);
-        const float width = text_.width(marker, font);
+        const ComputedStyle& ts = ms ? *ms : s;
+        const FontSpec font = fontOf(s), mfont = fontOf(ts);
         // On the first line of content, or where it would be if there's none.
         float top = cy + (lineHeightOf(s) - (text_.ascent(font) + text_.descent(font))) / 2;
         const Box* first = &b;
@@ -5503,7 +5524,40 @@ private:
             first = next;
         }
         if (first && !first->fragments.empty() && !first->fragments.front().atomic) top = origin + first->fragments.front().box_top;
-        addText(cx - width - 6, top, marker, s, opacity);
+        const float baseline = top + text_.ascent(font);
+        // Outside: against the border box's start, not its content's (Chromium's, whatever
+        // the item's padding or border).
+        const float edge = cx - b.border[Left] - b.padding[Left];
+        const ListStyle ls = s.list_style;
+        if (!own && (ls == ListStyle::Disc || ls == ListStyle::Circle || ls == ListStyle::Square)) {
+            // Drawn, as Blink does (ListMarker::RelativeSymbolMarkerRect and its margins):
+            // a shape a third of the ascent across, the glyph • was half its size.
+            const int ascent = static_cast<int>(std::lround(text_.ascent(mfont)));
+            const int offset = ascent * 2 / 3;
+            const float d = static_cast<float>((offset + 1) / 2);
+            const float bx = edge - static_cast<float>(offset) - 7 + 1;
+            const float by = baseline - static_cast<float>(ascent) + static_cast<float>(3 * (ascent - offset) / 2);
+            // (In the text's fill colour, as Blink paints it: -webkit-text-fill-color too.)
+            const Color c = faded(ts.has_text_fill ? ts.text_fill : ts.color, opacity);
+            if (ls == ListStyle::Square) addRect(bx, by, d, d, c);
+            else if (ls == ListStyle::Disc) addRect(bx, by, d, d, c, d / 2);
+            else {
+                auto p = std::make_shared<BoxPaint>();
+                p->part = BoxPaint::Part::Border;
+                p->w = p->h = d + 1;
+                for (int i = 0; i < 4; ++i) {
+                    p->border[i] = 1;
+                    p->colors[i] = c;
+                    p->styles[i] = BorderStyle::Solid;
+                    p->radii[i][0] = p->radii[i][1] = (d + 1) / 2;
+                }
+                addBoxPaint(bx - 0.5f, by - 0.5f, d + 1, d + 1, std::move(p));
+            }
+            return;
+        }
+        // Text: ending at that edge, its suffix's space and all.
+        const float width = text_.width(own ? marker : marker + " ", mfont);
+        addText(edge - width, baseline - text_.ascent(mfont), marker, ts, opacity);
     }
 
     // clip-path: inset(...) and clip: rect(...): the box and all of it inside that

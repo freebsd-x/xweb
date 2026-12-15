@@ -527,6 +527,8 @@ public:
     [[nodiscard]] const ComputedStyle* afterOf(const Node* element) const;
     // An <input> or <textarea>'s ::placeholder, if a rule styles it.
     [[nodiscard]] const ComputedStyle* placeholderOf(const Node* element) const;
+    // A list item's ::marker, if a rule styles it.
+    [[nodiscard]] const ComputedStyle* markerOf(const Node* element) const;
     // A modal <dialog>'s ::backdrop.
     [[nodiscard]] const ComputedStyle* backdropOf(const Node* element) const;
     [[nodiscard]] bool usesCounters() const { return uses_counters_; }
@@ -580,7 +582,7 @@ private:
     ChMeasure measure_ch_;
     const class FormState* forms_ = nullptr;
     NodeMap<const ComputedStyle*> styles_;
-    NodeMap<const ComputedStyle*> before_, after_, placeholder_, backdrop_;
+    NodeMap<const ComputedStyle*> before_, after_, placeholder_, backdrop_, marker_;
     std::shared_ptr<std::deque<ComputedStyle>> storage_ = std::make_shared<std::deque<ComputedStyle>>();
     // Earlier documents' storage that styles here were kept from.
     std::vector<std::shared_ptr<const std::deque<ComputedStyle>>> kept_;

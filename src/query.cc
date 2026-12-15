@@ -196,6 +196,7 @@ private:
             }
             return el->attr("checked") || el->attr("selected");
         }
+        if (n == "placeholder-shown") return placeholderShown(el, queryForms());
         if (n == "hover" || n == "active" || n == "focus" || n == "focus-visible" || n == "focus-within") {
             const FormState* f = queryForms();
             if (!f) return false;

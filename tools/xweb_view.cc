@@ -2058,6 +2058,9 @@ public:
         if (want("text-align")) out["text-align"] = kTextAlign[static_cast<size_t>(s->text_align)];
         static const char* kTransform[] = {"none", "uppercase", "lowercase", "capitalize"};
         if (want("text-transform")) out["text-transform"] = kTransform[static_cast<size_t>(s->text_transform)];
+        static const char* kListStyle[] = {"none", "disc", "circle", "square", "decimal", "lower-alpha", "upper-alpha",
+                                           "lower-roman", "upper-roman", "disclosure-closed", "disclosure-open"};
+        if (want("list-style-type")) out["list-style-type"] = kListStyle[static_cast<size_t>(s->list_style)];
         if (want("text-indent")) out["text-indent"] = s->text_indent.is_auto ? std::string("0px") : len(s->text_indent);
         if (want("font-style")) out["font-style"] = s->italic ? "italic" : "normal";
         {
@@ -3276,13 +3279,26 @@ private:
     template <typename F>
     void eachTransformed(size_t begin, size_t end, F&& f) const {
         std::vector<web::Matrix> stack;
+        std::vector<bool> shaped;   // (which of those on the stack are cut to a clip-path shape)
         group_clips_.clear();
+        group_shapes_.clear();
         for (size_t k = begin; k < end && k < layout_.ops.size(); ++k) {
             const web::PaintOp& op = layout_.ops[k];
             if (op.kind == web::PaintKind::ClipBegin) group_clips_.emplace_back(&op, stack.empty() ? web::Matrix{} : stack.back());
             else if (op.kind == web::PaintKind::ClipEnd) { if (!group_clips_.empty()) group_clips_.pop_back(); }
-            if (op.kind == web::PaintKind::TransformBegin) stack.push_back(stack.empty() ? op.transform : stack.back().after(op.transform));
-            else if (op.kind == web::PaintKind::TransformEnd) { if (!stack.empty()) stack.pop_back(); }
+            if (op.kind == web::PaintKind::TransformBegin) {
+                stack.push_back(stack.empty() ? op.transform : stack.back().after(op.transform));
+                // A group inside with a clip-path shape of its own: what's in it is cut to it
+                // too (the group's own is cut where it's drawn: see drawTransformed).
+                shaped.push_back(k != begin && op.clip_shape);
+                if (shaped.back()) group_shapes_.emplace_back(&op, stack.back());
+            } else if (op.kind == web::PaintKind::TransformEnd) {
+                if (!stack.empty()) stack.pop_back();
+                if (!shaped.empty()) {
+                    if (shaped.back() && !group_shapes_.empty()) group_shapes_.pop_back();
+                    shaped.pop_back();
+                }
+            }
             else if (op.kind != web::PaintKind::ClipBegin && op.kind != web::PaintKind::ClipEnd && !stack.empty()) f(op, stack.back());
         }
     }
@@ -3376,18 +3392,24 @@ private:
             std::vector<const web::PaintOp*> rounded;
             for (const auto& [c, cm] : group_clips_)
                 if (c->radius > 0) rounded.push_back(c);
+            for (const auto& [g, gm] : group_shapes_) rounded.push_back(g);
             if (rounded != layer_clips) {
                 flush();
                 if (!rounded.empty()) {
                     std::vector<float> alpha(static_cast<size_t>(pw) * static_cast<size_t>(ph), 1.0f);
+                    const auto cut = [&](const web::Contours& shape, bool even_odd) {
+                        const web::Canvas cover = web::Canvas::coverage(static_cast<uint32_t>(pw), static_cast<uint32_t>(ph), shape, even_odd);
+                        const std::vector<float>& px = cover.pixels();
+                        for (size_t k = 0; k < alpha.size(); ++k) alpha[k] *= px[k * 4 + 3];
+                    };
                     for (const auto& [c, cm] : group_clips_) {
                         if (c->radius <= 0) continue;
                         const web::Matrix to = unscaled ? to_canvas : to_canvas.after(cm);
-                        const web::Canvas cover = web::Canvas::coverage(
-                            static_cast<uint32_t>(pw), static_cast<uint32_t>(ph),
-                            web::transformed(web::roundedRect(c->x, c->y, c->w, c->h, c->radius, c->radius), to), false);
-                        const std::vector<float>& px = cover.pixels();
-                        for (size_t k = 0; k < alpha.size(); ++k) alpha[k] *= px[k * 4 + 3];
+                        cut(web::transformed(web::roundedRect(c->x, c->y, c->w, c->h, c->radius, c->radius), to), false);
+                    }
+                    for (const auto& [g, gm] : group_shapes_) {
+                        const web::Matrix to = unscaled ? to_canvas : to_canvas.after(gm);
+                        cut(web::transformed(*g->clip_shape, to), g->clip_even_odd);
                     }
                     mask = std::make_unique<web::Canvas>(web::Canvas::fromAlpha(static_cast<uint32_t>(pw), static_cast<uint32_t>(ph), alpha));
                     layer = std::make_unique<web::Canvas>(static_cast<uint32_t>(pw), static_cast<uint32_t>(ph));
@@ -3647,6 +3669,7 @@ private:
     bool fonts_recheck_ = false;     // a script changed a sheet: its fonts looked at again
     web::Canvas* group_ = nullptr;   // a transformed group being drawn into
     mutable std::vector<std::pair<const web::PaintOp*, web::Matrix>> group_clips_;   // around the op eachTransformed is at
+    mutable std::vector<std::pair<const web::PaintOp*, web::Matrix>> group_shapes_;  // the clip-path groups it's in (not the outermost)
     web::Matrix group_m_;            // screen coordinates to its canvas
     uint64_t layout_gen_ = 0;
 
