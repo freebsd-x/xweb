@@ -4987,7 +4987,7 @@ private:
             if (lengthAt(v, k, c, l, true)) basis = l;
             else if (t.type == TokenType::Ident && lower(t.text) == "content") basis = Length::autoLength();
         }
-        s.flex_grow = std::max(grow, 0.0f);
+        s.flex_grow = grow < 0 ? 1 : grow;   // (left out, it's 1 here: flex: 300px grows from there)
         s.flex_shrink = shrink < 0 ? 1 : shrink;
         s.flex_basis = basis;
     }

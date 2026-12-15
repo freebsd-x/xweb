@@ -442,6 +442,17 @@ TEST(Floats, AutoWidthFormattingContextNarrowsBesideFloat) {
     EXPECT_GE(r.box("d").y, r.box("f").y + 10);
 }
 
+TEST(Flex, ShorthandWithOnlyABasisGrows) {
+    // github.com's repository title (flex: 300px): the grow factor left out is 1, so the
+    // Star and Fork buttons after it are at the right.
+    const auto r = layout("<div style='display:flex;width:400px'><div id=a style='flex:100px;min-width:0'></div><div id=b style='width:60px'></div></div>"
+                          "<div style='display:flex;width:400px'><div id=c style='flex:0 100px'></div><div id=d style='flex:25%'></div></div>");
+    EXPECT_FLOAT_EQ(r.box("a").w, 340);
+    EXPECT_FLOAT_EQ(r.box("b").x, 340);
+    EXPECT_FLOAT_EQ(r.box("c").w, 100);
+    EXPECT_FLOAT_EQ(r.box("d").w, 300);
+}
+
 TEST(Flex, ReverseMarginsAndAspectRatioItems) {
     // theverge.com's cards: row-reverse, a thumbnail with margin-left: 16px, a height and
     // aspect-ratio: 1 and nothing in it but an absolutely positioned picture.
