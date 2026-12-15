@@ -4,6 +4,7 @@
 // Browser app (apps/Browser.xapp), which builds this file in: there "Open in Chromium"
 // hands the page to Chromium for what we can't do yet (scripts, forms, cookies).
 
+#include <array>
 #include <cxxabi.h>
 #include <exception>
 #include <type_traits>
@@ -46,6 +47,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "shared/ime_text.h"
 #include "xrender/font_manager.h"
 #include FT_SIZES_H
 #include "xweb/picture.h"
@@ -2174,6 +2176,18 @@ public:
             i = j;
         }
         return best;
+    }
+
+    // About where the caret is in the window: x, the top of its line, its height. (On a
+    // text area's first line; a field in a frame, or not laid out: the page's corner.)
+    [[nodiscard]] std::array<float, 3> caretBox(const web::Node* control, const std::string& value, size_t caret) {
+        const Offset at = getAbsoluteOffset();
+        const web::ElementBox* b = boxOf(control);
+        const web::ComputedStyle* st = styles_ ? styles_->styleOf(control) : nullptr;
+        if (!b || !st) return {at.x_, viewportTop(), 16.0f};
+        const std::string_view line = std::string_view(value).substr(0, std::min(caret, value.find('\n')));
+        const float x = b->x + st->border_width[web::Left] + st->padding[web::Left].resolve(0) + measurer_.width(line, fontFor(*st));
+        return {at.x_ + std::min(x, b->x + b->w), at.y_ + b->y, b->h};
     }
 
     // The list a <select> opens, drawn over the page.
@@ -5949,11 +5963,16 @@ public:
         }
         if (!field) return false;
         if (event.type_ == InputEventType::ImeCommit) {
-            const uint32_t len = std::min(event.modifiers_, 8u);
-            std::string committed(len, '\0');
-            if (len > 0) std::memcpy(committed.data(), &event.value_a_, std::min(len, 4u));
-            if (len > 4) std::memcpy(committed.data() + 4, &event.value_b_, len - 4u);
-            edit([&](TextEditState& e) { e.insert(committed); });
+            if (!ime_text_.take(event)) return true;   // (more of it follows)
+            if (!ime_text_.text().empty())
+                edit([&](TextEditState& e) {
+                    e.anchor = ime_text_.replaceFrom(e.text, e.cursor);   // what it was made from
+                    e.insert(ime_text_.text());
+                });
+            return true;
+        }
+        if (event.type_ == InputEventType::ImeQuery) {
+            answerIme(page, field, event.value_a_);
             return true;
         }
         if (event.type_ != InputEventType::KeyPress || event.value_b_ == 0) return event.type_ == InputEventType::KeyPress;
@@ -6165,6 +6184,27 @@ private:
         blur();   // (what had the focus loses it)
         key_frame_ = frame;
     }
+
+    // The input method asks what's before the caret, and where the caret is.
+    void answerIme(Page* page, const web::Node* field, int32_t query) {
+        auto* bus = XApplication::getBus();
+        if (!bus || web::controlKind(field) == web::ControlKind::Password) return;
+        const std::string value = page->forms.value(field);
+        const size_t to = std::min(page->forms.caret, value.size());
+        fbx::shared::IMEContext c{};
+        size_t from = to - std::min(to, sizeof(c.text_));
+        while (from < to && (static_cast<unsigned char>(value[from]) & 0xC0) == 0x80) ++from;
+        c.query_ = static_cast<uint32_t>(query);
+        c.bytes_ = static_cast<uint32_t>(to - from);
+        std::memcpy(c.text_, value.data() + from, to - from);
+        const auto [x, y, h] = node_->caretBox(field, value, to);
+        c.x_ = x;
+        c.y_ = y;
+        c.height_ = h;
+        bus->Call("com.freebsdx.IME", static_cast<uint32_t>(fbx::shared::IMEOpcode::Context),
+                  {reinterpret_cast<const uint8_t*>(&c), sizeof(c)}, [](const fbx::shared::XBusMessage&) {});
+    }
+    fbx::shared::ImeText ime_text_;
 
     void focusField(const web::Node* field, size_t caret) {
         Page* page = inputPage();
