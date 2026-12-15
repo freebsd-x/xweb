@@ -1552,6 +1552,7 @@ public:
                 case web::PaintKind::Gradient: gradient(dl, op, op.x + at.x_, y); break;
                 case web::PaintKind::Svg: inlineSvg(dl, op, op.x + at.x_, y); break;
                 case web::PaintKind::Box: boxPaint(dl, op, op.x + at.x_, y); break;
+                case web::PaintKind::Backdrop: backdrop(dl, i, at, page_at, pin_shift); break;
                 default: break;
             }
         }
@@ -3482,6 +3483,118 @@ private:
         flush();
         group_ = nullptr;
         return canvas.toRaster();
+    }
+
+    // backdrop-filter: what the page has drawn so far behind the box at ops[index], blurred
+    // (or coloured) in its place (pytorch.org's notice, GitHub's and Apple's frosted bars).
+    // Only what reaches into the box is drawn, and small where it'll be blurred anyway; kept
+    // until that changes, so it costs nothing while the page stands still.
+    void backdrop(fbx::xrender::DisplayList& dl, size_t index, Offset at, Offset page_at, const std::vector<float>& pin_shift) {
+        const web::PaintOp box = layout_.ops[index];
+        if (!box.filter) return;
+        // The part of it in the window, in whole pixels of the page as it's scrolled.
+        const float left = box.x, top = box.y + (at.y_ - page_at.y_);
+        const float l = std::max(left, -page_at.x_), r = std::min(left + box.w, -page_at.x_ + size_.width_);
+        const float t = std::max(top, std::floor(-page_at.y_)), b = std::min(top + box.h, std::ceil(-page_at.y_ + view_bottom_));
+        const float w = r - l, h = b - t;
+        if (!(w >= 1) || !(h >= 1)) return;
+        float blur = 0;
+        for (const web::Filter& f : *box.filter)
+            if (f.kind == web::Filter::Kind::Blur) blur = std::sqrt(blur * blur + f.amount * f.amount);
+        const auto [full_w, full_h] = rasterSize(w, h);
+        const float small = blur > 0 ? std::clamp(3 / blur, 0.125f, 1.0f) : 1.0f;   // (a blur of 3 pixels there)
+        const auto size = [&](uint32_t full) { return std::max(1, static_cast<int>(std::ceil(static_cast<float>(full) * small))); };
+        const int pw = size(full_w), ph = size(full_h);
+
+        // What's behind it, placed from the part's corner, as one group.
+        std::vector<web::PaintOp> behind(2);
+        behind[0].kind = web::PaintKind::TransformBegin;
+        behind[1].kind = web::PaintKind::Rect;
+        behind[1].w = w;
+        behind[1].h = h;
+        behind[1].color = layout_.canvas;
+        std::vector<web::Matrix> stack;
+        std::vector<float> pinned;
+        float dy = 0;
+        for (size_t k = 0; k < index; ++k) {
+            const web::PaintOp& op = layout_.ops[k];
+            using K = web::PaintKind;
+            if (op.kind == K::PinBegin || op.kind == K::PinEnd) {
+                if (op.kind == K::PinBegin)
+                    pinned.push_back(op.pin >= 0 && static_cast<size_t>(op.pin) < pin_shift.size() ? pin_shift[static_cast<size_t>(op.pin)] : 0);
+                else if (!pinned.empty())
+                    pinned.pop_back();
+                dy = pinned.empty() ? 0 : pinned.back();
+                continue;
+            }
+            if (op.kind == K::Backdrop) continue;
+            if (op.kind == K::ClipEnd || op.kind == K::TransformEnd) {
+                if (op.kind == K::TransformEnd && !stack.empty()) stack.pop_back();
+                // (With nothing in it: not there.)
+                if (behind.size() > 2 && behind.back().kind == (op.kind == K::ClipEnd ? K::ClipBegin : K::TransformBegin)) behind.pop_back();
+                else behind.push_back(op);
+                continue;
+            }
+            const float mx = -l, my = dy - t;
+            if (op.kind == K::TransformBegin) {
+                stack.push_back(stack.empty() ? op.transform : stack.back().after(op.transform));
+            } else if (op.kind != K::ClipBegin) {
+                const web::Matrix m = stack.empty() ? web::Matrix{} : stack.back();
+                float x0 = INFINITY, y0 = INFINITY, x1 = -INFINITY, y1 = -INFINITY;
+                for (const web::Point p : {web::Point{op.x, op.y}, web::Point{op.x + op.w, op.y}, web::Point{op.x, op.y + op.h}, web::Point{op.x + op.w, op.y + op.h}}) {
+                    const web::Point q = m.apply(p);
+                    x0 = std::min(x0, q.x + mx);
+                    x1 = std::max(x1, q.x + mx);
+                    y0 = std::min(y0, q.y + my);
+                    y1 = std::max(y1, q.y + my);
+                }
+                if (!(x1 > 0 && x0 < w && y1 > 0 && y0 < h)) continue;
+            }
+            web::PaintOp moved = op;
+            moved.x += mx;
+            moved.y += my;
+            moved.gx += mx;
+            moved.gy += my;
+            if (op.kind == K::TransformBegin) {
+                moved.transform = web::Matrix::translate(mx, my).after(op.transform).after(web::Matrix::translate(-mx, -my));
+                if (op.clip_shape) moved.clip_shape = std::make_shared<const web::Contours>(web::transformed(*op.clip_shape, web::Matrix::translate(mx, my)));
+            }
+            behind.push_back(std::move(moved));
+        }
+        web::PaintOp end;
+        end.kind = web::PaintKind::TransformEnd;
+        behind.push_back(std::move(end));
+
+        layout_.ops.swap(behind);
+        struct Back {   // (the page's own again, whatever happens)
+            std::vector<web::PaintOp>&a, &b;
+            ~Back() { a.swap(b); }
+        } back{layout_.ops, behind};
+        const size_t count = layout_.ops.size();
+        std::string key = "b:" + groupKey(0, count) + ":" + keyNum(static_cast<float>(full_w)) + "x" + keyNum(static_cast<float>(full_h));
+        for (const web::Filter& f : *box.filter) key += ":f" + keyNum(static_cast<int>(f.kind)) + "=" + keyNum(f.amount);
+        if (box.clip_shape)
+            for (const auto& contour : *box.clip_shape)
+                for (const web::Point p : contour) key += keyNum(p.x) + "," + keyNum(p.y) + ";";
+        key += ":" + keyNum(l - left) + "," + keyNum(t - top);
+        const CachedRaster* drawn = cached(key, [&, full_w = full_w, full_h = full_h] {
+            web::Raster out = renderGroup(0, count, web::Matrix::scaling(static_cast<float>(pw) / w, static_cast<float>(ph) / h), pw, ph, Offset{0, 0}, false, dl);
+            if (out.empty()) return out;
+            web::applyFilters(out, *box.filter, static_cast<float>(pw) / w);
+            // Solid to its edges: the page is there all over, and the blur fades a picture's
+            // edges into the nothing around it.
+            if (std::none_of(box.filter->begin(), box.filter->end(), [](const web::Filter& f) { return f.kind == web::Filter::Kind::Opacity; }))
+                for (size_t i = 3; i < out.rgba.size(); i += 4) out.rgba[i] = 255;
+            if (!box.clip_shape) return out;   // (stretched as it's drawn)
+            out = web::resampled(out, full_w, full_h);
+            const web::Matrix m = web::Matrix::scaling(static_cast<float>(full_w) / w, static_cast<float>(full_h) / h).after(web::Matrix::translate(left - l, top - t));
+            const web::Canvas mask = web::Canvas::coverage(full_w, full_h, web::transformed(*box.clip_shape, m), false);
+            const std::vector<float>& cover = mask.pixels();
+            for (size_t i = 0, n = static_cast<size_t>(out.width) * out.height; i < n; ++i)
+                out.rgba[i * 4 + 3] = static_cast<uint8_t>(std::lround(out.rgba[i * 4 + 3] * std::clamp(cover[i * 4 + 3], 0.0f, 1.0f)));
+            return out;
+        });
+        if (drawn) drawRaster(dl, *drawn, l + page_at.x_, t + page_at.y_, w, h, box.opacity);
     }
 
     // A group only scaled (no rotation or skew), all of it alike: drawn once as it is

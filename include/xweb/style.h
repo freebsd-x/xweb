@@ -429,6 +429,7 @@ struct ComputedStyle {
     BorderStyle border_style[4] = {BorderStyle::None, BorderStyle::None, BorderStyle::None, BorderStyle::None};
     std::shared_ptr<const std::vector<BoxShadow>> box_shadow;   // first on top
     std::shared_ptr<const std::vector<Filter>> filter;          // in order; null for none
+    std::shared_ptr<const std::vector<Filter>> backdrop_filter; // of what's behind the box, the same way
     VerticalAlign vertical_align = VerticalAlign::Baseline;
     bool table_fixed = false;
     // Flexbox

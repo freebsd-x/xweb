@@ -1156,6 +1156,23 @@ TEST(Paint, ABlurredBoxIsAGroup) {
     EXPECT_EQ(groups, 1);   // (the picture blurs itself)
 }
 
+TEST(Paint, BackdropFilterGoesUnderTheBoxsBackground) {
+    // pytorch.org's notice: white you can see through, over the page blurred.
+    const auto r = layout("<style>body{margin:0}</style><p>text</p><div style='position:fixed;left:5px;top:6px;width:40px;height:20px;"
+                          "border-radius:8px;background:#fffffff0;backdrop-filter:blur(4px) saturate(1.5)'></div><div style='backdrop-filter:none;height:9px;background:red'></div>");
+    size_t at = 0, count = 0;
+    for (size_t i = 0; i < r.page.ops.size(); ++i)
+        if (r.page.ops[i].kind == PaintKind::Backdrop) at = i, ++count;
+    ASSERT_EQ(count, 1u);
+    const PaintOp& op = r.page.ops[at];
+    EXPECT_FLOAT_EQ(op.x, 5);
+    EXPECT_FLOAT_EQ(op.y, 6);
+    ASSERT_TRUE(op.filter && op.clip_shape);
+    EXPECT_EQ(op.filter->size(), 2u);
+    ASSERT_LT(at + 1, r.page.ops.size());
+    EXPECT_EQ(r.page.ops[at + 1].color.a, 0xf0);   // its own background next, over it
+}
+
 TEST(Paint, ClipsOutsideATransformStayOutside) {
     const auto r = layout("<style>body{margin:0}</style><div style='position:relative;width:600px;height:400px;overflow:hidden'>"
                           "<div style='position:absolute;left:0;top:0;width:960px;height:540px;transform:scale(0.75);transform-origin:0 0'>"

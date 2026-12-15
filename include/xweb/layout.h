@@ -69,6 +69,9 @@ enum class PaintKind {
     // (`pin`: an index into PageLayout::pins): a fixed box's stays on the screen, a sticky
     // one's sticks while its parent allows.
     PinBegin, PinEnd,
+    // backdrop-filter: what's been painted so far inside `clip_shape` (the box's rounded
+    // border box, from its corner; none: square. x, y, w, h: its place) goes through `filter`, under what comes next.
+    Backdrop,
 };
 
 // A fixed or sticky box, as the page scrolls: how far down it's moved when the page is
@@ -111,7 +114,7 @@ struct PaintOp {
     float radius = 0;      // Rect: rounded corners. Image: its corners' horizontal radius
     float radius_y = 0;    // Image: their vertical radius
     float u0 = 0, v0 = 0, u1 = 1, v1 = 1;   // Image: the part of the picture shown (object-fit cover crops)
-    std::shared_ptr<const std::vector<Filter>> filter;   // Image: its CSS filter
+    std::shared_ptr<const std::vector<Filter>> filter;   // Image: its CSS filter. Backdrop: what it does
     std::string text;      // Text: the run. Image: its source.
     FontSpec font;
     bool tint = false;     // Image: only its alpha, in `color` (a mask over a background colour)

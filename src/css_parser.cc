@@ -730,7 +730,7 @@ private:
 // compute, and other browsers' properties.
 bool declarationSupported(const std::string& name, const std::vector<Token>& value) {
     if (name.starts_with("-moz-") || name.starts_with("-ms-") || name.starts_with("-o-")) return false;
-    static const char* const kNoProperty[] = {"container-type", "container", "container-name", "anchor-name", "position-anchor", "backdrop-filter", "mask", "mask-image", "clip-path", "filter", "transform", "transition", "animation"};
+    static const char* const kNoProperty[] = {"container-type", "container", "container-name", "anchor-name", "position-anchor", "mask", "mask-image", "clip-path", "filter", "transform", "transition", "animation"};
     for (const char* p : kNoProperty)
         if (name == p) return false;
     for (const Token& t : value) {

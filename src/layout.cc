@@ -5008,6 +5008,18 @@ private:
             rounded = rounded || base.radii[i][0] > 0;
         }
         fitRadii(base.radii, w, h);
+        if (s.backdrop_filter && opacity > 0 && w > 0 && h > 0) {
+            PaintOp op;
+            op.kind = PaintKind::Backdrop;
+            op.x = x;
+            op.y = y;
+            op.w = w;
+            op.h = h;
+            op.filter = s.backdrop_filter;
+            op.opacity = opacity;
+            if (rounded) op.clip_shape = std::make_shared<const Contours>(roundedRect(0, 0, w, h, base.radii));
+            out_->ops.push_back(std::move(op));
+        }
         // One circular radius all round is what a plain rectangle can do.
         const float r0 = base.radii[0][0];
         bool uniform = true;

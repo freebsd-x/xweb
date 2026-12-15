@@ -5219,6 +5219,7 @@ private:
         else if (p == "box-shadow") to.box_shadow = from.box_shadow;
         else if (p == "z-index") to.z_index = from.z_index, to.z_set = from.z_set;
         else if (p == "filter") to.filter = from.filter;
+        else if (p == "backdrop-filter") to.backdrop_filter = from.backdrop_filter;
         else if (p == "transform") {
             to.transform_shift[0] = from.transform_shift[0];
             to.transform_shift[1] = from.transform_shift[1];
@@ -6005,6 +6006,13 @@ private:
         if (p == "filter") {
             std::vector<Filter> fs;
             if (filterFrom(v, i, c, fs, s.color)) s.filter = fs.empty() ? nullptr : std::make_shared<const std::vector<Filter>>(std::move(fs));
+            return;
+        }
+        if (p == "backdrop-filter") {
+            std::vector<Filter> fs;
+            if (!filterFrom(v, i, c, fs, s.color)) return;
+            s.backdrop_filter = fs.empty() ? nullptr : std::make_shared<const std::vector<Filter>>(std::move(fs));
+            if (s.backdrop_filter) s.makes_stacking_context = true;
             return;
         }
         if (p == "rotate") {
@@ -8030,6 +8038,7 @@ bool laysOutAs(const ComputedStyle& laid, const ComputedStyle& now) {
     t.motion = laid.motion;
     t.box_shadow = laid.box_shadow;
     t.filter = laid.filter;
+    t.backdrop_filter = laid.backdrop_filter;
     return t == laid;
 }
 
