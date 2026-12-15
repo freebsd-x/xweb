@@ -364,6 +364,7 @@ bool colorFromTokens(const Tokens& v, size_t& i, const Color& current, Color& ou
 // A colour function's arguments from `from`, each calc() (min(), max(), clamp()) worked out
 // to the number or percentage it comes to; `close` its closing bracket. False if one can't be.
 bool colorArgsWorkedOut(const Tokens& v, size_t from, size_t& close, Tokens& out);
+std::optional<double> calcPercentage(const Tokens& one);
 
 // oklch(L C H / A) and the like, color(space a b c / A): `v` from `i` to `close`.
 bool colorOfSpace(const std::string& fn, const Tokens& v, size_t i, size_t close, Color& out) {
@@ -444,12 +445,46 @@ bool colorMix(const Tokens& v, size_t i, size_t close, const Color& current, Col
     std::optional<double> p[2];
     for (size_t k = 0; k < 2; ++k) {
         Tokens& t = parts[k + 1];
+        // A weight that's a calc() of percentages: JetBrains' theme colours are
+        // color-mix(in srgb, light calc(100% * var(--light, 1)), dark calc(100% * var(--dark, 0))),
+        // kotlinlang.org's buttons were transparent without them.
+        const auto weighed = [&](size_t from, size_t to) -> std::optional<double> {   // [from, to]: a function
+            if (t[from].type != TokenType::Function) return std::nullopt;
+            const std::string fn = lower(t[from].text);
+            if (fn != "calc" && fn != "min" && fn != "max" && fn != "clamp") return std::nullopt;
+            return calcPercentage(Tokens(t.begin() + static_cast<ptrdiff_t>(from), t.begin() + static_cast<ptrdiff_t>(to) + 1));
+        };
+        const auto closing = [&](size_t from) {   // the token closing the function at `from`
+            size_t end = from + 1;
+            for (int nesting = 1; end < t.size(); ++end) {
+                if (t[end].type == TokenType::Function || t[end].type == TokenType::LeftParen) ++nesting;
+                else if (t[end].type == TokenType::RightParen && --nesting == 0) break;
+            }
+            return end;
+        };
         if (!t.empty() && t.front().type == TokenType::Percentage) {
             p[k] = t.front().number;
             t.erase(t.begin());
         } else if (!t.empty() && t.back().type == TokenType::Percentage) {
             p[k] = t.back().number;
             t.pop_back();
+        } else if (!t.empty() && t.front().type == TokenType::Function && closing(0) < t.size() - 1) {
+            const size_t end = closing(0);
+            if (const auto w = weighed(0, end)) {
+                p[k] = *w;
+                t.erase(t.begin(), t.begin() + static_cast<ptrdiff_t>(end) + 1);
+            }
+        }
+        if (!p[k] && t.size() > 1 && t.back().type == TokenType::RightParen) {
+            // The last function: from the start, the one whose close is the last token.
+            for (size_t from = 1; from < t.size(); ++from) {
+                if (t[from].type != TokenType::Function || closing(from) != t.size() - 1) continue;
+                if (const auto w = weighed(from, t.size() - 1)) {
+                    p[k] = *w;
+                    t.erase(t.begin() + static_cast<ptrdiff_t>(from), t.end());
+                }
+                break;
+            }
         }
         if (p[k] && (*p[k] < 0 || *p[k] > 100)) return false;
         size_t at = 0;
@@ -987,6 +1022,16 @@ static bool anyIdent(const Tokens& v, std::string_view word) {
         else if (nesting == 0 && t.type == TokenType::Ident && lower(t.text) == word) return true;
     }
     return false;
+}
+
+// A calc() (or min/max/clamp) that comes to a percentage alone: that percentage.
+std::optional<double> calcPercentage(const Tokens& one) {
+    const LengthContext numbers;   // (kept: the parser holds on to it)
+    CalcParser calc(one, 0, numbers);
+    Length l;
+    bool unitless = false;
+    if (!calc.sum(l, 0, &unitless) || unitless || l.px != 0 || l.expr || !std::isfinite(l.percent)) return std::nullopt;
+    return l.percent;
 }
 
 bool colorArgsWorkedOut(const Tokens& v, size_t from, size_t& close, Tokens& out) {
@@ -6020,7 +6065,15 @@ private:
         if (p == "z-index") {
             if (i < v.size() && v[i].type == TokenType::Number)
                 s.z_index = static_cast<int>(std::clamp(v[i].number, -1e6, 1e6)), s.z_set = true;
-            else if (kw == "auto")
+            else if (i < v.size() && v[i].type == TokenType::Function && lower(v[i].text) == "calc") {
+                // A calc() of numbers, rounded (nodejs.org's glow, at calc(-10), came up over
+                // the code tabs at auto).
+                CalcParser calc(v, i, lengthContext(s));
+                Length l;
+                bool unitless = false;
+                if (calc.sum(l, 0, &unitless) && unitless && std::isfinite(l.px))
+                    s.z_index = static_cast<int>(std::round(std::clamp(l.px, -1e6f, 1e6f))), s.z_set = true;
+            } else if (kw == "auto")
                 s.z_index = 0, s.z_set = false;
             return;
         }

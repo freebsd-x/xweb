@@ -57,6 +57,23 @@ TEST(Cascade, SpecificityThenOrder) {
 // Cascade layers: what's in no layer beats any layer whatever its specificity, later
 // layers (in the order first named) beat earlier ones; !important the other way round.
 // hmall.com's reset in @layer base (html.x a{font-size:14px}) beat its own .tab rules.
+TEST(Cascade, ColorMixWeightsMayBeCalcs) {
+    // JetBrains' theme colours (kotlinlang.org's buttons): weights as calc() of percentages.
+    const auto s = style("<style>:root{--l:1;--d:0}</style><div id=a style='background:color-mix(in srgb,#6B57FF calc(100% * var(--l, 1)),#8473FF calc(100% * var(--d, 0)))'></div>"
+                         "<div id=b style='background:color-mix(in srgb,calc(50%) #6B57FF,#8473FF)'></div>");
+    EXPECT_EQ(s.of("a").background.r, 107);
+    EXPECT_EQ(s.of("a").background.a, 255);
+    EXPECT_EQ(s.of("b").background.g, 101);
+}
+
+TEST(Cascade, ZIndexTakesACalcOfNumbers) {
+    // nodejs.org's glow: `z-index: calc(-10)`, behind the page, not over its code tabs.
+    const auto s = style("<div id=a style='position:absolute;z-index:calc(-10)'></div><div id=b style='position:absolute;z-index:calc(2 * 3 - 4.6)'></div>");
+    EXPECT_TRUE(s.of("a").z_set);
+    EXPECT_EQ(s.of("a").z_index, -10);
+    EXPECT_EQ(s.of("b").z_index, 1);
+}
+
 TEST(Cascade, Layers) {
     const auto s = style("<style>@layer base, theme; @layer theme{#b{color:lime}} @layer base{html div#a{color:red} #b{color:red} #c{color:red!important}}"
                          ".a{color:blue} .c{color:blue!important}</style>"

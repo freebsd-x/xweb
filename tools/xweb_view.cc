@@ -1252,6 +1252,10 @@ public:
         if (changed) {
             computed_cache_.clear();
             computed_values_.clear();
+            // (Shown, whatever the scripts changed: their changes all in hidden elements
+            // didn't let a page skip the layout, and drop the animation's last frame with it:
+            // nodejs.org's banner, slid in, stayed laid out as it began, above the page.)
+            shown_changed_ = true;
             // (Only how things are painted, since the last layout: painted again on its boxes.)
             if (!dirty_) {
                 animate_only_ = true;

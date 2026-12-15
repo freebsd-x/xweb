@@ -555,6 +555,13 @@ TEST(Script, CryptoAndIntl) {
         EXPECT_NE(p.console.find(want), std::string::npos) << want << "\n" << p.console;
 }
 
+TEST(Script, TheScrollingElementIsTheRootInStandardsMode) {
+    Page p(R"(<!doctype html><body><script>console.log('se', document.scrollingElement === document.documentElement)</script>)");
+    EXPECT_NE(p.console.find("log:se true\n"), std::string::npos) << p.console;
+    Page q(R"(<body><script>console.log('se', document.scrollingElement === document.body)</script>)");
+    EXPECT_NE(q.console.find("log:se true\n"), std::string::npos) << q.console;
+}
+
 TEST(Script, AnInputsListIsItsDatalist) {
     Page p(R"(<body><datalist id=d><option value=a></datalist><input id=i list=d><input id=j list=nope><input id=k><div id=x></div><input id=m list=x>
         <script>const g = id => document.getElementById(id).list;

@@ -2921,6 +2921,14 @@ const char* const kScriptPrelude = R"JS(
     global.Animation = Animation;
   }
 
+  // The element that scrolls the page: <html>, or <body> in quirks mode.
+  if (typeof Document === 'function' && !('scrollingElement' in Document.prototype)) {
+    Object.defineProperty(Document.prototype, 'scrollingElement', {
+      get() { return this.compatMode === 'BackCompat' ? (this.body || null) : (this.documentElement || null); },
+      configurable: true, enumerable: true,
+    });
+  }
+
   // An input's list: the <datalist> its list attribute names, in its own tree, or null
   // (libreoffice.org's language picker read list.id, and its script stopped there).
   if (typeof HTMLInputElement === 'function' && !('list' in HTMLInputElement.prototype)) {

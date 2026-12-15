@@ -2130,6 +2130,18 @@ private:
         for (size_t k = 0; k < grid.columns; ++k) maxes[k] = std::max(maxes[k], mins[k]);
     }
 
+    // From the top of its content box to its first line's baseline, through the blocks
+    // in it, if it has a line.
+    static std::optional<float> firstBaseline(const Box& b, int depth = 0) {
+        if (!b.fragments.empty()) return b.fragments.front().baseline;
+        if (depth > 64 || b.isTable()) return std::nullopt;
+        for (const auto& k : b.kids) {
+            if (!k->inFlowBlock() || k->collapses_through) continue;
+            if (const std::optional<float> in = firstBaseline(*k, depth + 1)) return k->y + k->border[Top] + k->padding[Top] + *in;
+        }
+        return std::nullopt;
+    }
+
     void layoutTable(Box& t, std::optional<float> own_height) {
         TableGrid grid = tableGrid(t);
         const float spacing = tableSpacing(t);
@@ -2286,8 +2298,29 @@ private:
                 const float spec = s.height.px - (s.border_box ? box.frameHeight() : 0);
                 box.height = std::max(box.height, spec);
             }
-            if (c.rowspan == 1) row_h[c.row] = std::max(row_h[c.row], box.outerHeight());
         }
+        // vertical-align: baseline (the default for <td>s from the sheet, `baseline` itself
+        // being the initial value): the first lines of a row's baseline cells line up, those
+        // standing higher moved down, the row as tall as that takes (nginx.org's news, each
+        // item's text level with its date's, padded down 12px).
+        {
+            std::vector<float> row_baseline(grid.rows.size(), -1);
+            std::vector<float> cell_baseline(grid.cells.size(), -1);
+            for (size_t i = 0; i < grid.cells.size(); ++i) {
+                const Box& box = *grid.cells[i].box;
+                if (box.style->vertical_align != VerticalAlign::Baseline) continue;
+                const std::optional<float> first = firstBaseline(box);
+                cell_baseline[i] = box.border[Top] + box.padding[Top] + (first ? *first : box.height);
+                row_baseline[grid.cells[i].row] = std::max(row_baseline[grid.cells[i].row], cell_baseline[i]);
+            }
+            for (size_t i = 0; i < grid.cells.size(); ++i) {
+                if (cell_baseline[i] < 0) continue;
+                const float down = row_baseline[grid.cells[i].row] - cell_baseline[i];
+                if (down > 0.01f) grid.cells[i].box->padding[Top] += down;
+            }
+        }
+        for (const TableCell& c : grid.cells)
+            if (c.rowspan == 1) row_h[c.row] = std::max(row_h[c.row], c.box->outerHeight());
         for (const TableCell& c : grid.cells) {
             if (c.rowspan == 1) continue;
             float have = spacing * static_cast<float>(c.rowspan - 1);
@@ -3354,12 +3387,48 @@ private:
         for (SizedTrack& k : t) k.base = clampCoord(k.base);
     }
 
-    std::vector<TrackContribution> columnContributions(GridPlan& plan) {
+    std::vector<TrackContribution> columnContributions(GridPlan& plan, int depth = 0) {
         std::vector<TrackContribution> out;
         out.reserve(plan.items.size());
         for (const GridPlacedItem& it : plan.items) {
             Box& k = *it.box;
             const ComputedStyle& ks = *k.style;
+            // A column subgrid doesn't ask as a whole: what's in it asks of the columns it
+            // spans, its margin, border and padding added at its edges (also asked for on
+            // their own, as if by an empty item there).
+            if (ks.grid_columns && ks.grid_columns->subgrid && it.col1 > it.col0 && depth < 16) {
+                const int span = it.col1 - it.col0;
+                auto placeholder = std::make_shared<GridTrackList>();
+                placeholder->tracks.resize(static_cast<size_t>(span));
+                for (int line = it.col0; line <= it.col1; ++line)
+                    placeholder->names.push_back(static_cast<size_t>(line) < plan.col_names.size() ? plan.col_names[static_cast<size_t>(line)] : std::vector<std::string>{});
+                k.subgrid_columns = std::move(placeholder);
+                resolveSpacing(k, 0);   // (percentages of what's not known yet: none; it's resolved again when laid out)
+                const float lead = k.margin[Left] + k.border[Left] + k.padding[Left];
+                const float trail = k.margin[Right] + k.border[Right] + k.padding[Right];
+                GridPlan inner = gridPlan(k, std::nullopt, std::nullopt);
+                for (TrackContribution c : columnContributions(inner, depth + 1)) {
+                    c.from = std::clamp(c.from, 0, span - 1);
+                    c.to = std::clamp(c.to, c.from + 1, span);
+                    const float add = (c.from == 0 ? lead : 0) + (c.to == span ? trail : 0);
+                    c.min += add;
+                    c.max += add;
+                    c.automatic += add;
+                    if (c.automatic_across_fr >= 0) c.automatic_across_fr += add;
+                    c.from += it.col0;
+                    c.to += it.col0;
+                    out.push_back(c);
+                }
+                for (const auto& [edge, size] : {std::pair{it.col0, lead}, std::pair{it.col1 - 1, trail}}) {
+                    if (size <= 0) continue;
+                    TrackContribution c;
+                    c.from = edge;
+                    c.to = edge + 1;
+                    c.min = c.max = c.automatic = size;
+                    out.push_back(c);
+                }
+                continue;
+            }
             TrackContribution c;
             c.from = it.col0;
             c.to = it.col1;

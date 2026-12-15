@@ -849,6 +849,25 @@ TEST(Grid, ColumnSubgridTakesItsGridsColumns) {
     EXPECT_FLOAT_EQ(r.box("h").w, 300);
 }
 
+TEST(Grid, WhatsInASubgridSizesItsGridsColumns) {
+    // A subgrid's items ask of the columns they sit in, its padding added at its edges.
+    const auto r = layout("<div style='display:grid;width:600px;grid-template-columns:auto auto 1fr'>"
+                          "<div style='grid-column:1 / 3;display:grid;grid-template-columns:subgrid;padding:0 6px'>"
+                          "<span id=a style='display:block;width:50px'></span><span id=b style='display:block;width:120px'></span></div>"
+                          "<div id=c style=grid-column:3>c</div></div>");
+    EXPECT_FLOAT_EQ(r.box("a").x, 6);
+    EXPECT_FLOAT_EQ(r.box("b").x, 56);
+    EXPECT_FLOAT_EQ(r.box("c").x, 182);
+}
+
+TEST(Table, BaselineCellsLineUpTheirFirstLines) {
+    // nginx.org's news: the date padded down 12px, the item's text (in a <p>) level with it.
+    const auto r = layout("<style>td{vertical-align:baseline;padding:0;font:16px/20px sans-serif}p{margin:0}</style>"
+                          "<table style=border-spacing:0><tr><td id=d style=padding-top:12px>date</td><td id=c><p id=p>text</p></td></tr></table>");
+    EXPECT_FLOAT_EQ(r.box("p").y, r.box("d").y + 12);
+    EXPECT_FLOAT_EQ(r.box("c").h, r.box("d").h);
+}
+
 TEST(Table, SpareWidthGoesToPercentColumnsWithNoAutoOnes) {
     // inkscape.org's `width: 1%` cards in a full-width table; a 600px table's 10% and 20%.
     const auto r = layout("<table style='width:600px;border-spacing:0'><tr><td id=a style='width:10%;padding:0'>a</td><td id=b style='width:20%;padding:0'>b</td></tr></table>");
