@@ -365,6 +365,7 @@ public:
             return page;
         }
         quirks_ = doc.quirks;
+        line_quirk_ = doc.quirks || doc.limited_quirks;
         // XWEB_DEBUG_LAYOUT=1: how long each part of a layout took.
         static const bool dbg = std::getenv("XWEB_DEBUG_LAYOUT") != nullptr;
         using Clock = std::chrono::steady_clock;
@@ -4182,6 +4183,26 @@ private:
             const float strut_half = (l_.lineHeightOf(container) - (strut_a + strut_d)) / 2;
             float above = strut_a + strut_half, below = strut_d + strut_half;
             if (line_.empty() && !forced) above = below = 0;
+            // The line height quirk (quirks and limited quirks): a line of only atomics, no
+            // text, has no strut, nor the empty inlines around them: it's as tall as they are
+            // (ytn.co.kr's 1px ad <iframe> in a <div> was a line tall).
+            bool textless = false;
+            const auto hasInlineEdges = [](const ComputedStyle& st) {
+                for (int e = 0; e < 4; ++e)
+                    if (st.border_width[e] > 0 || st.padding[e].px != 0 || st.padding[e].hasPercent() ||
+                        st.margin[e].px != 0 || st.margin[e].hasPercent())
+                        return true;
+                return false;
+            };
+            if (l_.line_quirk_ && !line_.empty()) {
+                textless = true;
+                for (const auto& f : line_)
+                    if (!f.atomic && (!f.style || f.text.find_first_not_of(' ') != std::string::npos || hasInlineEdges(*f.style))) {
+                        textless = false;
+                        break;
+                    }
+                if (textless) above = below = 0;
+            }
 
             const auto textShift = [&](const ComputedStyle& s) {
                 // Measured from the parent's size; "smaller" is what usually got us here.
@@ -4227,6 +4248,7 @@ private:
                     below = std::max(below, total - to_baseline + pshift);
                     continue;
                 }
+                if (textless) continue;
                 const FontSpec font = fontOf(*f.style);
                 const float a = l_.text_.ascent(font), d = l_.text_.descent(font);
                 const float half = (l_.lineHeightOf(*f.style) - (a + d)) / 2;
@@ -6146,6 +6168,7 @@ private:
     size_t order_ = 0;
     int relayouts_ = 0;
     bool quirks_ = false;
+    bool line_quirk_ = false;   // quirks or limited quirks: a line without text has no strut
 };
 
 }  // namespace
@@ -6155,6 +6178,7 @@ float chWidth(TextMeasurer& text, const ComputedStyle& style) { return text.widt
 struct LayoutState::Impl {
     float vw = 0, vh = 0;
     bool quirks = false;
+    bool line_quirk = false;
     const Document* doc = nullptr;
     std::unique_ptr<Box> root;
     // Each element's box, where it's held; taken from there when it's kept.
@@ -6286,7 +6310,7 @@ std::optional<PageLayout> Layouter::repaint(const Document& doc, PageLayout* pre
     const Node* root_el = doc.documentElement();
     const ComputedStyle* root_style = root_el ? styles_.styleOf(root_el) : nullptr;
     if (!st.root || !root_style || root_style->display == Display::None || st.root->node != root_el || st.vw != vw_ || st.vh != vh_ ||
-        st.quirks != doc.quirks)
+        st.quirks != doc.quirks || st.line_quirk != (doc.quirks || doc.limited_quirks))
         return no("root or viewport");
     using Clock = std::chrono::steady_clock;
     const auto t0 = Clock::now();
@@ -6398,6 +6422,7 @@ std::optional<PageLayout> Layouter::repaint(const Document& doc, PageLayout* pre
     thread_local size_t last_ops = 4096;
     page.ops.reserve(last_ops + last_ops / 4);
     quirks_ = doc.quirks;
+    line_quirk_ = doc.quirks || doc.limited_quirks;
     std::unique_ptr<Box> root = std::move(st.root);
     root_ = root.get();
     repainting_ = true;
@@ -6467,11 +6492,12 @@ void Layouter::startKeeping(const Node* root_el) {
     LayoutState::Impl& st = *state_->impl;
     state_->made = state_->kept = state_->laid = state_->skipped = 0;
     // Another page or viewport; or too much made for boxes since gone: all afresh.
-    if (st.vw != vw_ || st.vh != vh_ || st.quirks != quirks_ || st.anon_styles.size() > 20'000 + 4 * st.boxes.size() || st.synthetic_nodes.size() > 5'000)
+    if (st.vw != vw_ || st.vh != vh_ || st.quirks != quirks_ || st.line_quirk != line_quirk_ || st.anon_styles.size() > 20'000 + 4 * st.boxes.size() || st.synthetic_nodes.size() > 5'000)
         state_->reset();
     state_->impl->vw = vw_;
     state_->impl->vh = vh_;
     state_->impl->quirks = quirks_;
+    state_->impl->line_quirk = line_quirk_;
     prints_.reserve(state_->impl->boxes.size() + 1024);
     (void)printOf(root_el);
 }

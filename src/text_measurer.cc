@@ -37,7 +37,9 @@ fbx::xrender::FontStyle styleOf(bool italic) {
 // ── Web fonts ─────────────────────────────────────────────────────────────────
 
 constexpr uint64_t kMaxFontBytes = 256ull * 1024 * 1024;
-constexpr size_t kMaxWantedFaces = 32;
+// (Subset fonts come in many faces: Pretendard's Korean is 92 to a weight, and
+// hani.co.kr wanted 30 of them for its three weights before its 800 bold headlines.)
+constexpr size_t kMaxWantedFaces = 192;
 
 struct FontData {
     uint32_t id = 0;
@@ -357,7 +359,7 @@ void setPageWebFonts(std::vector<WebFontFace> faces) {
 std::vector<WebFontFace> wantedWebFonts(const Document& doc, const StyledDocument& styles) {
     std::vector<WebFontFace> out;
     if (g_faces.empty()) return out;
-    std::set<size_t> wanted;
+    std::map<size_t, size_t> wanted;   // face → how many characters asked it
     std::unordered_set<std::string> seen;
     const auto ask = [&](const ComputedStyle& s, std::string_view text) {
         const std::string key_base = s.font_family + '\x01' + std::to_string(s.font_weight) + (s.italic ? 'i' : 'n');
@@ -373,7 +375,7 @@ std::vector<WebFontFace> wantedWebFonts(const Document& doc, const StyledDocumen
                 bool covered = false;
                 for (auto it = faces.rbegin(); it != faces.rend(); ++it) {
                     if (!coversCodePoint(g_faces[*it], cp)) continue;
-                    wanted.insert(*it);
+                    ++wanted[*it];
                     covered = true;
                     break;
                 }
@@ -400,7 +402,10 @@ std::vector<WebFontFace> wantedWebFonts(const Document& doc, const StyledDocumen
         for (const Node* k : n->children)
             if (k->type == NodeType::Element) todo.push_back(k);
     }
-    for (const size_t i : wanted) {
+    // Those for the most characters first: fetched first, and the last left out.
+    std::vector<std::pair<size_t, size_t>> order(wanted.begin(), wanted.end());
+    std::stable_sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+    for (const auto& [i, uses] : order) {
         if (out.size() >= kMaxWantedFaces) break;
         out.push_back(g_faces[i]);
     }

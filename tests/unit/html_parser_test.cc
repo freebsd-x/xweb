@@ -20,6 +20,17 @@ TEST(HtmlParser, ParsesADocument) {
 
 TEST(HtmlParser, NoDoctypeMeansQuirks) { EXPECT_TRUE(parseHtml("<p>x")->quirks); }
 
+TEST(HtmlParser, TransitionalDoctypesAreLimitedQuirks) {
+    const auto xhtml = parseHtml("<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\" \"http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd\"><p>x");
+    EXPECT_FALSE(xhtml->quirks);
+    EXPECT_TRUE(xhtml->limited_quirks);
+    const auto html4 = parseHtml("<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\" \"http://www.w3.org/TR/html4/loose.dtd\"><p>x");
+    EXPECT_FALSE(html4->quirks);
+    EXPECT_TRUE(html4->limited_quirks);
+    EXPECT_TRUE(parseHtml("<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\"><p>x")->quirks);
+    EXPECT_FALSE(parseHtml("<!doctype html><p>x")->limited_quirks);
+}
+
 TEST(HtmlParser, SerializesAsABrowserWould) {
     EXPECT_EQ(serializeDocument(*parseHtml("<!doctype html><a href='x&amp;y\"z'>a &lt; b\xC2\xA0</a><br><style>a>b{}</style>")),
               "<!DOCTYPE html><html><head></head><body><a href=\"x&amp;y&quot;z\">a &lt; b&nbsp;</a><br><style>a>b{}</style></body></html>");

@@ -712,6 +712,17 @@ private:
                     pub.starts_with("-//w3c//dtd html 4.01 transitional//"))
                     doc_->quirks = true;
             }
+            // Limited quirks: XHTML 1.0 transitional or frameset, or HTML 4.01's with a
+            // system identifier.
+            if (!doc_->quirks && t.has_public) {
+                std::string pub = t.public_id;
+                std::transform(pub.begin(), pub.end(), pub.begin(),
+                               [](char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c; });
+                doc_->limited_quirks = pub.starts_with("-//w3c//dtd xhtml 1.0 frameset//") ||
+                                       pub.starts_with("-//w3c//dtd xhtml 1.0 transitional//") ||
+                                       (t.has_system && (pub.starts_with("-//w3c//dtd html 4.01 frameset//") ||
+                                                         pub.starts_with("-//w3c//dtd html 4.01 transitional//")));
+            }
             mode_ = Mode::BeforeHtml;
             return;
         }

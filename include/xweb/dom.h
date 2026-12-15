@@ -108,6 +108,7 @@ public:
     [[nodiscard]] Node* body() const noexcept;
     [[nodiscard]] Node* head() const noexcept;
     bool quirks = false;
+    bool limited_quirks = false;   // ("almost standards": a few quirks only, as of line heights)
     bool scripting = false;   // parsed for a page whose scripts run: <noscript> isn't shown
 
 private:

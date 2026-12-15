@@ -490,6 +490,7 @@ struct Page {
     std::function<void(const web::Node*)> video_laid_out;   // a <video> layout came to (UI thread)
     uint64_t pixels = 0;
     bool fonts_known = false;   // its @font-face rules are in force, and what they need asked for
+    std::vector<web::WebFontFace> fonts_seen;   // those rules, as last put in force
     web::FormState own_forms;
     web::FormState& forms;      // what its controls hold; UI thread only
     std::map<std::string, std::string> scripts;   // external scripts' text, by absolute URL
@@ -571,7 +572,10 @@ void loadSheets(Page& page, const std::atomic<uint64_t>& generation, uint64_t mi
         fetched += wave.size();
         std::vector<Resource> got = loadAll(wave, page.url, generation, mine);
         for (size_t i = 0; i < wave.size(); ++i) {
-            std::string css = sheetUsable(got[i], page.url, page.doc && page.doc->quirks) ? web::decodeToUtf8(got[i].body, got[i].content_type) : std::string{};
+            const bool usable = sheetUsable(got[i], page.url, page.doc && page.doc->quirks);
+            if (std::getenv("XWEB_DEBUG_FONTS"))
+                std::fprintf(stderr, "[sheet] %s: status %u, %s, %zu bytes%s\n", wave[i].c_str(), got[i].http_status, got[i].content_type.c_str(), got[i].body.size(), usable ? "" : " (not used)");
+            std::string css = usable ? web::decodeToUtf8(got[i].body, got[i].content_type) : std::string{};
             for (const std::string& ref : web::css::parseStylesheet(css).imports) queue.push_back(web::resolveUrl(wave[i], ref));
             page.sheets[wave[i]] = std::move(css);
         }
@@ -2327,6 +2331,10 @@ private:
         bool other = std::exchange(styles_other_, false) || !page_->script;
         bool sheets = false;   // a style sheet's element put in or taken out, as well
         if (page_->script && page_->script->takeChanges(style_attributes, attributes, &sheets)) other = true;
+        // A sheet's <link> or <style> changed by a script (its media made "all" once it's
+        // loaded: julialang.org's Google Fonts and JuliaMono): its @font-face rules may be
+        // in force now, or not.
+        if (page_->script && (other || sheets)) fonts_recheck_ = true;
         hidden_checked_ = 0;
         // (Styled for a script's question in between: whether what was taken could show.)
         const bool came = std::exchange(content_came_, false);
@@ -2532,14 +2540,20 @@ private:
         const bool fonts_changed_before = fonts_changed_ || page_changed_;
         fonts_changed_ = page_changed_ = false;
         const web::StyledDocument& styles = *styles_;
-        if (!page.fonts_known) {
-            page_->fonts_known = true;
+        const bool recheck = std::exchange(fonts_recheck_, false) && page.fonts_known;
+        if (!page.fonts_known || recheck) {
             std::vector<web::WebFontFace> faces = styles.fontFaces();
             // Those in a <style> are still relative to the page.
             for (web::WebFontFace& f : faces)
                 for (std::string& src : f.sources) src = web::resolveUrl(page.base, src);
-            web::setPageWebFonts(std::move(faces));
-            if (on_fonts_) on_fonts_(page_, web::wantedWebFonts(*page.doc, styles));
+            if (!page.fonts_known || faces != page.fonts_seen) {
+                page_->fonts_known = true;
+                page_->fonts_seen = faces;
+                static const bool debug_fonts = std::getenv("XWEB_DEBUG_FONTS") != nullptr;
+                if (debug_fonts) std::fprintf(stderr, "[font] the page's faces: %zu\n", faces.size());
+                web::setPageWebFonts(std::move(faces));
+                if (on_fonts_) on_fonts_(page_, web::wantedWebFonts(*page.doc, styles));
+            }
         }
         if (fonts_changed_before || !same_size) layout_state_.reset();
         // Asked by a script, what's drawn waits for the next frame (finishPainting), unless
@@ -3630,6 +3644,7 @@ private:
         return true;
     }
 
+    bool fonts_recheck_ = false;     // a script changed a sheet: its fonts looked at again
     web::Canvas* group_ = nullptr;   // a transformed group being drawn into
     mutable std::vector<std::pair<const web::PaintOp*, web::Matrix>> group_clips_;   // around the op eachTransformed is at
     web::Matrix group_m_;            // screen coordinates to its canvas
@@ -5634,8 +5649,10 @@ private:
             std::deque<std::vector<std::string>> queue;
         };
         auto work = std::make_shared<Work>();
+        static const bool debug = std::getenv("XWEB_DEBUG_FONTS") != nullptr;
         for (web::WebFontFace& f : faces) {
             const bool have = std::any_of(f.sources.begin(), f.sources.end(), [](const std::string& s) { return web::haveWebFontData(s); });
+            if (debug) std::fprintf(stderr, "[font] wanted %s %d%s: %s\n", f.family.c_str(), f.weight_min, f.italic ? " italic" : "", have ? "here" : f.sources.empty() ? "no source" : f.sources[0].c_str());
             if (!have) work->queue.push_back(std::move(f.sources));
         }
         if (work->queue.empty()) return;
@@ -5653,9 +5670,13 @@ private:
                         NetGate::get().enterFont();
                         Resource got = load(url, web::sameSite(page->url, url), referrerFor(page->url, url));
                         NetGate::get().leaveFont();
+                        if (debug) std::fprintf(stderr, "[font] %s: %s status %u, %zu bytes\n", url.c_str(), got.ok ? "ok" : got.error.c_str(), got.http_status, got.body.size());
                         if (!got.ok || got.http_status >= 400) continue;
                         auto bytes = std::make_shared<const std::string>(std::move(got.body));
-                        if (!web::webFontUsable(bytes)) continue;
+                        if (!web::webFontUsable(bytes)) {
+                            if (debug) std::fprintf(stderr, "[font] %s: not a font we can use\n", url.c_str());
+                            continue;
+                        }
                         XApplication::post([this, url, bytes, mine] {
                             fonts_here_.push_back({url, bytes, mine});
                         });

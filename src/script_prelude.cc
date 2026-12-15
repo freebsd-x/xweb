@@ -683,7 +683,8 @@ const char* const kScriptPrelude = R"JS(
     get [Symbol.toStringTag]() { return 'Response'; }
   }
   function abortError(signal) { return signal.reason !== undefined ? signal.reason : domException('The operation was aborted.', 'AbortError'); }
-  function fetch(input, init) {
+  // (A method, as built-in functions are, without a "prototype".)
+  const { fetch } = { fetch(input, init) {
     let req;
     try { req = new Request(input, init); } catch (e) { return Promise.reject(e); }
     if (req.signal && req.signal.aborted) return Promise.reject(abortError(req.signal));
@@ -709,18 +710,22 @@ const char* const kScriptPrelude = R"JS(
       req.signal.addEventListener('abort', () => reject(abortError(req.signal)));
       done.then(resolve, reject);
     });
-  }
+  } };
   class XMLHttpRequest extends EventTarget {
     constructor() {
       super();
       this.readyState = 0; this.status = 0; this.statusText = ''; this.responseType = ''; this.responseURL = '';
-      this.timeout = 0; this.withCredentials = false; this.upload = new EventTarget();
+      this.timeout = 0; this._credentials = false; this.upload = new EventTarget();
       this._headers = new Headers(); this._response = null; this._type = '';
       for (const n of ['onreadystatechange', 'onload', 'onerror', 'onabort', 'onloadend', 'onloadstart', 'onprogress', 'ontimeout']) this[n] = null;
     }
     // (dispatchEvent calls the on<type> property too: calling it here as well ran
     // Angular's onload twice, the second time after it had let go of the request.)
     _fire(type) { this.dispatchEvent(new Event(type)); }
+    // (On the prototype, as in a browser: github-buttons asks `"withCredentials" in
+    // XMLHttpRequest.prototype` before it draws its buttons in a shadow root.)
+    get withCredentials() { return this._credentials; }
+    set withCredentials(v) { this._credentials = !!v; }
     _state(n) { this.readyState = n; this._fire('readystatechange'); }
     open(method, url, async = true) {
       this._method = String(method).toUpperCase(); this._url = new URL(String(url), document.baseURI).href;

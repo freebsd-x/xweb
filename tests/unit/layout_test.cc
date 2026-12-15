@@ -1519,6 +1519,26 @@ TEST(Images, ContentUrlOnAnImgIsItsPicture) {
     EXPECT_EQ(page.images_wanted, (std::vector<std::string>{"later.png", "plain.png"}));
 }
 
+TEST(Inline, ALineOfOnlyAnAtomicHasNoStrutInQuirksModes) {
+    // ytn.co.kr: XHTML 1.0 transitional (limited quirks), its 1px ad <iframe> in a <div>
+    // a pixel tall, not a line. Standards mode keeps the strut.
+    const auto heights = [](const std::string& doctype) {
+        Result r;
+        r.doc = parseHtml(doctype + "<body style='margin:0;font-size:10px;line-height:20px'>"
+                          "<div id=a><span><iframe width=1 height=1 frameborder=0></iframe></span></div>"
+                          "<div id=b><img width=3 height=4> x</div>");
+        r.styles = std::make_unique<StyledDocument>(*r.doc, css::MediaContext{400, 300});
+        FixedText text;
+        TestImages images;
+        r.page = layoutPage(*r.doc, *r.styles, text, &images, 400, 300);
+        return std::pair<float, float>{r.box("a").h, r.box("b").h};
+    };
+    EXPECT_EQ(heights("<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\" \"http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd\">"),
+              (std::pair<float, float>{1, 20}));
+    EXPECT_EQ(heights(""), (std::pair<float, float>{1, 20}));
+    EXPECT_EQ(heights("<!doctype html>").first, 20);
+}
+
 TEST(Images, LazyOnesAreForWhenTheyComeNear) {
     struct None : ImageSizes {
         std::optional<std::pair<float, float>> imageSize(const std::string&) override { return std::nullopt; }

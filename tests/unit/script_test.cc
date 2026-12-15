@@ -357,6 +357,18 @@ TEST(Script, FetchAndXMLHttpRequest) {
     EXPECT_NE(std::find_if(p.fetched.begin(), p.fetched.end(), [](const std::string& f) { return f.starts_with("POST https://example.org/api application/json {\"a\":1} [content-type=application/json;Origin=https://example.org;Referer=https://example.org/dir/page.html;] cookies=yes"); }), p.fetched.end()) << p.fetched[1];
 }
 
+TEST(Script, FetchAndXMLHttpRequestHaveABrowsersShape) {
+    // github-buttons draws in a shadow root only where "withCredentials" is on
+    // XMLHttpRequest's prototype (julialang.org's star button); built-in functions
+    // have no "prototype".
+    Page p(R"(<body><script>
+        const x = new XMLHttpRequest(); x.withCredentials = 1;
+        console.log('shape', 'withCredentials' in XMLHttpRequest.prototype, x.withCredentials, Object.keys(x).includes('withCredentials'), 'prototype' in fetch, typeof fetch);
+        </script>)");
+    p.deliver();
+    EXPECT_NE(p.console.find("log:shape true true false false function\n"), std::string::npos) << p.console;
+}
+
 TEST(Script, CustomElementsShadowRootsAndObservers) {
     Page p(R"(<body><my-early id=early title=t1></my-early><div id=host></div>
         <section id=dsd><template shadowrootmode=open><p id=inside>declarative</p><slot></slot></template><b>light</b></section>
