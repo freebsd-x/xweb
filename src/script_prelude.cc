@@ -1777,44 +1777,14 @@ const char* const kScriptPrelude = R"JS(
   // DOMTokenLists over attributes other than class: iframe.sandbox, relList (MDN's live
   // samples read iframe.sandbox.toString()). Indexable, live, as classList is.
   {
-    const lists = new WeakMap();
-    const tokens = (el, attr) => { const v = el.getAttribute(attr); return v ? Array.from(new Set(v.trim().split(/[ \t\n\f\r]+/).filter(Boolean))) : []; };
+    const lists = new WeakMap(), native = global.__xwebTokens;
+    delete global.__xwebTokens;
     const tokenList = (el, attr) => {
       let byAttr = lists.get(el);
       if (!byAttr) lists.set(el, (byAttr = new Map()));
-      if (byAttr.has(attr)) return byAttr.get(attr);
-      const set = (list) => el.setAttribute(attr, list.join(' '));
-      const api = {
-        get length() { return tokens(el, attr).length; },
-        item(i) { const t = tokens(el, attr); return i >= 0 && i < t.length ? t[i] : null; },
-        contains(x) { return tokens(el, attr).includes(String(x)); },
-        add(...xs) { const t = tokens(el, attr); for (const x of xs) if (!t.includes(String(x))) t.push(String(x)); set(t); },
-        remove(...xs) { set(tokens(el, attr).filter(t => !xs.map(String).includes(t))); },
-        toggle(x, force) {
-          x = String(x);
-          const has = tokens(el, attr).includes(x);
-          if (has && force !== true) { this.remove(x); return false; }
-          if (!has && force !== false) { this.add(x); return true; }
-          return has;
-        },
-        replace(a, b) { const t = tokens(el, attr); const i = t.indexOf(String(a)); if (i < 0) return false; t[i] = String(b); set(Array.from(new Set(t))); return true; },
-        supports() { return true; },
-        get value() { return el.getAttribute(attr) || ''; },
-        set value(v) { el.setAttribute(attr, String(v)); },
-        toString() { return el.getAttribute(attr) || ''; },
-        forEach(f, that) { tokens(el, attr).forEach((t, i) => f.call(that, t, i, proxy)); },
-        keys() { return tokens(el, attr).keys(); },
-        values() { return tokens(el, attr).values(); },
-        entries() { return tokens(el, attr).entries(); },
-        [Symbol.iterator]() { return tokens(el, attr).values(); },
-      };
-      const proxy = new Proxy(api, {
-        get(o, k) { if (typeof k === 'string' && /^\d+$/.test(k)) return o.item(Number(k)) ?? undefined; const v = o[k]; return typeof v === 'function' ? v.bind(o) : v; },
-        has(o, k) { return typeof k === 'string' && /^\d+$/.test(k) ? Number(k) < o.length : k in o; },
-      });
-      if (typeof DOMTokenList === 'function') Object.setPrototypeOf(api, DOMTokenList.prototype);
-      byAttr.set(attr, proxy);
-      return proxy;
+      const list = native(el, attr, byAttr.get(attr));
+      byAttr.set(attr, list);
+      return list;
     };
     const tokenProp = (C, name, attr) => {
       if (typeof C !== 'function' || Object.getOwnPropertyDescriptor(C.prototype, name)) return;
@@ -7141,6 +7111,15 @@ const char* const kScriptPrelude = R"JS(
       }
       Object.defineProperty(type.prototype, Symbol.toStringTag, { value: 'DOMImplementation', configurable: true });
       Object.setPrototypeOf(it, type.prototype);
+      // With its doctype and root element, if it's asked for them.
+      const empty = type.prototype.createDocument;
+      Object.defineProperty(type.prototype, 'createDocument', { writable: true, configurable: true, enumerable: true,
+        value: { createDocument(namespace, qualifiedName, doctype = null) {
+          const d = empty.call(this);
+          if (doctype) d.appendChild(doctype);
+          if (qualifiedName !== null && String(qualifiedName) !== '') d.appendChild(document.createElementNS(namespace, qualifiedName));
+          return d;
+        } }.createDocument });
       globalType('DOMImplementation', type);
       define(D, 'implementation', function () { return it; });
     }

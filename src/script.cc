@@ -946,17 +946,11 @@ void PageScript::Impl::installElement() {
             c->host_kind = kClassListWrapper;
             if (self->classlist_wrappers.size() < 200000) self->classlist_wrappers[el] = c;
         }
-        // Its tokens by index, as they are now (put again each time it's asked for).
-        std::istringstream words(self->attr(el, "class"));
-        std::string word;
-        std::vector<std::string> seen;
-        while (words >> word && seen.size() < 10000)
-            if (std::find(seen.begin(), seen.end(), word) == seen.end()) seen.push_back(word);
-        size_t& shown = self->classlist_shown[el];
-        for (size_t i = seen.size(); i < shown; ++i) rt.deleteProperty(c, PropertyKey(js::utf16(std::to_string(i))));
-        for (size_t i = 0; i < seen.size(); ++i) rt.put(c, PropertyKey(js::utf16(std::to_string(i))), str(seen[i]), js::kEnumerable | js::kConfigurable);
-        shown = seen.size();
+        self->showTokens(c);
         return Value::object(c);
+    }, [self](Runtime& rt, const Value& t, Args a) {
+        self->setAttr(self->thisElement(t), "class", js::utf8(rt.toStringValue(arg(a, 0))));
+        return Value::undefined();
     });
     accessor(p, u"isContentEditable", [](Runtime&, const Value&, Args) { return Value::boolean(false); });
     accessor(p, u"tabIndex", [self](Runtime&, const Value& t, Args) {
@@ -1039,81 +1033,119 @@ void PageScript::Impl::installElement() {
                  return Value::undefined();
              });
 
-    // DOMTokenList, for classList.
+    // DOMTokenList: classList, and relList, sandbox and such (the prelude's, by __xwebTokens).
     Object* cl = proto_classlist;
-    const auto classNode = [self](const Value& t) -> Node* {
-        if (!t.isObject() || t.asObject()->host_kind != kClassListWrapper) self->rt.throwError("TypeError", "not a class list");
-        return static_cast<Node*>(t.asObject()->host);
+    const auto listOf = [self](const Value& t) -> Object* {
+        if (!t.isObject() || t.asObject()->host_kind != kClassListWrapper) self->rt.throwError("TypeError", "not a token list");
+        return t.asObject();
     };
-    const auto classes = [self](Node* n) {
-        std::vector<std::string> out;
-        const std::string c = self->attr(n, "class");
-        size_t i = 0;
-        while (i < c.size()) {
-            while (i < c.size() && std::isspace(static_cast<unsigned char>(c[i]))) ++i;
-            const size_t b = i;
-            while (i < c.size() && !std::isspace(static_cast<unsigned char>(c[i]))) ++i;
-            if (i > b && std::find(out.begin(), out.end(), c.substr(b, i - b)) == out.end()) out.push_back(c.substr(b, i - b));
-        }
-        return out;
-    };
-    const auto store = [self](Node* n, const std::vector<std::string>& list) {
+    const auto store = [self](Object* list, const std::vector<std::string>& tokens) {
         std::string s;
-        for (const auto& c : list) s += (s.empty() ? "" : " ") + c;
-        self->setAttr(n, "class", s);
+        for (const auto& c : tokens) s += (s.empty() ? "" : " ") + c;
+        self->setAttr(static_cast<Node*>(list->host), self->tokensAttr(list).c_str(), s);
+        self->showTokens(list);
     };
-    method(cl, u"add", 1, [classNode, classes, store](Runtime& rt, const Value& t, Args a) {
-        Node* n = classNode(t);
-        auto list = classes(n);
+    method(cl, u"add", 1, [self, listOf, store](Runtime& rt, const Value& t, Args a) {
+        Object* o = listOf(t);
+        auto list = self->tokensOf(o);
         for (const Value& v : a) {
             const std::string c = js::utf8(rt.toStringValue(v));
             if (std::find(list.begin(), list.end(), c) == list.end()) list.push_back(c);
         }
-        store(n, list);
+        store(o, list);
         return Value::undefined();
     });
-    method(cl, u"remove", 1, [classNode, classes, store](Runtime& rt, const Value& t, Args a) {
-        Node* n = classNode(t);
-        auto list = classes(n);
+    method(cl, u"remove", 1, [self, listOf, store](Runtime& rt, const Value& t, Args a) {
+        Object* o = listOf(t);
+        auto list = self->tokensOf(o);
         for (const Value& v : a) std::erase(list, js::utf8(rt.toStringValue(v)));
-        store(n, list);
+        store(o, list);
         return Value::undefined();
     });
-    method(cl, u"toggle", 1, [classNode, classes, store](Runtime& rt, const Value& t, Args a) {
-        Node* n = classNode(t);
-        auto list = classes(n);
+    method(cl, u"toggle", 1, [self, listOf, store](Runtime& rt, const Value& t, Args a) {
+        Object* o = listOf(t);
+        auto list = self->tokensOf(o);
         const std::string c = js::utf8(rt.toStringValue(arg(a, 0)));
         const bool has = std::find(list.begin(), list.end(), c) != list.end();
-        const bool want = a.size() > 1 ? rt.toBoolean(a[1]) : !has;
+        const bool want = a.size() > 1 && !a[1].isUndefined() ? rt.toBoolean(a[1]) : !has;
         if (want && !has) list.push_back(c);
         if (!want && has) std::erase(list, c);
-        store(n, list);
+        store(o, list);
         return Value::boolean(want);
     });
-    method(cl, u"contains", 1, [classNode, classes](Runtime& rt, const Value& t, Args a) {
-        const auto list = classes(classNode(t));
+    method(cl, u"contains", 1, [self, listOf](Runtime& rt, const Value& t, Args a) {
+        const auto list = self->tokensOf(listOf(t));
         return Value::boolean(std::find(list.begin(), list.end(), js::utf8(rt.toStringValue(arg(a, 0)))) != list.end());
     });
-    method(cl, u"replace", 2, [classNode, classes, store](Runtime& rt, const Value& t, Args a) {
-        Node* n = classNode(t);
-        auto list = classes(n);
+    method(cl, u"replace", 2, [self, listOf, store](Runtime& rt, const Value& t, Args a) {
+        Object* o = listOf(t);
+        auto list = self->tokensOf(o);
+        const std::string to = js::utf8(rt.toStringValue(arg(a, 1)));
         const auto it = std::find(list.begin(), list.end(), js::utf8(rt.toStringValue(arg(a, 0))));
         if (it == list.end()) return Value::boolean(false);
-        *it = js::utf8(rt.toStringValue(arg(a, 1)));
-        store(n, list);
+        // (The new one once, where the first of the two was.)
+        const auto other = std::find(list.begin(), list.end(), to);
+        if (other != list.end() && other != it) {
+            *std::min(it, other) = to;
+            list.erase(std::max(it, other));
+        } else {
+            *it = to;
+        }
+        store(o, list);
         return Value::boolean(true);
     });
-    method(cl, u"item", 1, [classNode, classes](Runtime& rt, const Value& t, Args a) {
-        const auto list = classes(classNode(t));
+    method(cl, u"item", 1, [self, listOf](Runtime& rt, const Value& t, Args a) {
+        const auto list = self->tokensOf(listOf(t));
         const double i = rt.toIntegerOrInfinity(arg(a, 0));
         return i >= 0 && i < static_cast<double>(list.size()) ? str(list[static_cast<size_t>(i)]) : Value::null();
     });
-    accessor(cl, u"length", [classNode, classes](Runtime&, const Value& t, Args) { return Value::number(static_cast<double>(classes(classNode(t)).size())); });
-    accessor(cl, u"value", [self, classNode](Runtime&, const Value& t, Args) { return str(self->attr(classNode(t), "class")); });
-    method(cl, u"toString", 0, [self, classNode](Runtime&, const Value& t, Args) { return str(self->attr(classNode(t), "class")); });
+    method(cl, u"supports", 1, [self, listOf](Runtime& rt, const Value& t, Args) {
+        if (self->tokensAttr(listOf(t)) == "class") rt.throwError("TypeError", "class has no set of supported tokens");
+        return Value::boolean(true);
+    });
+    const auto whole = [self, listOf](Runtime&, const Value& t, Args) {
+        Object* o = listOf(t);
+        return str(self->attr(static_cast<Node*>(o->host), self->tokensAttr(o).c_str()));
+    };
+    accessor(cl, u"length", [self, listOf](Runtime&, const Value& t, Args) { return Value::number(static_cast<double>(self->tokensOf(listOf(t)).size())); });
+    accessor(cl, u"value", whole, [self, listOf](Runtime& rt, const Value& t, Args a) {
+        Object* o = listOf(t);
+        self->setAttr(static_cast<Node*>(o->host), self->tokensAttr(o).c_str(), js::utf8(rt.toStringValue(arg(a, 0))));
+        self->showTokens(o);
+        return Value::undefined();
+    });
+    method(cl, u"toString", 0, whole);
 }
 
 // ── Document ──────────────────────────────────────────────────────────────────
+
+// A DOMTokenList's attribute: class, unless it was made for another (rel, sandbox: the
+// name's kept on it where no script sees it).
+static const PropertyKey& tokensAttrKey() {
+    static const PropertyKey key(std::u16string(1, js::kPrivateMark) + u"#attribute" + js::kPrivateMark);
+    return key;
+}
+std::string PageScript::Impl::tokensAttr(const Object* list) {
+    const js::Property* p = list->own(tokensAttrKey());
+    return p ? js::utf8(p->value.asString()) : "class";
+}
+std::vector<std::string> PageScript::Impl::tokensOf(const Object* list) {
+    std::vector<std::string> out;
+    std::unordered_set<std::string> seen;
+    std::istringstream words(attr(static_cast<Node*>(list->host), tokensAttr(list).c_str()));
+    for (std::string word; words >> word;)
+        if (seen.insert(word).second) out.push_back(word);
+    return out;
+}
+// Its tokens by index, as they are now (put again when it's asked for, or changed by it).
+void PageScript::Impl::showTokens(Object* list) {
+    const std::vector<std::string> tokens = tokensOf(list);
+    const size_t n = std::min<size_t>(tokens.size(), 10000);
+    const auto at = [](size_t i) { return PropertyKey(js::utf16(std::to_string(i))); };
+    js::Property had;
+    for (size_t i = n; rt.getOwnProperty(list, at(i), had); ++i) rt.deleteProperty(list, at(i));
+    for (size_t i = 0; i < n; ++i) rt.put(list, at(i), str(tokens[i]), js::kEnumerable | js::kConfigurable);
+}
 
 void PageScript::Impl::installDocument() {
     Impl* self = this;
@@ -1481,9 +1513,9 @@ void PageScript::Impl::installDocument() {
     });
     method(p, u"hasFocus", 0, [](Runtime&, const Value&, Args) { return Value::boolean(true); });
     const auto collection = [self](std::function<bool(const Node*)> keep) {
-        return [self, keep](Runtime&, const Value&, Args) {
+        return [self, keep](Runtime&, const Value& t, Args) {
             std::vector<Node*> out;
-            std::vector<Node*> todo{self->doc.root()};
+            std::vector<Node*> todo{self->docNode(t)};
             while (!todo.empty()) {
                 Node* n = todo.back();
                 todo.pop_back();
@@ -1499,10 +1531,21 @@ void PageScript::Impl::installDocument() {
     accessor(p, u"scripts", collection([](const Node* n) { return n->isHtml("script"); }));
     // document.write: what it writes goes at the end of the body.
     const auto write = [self](bool newline) {
-        return [self, newline](Runtime& rt, const Value&, Args a) {
+        return [self, newline](Runtime& rt, const Value& t, Args a) {
             std::string html;
             for (const Value& v : a) html += js::utf8(rt.toStringValue(v));
             if (newline) html += "\n";
+            // To a document a script made: that one's text (its scripts don't run), from its
+            // first write on, or since it was opened.
+            if (Node* d = self->docNode(t); d != self->doc.root()) {
+                std::string& text = self->made_writes[d];
+                if (text.size() + html.size() > (16u << 20)) return Value::undefined();
+                text += html;
+                while (!d->children.empty()) self->detach(d->children.back());
+                const auto parsed = parseHtml(text);
+                for (const Node* c : parsed->root()->children) d->append(self->clone(c, true));
+                return Value::undefined();
+            }
             // From a script the page didn't wait for, there's no place in it to write to.
             if (const Node* s = self->current_script; s && s->attr("src") && Impl::deferred(s)) return Value::undefined();
             // While a script runs, what it writes is one stream, parsed when it's done: a
@@ -1521,8 +1564,17 @@ void PageScript::Impl::installDocument() {
     };
     method(p, u"write", 1, write(false));
     method(p, u"writeln", 1, write(true));
-    method(p, u"open", 0, [](Runtime&, const Value& t, Args) { return t; });
-    method(p, u"close", 0, [](Runtime&, const Value&, Args) { return Value::undefined(); });
+    method(p, u"open", 0, [self](Runtime&, const Value& t, Args) {
+        if (Node* d = self->docNode(t); d != self->doc.root()) {
+            self->made_writes[d].clear();
+            while (!d->children.empty()) self->detach(d->children.back());
+        }
+        return t;
+    });
+    method(p, u"close", 0, [self](Runtime&, const Value& t, Args) {
+        self->made_writes.erase(self->docNode(t));
+        return Value::undefined();
+    });
 }
 
 // ── window ────────────────────────────────────────────────────────────────────
@@ -2035,6 +2087,22 @@ void PageScript::Impl::installWindow() {
     }
     // Where the caret is in a field, in UTF-16 units, or null when it isn't in this one;
     // with a number, it goes there. (The prelude's selectionStart and the rest.)
+    // A DOMTokenList over an element's attribute; the one it had, up to date, if given that.
+    method(g, u"__xwebTokens", 3, [self](Runtime& rt, const Value&, Args a) -> Value {
+        Object* list = arg(a, 2).isObject() ? arg(a, 2).asObject() : nullptr;
+        if (!list || list->host_kind != kClassListWrapper) {
+            Node* el = self->thisElement(arg(a, 0));
+            list = rt.allocate<Object>(self->proto_classlist);
+            list->host = el;
+            list->host_kind = kClassListWrapper;
+            list->define(tokensAttrKey(), {Value::string(rt.toStringValue(arg(a, 1))), nullptr, nullptr, 0});
+            // (And the element, which stays while its list does.)
+            static const PropertyKey k_of(std::u16string(1, js::kPrivateMark) + u"#element" + js::kPrivateMark);
+            list->define(k_of, {arg(a, 0), nullptr, nullptr, 0});
+        }
+        self->showTokens(list);
+        return Value::object(list);
+    });
     method(g, u"__xwebCaret", 2, [self](Runtime& rt, const Value&, Args a) -> Value {
         FormState* forms = self->host.forms;
         Node* n = self->node(arg(a, 0));

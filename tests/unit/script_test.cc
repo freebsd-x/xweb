@@ -149,6 +149,33 @@ struct Page {
 }  // namespace
 
 // Interfaces: their members are on the prototypes, where consent scripts look (pytorch.org).
+// relList, sandbox and the rest are DOMTokenLists as classList is: its prototype's methods
+// work on them (pytorch.org's consent script takes them from there).
+TEST(Interfaces, TokenListsAreOneKind) {
+    Page p("<!DOCTYPE html><body><a id=a rel='x y x'>l</a><iframe id=f sandbox='allow-forms'></iframe><script>"
+           "const a = document.getElementById('a'), r = a.relList, P = DOMTokenList.prototype;"
+           "console.log(r instanceof DOMTokenList, r === a.relList, P.contains.call(r, 'y'), r.length, r[1], [...r].join('|'));"
+           "P.add.call(r, 'z'); r.replace('x', 'z'); console.log(a.rel, r[0], r[2], r.toggle('y'), a.getAttribute('rel'), Object.getOwnPropertyNames(r).join());"
+           "r.value = 'q'; console.log(a.rel, document.getElementById('f').sandbox.contains('allow-forms'), a.getAttribute('class'));"
+           "a.classList = 'm n'; console.log(a.className, a.classList.length); try { a.classList.supports('m') } catch (e) { console.log(e.name) }"
+           "</script>");
+    EXPECT_EQ(p.console, "log:true true true 2 y x|y\nlog:z y z undefined false z 0\nlog:q true null\nlog:m n 2\nlog:TypeError\n");
+}
+
+// A document a script made is written to, opened and asked for its forms on its own: what
+// was written went into the page (pytorch.org's consent script checks each innerHTML so).
+TEST(Interfaces, MadeDocumentsAreWrittenToThemselves) {
+    Page p("<!DOCTYPE html><body><p>page</p><form></form><script>"
+           "const d = document.implementation.createHTMLDocument(''); const D = Document.prototype;"
+           "D.open.call(d); D.write.call(d, '<select id=s></sel'); D.write.call(d, 'ect><b>x</b>'); D.close.call(d);"
+           "console.log(d.body.innerHTML, d.forms.length, document.forms.length, document.body.children.length, document.getElementById('s'));"
+           "d.write('<form></form>'); console.log(d.body.innerHTML, d.forms.length);"
+           "const g = document.implementation.createDocument('http://www.w3.org/2000/svg', 'svg');"
+           "console.log(g.documentElement.localName, g.documentElement.namespaceURI, document.implementation.createDocument(null, '').documentElement);"
+           "</script>");
+    EXPECT_EQ(p.console, "log:<select id=\"s\"></select><b>x</b> 0 1 3 null\nlog:<form></form> 1\nlog:svg http://www.w3.org/2000/svg null\n");
+}
+
 TEST(Interfaces, GettersAreOnThePrototypes) {
     Page p("<!DOCTYPE html><body><p id=a title=t>x</p><script>"
            "const has = (t, k) => !!Object.getOwnPropertyDescriptor(t.prototype, k)?.get;"

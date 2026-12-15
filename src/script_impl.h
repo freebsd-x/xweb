@@ -306,7 +306,6 @@ struct PageScript::Impl {
     // browser (el.style === el.style). A framework that keeps one in its reactive state and
     // got a new one each time saw a change each time, and rendered for ever (lguplus.com).
     std::unordered_map<const Node*, Object*> style_wrappers, classlist_wrappers;
-    std::unordered_map<const Node*, size_t> classlist_shown;
     struct AttrMap {
         Object* map = nullptr;
         std::vector<std::pair<std::string, Object*>> attrs;   // what it has now, by name
@@ -454,6 +453,7 @@ struct PageScript::Impl {
         fire(nullptr, u"load", false, false);
     }
     Node* current_script = nullptr;
+    std::unordered_map<const Node*, std::string> made_writes;   // documents scripts made and opened: what's written in each
     std::string write_buffer;   // what the running script has document.write()n, not yet parsed
 
     // document.write's HTML into the page: after `script` (if it's still there), else at the
@@ -974,6 +974,10 @@ struct PageScript::Impl {
         if (const auto it = attrmaps.find(n); it != attrmaps.end() && it->second.map) syncAttrMap(n);
     }
 
+    // DOMTokenLists (classList, relList ...): which attribute, its tokens, and those by index.
+    [[nodiscard]] std::string tokensAttr(const Object* list);
+    [[nodiscard]] std::vector<std::string> tokensOf(const Object* list);
+    void showTokens(Object* list);
     void setAttr(Node* n, const std::string& name, const std::string& value) {
         for (auto& a : n->attrs)
             if (a.name == name) {
