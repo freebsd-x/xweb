@@ -2558,3 +2558,33 @@ TEST(Forms, AppearanceNoneCheckboxDrawsNothingOfItsOwn) {
     for (const PaintOp& op : r.page.ops)
         EXPECT_FALSE(op.kind == PaintKind::Rect && op.color.r == 255 && op.color.g == 255 && op.color.b == 255 && op.color.a > 0);
 }
+
+// An absolutely positioned box with no left or right of its own starts where it would
+// have been in its line, and lines are aligned (apple.com centres its video by that and
+// translate(-50%); it was half outside the window). The numbers are Chromium's.
+TEST(Positioned, StaticPositionFollowsTextAlign) {
+    const auto doc = parseHtml(
+        "<style>body{margin:0;width:400px}div{position:relative;text-align:center;height:30px}"
+        "i{position:absolute;width:20px;height:10px}b{display:inline-block;width:100px;height:10px}</style>"
+        "<div><i id=a></i></div>"
+        "<div><b></b><i id=b></i></div>"
+        "<div><i id=c></i><b></b></div>"
+        "<div style='text-align:right'><i id=d></i></div>"
+        "<div style='text-align:right'><b></b><i id=e></i></div>"
+        "<div><p>x</p><i id=f></i></div>"
+        "<div><i id=g style='display:block'></i></div>"
+        "<div><b></b><br><i id=h></i></div>"
+        "<div><i id=k style='left:5px'></i></div>"
+        "<div style='direction:rtl;text-align:start'><i id=o></i></div>");
+    StyledDocument styles(*doc, css::MediaContext{400, 800});
+    FixedText measurer;
+    const PageLayout r = layoutPage(*doc, styles, measurer, nullptr, 400, 800);
+    const auto x = [&](const char* id) {
+        for (const auto& b : r.boxes)
+            if (const std::string* v = b.node->attr("id"); v && *v == id) return b.x;
+        return -1.0f;
+    };
+    const std::pair<const char*, float> want[] = {{"a", 200}, {"b", 250}, {"c", 150}, {"d", 400}, {"e", 400},
+                                                  {"f", 200}, {"g", 0},   {"h", 200}, {"k", 5},   {"o", 380}};
+    for (const auto& [id, at] : want) EXPECT_NEAR(x(id), at, 0.5) << id;
+}

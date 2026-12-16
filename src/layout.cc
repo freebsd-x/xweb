@@ -1229,7 +1229,14 @@ private:
                 Box& k = *kp;
                 if (k.outOfFlow()) {
                     k.static_y = pos + (first ? 0 : pending);
+                    // An inline-level one would have been in a line of its own, aligned
+                    // (apple.com's video: centred by this and translate(-50%)).
+                    k.static_x = !k.style->inline_level_origin || b.width >= kUnbounded ? 0
+                                 : s.text_align == TextAlign::Center                    ? b.width / 2
+                                 : s.text_align == TextAlign::Right                     ? b.width
+                                                                                        : 0;
                     layoutOutOfFlow(k, b.width);
+                    if (s.rtl && k.style->inline_level_origin) k.static_x -= k.outerWidth() + k.margin[Left] + k.margin[Right];   // (it ends there)
                     continue;
                 }
                 if (k.floating()) {
@@ -4095,8 +4102,9 @@ private:
                     if (it.atomic->style->inline_level_origin) {
                         // Inline-level: where it would have been on this line (an icon
                         // after a link's text).
-                        it.atomic->static_x = x_;
+                        it.atomic->static_x = x_ - (b_.style->rtl ? marginBoxWidth(*it.atomic) : 0);
                         it.atomic->static_y = y_;
+                        placed_on_line_.push_back(it.atomic);   // (and moved with the line, as it's aligned)
                     } else {
                         // Its static position: where the next block would have started.
                         it.atomic->static_x = 0;
@@ -4112,6 +4120,7 @@ private:
             pending_space_ = false;
             has_line_space_ = false;
             if (!line_.empty() || line_has_content_) endLine(false);
+            movePlaced(alignShift(x_));   // (in a line with nothing else)
             for (Box* k : deferred_floats_) l_.placeFloat(*k, flow_, b_.width, y_);
             deferred_floats_.clear();
         }
@@ -4133,6 +4142,20 @@ private:
         };
 
         // The free span for a line starting at y_, floats taken out.
+        // How far text-align moves a line whose content ends at `end`.
+        [[nodiscard]] float alignShift(float end) const {
+            if (b_.width >= kUnbounded) return 0;
+            const TextAlign align = b_.style->text_align;
+            const float room = std::max(line_right_ - end, 0.0f);
+            return align == TextAlign::Center ? room / 2 : align == TextAlign::Right ? room : 0.0f;
+        }
+
+        // The absolutely positioned boxes that would have been on this line go with it.
+        void movePlaced(float by) {
+            for (Box* k : placed_on_line_) k->static_x += by;
+            placed_on_line_.clear();
+        }
+
         void beginLine() {
             float left = flow_.ox, right = flow_.ox + b_.width;
             if (flow_.bfc) flow_.bfc->freeSpan(flow_.oy + y_, l_.lineHeightOf(*b_.style), left, right);
@@ -4540,12 +4563,8 @@ private:
             tail_spacer_ = -1;
             if (!line_.empty()) b_.inline_extent = std::max(b_.inline_extent, line_w);
 
-            float shift = 0;
-            if (b_.width < kUnbounded) {
-                if (container.text_align == TextAlign::Center) shift = (line_right_ - line_w) / 2;
-                else if (container.text_align == TextAlign::Right) shift = line_right_ - line_w;
-                shift = std::max(shift, 0.0f);
-            }
+            const float shift = alignShift(line_w);
+            movePlaced(shift);
 
             const float baseline = y_ + above;
             b_.last_baseline = baseline;
@@ -4589,6 +4608,7 @@ private:
         std::vector<Box::Fragment> line_;
         std::vector<Chunk> run_;
         std::vector<Box*> deferred_floats_;
+        std::vector<Box*> placed_on_line_;   // absolutely positioned, inline-level
         Chunk line_space_;
         bool has_line_space_ = false;
         bool pending_space_ = false;
