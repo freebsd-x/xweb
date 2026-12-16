@@ -5100,6 +5100,11 @@ private:
                 p->videos.erase(n);
                 node_->picturesOf(p.get())->images.erase(web::videoSource(n));
                 node_->invalidate(true);
+                // And fetched now, shown or not, preload="none" or not, as browsers do when
+                // a script asks: apple.com's waits for "canplay" before it plays its videos,
+                // and takes them away if they haven't started in 4 seconds. (A MediaSource's
+                // starts with what the page appends.)
+                if (const web::Url u = web::parseUrl(videoUrl(*p, n)); u.scheme == "http" || u.scheme == "https") loadVideo(p, n);
                 return;
             }
             std::shared_ptr<VideoPlayer>& v = p->videos[n];
