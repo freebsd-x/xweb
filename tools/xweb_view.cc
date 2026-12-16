@@ -6597,6 +6597,13 @@ int webViewMain(int argc, char** argv) {
     toolbar->addChild(address);
     button("Open in Chromium", kChromiumButtonWidth, [] { openInChromium(browser.currentUrl()); });
 
+    // The toolbar is the window's title bar too: some of it to move the window by, and
+    // room for the window's buttons (how much is known once the window's there).
+    auto title_room = std::make_shared<FlexRow>();
+    title_room->setFixedSize(0, 0);
+    toolbar->addChild(title_room);
+    XApplication::setTitleBar(kToolbarHeight);
+
     auto page = std::make_shared<WebPageWidget>(node, &browser);
     auto scroll = std::make_shared<ScrollViewWidget>(page);
 
@@ -6663,8 +6670,11 @@ int webViewMain(int argc, char** argv) {
         });
         for (std::thread& t : each) t.join();
     });
-    const int status = XApplication::Run(root, "/tmp/freebsdx.sock", false, false, [start, &webgl_driver, &fonts](XBusClient& xbus) {
+    const int status = XApplication::Run(root, "/tmp/freebsdx.sock", false, false, [start, title_room, &webgl_driver, &fonts](XBusClient& xbus) {
         g_xbus = &xbus;
+        constexpr float kToDragBy = 72.0f;
+        if (const float buttons = XApplication::titleButtonsWidth(); buttons > 0.0f)
+            title_room->setFixedSize(kToDragBy + buttons - 6.0f, 30);   // (the toolbar's own padding)
         if (webgl_driver.joinable()) webgl_driver.join();
         // The last chance to open font files: the sandbox closes right after this.
         if (fonts.joinable()) fonts.join();
