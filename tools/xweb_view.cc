@@ -84,6 +84,7 @@ constexpr uint64_t kMaxRasterCachePixels = 32'000'000;   // SVG, gradients and m
 constexpr size_t kMaxLocalFile = 32u << 20;
 constexpr auto kRelayoutEvery = std::chrono::milliseconds(200);
 constexpr size_t kFontWorkers = 4;
+constexpr size_t kMaxPageFonts = 256;   // fetched for one page
 // The longest a page's scripts wait for its stylesheets to be fetched before they're
 // fetched too.
 constexpr auto kScriptsAfterSheets = std::chrono::milliseconds(1500);
@@ -493,6 +494,7 @@ struct Page {
     uint64_t pixels = 0;
     bool fonts_known = false;   // its @font-face rules are in force, and what they need asked for
     std::vector<web::WebFontFace> fonts_seen;   // those rules, as last put in force
+    std::set<std::string> fonts_asked;          // those fetched, or tried, by their first address; UI thread only
     web::FormState own_forms;
     web::FormState& forms;      // what its controls hold; UI thread only
     std::map<std::string, std::string> scripts;   // external scripts' text, by absolute URL
@@ -2602,6 +2604,10 @@ private:
             layout_ = web::layoutPage(*page.doc, styles, measurer_, &images_, width, height, &page_->forms, &layout_state_, places_only);
         }
         styles_unbroken_ = true;
+        // Text a script put in since the fonts were asked for, in one nothing used before
+        // (apple.com's country menu: its check mark and arrow are in an icon font).
+        if (on_fonts_)
+            if (std::vector<web::WebFontFace> missing = web::takeMissingWebFonts(); !missing.empty()) on_fonts_(page_, std::move(missing));
         // Containers laid out otherwise than they were styled by: again, by their sizes now
         // (and by those that come of it, but not for ever).
         if (container_rounds_ < 3 && containersChanged()) {
@@ -5862,7 +5868,9 @@ private:
         for (web::WebFontFace& f : faces) {
             const bool have = std::any_of(f.sources.begin(), f.sources.end(), [](const std::string& s) { return web::haveWebFontData(s); });
             if (debug) std::fprintf(stderr, "[font] wanted %s %d%s: %s\n", f.family.c_str(), f.weight_min, f.italic ? " italic" : "", have ? "here" : f.sources.empty() ? "no source" : f.sources[0].c_str());
-            if (!have) work->queue.push_back(std::move(f.sources));
+            // (Each once: one that can't be had isn't asked for at every layout.)
+            if (!have && !f.sources.empty() && page->fonts_asked.size() < kMaxPageFonts && page->fonts_asked.insert(f.sources.front()).second)
+                work->queue.push_back(std::move(f.sources));
         }
         if (work->queue.empty()) return;
         for (size_t i = 0; i < kFontWorkers; ++i) {

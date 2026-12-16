@@ -16,6 +16,7 @@
 #include <set>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 #include <fontconfig/fontconfig.h>
 
@@ -235,12 +236,15 @@ SpecRuns& specRuns(const FontSpec& spec) {
     return *at;
 }
 
+std::set<size_t> g_missing;   // faces asked of, and not here (takeMissingWebFonts)
+
 // What draws this character: the first family in the list that can.
 uint32_t drawnForCodePoint(const FontSpec& spec, SpecRuns& runs, uint32_t cp) {
     const auto cached = runs.drawn.find(cp);
     if (cached != runs.drawn.end()) return cached->second;
 
     std::string found;
+    bool waits = false;   // for a face that may have it: only that one is asked for
     for (const std::string& name : familyNames(spec.family)) {
         const auto family = g_families.find(lowerAscii(name));
         if (family != g_families.end()) {
@@ -251,6 +255,7 @@ uint32_t drawnForCodePoint(const FontSpec& spec, SpecRuns& runs, uint32_t cp) {
                 if (!coversCodePoint(f, cp)) continue;
                 const FontData* data = dataFor(f);
                 if (data) found = webFaceFamily(f, *data, spec.weight, spec.italic, runs.optical, cp);
+                else if (!std::exchange(waits, true)) g_missing.insert(*it);
             }
             if (!found.empty()) break;
         } else if (std::optional<std::string> ordinary = ordinaryFamily(name)) {
@@ -352,6 +357,7 @@ void setPageWebFonts(std::vector<WebFontFace> faces) {
     if (faces == g_faces) return;   // (a sheet's come with none of its own)
     g_faces = std::move(faces);
     g_families.clear();
+    g_missing.clear();
     for (size_t i = 0; i < g_faces.size(); ++i) g_families[g_faces[i].family].push_back(i);
     forgetRuns();
     ++g_fonts_generation;
@@ -410,6 +416,13 @@ std::vector<WebFontFace> wantedWebFonts(const Document& doc, const StyledDocumen
         if (out.size() >= kMaxWantedFaces) break;
         out.push_back(g_faces[i]);
     }
+    return out;
+}
+
+std::vector<WebFontFace> takeMissingWebFonts() {
+    std::vector<WebFontFace> out;
+    for (const size_t i : std::exchange(g_missing, {}))
+        if (!dataFor(g_faces[i])) out.push_back(g_faces[i]);
     return out;
 }
 

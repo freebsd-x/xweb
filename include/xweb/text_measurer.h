@@ -26,6 +26,9 @@ namespace fbx::xweb {
 void setPageWebFonts(std::vector<WebFontFace> faces);
 // The faces this page's text really calls for: only those get downloaded.
 [[nodiscard]] std::vector<WebFontFace> wantedWebFonts(const Document& doc, const StyledDocument& styles);
+// The faces text has been measured for since the last call that haven't arrived: a page's
+// script can put in text, long after, that calls for one nothing did before.
+[[nodiscard]] std::vector<WebFontFace> takeMissingWebFonts();
 // Whether these bytes open as a font at all.
 [[nodiscard]] bool webFontUsable(const std::shared_ptr<const std::string>& bytes);
 [[nodiscard]] bool haveWebFontData(const std::string& url);
