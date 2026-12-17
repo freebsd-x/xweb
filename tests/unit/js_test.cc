@@ -1598,3 +1598,27 @@ TEST(Js, NestedGroupsAreReadOnce) {
     EXPECT_EQ(run("function* g() { (x = 4 / 2, yield (y = 6 / 2, x + y)) } var x, y; g().next().value"), "5");
     EXPECT_EQ(run("var x, async = (a, b) => a + '|' + b(); async(x = 4 / 2, (await) => await + 1)"), "2|NaN");
 }
+
+// A function's body is let go once read, and read again when it's first called: it has to
+// come back the same, wherever it is.
+TEST(Js, BodiesReadAgain) {
+    const std::string pad = "'" + std::string(400, '-') + "';";   // (short ones are kept)
+    EXPECT_EQ(run("function f(a, b = 2) { var c = 3; " + pad + " function g() { return a + b + c } return g() } f(1) + f(1, 1)"), "11");
+    EXPECT_EQ(run("function f() { " + pad + " function g() { " + pad + " x++; return () => { " + pad + " return x } } return g()() } let x = 1; f(); f()"), "3");
+    EXPECT_EQ(run("function f() { 'use strict'; " + pad + " return this === undefined } f()"), "true");
+    EXPECT_EQ(run("function f() { " + pad + " return arguments.length + (() => arguments[0])() } f(5, 6)"), "7");
+    EXPECT_EQ(run("function f() { " + pad + " return new.target === f } [new f() instanceof f, f()].join()"), "true,false");
+    EXPECT_EQ(run("var o = { __proto__: { m() { return 4 } }, m() { " + pad + " return super.m() + 1 } }; o.m()"), "5");
+    EXPECT_EQ(run("class A { v = 1; get() { " + pad + " return this.v } } class B extends A { constructor() { " + pad + " super(); } "
+                  "get() { " + pad + " return super.get() + 1 } } new B().get()"), "2");
+    EXPECT_EQ(run("class A { #p = 3; has(o) { " + pad + " return #p in o } get() { " + pad + " return this.#p } } let a = new A(); [a.get(), a.has(a), a.has({})].join()"), "3,true,false");
+    EXPECT_EQ(run("function f(z) { class C { w = z; constructor() { " + pad + " this.k = 1 } } return new C().w } f(9)"), "9");
+    EXPECT_EQ(run("function* g() { " + pad + " yield 1; yield* [2, 3] } [...g()].join()"), "1,2,3");
+    EXPECT_EQ(run("function f(s) { " + pad + " return eval(s) } var q = 8; f('q + s.length')"), "20");
+    const std::string f = "function f() { " + pad + " return `a${(function () { " + pad + " return 'b' })()}c` }";
+    EXPECT_EQ(run(f + " f() + f.toString().length"), "abc" + std::to_string(f.size()));
+    EXPECT_EQ(run("function f() { " + pad + " return /[}]/.test('}') / 1 } f() / 1"), "1");
+    EXPECT_EQ(run("function f() { " + pad + " let = 1 ; }").substr(0, 7), "undefin");
+    EXPECT_EQ(run("function f() { " + pad + " let a; let a }").substr(0, 19), "throws: SyntaxError");
+    EXPECT_EQ(run("function f(n) { " + pad + " return n ? f(n - 1) + 1 : 0 } f(2000)"), "2000");
+}

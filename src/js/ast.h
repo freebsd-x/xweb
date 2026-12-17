@@ -7,6 +7,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 #include "xweb/js.h"
@@ -154,13 +155,24 @@ struct FunctionNames {
     bool eval = false;
 };
 
+struct Program;
+// A function whose body was read (its errors are known) and let go again: most of a page's
+// functions are never called, and their trees were a third of its memory. Where the body
+// starts and what it's inside, to read it again at the first call (ensureBody).
+struct LazyBody {
+    Program* program = nullptr;
+    uint32_t pos = 0, line = 0;   // its "{"
+    bool new_target = false, super_property = false, super_call = false, no_in = false;
+};
+
 struct FunctionInfo {
     std::u16string name;
     // A class's constructor's, if there's an eval in the class: its private names and their
     // keys, for what's evaluated there.
     std::vector<std::pair<std::u16string, std::u16string>> eval_privates;
     std::vector<Node*> params;        // patterns
-    Node* body = nullptr;             // a Block, or an arrow's expression
+    Node* body = nullptr;             // a Block, or an arrow's expression; null while `lazy`
+    std::unique_ptr<LazyBody> lazy;
     bool arrow = false;
     bool expression_body = false;
     bool strict = false;
@@ -236,6 +248,7 @@ struct Program {
     std::deque<Node> nodes;
     std::vector<std::shared_ptr<const std::vector<std::u16string>>> lexicals;   // what nodes' `lexical` point to
     std::deque<FunctionInfo> functions;
+    std::unordered_set<std::u16string> kept_names;   // those of bodies let go (FunctionInfo::names' views)
     Node* root = nullptr;
     FunctionInfo* top = nullptr;   // the script itself, as a function: its hoisting
     Node* make(N kind, uint32_t line) {
@@ -283,6 +296,14 @@ struct EvalContext {
 };
 // Works out what compiling its functions will ask of them (FunctionInfo::names).
 void surveyNames(Program& prog);
+// The same for one function, whose nodes are about to go: the names kept by its program.
+// False if it can't be done.
+bool surveyFunction(Program& prog, FunctionInfo* fn);
+// Reads a let-go body again: before anything looks at `body` or `function_decls`.
+void readBody(FunctionInfo* fn);
+inline void ensureBody(FunctionInfo* fn) {
+    if (fn->lazy) [[unlikely]] readBody(fn);
+}
 // What parseAhead made of it, if it did: nobody else's from then on.
 std::unique_ptr<Program> takeParsed(std::string_view source, bool module);
 std::unique_ptr<Program> parse(std::u16string_view source, std::string& error, bool strict = false, bool module = false,

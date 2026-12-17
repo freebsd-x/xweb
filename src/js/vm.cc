@@ -132,6 +132,7 @@ struct Unsupported {
 class Compiler {
 public:
     explicit Compiler(FunctionInfo* info) : info_(info), code_(std::make_shared<VmCode>()) {}
+    FunctionNames surveyOne(FunctionInfo* fn) { return namesIn(fn); }
     void surveyAll(Node* root) { survey(root, false); }
 
     std::shared_ptr<VmCode> run() {
@@ -1996,8 +1997,22 @@ void surveyNames(Program& prog) {
     }
 }
 
+bool surveyFunction(Program& prog, FunctionInfo* fn) {
+    if (vmOff()) return true;   // (nobody asks)
+    try {
+        FunctionInfo none;
+        FunctionNames names = Compiler(&none).surveyOne(fn);
+        for (std::u16string_view& n : names.names) n = *prog.kept_names.emplace(n).first;
+        fn->names = std::make_shared<FunctionNames>(std::move(names));
+        return true;
+    } catch (const Unsupported&) {
+        return false;
+    }
+}
+
 VmCode* vmCodeForSlow(FunctionInfo* info) {
     if (info->vm_state == 1) return info->vm.get();
+    ensureBody(info);
     if (info->vm_state == 2) return nullptr;
     info->vm_state = 2;
     if (vmOff()) return nullptr;

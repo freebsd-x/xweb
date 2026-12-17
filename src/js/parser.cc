@@ -4,6 +4,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
+#include <utility>
 #include <map>
 #include <unordered_set>
 #include <stdexcept>
@@ -45,6 +49,27 @@ public:
         super_call_ok_ = e.super_call;
         eval_privates_ = e.privates;
     }
+
+    // A let-go function's body, again (readBody).
+    void bodyAgain(FunctionInfo* fn, const LazyBody& at) {
+        lex_.module = p_.module;
+        lex_.reset(at.pos, at.line);
+        fn_ = fn;
+        strict_ = fn->strict;
+        non_arrow_depth_ = at.new_target ? 1 : 0;
+        super_property_ok_ = at.super_property;
+        super_call_ok_ = at.super_call;
+        no_in_ = at.no_in;
+        std::vector<std::u16string> params;
+        pushScope(&params);
+        base_lexical_depth_ = lexical_.size();
+        advance();
+        fn->var_names.clear();
+        fn->var_hashes.clear();
+        fn->function_decls.clear();
+        functionBody(fn);
+    }
+    void neverLazy() { lazy_ok_ = false; }
 
     Node* program() {
         FunctionInfo* top = newFunction();
@@ -166,6 +191,7 @@ private:
         Parser& p;
         explicit Depth(Parser& parser) : p(parser) {
             if (++p.depth_ > kMaxNesting) p.fail("too deeply nested");
+            if (p.depth_ > p.deepest_) p.deepest_ = p.depth_;
         }
         ~Depth() { --p.depth_; }
     };
@@ -226,6 +252,7 @@ private:
         scope_vars_.emplace_back();
     }
     void popScope() {
+        lexical_sets_.erase(lexical_.back());   // (another list may be there next)
         lexical_.pop_back();
         scope_vars_.pop_back();
     }
@@ -947,6 +974,8 @@ private:
         const size_t outer_base = base_lexical_depth_;
         const bool derived_ctor = derived_ctor_next_;
         derived_ctor_next_ = false;
+        // (A constructor is kept: its class's fields are still to come, and are part of it.)
+        const bool ctor = std::exchange(ctor_next_, false);
         FunctionContext context(*this, false, method, derived_ctor);
         const bool outer_block = static_block_, outer_await = static_await_;
         static_block_ = static_await_ = false;   // a function inside a static block is its own
@@ -961,7 +990,7 @@ private:
         formalParameters(fn, u")");
         in_params_ = false;
         expect(u")");
-        functionBody(fn);
+        functionBody(fn, ctor || calledAtOnce(begin) ? Keep::Yes : Keep::IfUsed);
         popScope();
         static_block_ = outer_block;
         static_await_ = outer_await;
@@ -1000,7 +1029,54 @@ private:
         }
     }
 
-    void functionBody(FunctionInfo* fn) {
+    // Whether the function starting here looks called where it is, `(function () {…})()`
+    // or `!function () {…}()`: its body is wanted at once. (A callback, `f(function () {…})`,
+    // needn't be.)
+    [[nodiscard]] bool calledAtOnce(uint32_t begin) const {
+        size_t i = begin;
+        const auto back = [&] {
+            while (i > 0 && (src_[i - 1] == u' ' || src_[i - 1] == u'\n' || src_[i - 1] == u'\r' || src_[i - 1] == u'\t')) --i;
+            return i > 0 ? src_[--i] : u'\0';
+        };
+        const char16_t before = back();
+        if (before == u'!' || before == u'~' || before == u'+' || before == u'-') return true;
+        if (before != u'(') return false;
+        const char16_t outside = back();
+        return !(outside == u')' || outside == u']' || outside == u'_' || outside == u'$' || outside >= 0x80 ||
+                 (outside >= u'0' && outside <= u'9') || (outside >= u'a' && outside <= u'z') || (outside >= u'A' && outside <= u'Z'));
+    }
+
+    // Lets a body just read go: see LazyBody.
+    void letGo(FunctionInfo* fn, uint32_t pos, uint32_t line, bool no_in, size_t had_nodes, size_t had_functions, size_t had_lexicals) {
+        if (!surveyFunction(p_, fn)) return;
+        // (A direct eval in a class may ask for its private names.)
+        if (!private_scopes_.empty() && (!fn->names || fn->names->eval)) return;
+        fn->lazy = std::make_unique<LazyBody>(LazyBody{&p_, pos, line, non_arrow_depth_ > 0, super_property_ok_, super_call_ok_, no_in});
+        fn->body = nullptr;
+        fn->function_decls.clear();
+        while (p_.functions.size() > had_functions) {
+            var_sets_.erase(&p_.functions.back());
+            p_.functions.pop_back();
+        }
+        while (p_.nodes.size() > had_nodes) p_.nodes.pop_back();
+        p_.lexicals.resize(had_lexicals);
+    }
+    static size_t lazyMin() {
+        static const size_t min = [] {
+            if (std::getenv("XWEB_NO_LAZY")) return std::numeric_limits<size_t>::max();
+            const char* s = std::getenv("XWEB_LAZY_MIN");   // (0: every function, for testing)
+            return s ? static_cast<size_t>(std::atol(s)) : size_t{100};
+        }();
+        return min;
+    }
+    [[nodiscard]] size_t privateUses() const { return private_scopes_.empty() ? 0 : private_scopes_.back().uses.size(); }
+
+    enum class Keep { Yes, IfUsed };
+    void functionBody(FunctionInfo* fn, Keep keep = Keep::Yes) {
+        const uint32_t body_pos = cur_.begin, body_line = cur_.line;
+        const bool body_no_in = no_in_;
+        const size_t had_nodes = p_.nodes.size(), had_functions = p_.functions.size(), had_lexicals = p_.lexicals.size(), had_uses = privateUses();
+        const int outer_deepest = std::exchange(deepest_, depth_);
         expect(u"{");
         Node* body = p_.make(N::Block, cur_.line);
         auto lexical = std::make_shared<std::vector<std::u16string>>();
@@ -1027,6 +1103,11 @@ private:
         if (!lexical->empty()) body->lexical = keepLexical(lexical);
         fn->body = body;
         checkParams(fn);
+        // (Not one with private names: they're looked up when their class ends. Nor one
+        // nested deep: it may be called first with little of the stack left.)
+        if (keep == Keep::IfUsed && lazy_ok_ && privateUses() == had_uses && deepest_ - depth_ <= kLazyNesting && prev_end_ - body_pos >= lazyMin())
+            letGo(fn, body_pos, body_line, body_no_in, had_nodes, had_functions, had_lexicals);
+        deepest_ = std::max(outer_deepest, deepest_);
     }
 
     // Duplicate parameters, and names a strict body forbids (it can make the function
@@ -1181,6 +1262,7 @@ private:
             if (is(u"(")) {
                 const bool is_ctor = !(m->flags & (kStatic | kComputed)) && eq(m->str, u"constructor") && m->a == nullptr;
                 derived_ctor_next_ = is_ctor && n->a != nullptr;
+                ctor_next_ = is_ctor;
                 FunctionInfo* f = functionRest(m->str, true, false, mbegin, is_async, generator);
                 f->is_async = is_async;
                 f->is_generator = generator;
@@ -1675,7 +1757,7 @@ private:
         pushScope(params_scope.get());
         base_lexical_depth_ = lexical_.size();
         if (is(u"{")) {
-            functionBody(fn);
+            functionBody(fn, calledAtOnce(begin) ? Keep::Yes : Keep::IfUsed);
         } else {
             fn->expression_body = true;
             const bool saved_in = no_in_;
@@ -2368,6 +2450,9 @@ private:
     bool in_function_ = false;
     bool cover_init_ = false;
     int depth_ = 0;
+    int deepest_ = 0;                  // the most depth_ has been, in the function being read
+    static constexpr int kLazyNesting = 150;
+    bool lazy_ok_ = true;
     FunctionInfo* fn_ = nullptr;
     std::vector<std::vector<std::u16string>*> lexical_;
     std::unordered_map<const std::vector<std::u16string>*, std::pair<size_t, std::unordered_set<std::u16string>>> lexical_sets_;
@@ -2390,6 +2475,7 @@ private:
     bool super_property_ok_ = false;   // in a method (or an arrow in one)
     bool super_call_ok_ = false;       // in a derived class's constructor
     bool derived_ctor_next_ = false;
+    bool ctor_next_ = false;           // the function now is a class's constructor
     int non_arrow_depth_ = 0;          // functions that aren't arrows: new.target is allowed
     size_t var_stop_ = 0;              // the lexical scope a var declaration hoists to
     std::vector<std::vector<std::u16string>> scope_vars_;   // per scope in lexical_: var names hoisted through it
@@ -2397,13 +2483,30 @@ private:
 
 }  // namespace
 
+void readBody(FunctionInfo* fn) {
+    const std::unique_ptr<LazyBody> at = std::move(fn->lazy);
+    Program& prog = *at->program;
+    Parser parser(prog.text, prog, fn->strict);
+    try {
+        parser.bodyAgain(fn, *at);
+    } catch (const ParseError& e) {
+        // (It was read before without one: a fault of ours. An empty body beats a crash.)
+        std::fprintf(stderr, "[js] a function can't be read again: %s (line %u)\n", e.message.c_str(), e.line);
+        fn->body = prog.make(N::Block, at->line);
+        fn->function_decls.clear();
+    }
+}
+
 std::unique_ptr<Program> parse(std::u16string_view source, std::string& error, bool strict, bool module, const EvalContext* eval) {
     auto prog = std::make_unique<Program>();
     prog->module = module;
     prog->text.assign(source);
     Parser parser(prog->text, *prog, strict);
     if (module) parser.setModule();
-    if (eval) parser.setEvalContext(*eval);
+    if (eval) {
+        parser.setEvalContext(*eval);
+        parser.neverLazy();
+    }
     // Where each line starts, for the columns errors report.
     prog->line_starts.push_back(0);
     for (size_t i = 0; i < source.size() && prog->line_starts.size() < (1u << 24); ++i)
