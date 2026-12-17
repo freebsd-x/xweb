@@ -220,6 +220,10 @@ public:
     // How long until something's due, in ms (none: nothing is).
     [[nodiscard]] std::optional<double> dueIn() const;
     [[nodiscard]] bool framesDue() const;
+    // Between ticks, nobody having touched the page for `quiet_ms`: frees what its scripts
+    // have left over, if that may be much. How long until it's worth asking again, in ms
+    // (none: not before they've run again).
+    std::optional<double> rest(double quiet_ms);
     // While its own scripts run (runSome): one that hasn't come is waited for.
     [[nodiscard]] bool waitingForScript() const;
     [[nodiscard]] bool busy() const;   // timers or frames waiting

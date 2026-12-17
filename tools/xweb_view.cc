@@ -4513,6 +4513,7 @@ public:
             if (dirtied(child)) node_->frameChanged();
             node_->noteFrames(*child);
             if (const auto due = child->script->dueIn()) XApplication::wakeIn(*due);
+            if (const auto again = child->script->rest(untouchedFor())) XApplication::wakeIn(*again);
         }
         std::erase_if(frame_scripts_running_, [](const std::weak_ptr<Page>& w) { return w.expired(); });
         // The page's event loop: timers and animation frames.
@@ -4535,6 +4536,7 @@ public:
             node_->noteFrames(*page);
             if (const auto due = page->script->dueIn())
                 XApplication::wakeIn(std::max(*due, page->script->framesDue() ? std::max(0.0, node_->drawIn() - lead) : 0.0));
+            if (const auto again = page->script->rest(untouchedFor())) XApplication::wakeIn(*again);
         }
         if (!relayout_wanted_ && !content_wanted_ && fonts_here_.empty()) return;
         const auto now = std::chrono::steady_clock::now();
@@ -4555,8 +4557,14 @@ public:
 
     [[nodiscard]] RenderWebPage& node() { return *node_; }
 
+    // The user did something on the page; and how long ago that was, in ms.
+    void touched() { touched_ = std::chrono::steady_clock::now(); }
+    [[nodiscard]] double untouchedFor() const { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - touched_).count(); }
+
 private:
     enum class Mode { New, Reload, History };
+
+    std::chrono::steady_clock::time_point touched_ = std::chrono::steady_clock::now();
 
     std::string refresh_url_;   // a <meta http-equiv=refresh>'s, and when
     std::chrono::steady_clock::time_point refresh_at_;
@@ -5936,6 +5944,7 @@ public:
 
     [[nodiscard]] bool handleEvent(const fbx::shared::InputMessage& event) noexcept override {
         using fbx::shared::InputEventType;
+        if (browser_) browser_->touched();
         const auto at = node_->getAbsoluteOffset();
         const float x = static_cast<float>(event.value_a_) - at.x_;
         const float y = static_cast<float>(event.value_b_) - at.y_;

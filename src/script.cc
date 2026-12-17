@@ -2627,6 +2627,25 @@ std::optional<double> PageScript::dueIn() const {
     return in;
 }
 
+std::optional<double> PageScript::rest(double quiet_ms) {
+    // A collection holds the page up (some 50 ms for a news page's), so only while nobody's
+    // using it, and once it has loaded.
+    constexpr double kQuiet = 2000, kAfterLoad = 3000, kOften = 5000, kSeldom = 120'000;
+    constexpr size_t kGrowth = 100'000;
+    static const bool never = std::getenv("XWEB_NO_REST") != nullptr;   // (for comparing)
+    Impl& s = *impl_;
+    if (never || s.parsing || s.load_waits || s.rt.heapSize() < s.live_after_gc + kGrowth) return std::nullopt;
+    const double now = s.now();
+    if (s.rest_at < 0) s.rest_at = now + kAfterLoad;
+    if (const double wait = std::max(s.rest_at - now, kQuiet - quiet_ms); wait > 0) return wait;
+    const size_t before = s.rt.heapSize();
+    s.rt.collectGarbage();
+    s.live_after_gc = s.rt.heapSize();
+    s.rest_every = before - s.live_after_gc < before / 8 ? std::min(s.rest_every * 2, kSeldom) : kOften;
+    s.rest_at = s.now() + s.rest_every;
+    return std::nullopt;
+}
+
 bool PageScript::framesDue() const { return !impl_->frames.empty() && impl_->now() - impl_->last_frames >= 15; }
 
 void PageScript::tick(bool draw) {

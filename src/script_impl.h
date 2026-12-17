@@ -651,6 +651,8 @@ struct PageScript::Impl {
     std::shared_ptr<bool> alive = std::make_shared<bool>(true);
     int next_timer = 1;
     size_t live_after_gc = 0;
+    double rest_at = -1;        // when rest() may collect next (-1: not asked yet)
+    double rest_every = 5000;   // and how long after that again: longer while it frees little
 
     // document.cookie's: by origin, for this run (what scripts set; the server's own cookies
     // are the network's, which a page can't read here). A page that reads back the cookie it

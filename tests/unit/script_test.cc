@@ -320,6 +320,27 @@ TEST(Script, EventsDispatchAndCancel) {
     EXPECT_EQ(q.console, "log:d\n");
 }
 
+TEST(Script, RestFreesWhatsLeftOver) {
+    Page p(R"(<body><p id=x></p><script>
+        const kept = [];
+        for (let i = 0; i < 150000; ++i) { const o = {i}; if (i % 1000 == 0) kept.push(o); }
+        </script>)");
+    for (int i = 0; i < 40 && p.script->busy(); ++i) p.script->tick();
+    // Not right after it has loaded, nor while the page is being used.
+    const auto first = p.script->rest(60'000);
+    ASSERT_TRUE(first.has_value());
+    EXPECT_GT(*first, 1000);
+    std::this_thread::sleep_for(std::chrono::milliseconds(3100));
+    const auto used = p.script->rest(0);
+    ASSERT_TRUE(used.has_value());
+    EXPECT_GT(*used, 1000);
+    // Then once, and there's nothing more to do.
+    EXPECT_FALSE(p.script->rest(60'000).has_value());
+    EXPECT_FALSE(p.script->rest(60'000).has_value());
+    const auto r = p.script->rest(0);
+    EXPECT_FALSE(r.has_value());   // so little is left that it isn't worth another
+}
+
 TEST(Script, TimersRunInOrder) {
     Page p(R"(<body><script>
         const out = [];
