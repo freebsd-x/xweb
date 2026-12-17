@@ -1589,7 +1589,18 @@ private:
 
     // Tries `(params) =>` at the current "(": the arrow, or null with nothing consumed.
     Node* tryArrowParams(bool is_async, uint32_t begin) {
+        // Each "(" is tried once. One inside another's default (`(a = (b = (c = x / 2)))`,
+        // as minified code has) was tried in the outer's try and again after it failed:
+        // twice the work a level, and an ad's script thirty deep took gigabytes.
+        // (What a name may be differs by where we are, so where is part of it.)
+        const uint64_t tried = static_cast<uint64_t>(cur_.begin) << 8 | (is_async ? 1u : 0u) | (fn_->is_async ? 2u : 0u) |
+                               (fn_->is_generator ? 4u : 0u) | (strict_ ? 8u : 0u) | (static_await_ ? 16u : 0u) |
+                               (static_block_ ? 32u : 0u) | (in_params_ ? 64u : 0u) | (no_in_ ? 128u : 0u);
+        if (failed_arrows_.count(tried)) return nullptr;
         if (!mayBeArrowParams()) return nullptr;
+        const size_t had_nodes = p_.nodes.size(), had_functions = p_.functions.size(), had_scopes = lexical_.size();
+        const bool saved_strict = strict_;
+        const size_t saved_base = base_lexical_depth_, saved_stop = var_stop_;
         const size_t pos = lex_.pos();
         const uint32_t line = lex_.line();
         const Token saved = cur_;
@@ -1624,6 +1635,19 @@ private:
             started_ = saved_started;
             private_scopes_.resize(saved_scopes);
             if (saved_scopes) private_scopes_.back().uses.resize(saved_uses);
+            // What it made goes: nothing has it. (The names known by a function's address
+            // too: the next one made will be there.)
+            strict_ = saved_strict;
+            base_lexical_depth_ = saved_base;
+            var_stop_ = saved_stop;
+            lexical_.resize(had_scopes);
+            scope_vars_.resize(had_scopes);
+            while (p_.functions.size() > had_functions) {
+                var_sets_.erase(&p_.functions.back());
+                p_.functions.pop_back();
+            }
+            while (p_.nodes.size() > had_nodes) p_.nodes.pop_back();
+            failed_arrows_.insert(tried);
             return nullptr;
         }
         fn_ = outer;
@@ -2359,6 +2383,7 @@ private:
     FunctionInfo* static_block_fn_ = nullptr;   // that block's own function: return isn't allowed in it
     bool in_params_ = false;           // in a function's parameters (no yield or await expressions)
     std::unordered_set<uint32_t> not_arrow_;   // "("s (their offsets) no "=>" follows (mayBeArrowParams)
+    std::unordered_set<uint64_t> failed_arrows_;   // "("s tried as arrow parameters, with where they were (tryArrowParams)
     int loop_depth_ = 0;
     int breakable_depth_ = 0;
     std::vector<std::u16string> labels_;

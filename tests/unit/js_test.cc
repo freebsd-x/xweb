@@ -1581,3 +1581,20 @@ TEST(Js, PatternSyntaxProperties) {
                   " /\\p{Pat_Syn}/u.test('\\u2190'), /\\p{Pattern_White_Space}/u.test('\\u200E'), /\\p{Pattern_White_Space}/u.test('\\u00A0')].join()"),
               "domain,true,false,true,true,false");
 }
+
+// Groups in groups, each looking like an arrow's parameters until its end: read in no
+// time, not twice as long for every level (an ad's script on arstechnica.com took
+// gigabytes). And what a failed try made leaves nothing behind.
+TEST(Js, NestedGroupsAreReadOnce) {
+    std::string nested = "7";
+    for (int i = 0; i < 60; ++i) nested = "(v = 4 / 2, w = " + nested + ")";
+    EXPECT_EQ(run("var v, w; " + nested), "7");
+    EXPECT_EQ(run("var v, w; (v = 4 / 2, w = (a = 6 / 2, b = (c = 4 / 2) => c + 1) => a + b(), w())"), "6");
+    EXPECT_EQ(run("var v, f, g; (v = 4 / 2, f = function () { var q = 1; return q }, "
+                  "g = function () { var q = 3, r = 2; { let s = 1; r += s } return q + r }, f() + g())"), "7");
+    EXPECT_EQ(run("var q = 'out', f, g; (f = function () { { var q = 4 / 2 } return q }, "
+                  "g = function () { return q }, f() + g())"), "2out");
+    EXPECT_EQ(run("async function f() { return (x = 4 / 2, await (y = 6 / 2, y + x)) } var x, y, r; f().then(v => r = v); 1"), "1");
+    EXPECT_EQ(run("function* g() { (x = 4 / 2, yield (y = 6 / 2, x + y)) } var x, y; g().next().value"), "5");
+    EXPECT_EQ(run("var x, async = (a, b) => a + '|' + b(); async(x = 4 / 2, (await) => await + 1)"), "2|NaN");
+}
