@@ -490,9 +490,31 @@ bool Animator::tick(StyledDocument& doc, double seconds) {
     running_ = finite_running_ = false;
     paint_only_ = true;
     bool changed = false;
-    for (auto& [key, e] : entries_) changed = advance(key, e, seconds) || changed;
+    // (A moving colour or visibility is laid on what's inside its element too, afresh at
+    // each cover: what changed can't be said then, nor as it stops.)
+    const auto passesOn = [this] {
+        for (const auto& [key, e] : entries_)
+            if (key.second == 0 && e.shown && e.base && (e.shown->color != e.base->color || e.shown->hidden != e.base->hidden)) return true;
+        return false;
+    };
+    if (passesOn()) changed_known_ = false;
+    for (auto& [key, e] : entries_)
+        if (advance(key, e, seconds)) {
+            changed = true;
+            if (changed_.size() < 256) changed_.push_back(key);
+            else changed_known_ = false;
+        }
+    if (passesOn()) changed_known_ = false;
     cover(doc);
     return changed;
+}
+
+std::optional<std::vector<std::pair<const Node*, int>>> Animator::takeChanged() {
+    std::vector<std::pair<const Node*, int>> out;
+    out.swap(changed_);
+    const bool known = std::exchange(changed_known_, true);
+    if (!known) return std::nullopt;
+    return out;
 }
 
 void Animator::cover(StyledDocument& doc) const {

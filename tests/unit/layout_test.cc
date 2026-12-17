@@ -1874,6 +1874,81 @@ TEST(Keep, PaintOnlyChangesPaintAsAfresh) {
     EXPECT_GT(patched, static_cast<size_t>(rounds / 2));      // (and some only their decoration)
 }
 
+// A pulsing dot (MediaWiki's: an empty ::before, scaled and faded for ever) and a spinner
+// (an empty div, turned): each step painted again alone, into the last page, as laying it
+// all out would paint it; and where they are (getBoundingClientRect's) with them.
+TEST(Keep, MovedEmptyBoxesPaintedAlone) {
+    std::string steps;
+    for (int k = 0; k <= 12; ++k)
+        steps += ".dot[data-k='" + std::to_string(k) + "']::before{transform:scale(" + std::to_string(0.1 + k * 0.07) + ");opacity:" + std::to_string(0.3 + k * 0.05) + "}";
+    auto doc = parseHtml("<!doctype html><style>p{margin:8px} .dot{position:relative;left:40px}"
+                         " .dot::before{content:'';display:block;position:absolute;width:36px;height:36px;top:-18px;left:-18px;border-radius:50%;background:#36c}"
+                         " #spin{width:20px;height:20px;border:3px solid #ccc;border-top-color:#36c;border-radius:50%}" + steps + "</style>"
+                         "<body><p>Some text before</p><span class=dot id=dot data-k=0></span><div id=box style='transform:translate(5px,5px)'><div id=spin></div></div><p>and after</p></body>");
+    const auto byId = [&](const char* id) {
+        std::vector<Node*> todo{doc->root()};
+        while (!todo.empty()) {
+            Node* n = todo.back();
+            todo.pop_back();
+            if (const std::string* v = n->attr("id"); v && *v == id) return n;
+            for (Node* k : n->children) todo.push_back(k);
+        }
+        return static_cast<Node*>(nullptr);
+    };
+    Node* dot = byId("dot");
+    Node* spin = byId("spin");
+    ASSERT_TRUE(dot && spin);
+    const auto set = [](Node* n, const char* name, const std::string& v) {
+        for (Attribute& a : n->attrs)
+            if (a.name == name) {
+                a.value = v;
+                return;
+            }
+        n->attrs.push_back({name, v});
+    };
+    LayoutState state;
+    FixedText text;
+    set(spin, "style", "transform:rotate(10deg)");
+    auto styles = std::make_unique<StyledDocument>(*doc, css::MediaContext{400, 300}, StyledDocument::SheetLoader{}, StyledDocument::ChMeasure{}, nullptr, nullptr);
+    std::optional<PageLayout> last = layoutPage(*doc, *styles, text, nullptr, 400, 300, nullptr, &state);
+    int patched = 0;
+    for (int step = 1; step <= 12; ++step) {
+        set(dot, "data-k", std::to_string(step));
+        set(spin, "style", "transform:rotate(" + std::to_string(10 + step * 30) + "deg)" + (step % 4 == 0 ? ";border-top-color:red" : ""));
+        auto next = std::make_unique<StyledDocument>(*doc, css::MediaContext{400, 300}, StyledDocument::SheetLoader{}, StyledDocument::ChMeasure{}, nullptr, styles.get());
+        PageLayout previous = *last;
+        // (Every other step told which elements changed, as an animation's frame does: only
+        // those looked at.)
+        const std::vector<StyleChange> changed{{dot, 1}, {spin, 0}};
+        std::optional<PageLayout> a = repaintPage(*doc, *next, text, nullptr, 400, 300, nullptr, state, &previous, false, step % 2 ? &changed : nullptr);
+        ASSERT_TRUE(a) << step;
+        if (previous.ops.empty()) ++patched;   // (the last page, given back)
+        styles = std::move(next);
+        const PageLayout b = layoutPage(*doc, *styles, text, nullptr, 400, 300);
+        ASSERT_EQ(a->ops.size(), b.ops.size()) << step;
+        for (size_t i = 0; i < b.ops.size(); ++i) {
+            const PaintOp &p = a->ops[i], &q = b.ops[i];
+            ASSERT_EQ(static_cast<int>(p.kind), static_cast<int>(q.kind)) << step << " op " << i;
+            ASSERT_NEAR(p.x, q.x, 0.01) << step << " op " << i;
+            ASSERT_NEAR(p.y, q.y, 0.01) << step << " op " << i;
+            ASSERT_TRUE(p.color == q.color) << step << " op " << i;
+            ASSERT_NEAR(p.opacity, q.opacity, 1e-4) << step << " op " << i;
+            ASSERT_EQ(!p.box, !q.box) << step << " op " << i;
+            if (p.box && q.box) for (int c = 0; c < 4; ++c) ASSERT_TRUE(p.box->colors[c] == q.box->colors[c]) << step << " op " << i;
+            for (float Matrix::* f : {&Matrix::a, &Matrix::b, &Matrix::c, &Matrix::d, &Matrix::e, &Matrix::f})
+                ASSERT_NEAR(p.transform.*f, q.transform.*f, 1e-3) << step << " op " << i;
+        }
+        ASSERT_EQ(a->boxes.size(), b.boxes.size()) << step;
+        for (size_t i = 0; i < b.boxes.size(); ++i) {
+            ASSERT_EQ(a->boxes[i].node, b.boxes[i].node) << step;
+            ASSERT_NEAR(a->boxes[i].x, b.boxes[i].x, 0.01) << step << " box " << i;
+            ASSERT_NEAR(a->boxes[i].w, b.boxes[i].w, 0.01) << step << " box " << i;
+        }
+        last = std::move(a);
+    }
+    EXPECT_EQ(patched, 12);   // (every step: none laid out or painted whole)
+}
+
 // Nothing laid out yet, or a style change a box can't take: nothing painted again.
 TEST(Keep, RepaintOnlyWhatItCan) {
     auto doc = parseHtml("<!doctype html><body><div id=a style='transform:translateX(5px)'>x</div></body>");

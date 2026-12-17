@@ -2533,6 +2533,9 @@ private:
         }
         std::vector<std::string> missing_sheets;
         bool paint_only = animate_only_ && paint_only_ && styles_ && !restyled_ && width == laid_out_for_w_ && height == laid_out_for_h_;
+        // (Only what's moving has changed since the last layout: which elements, if that's known.)
+        const bool animated_only = paint_only;
+        std::optional<std::vector<std::pair<const web::Node*, int>>> moved = animator_.takeChanged();
         const bool same_size = width == laid_out_for_w_ && height == laid_out_for_h_;
         paint_only_ = false;
         if (animate_only_ && styles_ && !restyled_ && width == laid_out_for_w_ && height == laid_out_for_h_) {
@@ -2595,7 +2598,11 @@ private:
                 previous.images_wanted_at.resize(std::min(previous.images_wanted_at.size(), own_images_));
                 own_ops_.reset();
             }
-            again = web::repaintPage(*page.doc, styles, measurer_, &images_, width, height, &page_->forms, layout_state_, &previous, places_only);
+            std::vector<web::StyleChange> changed;
+            if (animated_only && moved)
+                for (const auto& [node, pseudo] : *moved) changed.push_back({node, pseudo});
+            again = web::repaintPage(*page.doc, styles, measurer_, &images_, width, height, &page_->forms, layout_state_, &previous, places_only,
+                                     animated_only && moved ? &changed : nullptr);
         }
         if (again) {
             layout_ = std::move(*again);
@@ -2618,7 +2625,9 @@ private:
         }
         laid_out_for_w_ = width;
         laid_out_for_h_ = height;
-        std::tie(laid_out_print_, laid_out_full_print_) = contentPrints(true);
+        // (Only what's moving changed: the content is as it was. Were it not, the print kept
+        // says so, as a fresh one would.)
+        if (!(animated_only && again)) std::tie(laid_out_print_, laid_out_full_print_) = contentPrints(true);
         shown_changed_ = false;
         content_as_laid_out_ = true;
         ++layout_gen_;

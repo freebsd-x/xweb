@@ -267,6 +267,8 @@ struct ComputedStyle;
 // decoration (its background, mask, borders' colours, shadows and outline), nothing in it.
 [[nodiscard]] bool paintsAs(const ComputedStyle& laid, const ComputedStyle& now);
 [[nodiscard]] bool decoratesOnlyOtherwise(const ComputedStyle& laid, const ComputedStyle& now);
+// Or that, and how it's turned, scaled or faded (transform, rotate, scale, opacity).
+[[nodiscard]] bool movesOnlyOtherwise(const ComputedStyle& laid, const ComputedStyle& now);
 class StyledDocument;
 // Whether each element in `roots` (and in them), styled `now`, is shown as in `before`:
 // displayed, positioned and floated alike, with the same pseudo-elements (so nothing there

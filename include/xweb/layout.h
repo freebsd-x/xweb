@@ -134,6 +134,7 @@ struct PaintOp {
     float opacity = 1;     // Svg, Box: all of it. (An Image's is its colour's alpha, but a tint's.)
     int pin = -1;          // PinBegin: which
     const void* decoration_of = nullptr;   // the box whose own decoration this is (painted again alone, see repaintPage)
+    const void* transform_of = nullptr;    // TransformBegin: the box whose transform this is (likewise)
 };
 
 struct LinkArea {
@@ -206,9 +207,18 @@ public:
 // frame's put in). Given, and all that's changed is some boxes' own decoration (a
 // background, a border's colour), only those boxes are painted again, into it: the page is
 // taken from there. (Otherwise it's left as it was.)
+// `changed`, given with `previous`: the only elements (or their ::before, ::after) whose
+// styles have changed since, as an animation's frame knows them. If each is a box with
+// nothing in it that only turns, grows, fades or is decorated otherwise, those alone are
+// looked at and painted again (not every box of the page); else as without it.
+struct StyleChange {
+    const Node* node = nullptr;
+    int pseudo = 0;   // 0 its own, 1 ::before, 2 ::after
+};
 [[nodiscard]] std::optional<PageLayout> repaintPage(const Document& doc, const StyledDocument& styles, TextMeasurer& text, ImageSizes* images,
                                                     float viewport_width, float viewport_height, const FormState* forms, LayoutState& state,
-                                                    PageLayout* previous = nullptr, bool places_only = false);
+                                                    PageLayout* previous = nullptr, bool places_only = false,
+                                                    const std::vector<StyleChange>* changed = nullptr);
 
 // `places_only`: for a script that asks where something is, which needn't wait for what's
 // drawn to be worked out. (Painted from `state` before it's shown: repaintPage.)

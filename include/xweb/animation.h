@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -90,6 +91,10 @@ public:
     // Whether all the last tick changed only changes how things are painted (see
     // onlyPaintDiffers): the boxes laid out stand.
     [[nodiscard]] bool lastTickPaintOnly() const noexcept { return paint_only_; }
+    // What the ticks since this was last asked changed: the elements (pseudo 0 its own, 1
+    // ::before, 2 ::after) whose styles it laid otherwise. Nothing if that can't be said (a
+    // moving colour or visibility laid on what's inside an element too).
+    [[nodiscard]] std::optional<std::vector<std::pair<const Node*, int>>> takeChanged();
     // Laid over another document of the same page, as they are now.
     void cover(StyledDocument& doc) const;
     // Something is moving (or about to): `finite` if it isn't only what goes on for ever.
@@ -131,6 +136,8 @@ private:
     std::vector<Event> events_;
     bool running_ = false, finite_running_ = false;
     bool paint_only_ = true;
+    std::vector<std::pair<const Node*, int>> changed_;   // since takeChanged
+    bool changed_known_ = true;
 };
 
 }  // namespace fbx::xweb

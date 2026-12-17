@@ -7988,6 +7988,21 @@ bool decoratesOnlyOtherwise(const ComputedStyle& laid, const ComputedStyle& now)
     return t == laid;
 }
 
+bool movesOnlyOtherwise(const ComputedStyle& laid, const ComputedStyle& now) {
+    if (decoratesOnlyOtherwise(laid, now)) return true;
+    ComputedStyle t = now;
+    for (int i = 0; i < 4; ++i) t.transform_linear[i] = laid.transform_linear[i];
+    t.transform_list = laid.transform_list;   // (as written: what's painted is transform_linear)
+    t.rotate_deg = laid.rotate_deg;
+    for (int i = 0; i < 2; ++i) {
+        t.scale_prop[i] = laid.scale_prop[i];
+        t.transform_origin[i] = laid.transform_origin[i];
+    }
+    t.opacity = laid.opacity;
+    t.makes_stacking_context = laid.makes_stacking_context;
+    return decoratesOnlyOtherwise(laid, t);
+}
+
 std::optional<BlendMode> blendModeNamed(std::string_view name) {
     static const std::pair<std::string_view, BlendMode> kNames[] = {
         {"normal", BlendMode::Normal}, {"multiply", BlendMode::Multiply}, {"screen", BlendMode::Screen}, {"overlay", BlendMode::Overlay},
