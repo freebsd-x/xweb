@@ -1528,8 +1528,20 @@ public:
         pin_shift_ = pin_shift;   // (for what's clicked and asked about, till the next paint)
         std::vector<float> pinned;   // the shifts of the pins we're in, innermost last
         const Offset page_at = view_at;
+        if (!find_query_.empty()) {
+            ensureFound();
+            if (find_scroll_) scrollToFound();
+        }
+        size_t found = 0;   // the next of find_pieces_ to light
         for (size_t i = 0; i < layout_.ops.size(); ++i) {
             const web::PaintOp& op = layout_.ops[i];
+            // Found text: lit behind it, as browsers do (yellow; the current match orange).
+            while (found < find_pieces_.size() && find_pieces_[found].op < i) ++found;
+            for (size_t f = found; f < find_pieces_.size() && find_pieces_[f].op == i; ++f) {
+                const FindPiece& p = find_pieces_[f];
+                const bool current = p.match == find_current_;
+                fill(dl, p.x + at.x_, op.y + at.y_, p.w, op.h, current ? web::Color{255, 150, 50, 255} : web::Color{255, 235, 59, 255});
+            }
             if (op.kind == web::PaintKind::PinBegin || op.kind == web::PaintKind::PinEnd) {
                 if (op.kind == web::PaintKind::PinBegin)
                     pinned.push_back(op.pin >= 0 && static_cast<size_t>(op.pin) < pin_shift.size() ? pin_shift[static_cast<size_t>(op.pin)] : 0);
@@ -2271,6 +2283,40 @@ public:
         return scroll ? scroll->getScrollY() : 0;
     }
 
+    // ── Find on the page (Ctrl+F) ──
+    // `query` looked for in the text as drawn, case and runs of spaces aside; every match
+    // lit, the current one brighter. Found again whenever the page is laid out anew.
+    void find(const std::string& query) {
+        std::string q;
+        foldInto(q, query);
+        while (!q.empty() && q.back() == ' ') q.pop_back();
+        if (!q.empty() && q.front() == ' ') q.erase(0, 1);
+        if (q == find_query_) return;
+        find_query_ = std::move(q);
+        find_current_ = 0;
+        findAgain();
+        find_scroll_ = true;
+        repaint();
+    }
+    // To the next match (or the one before), round the end.
+    void findStep(int step) {
+        ensureFound();
+        if (find_count_ == 0) return;
+        find_current_ = (find_current_ + find_count_ + static_cast<size_t>(step < 0 ? find_count_ - 1 : 1)) % find_count_;
+        find_scroll_ = true;
+        repaint();
+    }
+    void endFind() {
+        find_query_.clear();
+        findAgain();
+        repaint();
+    }
+    // Which match is the current one (from 1; 0 for none) and how many there are.
+    [[nodiscard]] std::pair<size_t, size_t> findCount() {
+        ensureFound();
+        return {find_count_ ? find_current_ + 1 : 0, find_count_};
+    }
+
 private:
     static constexpr int kPopupRows = 12;
 
@@ -2281,6 +2327,111 @@ private:
         f.italic = st.italic;
         f.family = st.font_family;
         return f;
+    }
+
+    // Text as find compares it: ASCII letters lower case, any run of spaces (or no-break
+    // spaces) one space. `at`, if given, has for each byte put out the byte it came of.
+    static void foldInto(std::string& out, std::string_view text, std::vector<uint32_t>* at = nullptr) {
+        for (size_t i = 0; i < text.size(); ++i) {
+            const unsigned char c = static_cast<unsigned char>(text[i]);
+            const bool nbsp = c == 0xC2 && i + 1 < text.size() && static_cast<unsigned char>(text[i + 1]) == 0xA0;
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || nbsp) {
+                if (out.empty() || out.back() != ' ') {
+                    out.push_back(' ');
+                    if (at) at->push_back(static_cast<uint32_t>(i));
+                }
+                if (nbsp) ++i;
+                continue;
+            }
+            out.push_back(c < 0x80 ? static_cast<char>(std::tolower(c)) : static_cast<char>(c));
+            if (at) at->push_back(static_cast<uint32_t>(i));
+        }
+    }
+
+    void ensureFound() {
+        if (find_gen_ != layout_gen_ || find_ops_ != layout_.ops.size()) findAgain();
+    }
+
+    // The matches in the page as laid out now: its text runs in the order they're drawn, as
+    // one text (a run that goes on where the last one stopped joined to it, others with a
+    // space between), so "free software" is found across "free <b>software</b>".
+    void findAgain() {
+        find_gen_ = layout_gen_;
+        find_ops_ = layout_.ops.size();
+        find_pieces_.clear();
+        find_count_ = 0;
+        if (find_query_.empty()) {
+            find_current_ = 0;
+            return;
+        }
+        std::string all;
+        std::vector<uint32_t> byte;   // for each of all's bytes: the byte of its run it came of
+        std::vector<uint32_t> run;    // and the run (an index into runs)
+        struct Run { size_t op; int pin; };
+        std::vector<Run> runs;
+        std::vector<int> pins;
+        float last_right = 0, last_y = 0;
+        for (size_t i = 0; i < layout_.ops.size(); ++i) {
+            const web::PaintOp& op = layout_.ops[i];
+            if (op.kind == web::PaintKind::PinBegin) pins.push_back(op.pin);
+            else if (op.kind == web::PaintKind::PinEnd) { if (!pins.empty()) pins.pop_back(); }
+            if (op.kind != web::PaintKind::Text || op.text.empty()) continue;
+            const bool goes_on = !runs.empty() && std::abs(op.y - last_y) < 1 && std::abs(op.x - last_right) < 2;
+            if (!goes_on && !all.empty() && all.back() != ' ') {
+                all.push_back(' ');
+                byte.push_back(static_cast<uint32_t>(layout_.ops[runs.back().op].text.size()));
+                run.push_back(static_cast<uint32_t>(runs.size() - 1));
+            }
+            runs.push_back({i, pins.empty() ? -1 : pins.back()});
+            const size_t from = all.size();
+            foldInto(all, op.text, &byte);
+            if (from && all.size() > from && all[from] == ' ' && all[from - 1] == ' ') {   // (one space, not two)
+                all.erase(from, 1);
+                byte.erase(byte.begin() + static_cast<std::ptrdiff_t>(from));
+            }
+            run.resize(all.size(), static_cast<uint32_t>(runs.size() - 1));
+            last_right = op.x + op.w;
+            last_y = op.y;
+            if (all.size() > (8u << 20)) break;   // (8 MB of text is plenty)
+        }
+        constexpr size_t kMaxMatches = 1000;
+        for (size_t at = all.find(find_query_); at != std::string::npos && find_count_ < kMaxMatches;
+             at = all.find(find_query_, at + find_query_.size())) {
+            const size_t end = at + find_query_.size();
+            // A piece in each run it's in.
+            for (size_t k = at; k < end;) {
+                const uint32_t r = run[k];
+                size_t j = k;
+                while (j < end && run[j] == r) ++j;
+                const web::PaintOp& op = layout_.ops[runs[r].op];
+                const size_t b0 = std::min<size_t>(byte[k], op.text.size());
+                size_t b1 = j < all.size() && run[j] == r ? byte[j] : op.text.size();
+                b1 = std::clamp(b1, b0, op.text.size());
+                const float x = op.x + measurer_.width(std::string_view(op.text).substr(0, b0), op.font);
+                const float w = measurer_.width(std::string_view(op.text).substr(b0, b1 - b0), op.font);
+                if (w > 0) find_pieces_.push_back({runs[r].op, x, w, find_count_, runs[r].pin});
+                k = j;
+            }
+            ++find_count_;
+        }
+        if (find_current_ >= find_count_) find_current_ = 0;
+    }
+
+    // The current match brought into view, if it's not (not one that stays put on the screen).
+    void scrollToFound() {
+        find_scroll_ = false;
+        for (const FindPiece& p : find_pieces_) {
+            if (p.match != find_current_) continue;
+            if (p.pin >= 0) return;
+            const web::PaintOp& op = layout_.ops[p.op];
+            int win_w = 0, win_h = 0;
+            XApplication::windowSize(win_w, win_h);
+            const float view = std::max(100.0f, static_cast<float>(win_h) - viewportTop());
+            const float top = scrollY();
+            if (op.y >= top + 8 && op.y + op.h <= top + view - 8) return;
+            scrollTo(std::max(0.0f, op.y - view / 3));
+            return;
+        }
     }
 
     struct PopupGeometry {
@@ -3889,6 +4040,19 @@ private:
     mutable std::vector<std::pair<const web::PaintOp*, web::Matrix>> group_shapes_;  // the clip-path groups it's in (not the outermost)
     web::Matrix group_m_;            // screen coordinates to its canvas
     uint64_t layout_gen_ = 0;
+    // Find on the page: what's looked for (folded), each match's pieces in their runs (in the
+    // order of the ops), which match is current, and the layout they were found in.
+    struct FindPiece {
+        size_t op = 0;
+        float x = 0, w = 0;
+        size_t match = 0;
+        int pin = -1;
+    };
+    std::string find_query_;
+    std::vector<FindPiece> find_pieces_;
+    size_t find_count_ = 0, find_current_ = 0, find_ops_ = 0;
+    uint64_t find_gen_ = ~uint64_t{0};
+    bool find_scroll_ = false;
 
     std::shared_ptr<Page> page_;
     std::unordered_map<const web::Node*, std::pair<uint64_t, LoadedImage>> canvas_images_;
@@ -4267,6 +4431,12 @@ public:
         if (u.scheme != "http" && u.scheme != "https") return;
         fbx::xkit::openTab(state({{url, 0}}, 0, 0), tabsChanged, behind);
     }
+
+    // Find on the page (Ctrl+F): passed to the page, which lights what it finds.
+    void find(const std::string& query) { node_->find(query); }
+    void findStep(int step) { node_->findStep(step); }
+    void endFind() { node_->endFind(); }
+    [[nodiscard]] std::pair<size_t, size_t> findCount() { return node_->findCount(); }
 
     // A blank new tab (Ctrl+T, the + button), a process of its own.
     void newTab() {
@@ -7005,25 +7175,98 @@ int webViewMain(int argc, char** argv) {
     auto tab_row = std::make_shared<TabStripWidget>(tabs);
     tab_row->setFixedSize(0, kTabRowHeight);
 
+    // Find on the page (Ctrl+F): a box over the page's top right, as in Edge — what to look
+    // for, which match of how many, the one before, the next, and close.
+    auto find_field = std::make_shared<TextInputWidget>();
+    find_field->setPlaceholder("Find on page");
+    find_field->setFontSize(14);
+    find_field->setPadding(6);
+    find_field->setFixedSize(220, 30);
+    find_field->setOnChanged([](const std::string& text) { browser.find(text); });
+    auto find_count = std::make_shared<TextWidget>("", 13.0f);
+    auto find_count_box = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{find_count});
+    find_count_box->setFixedSize(64, 30);
+    find_count_box->setCrossAxisAlignment(CrossAxisAlignment::Center);
+    find_count_box->setMainAxisAlignment(MainAxisAlignment::Center);
+    static std::shared_ptr<FlexRow> find_box;   // (its frame: a line round it)
+    auto find_row = std::make_shared<FlexRow>();
+    find_row->setPadding(6);
+    find_row->setGap(4);
+    find_row->setBorderRadius(8);
+    find_row->setCrossAxisAlignment(CrossAxisAlignment::Center);
+    find_row->addChild(find_field);
+    find_row->addChild(find_count_box);
+    const auto close_find = [] {
+        browser.endFind();
+        find_box->setVisibility(false);
+        XApplication::requestFocus(nullptr);   // (keys to the page again)
+    };
+    for (const auto& [label, action] : std::vector<std::pair<const char*, std::function<void()>>>{
+             {"\u2191", [] { browser.findStep(-1); }}, {"\u2193", [] { browser.findStep(1); }}, {"\u2715", close_find}}) {
+        auto b = std::make_shared<ButtonWidget>(label, action);
+        b->setFixedSize(30, 30);
+        find_row->addChild(b);
+    }
+    find_box = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{find_row});
+    find_box->setPadding(1);
+    find_box->setBorderRadius(9);
+    find_box->setStackAnchor(StackAnchor::TopRight);
+    find_box->setMargin(8, 24, 0, 0);
+    find_box->setVisibility(false);
+    const auto open_find = [find_field] {
+        find_box->setVisibility(true);
+        XApplication::focusWidget(find_field);
+        find_field->selectAll();
+        browser.find(find_field->text());
+    };
+    auto page_area = std::make_shared<StackWidget>(std::vector<std::shared_ptr<Widget>>{scroll, find_box});
+
     auto root = std::make_shared<FlexColumn>();
     root->addChild(tab_row);
     root->addChild(toolbar);
-    root->addChild(std::make_shared<FlexibleWidget>(scroll));
+    root->addChild(std::make_shared<FlexibleWidget>(page_area));
 
-    XApplication::setOnFrame([toolbar, address] {
+    XApplication::setOnFrame([toolbar, address, find_field, find_row, find_count] {
         // (The theme comes after the window does, and may change: the toolbar's the shown tab's,
         // the address field the strip's, so it shows on the toolbar as in Windows 11.)
         const TabColours c = tabColours();
         toolbar->setBackgroundColor(c.shown);
         address->setBackgroundColor(c.strip);
+        find_box->setBackgroundColor(c.line);
+        find_row->setBackgroundColor(c.shown);
+        find_field->setBackgroundColor(c.strip);
+        if (find_box->isVisible()) {
+            const auto [current, count] = browser.findCount();
+            std::string said = find_field->text().empty() ? std::string{}
+                             : std::to_string(current) + "/" + std::to_string(count);
+            if (said != find_count->text()) find_count->setText(std::move(said));
+            find_count->setColor(count == 0 && !find_field->text().empty() ? c.dim : c.text);
+        }
         browser.onFrame();
     });
     XApplication::setDrawNeeded([] { return browser.drawNeeded(); });
     XApplication::setOnShown([](bool shown) { browser.setShown(shown); });
     XApplication::setOnResize([](int w, int h) { browser.windowResized(w, h); });
-    XApplication::setOnShortcut([address](const fbx::shared::InputMessage& key) {
+    XApplication::setOnShortcut([address, find_field, open_find, close_find](const fbx::shared::InputMessage& key) {
         constexpr int kF5 = 63, kL = 38, kR = 19, kLeft = 105, kRight = 106;
+        constexpr int kF = 33, kF3 = 61, kEnter = 28, kEsc = 1;
         constexpr uint32_t kCtrl = 2, kAlt = 4;
+        // Find on the page: Ctrl+F opens it (or goes back to it); in it, Enter is the next
+        // match and Shift+Enter the one before, as F3 and Shift+F3 are anywhere; Esc closes it.
+        if (key.value_a_ == kF && (key.modifiers_ & kCtrl)) {
+            open_find();
+            return true;
+        }
+        const auto focused = XApplication::getFocusedElement();
+        const bool in_find = focused && focused->sourceWidget() == find_field;
+        if (find_box->isVisible() && (key.value_a_ == kF3 || (in_find && key.value_a_ == kEnter))) {
+            browser.findStep((key.modifiers_ & 1) ? -1 : 1);
+            return true;
+        }
+        if (in_find && key.value_a_ == kEsc) {
+            close_find();
+            return true;
+        }
         if (key.value_a_ == kF5 || (key.value_a_ == kR && (key.modifiers_ & kCtrl))) {
             browser.reload();
             return true;
