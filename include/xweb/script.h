@@ -52,6 +52,9 @@ public:
         FormState* forms = nullptr;
         std::function<void(std::string_view level, const std::string& text)> console;
         std::function<void(const std::string& url)> navigate;
+        // window.open(url): a new tab with it, if the browser lets this one (just after a
+        // click, as a browser blocks windows not asked for). Unset: none.
+        std::function<void(const std::string& url)> open_window;
         std::function<std::optional<ElementRect>(const Node*)> rect;
         // The same from the layout there is, not laid out again for what's changed since
         // (IntersectionObserver's checks, as a browser's come after a frame's layout).
@@ -196,6 +199,10 @@ public:
     void change(Node* control);
     bool key(Node* target, bool down, const std::string& key, int key_code, uint32_t modifiers);
     void resized(float w, float h);
+    // The page hidden (its tab behind another) or shown: document.hidden and
+    // visibilityState say so, "visibilitychange" fires, and while hidden its timers run at
+    // most once a second and its animation frames wait.
+    void setHidden(bool hidden);
     void scrolled();
     // Opens or closes a <details>, as clicking its summary does, and says so with "toggle".
     void toggle(Node* details);

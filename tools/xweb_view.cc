@@ -72,7 +72,14 @@ void openInChromium(const std::string& url);   // (below: the Browser's other en
 
 constexpr float kOffscreenMargin = 256;     // painted past the window, for smooth scrolling
 constexpr float kMaxWindowHeight = 8192;
-constexpr float kToolbarHeight = 44;
+constexpr float kTabRowHeight = 40;   // the tabs: the window's title bar, over the toolbar
+constexpr float kToolbarHeight = 44 + kTabRowHeight;
+// The tab row asked for again, at once: after a tab is opened, shown, moved, or this
+// process has taken one over (set in webViewMain; it's asked for every second anyway).
+std::function<void()> g_tabs_changed;
+void tabsChanged(bool = true) {
+    if (g_tabs_changed) g_tabs_changed();
+}
 constexpr float kChromiumButtonWidth = 136;
 constexpr size_t kMaxSheets = 256;          // stylesheets one page can make us fetch (theverge.com has 66)
 constexpr size_t kMaxImages = 2048;          // (inven.co.kr: 256 thumbnails first, then no logo; memory is kMaxPagePixels's)
@@ -1567,7 +1574,17 @@ public:
     }
 
     [[nodiscard]] std::string visibleText() const override { return layout_.title; }
-    [[nodiscard]] const std::string& title() const { return layout_.title; }
+    // The page's <title>: from its document, which a tab behind another (not laid out
+    // till it's shown) has too; the laid-out one's for a page without a document.
+    [[nodiscard]] std::string title() const {
+        if (page_ && page_->doc)
+            if (const web::Node* head = page_->doc->head()) {
+                for (const web::Node* c : head->children)
+                    if (c->isHtml("title")) return c->textContent();
+                return {};
+            }
+        return layout_.title;
+    }
 
     // ── Form controls ──
 
@@ -4237,6 +4254,25 @@ public:
 
     void setAddressField(std::shared_ptr<TextInputWidget> field) { address_ = std::move(field); }
 
+    // A link's page in a new tab (a process of its own: see newTab), in front or, `behind`,
+    // behind this one (Ctrl+click, a middle click: as browsers on Windows do).
+    void openInTab(const std::string& href, bool behind = false) {
+        Page* page = node_->page();
+        const std::string url = web::resolveUrl(page ? page->base : currentUrl(), href);
+        const web::Url u = web::parseUrl(url);
+        if (u.scheme != "http" && u.scheme != "https") return;
+        fbx::xkit::openTab(state({{url, 0}}, 0, 0), tabsChanged, behind);
+    }
+
+    // This page again in a new tab, a process of its own.
+    void newTab() {
+        const std::string url = currentUrl();
+        const web::Url u = web::parseUrl(url);
+        if (u.scheme != "http" && u.scheme != "https") return;
+        fbx::xkit::openTab(state({{url, 0}}, 0, 0), tabsChanged);
+    }
+
+
     // Started to carry on from another process ("xweb-handoff:<token>"): its history,
     // and the page it was going to.
     void takeOver(const std::string& token) {
@@ -4248,6 +4284,7 @@ public:
             }
             keep_bounces_ = true;
             navigate(history_[index_].url, Mode::History);
+            tabsChanged();   // (this process's place in the group is known now)
         });
     }
 
@@ -4473,6 +4510,18 @@ public:
         return !node_->changedOnlyHidden();
     }
 
+    // This tab in front again, or behind another: its page's scripts told (and its frames').
+    void setShown(bool shown) {
+        hidden_ = !shown;
+        const std::shared_ptr<Page> page = node_->sharedPage();
+        if (!page || !page->script) return;
+        page->script->setHidden(hidden_);
+        for (const auto& [iframe, child] : node_->framePages())
+            if (child->script && !child->live_in) child->script->setHidden(hidden_);
+        if (dirtied(page)) node_->invalidate(true);
+        if (shown) tabsChanged();
+    }
+
     // The window's been resized: the page is laid out for it, and its scripts told.
     void windowResized(int w, int h) {
         const float width = static_cast<float>(w), height = std::max(1.0f, static_cast<float>(h) - kToolbarHeight);
@@ -4512,6 +4561,7 @@ public:
         // Frames' scripts: some more of those starting, and the timers of the rest.
         for (const auto& [iframe, child] : node_->framePages()) {
             if (!child->script || child->live_in) continue;   // (a live one's scripts are its page's)
+            child->script->setHidden(hidden_);   // (one made since it was hidden: so too)
             if (const auto it = std::find_if(frame_scripts_running_.begin(), frame_scripts_running_.end(), [&](const auto& w) { return w.lock() == child; });
                 it != frame_scripts_running_.end()) {
                 if (child->script->runSome(20)) frame_scripts_running_.erase(it);
@@ -4527,6 +4577,7 @@ public:
         std::erase_if(frame_scripts_running_, [](const std::weak_ptr<Page>& w) { return w.expired(); });
         // The page's event loop: timers and animation frames.
         if (Page* page = node_->page(); page && page->script) {
+            page->script->setHidden(hidden_);
             // Its animation frames when there may be a draw after them: started as long
             // before that as they've lately taken, so the draw comes when it may. (Begun
             // only once it could, each frame cost the wait, then the scripts, then the
@@ -4575,6 +4626,7 @@ private:
 
     std::chrono::steady_clock::time_point touched_ = std::chrono::steady_clock::now();
 
+    bool hidden_ = false;       // another tab is in front of this one
     std::string refresh_url_;   // a <meta http-equiv=refresh>'s, and when
     std::chrono::steady_clock::time_point refresh_at_;
     bool refresh_replaces_ = false;
@@ -4878,6 +4930,13 @@ private:
         host.wake = [] { XApplication::post([] {}); };
         host.console = [](std::string_view level, const std::string& text) { std::cerr << "[page " << level << "] " << text << "\n"; };
         host.navigate = [this](const std::string& url) { XApplication::post([this, url] { navigate(url, Mode::New); }); };
+        // A page's window.open: a tab, but only just after a click (pop-ups not asked for
+        // are blocked, as every browser does).
+        host.open_window = [this](const std::string& url) {
+            if (std::chrono::steady_clock::now() - g_last_activation > std::chrono::seconds(1)) return;
+            g_last_activation = {};   // (one a click)
+            XApplication::post([this, url] { openInTab(url); });
+        };
         host.rect = [this, raw = page.get()](const web::Node* n) -> std::optional<web::ElementRect> {
             // Laid out again once per change, not per question: a script asking for many
             // boxes or styles in one turn mustn't redo the whole page each time.
@@ -5941,6 +6000,248 @@ private:
     std::chrono::steady_clock::time_point last_relayout_{};
 };
 
+
+// ── The tabs ──────────────────────────────────────────────────────────────────
+// The window's title bar, as Windows 11's browsers have it: the tabs of its group (each
+// a process of its own, the compositor's to keep together), the one shown lighter and
+// joined to the toolbar under it, a close sign on each, and a new tab's button after
+// the last. What's left at the right is to move the window by, and its buttons'.
+struct TabStrip {
+    std::vector<std::string> titles{"Web"};
+    size_t shown = 0;           // this process's own tab: the one in front
+    int hover = -1;             // under the pointer: a tab, or kAdd
+    bool hover_close = false;   // ... its close sign
+    int pressed = -1;
+    float reserve = 0;          // at the right: the window's buttons and room to drag by
+    std::function<void(size_t)> select, close;
+    std::function<void()> add;
+    std::function<void(size_t from, size_t to)> move;   // a tab dragged along the row
+    bool dragged = false;                               // (the press became a drag: no click)
+    static constexpr int kAdd = -2;
+
+    static constexpr float kTop = 7, kRadius = 8, kMinWidth = 76, kMaxWidth = 240, kAddSize = 30, kLeft = 6;
+    static constexpr float kClose = 18, kFont = 12.5f;
+
+    // Where each tab goes (its left and width) and the new tab's button, for `width`.
+    struct Place {
+        std::vector<std::pair<float, float>> tabs;
+        float add_x = 0;
+    };
+    [[nodiscard]] Place place(float width) const {
+        Place p;
+        const float room = std::max(0.0f, width - reserve - kLeft - kAddSize - 8);
+        const float each = titles.empty() ? kMaxWidth : std::clamp(room / static_cast<float>(titles.size()), kMinWidth, kMaxWidth);
+        float x = kLeft;
+        for (size_t i = 0; i < titles.size(); ++i, x += each) p.tabs.emplace_back(x, each);
+        p.add_x = x + 4;
+        return p;
+    }
+    [[nodiscard]] bool closeShown(size_t i, float w) const {
+        return i == shown || static_cast<int>(i) == hover || w >= 120;
+    }
+};
+
+// Colours, from the theme's: the strip a shade darker than the window, the shown tab
+// and the toolbar the window's surface.
+struct TabColours {
+    Color strip, shown, hover, text, dim, line, accent;
+};
+static TabColours tabColours() {
+    const Theme& th = ThemeManager::getInstance().getCurrentTheme();
+    const Color bg = th.background;
+    const bool dark = 0.2126f * bg.r + 0.7152f * bg.g + 0.0722f * bg.b < 0.5f;
+    if (dark)
+        return {{0.110f, 0.110f, 0.122f, 1}, {0.180f, 0.180f, 0.196f, 1}, {0.149f, 0.149f, 0.161f, 1},
+                {0.95f, 0.95f, 0.96f, 1}, {0.74f, 0.74f, 0.76f, 1}, {0.26f, 0.26f, 0.28f, 1}, th.accent};
+    return {{0.898f, 0.902f, 0.914f, 1}, {0.976f, 0.976f, 0.984f, 1}, {0.937f, 0.937f, 0.945f, 1},
+            {0.10f, 0.10f, 0.12f, 1}, {0.32f, 0.32f, 0.36f, 1}, {0.78f, 0.78f, 0.80f, 1}, th.accent};
+}
+
+// A tab's or the new tab button's ground: a control (a hand over it), so clicks there
+// aren't the window's to move it by.
+class RenderTabHit : public RenderNode {
+public:
+    RenderTabHit() { setCursor(CursorShape::Pointer); }
+    [[nodiscard]] Size performLayout(const Constraints& c) noexcept override { return c.clamp({c.max_width_, c.max_height_}); }
+    void paintSelf(fbx::xrender::DisplayList&, Offset) noexcept override {}
+};
+
+class RenderTabStrip : public RenderNode {
+public:
+    explicit RenderTabStrip(std::shared_ptr<TabStrip> s) : s_(std::move(s)) {}
+
+    [[nodiscard]] Size performLayout(const Constraints& c) noexcept override {
+        const float w = c.max_width_ < 50000.0f ? c.max_width_ : std::max(c.min_width_, 800.0f);
+        const TabStrip::Place p = s_->place(w);
+        while (children().size() < p.tabs.size() + 1) addChild(std::make_shared<RenderTabHit>());
+        while (children_.size() > p.tabs.size() + 1) children_.pop_back();
+        for (size_t i = 0; i < p.tabs.size(); ++i) {
+            children()[i]->setOffset({p.tabs[i].first, TabStrip::kTop});
+            (void)children()[i]->layout(Constraints::tight({p.tabs[i].second, kTabRowHeight - TabStrip::kTop}));
+        }
+        children().back()->setOffset({p.add_x, (kTabRowHeight - TabStrip::kAddSize) / 2 + 2});
+        (void)children().back()->layout(Constraints::tight({TabStrip::kAddSize, TabStrip::kAddSize}));
+        return c.clamp({w, kTabRowHeight});
+    }
+
+    void paintSelf(fbx::xrender::DisplayList& dl, Offset at) noexcept override {
+        const TabColours c = tabColours();
+        rect(dl, at.x_, at.y_, size_.width_, size_.height_, c.strip, 0);
+        const TabStrip::Place p = s_->place(size_.width_);
+        for (size_t i = 0; i < p.tabs.size(); ++i) {
+            const auto [x0, w] = p.tabs[i];
+            const float x = at.x_ + x0, y = at.y_ + TabStrip::kTop, h = kTabRowHeight - TabStrip::kTop;
+            const bool shown = i == s_->shown, hover = static_cast<int>(i) == s_->hover;
+            if (shown || hover) {
+                // Rounded at the top; the bottom's corners go under the toolbar (shown) or
+                // are covered here (hover).
+                rect(dl, x, y, w, h + TabStrip::kRadius, shown ? c.shown : c.hover, TabStrip::kRadius);
+                if (!shown) rect(dl, x, y + h, w, TabStrip::kRadius, c.strip, 0);
+            } else if (i + 1 < p.tabs.size() && i + 1 != s_->shown && static_cast<int>(i + 1) != s_->hover) {
+                rect(dl, x + w - 0.5f, y + 8, 1, h - 16, c.line, 0);   // between two plain ones
+            }
+            const bool close = s_->closeShown(i, w);
+            const bool loading = s_->titles[i] == "Loading...";
+            float text_x = x + 12;
+            if (loading) {   // a ring, open at the top right, before "Loading…"
+                const float r = 6, cx = x + 12, cy = y + h / 2 - r - 1;
+                rect(dl, cx, cy, 2 * r, 2 * r, c.accent, r);
+                rect(dl, cx + 2, cy + 2, 2 * r - 4, 2 * r - 4, shown ? c.shown : hover ? c.hover : c.strip, r - 2);
+                rect(dl, cx + r, cy, r, r, shown ? c.shown : hover ? c.hover : c.strip, 0);
+                text_x += 2 * r + 7;
+            }
+            const float text_w = x + w - 12 - text_x - (close ? TabStrip::kClose + 4 : 0);
+            text(dl, text_x, y + (h - TabStrip::kFont) / 2 - 1, fitted(loading ? "Loading\xE2\x80\xA6" : s_->titles[i], text_w), shown ? c.text : c.dim, shown ? 600 : 400);
+            if (close) {
+                const float cx = x + w - 10 - TabStrip::kClose, cy = y + (h - TabStrip::kClose) / 2;
+                if (hover && s_->hover_close) rect(dl, cx, cy, TabStrip::kClose, TabStrip::kClose, c.line, 4);
+                text(dl, cx + 4.5f, cy + 1.5f, "\xC3\x97", shown || hover ? c.text : c.dim, 400, 14);   // ×
+            }
+        }
+        const float ax = at.x_ + p.add_x, ay = at.y_ + (kTabRowHeight - TabStrip::kAddSize) / 2 + 2;
+        if (s_->hover == TabStrip::kAdd) rect(dl, ax, ay, TabStrip::kAddSize, TabStrip::kAddSize, c.hover, 6);
+        text(dl, ax + 9, ay + 4, "+", c.text, 300, 20);
+    }
+
+    // Which tab is at `x` (and whether on its close sign), or kAdd, or -1.
+    [[nodiscard]] std::pair<int, bool> at(float x, float y) const {
+        const TabStrip::Place p = s_->place(size_.width_);
+        if (x >= p.add_x && x < p.add_x + TabStrip::kAddSize && y >= 0 && y < kTabRowHeight) return {TabStrip::kAdd, false};
+        if (y < TabStrip::kTop) return {-1, false};
+        for (size_t i = 0; i < p.tabs.size(); ++i) {
+            const auto [x0, w] = p.tabs[i];
+            if (x < x0 || x >= x0 + w) continue;
+            const float cx = x0 + w - 10 - TabStrip::kClose;
+            return {static_cast<int>(i), s_->closeShown(i, w) && x >= cx - 2 && x < cx + TabStrip::kClose + 2};
+        }
+        return {-1, false};
+    }
+
+private:
+    static void rect(fbx::xrender::DisplayList& dl, float x, float y, float w, float h, const Color& c, float radius) {
+        fbx::shared::RectData d{.x_ = x, .y_ = y, .width_ = w, .height_ = h, .r_ = c.r, .g_ = c.g, .b_ = c.b, .a_ = c.a,
+                                .border_radius_ = radius, .shadow_blur_ = 0, .shadow_alpha_ = 0};
+        dl.addCommand(fbx::shared::CommandType::DrawRect, {reinterpret_cast<const uint8_t*>(&d), sizeof(d)});
+    }
+    static void text(fbx::xrender::DisplayList& dl, float x, float y, const std::string& s, const Color& c, int weight, float size = TabStrip::kFont) {
+        fbx::shared::TextData td{};
+        td.x_ = x;
+        td.y_ = y;
+        td.font_size_ = size;
+        td.r_ = c.r; td.g_ = c.g; td.b_ = c.b; td.a_ = c.a;
+        td.string_length_ = static_cast<uint32_t>(s.size());
+        td.font_weight_ = static_cast<uint16_t>(weight);
+        std::vector<uint8_t> payload(sizeof(td) + s.size());
+        std::memcpy(payload.data(), &td, sizeof(td));
+        std::memcpy(payload.data() + sizeof(td), s.data(), s.size());
+        dl.addCommand(fbx::shared::CommandType::DrawText, payload);
+    }
+    // As much of a title as fits in `w`, cut at a character with "…" after it.
+    static std::string fitted(const std::string& s, float w) {
+        const auto width = [](const std::string& x) { return fbx::xrender::FontManager::measureText(x, TabStrip::kFont); };
+        if (w <= 0) return {};
+        if (width(s) <= w) return s;
+        std::string cut = s;
+        while (!cut.empty()) {
+            do cut.pop_back();
+            while (!cut.empty() && (static_cast<unsigned char>(cut.back()) & 0xC0) == 0x80);
+            if (!cut.empty() && (static_cast<unsigned char>(cut.back()) & 0xC0) == 0xC0) cut.pop_back();
+            if (width(cut + "\xE2\x80\xA6") <= w) return cut + "\xE2\x80\xA6";
+        }
+        return {};
+    }
+    std::shared_ptr<TabStrip> s_;
+};
+
+class TabStripWidget : public Widget {
+public:
+    explicit TabStripWidget(std::shared_ptr<TabStrip> s) : s_(std::move(s)) {}
+    [[nodiscard]] std::shared_ptr<Element> createElement() noexcept override;
+    [[nodiscard]] const std::shared_ptr<TabStrip>& strip() const { return s_; }
+
+private:
+    std::shared_ptr<TabStrip> s_;
+};
+
+class TabStripElement : public Element {
+public:
+    TabStripElement(std::shared_ptr<Widget> widget, std::shared_ptr<TabStrip> s) : s_(s), node_(std::make_shared<RenderTabStrip>(s)) {
+        widget_ = std::move(widget);
+        renderNode_ = node_;
+    }
+    void mount(std::shared_ptr<Element> parent) noexcept override { parent_ = parent; }
+    void update(std::shared_ptr<Widget> w) noexcept override { widget_ = std::move(w); }
+    void unmount() noexcept override {}
+
+    [[nodiscard]] bool handleEvent(const fbx::shared::InputMessage& event) noexcept override {
+        using fbx::shared::InputEventType;
+        if (event.type_ != InputEventType::MouseMove && event.type_ != InputEventType::MouseButton) return false;
+        const Offset o = node_->getAbsoluteOffset();
+        const float x = static_cast<float>(event.value_a_) - o.x_, y = static_cast<float>(event.value_b_) - o.y_;
+        const bool inside = x >= 0 && y >= 0 && x < node_->getSize().width_ && y < node_->getSize().height_;
+        const auto [tab, on_close] = inside ? node_->at(x, y) : std::pair<int, bool>{-1, false};
+        if (tab != s_->hover || on_close != s_->hover_close) {
+            s_->hover = tab;
+            s_->hover_close = on_close;
+            XApplication::requestFrame();
+        }
+        // A tab held down and the pointer over another: it goes there.
+        if (event.type_ == InputEventType::MouseMove && s_->pressed >= 0 && tab >= 0 && tab != s_->pressed && s_->move) {
+            s_->move(static_cast<size_t>(s_->pressed), static_cast<size_t>(tab));
+            s_->pressed = tab;
+            s_->dragged = true;
+            XApplication::requestFrame();
+            return true;
+        }
+        if (event.type_ == InputEventType::MouseMove || tab == -1) return inside && tab != -1;
+        const bool down = event.char_value_ != 0;
+        const uint32_t button = event.modifiers_ >> 16;
+        constexpr uint32_t kLeftButton = 272, kMiddleButton = 274;
+        if (down) {
+            s_->pressed = button == kLeftButton || button == kMiddleButton ? tab : -1;
+            s_->dragged = false;
+            return true;
+        }
+        const bool dragged = std::exchange(s_->dragged, false);
+        const bool same = std::exchange(s_->pressed, -1) == tab;
+        if (!same || dragged) return true;
+        if (tab == TabStrip::kAdd) {
+            if (button == kLeftButton && s_->add) s_->add();
+        } else if (button == kMiddleButton || (button == kLeftButton && on_close)) {
+            if (s_->close) s_->close(static_cast<size_t>(tab));
+        } else if (button == kLeftButton && s_->select) {
+            s_->select(static_cast<size_t>(tab));
+        }
+        return true;
+    }
+
+private:
+    std::shared_ptr<TabStrip> s_;
+    std::shared_ptr<RenderTabStrip> node_;
+};
+
+std::shared_ptr<Element> TabStripWidget::createElement() noexcept { return std::make_shared<TabStripElement>(shared_from_this(), s_); }
+
 class WebPageElement : public Element {
 public:
     WebPageElement(std::shared_ptr<Widget> widget, std::shared_ptr<RenderWebPage> node, Browser* browser) : node_(node), browser_(browser) {
@@ -6011,7 +6312,7 @@ public:
                 if (dirtied(page)) changed();
                 if (!go_on) {
                     pressed_control_ = control;
-                    if (!control) return handleLinkClick(down, x, y);
+                    if (!control) return handleLinkClick(down, x, y, event.modifiers_);
                     return true;
                 }
             }
@@ -6047,7 +6348,7 @@ public:
                 changed();
                 return true;
             }
-            return handleLinkClick(down, x, y);
+            return handleLinkClick(down, x, y, event.modifiers_);
         }
         if (!page) return false;
         if (const web::Node* select = node_->openPopup()) {
@@ -6218,7 +6519,10 @@ private:
                         break;
                     }
                 const std::string href = hit->link;
-                if (where == "_top" || where == "_parent" || where == "_blank") {
+                if (where == "_blank") {
+                    Browser* browser = browser_;
+                    XApplication::post([browser, href] { browser->openInTab(href); });
+                } else if (where == "_top" || where == "_parent") {
                     Browser* browser = browser_;
                     XApplication::post([browser, href] { browser->follow(href); });
                 } else {
@@ -6286,7 +6590,7 @@ private:
     std::weak_ptr<Page> frame_over_;
     web::Node* frame_over_node_ = nullptr;
 
-    bool handleLinkClick(bool down, float x, float y) {
+    bool handleLinkClick(bool down, float x, float y, uint32_t modifiers) {
         // A click: pressed and released on the same link.
         const std::string* link = node_->linkAt(x, y);
         if (down) {
@@ -6296,9 +6600,22 @@ private:
         if (link && *link == pressed_) {
             const std::string href = *link;
             pressed_.clear();
-            // Not from inside the event: following it replaces what's being clicked on.
+            // A new tab: the link's target says so (_blank, or a window by a name), or Ctrl
+            // or the middle button. Not from inside the event: following it replaces what's
+            // being clicked on.
+            std::string where;
+            for (const web::Node* a = node_->nodeAt(x, y); a; a = a->parent)
+                if (a->isHtml("a") || a->isHtml("area")) {
+                    if (const std::string* t = a->attr("target")) where = *t;
+                    break;
+                }
+            for (char& ch : where) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            constexpr uint32_t kCtrl = 2, kMiddleButton = 274;
+            const bool behind = (modifiers & kCtrl) || (modifiers >> 16) == kMiddleButton;
+            const bool tab = behind || (!where.empty() && where != "_self" && where != "_top" && where != "_parent");
             Browser* browser = browser_;
-            XApplication::post([browser, href] { browser->follow(href); });
+            if (tab) XApplication::post([browser, href, behind] { browser->openInTab(href, behind); });
+            else XApplication::post([browser, href] { browser->follow(href); });
             return true;
         }
         pressed_.clear();
@@ -6598,7 +6915,7 @@ int webViewMain(int argc, char** argv) {
     browser.setAddressField(address);
 
     auto toolbar = std::make_shared<FlexRow>();
-    toolbar->setFixedSize(0, kToolbarHeight);
+    toolbar->setFixedSize(0, kToolbarHeight - kTabRowHeight);
     toolbar->setPadding(6);
     toolbar->setGap(6);
     toolbar->setCrossAxisAlignment(CrossAxisAlignment::Center);
@@ -6617,20 +6934,73 @@ int webViewMain(int argc, char** argv) {
 
     // The toolbar is the window's title bar too: some of it to move the window by, and
     // room for the window's buttons (how much is known once the window's there).
-    auto title_room = std::make_shared<FlexRow>();
-    title_room->setFixedSize(0, 0);
-    toolbar->addChild(title_room);
-    XApplication::setTitleBar(kToolbarHeight);
+    XApplication::setTitleBar(kTabRowHeight);
 
     auto page = std::make_shared<WebPageWidget>(node, &browser);
     auto scroll = std::make_shared<ScrollViewWidget>(page);
 
+    // The tabs: the group's titles from the compositor, asked for again every second and
+    // after each change (it tells no one yet).
+    static auto tabs = std::make_shared<TabStrip>();
+    static std::function<void()> refresh_tabs;
+    refresh_tabs = [] {
+        fbx::xkit::listTabs([](std::optional<std::pair<size_t, std::vector<std::string>>> got) {
+            if (!got || got->second.empty()) return;
+            for (std::string& title : got->second)
+                if (title.empty()) title = "Loading...";   // (none yet: its page is coming)
+            if (got->first == tabs->shown && got->second == tabs->titles) return;
+            tabs->shown = std::min(got->first, got->second.size() - 1);
+            tabs->titles = std::move(got->second);
+            XApplication::requestFrame();
+        });
+    };
+    g_tabs_changed = [] { refresh_tabs(); };
+    tabs->select = [](size_t i) {
+        if (i != tabs->shown) fbx::xkit::showTab(static_cast<uint32_t>(i), tabsChanged);
+    };
+    tabs->close = [](size_t i) {
+        // Another's: shown first, then closed (by its own Ctrl+W). Our own: the next one
+        // shown, and this process ends.
+        if (tabs->titles.size() <= 1) std::_Exit(0);
+        if (i == tabs->shown) {
+            const size_t next = i + 1 < tabs->titles.size() ? i + 1 : i - 1;
+            fbx::xkit::showTab(static_cast<uint32_t>(next), [](bool) { std::_Exit(0); });
+        }
+    };
+    tabs->add = [] { browser.newTab(); };
+    tabs->move = [](size_t from, size_t to) {
+        // Here at once, and in the group (each tab asks for its row again).
+        auto& t = tabs->titles;
+        if (from >= t.size() || to >= t.size()) return;
+        std::string moved = std::move(t[from]);
+        t.erase(t.begin() + static_cast<std::ptrdiff_t>(from));
+        t.insert(t.begin() + static_cast<std::ptrdiff_t>(to), std::move(moved));
+        if (tabs->shown == from) tabs->shown = to;
+        else if (from < tabs->shown && to >= tabs->shown) --tabs->shown;
+        else if (from > tabs->shown && to <= tabs->shown) ++tabs->shown;
+        fbx::xkit::moveTab(static_cast<uint32_t>(from), static_cast<uint32_t>(to), tabsChanged);
+    };
+    std::thread([] {
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            XApplication::post([] { refresh_tabs(); });
+        }
+    }).detach();
+    auto tab_row = std::make_shared<TabStripWidget>(tabs);
+    tab_row->setFixedSize(0, kTabRowHeight);
+
     auto root = std::make_shared<FlexColumn>();
+    root->addChild(tab_row);
     root->addChild(toolbar);
     root->addChild(std::make_shared<FlexibleWidget>(scroll));
 
-    XApplication::setOnFrame([] { browser.onFrame(); });
+    XApplication::setOnFrame([toolbar] {
+        // (The theme comes after the window does, and may change: the toolbar's the shown tab's.)
+        toolbar->setBackgroundColor(tabColours().shown);
+        browser.onFrame();
+    });
     XApplication::setDrawNeeded([] { return browser.drawNeeded(); });
+    XApplication::setOnShown([](bool shown) { browser.setShown(shown); });
     XApplication::setOnResize([](int w, int h) { browser.windowResized(w, h); });
     XApplication::setOnShortcut([address](const fbx::shared::InputMessage& key) {
         constexpr int kF5 = 63, kL = 38, kR = 19, kLeft = 105, kRight = 106;
@@ -6643,6 +7013,23 @@ int webViewMain(int argc, char** argv) {
             if (!XApplication::focusWidget(address)) return false;
             address->selectAll();
             return true;
+        }
+        // Tabs: Ctrl+T, Ctrl+W, Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+1..9.
+        constexpr int kT = 20, kW = 17, kTab = 15, k1 = 2, k9 = 10;
+        constexpr uint32_t kShift = 1;
+        if (key.modifiers_ & kCtrl) {
+            const size_t n = tabs->titles.size();
+            if (key.value_a_ == kT) { browser.newTab(); return true; }
+            if (key.value_a_ == kTab && n > 1) {
+                tabs->select((key.modifiers_ & kShift) ? (tabs->shown + n - 1) % n : (tabs->shown + 1) % n);
+                return true;
+            }
+            if (key.value_a_ >= k1 && key.value_a_ <= k9) {
+                const size_t i = key.value_a_ == k9 ? n - 1 : static_cast<size_t>(key.value_a_ - k1);
+                if (i < n) tabs->select(i);
+                return true;
+            }
+            if (key.value_a_ == kW) { tabs->close(tabs->shown); return true; }
         }
         if (key.modifiers_ & kAlt) {
             if (key.value_a_ == kLeft) { browser.back(); return true; }
@@ -6688,11 +7075,11 @@ int webViewMain(int argc, char** argv) {
         });
         for (std::thread& t : each) t.join();
     });
-    const int status = XApplication::Run(root, "/tmp/freebsdx.sock", false, false, [start, title_room, &webgl_driver, &fonts](XBusClient& xbus) {
+    const int status = XApplication::Run(root, "/tmp/freebsdx.sock", false, false, [start, toolbar, &webgl_driver, &fonts](XBusClient& xbus) {
         g_xbus = &xbus;
-        constexpr float kToDragBy = 72.0f;
-        if (const float buttons = XApplication::titleButtonsWidth(); buttons > 0.0f)
-            title_room->setFixedSize(kToDragBy + buttons - 6.0f, 30);   // (the toolbar's own padding)
+        constexpr float kToDragBy = 72.0f;   // (Windows 11's leaves about this much)
+        tabs->reserve = kToDragBy + XApplication::titleButtonsWidth();
+        refresh_tabs();
         if (webgl_driver.joinable()) webgl_driver.join();
         // The last chance to open font files: the sandbox closes right after this.
         if (fonts.joinable()) fonts.join();

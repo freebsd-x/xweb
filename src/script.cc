@@ -1491,8 +1491,8 @@ void PageScript::Impl::installDocument() {
     accessor(p, u"charset", [](Runtime&, const Value&, Args) { return str("UTF-8"); });
     accessor(p, u"compatMode", [self](Runtime&, const Value&, Args) { return str(self->doc.quirks ? "BackCompat" : "CSS1Compat"); });
     accessor(p, u"contentType", [](Runtime&, const Value&, Args) { return str("text/html"); });
-    accessor(p, u"visibilityState", [](Runtime&, const Value&, Args) { return str("visible"); });
-    accessor(p, u"hidden", [](Runtime&, const Value&, Args) { return Value::boolean(false); });
+    accessor(p, u"visibilityState", [self](Runtime&, const Value&, Args) { return str(self->hidden ? "hidden" : "visible"); });
+    accessor(p, u"hidden", [self](Runtime&, const Value&, Args) { return Value::boolean(self->hidden); });
     accessor(p, u"defaultView", [self](Runtime&, const Value& t, Args) {
         const Impl::FrameScope* f = self->frameHolding(self->docNode(t));
         return Value::object(f ? f->window : self->rt.global());
@@ -1804,7 +1804,12 @@ void PageScript::Impl::installWindow() {
     method(g, u"print", 0, [](Runtime&, const Value&, Args) { return Value::undefined(); });
     method(g, u"focus", 0, [](Runtime&, const Value&, Args) { return Value::undefined(); });
     method(g, u"blur", 0, [](Runtime&, const Value&, Args) { return Value::undefined(); });
-    method(g, u"open", 1, [](Runtime&, const Value&, Args) { return Value::null(); });
+    method(g, u"open", 1, [self](Runtime& rt, const Value&, Args a) {
+        // A tab of its own, the browser's to allow; never this window back (no opener here).
+        const std::string url = a.empty() || arg(a, 0).isUndefined() ? std::string{} : js::utf8(rt.toStringValue(arg(a, 0)));
+        if (!url.empty() && self->host.open_window) self->host.open_window(resolveUrl(self->host.base, url));
+        return Value::null();
+    });
     Object* perf = rt.newObject();
     method(perf, u"now", 0, [self](Runtime&, const Value&, Args) { return Value::number(self->now()); });
     // mark, measure and the entries are the prelude's.
@@ -2509,6 +2514,15 @@ bool PageScript::key(Node* target, bool down, const std::string& key, int key_co
     });
 }
 
+void PageScript::setHidden(bool hidden) {
+    Impl& s = *impl_;
+    if (s.hidden == hidden) return;
+    s.hidden = hidden;
+    s.hidden_timers_at = s.now() + 1000;
+    s.task([&] { s.fire(s.doc.root(), u"visibilitychange", true, false); });
+    s.drainMicrotasks();
+}
+
 void PageScript::resized(float w, float h) {
     Impl& s = *impl_;
     if (s.host.viewport_w == w && s.host.viewport_h == h) return;
@@ -2617,8 +2631,8 @@ std::optional<double> PageScript::dueIn() const {
     if (!s.tasks.empty() || !s.sheet_events.empty() || s.inbox->count.load() > 0) return 0;
     std::optional<double> in;
     const double now = impl_->now();
-    for (const Impl::Timer& t : s.timers) in = std::min(in.value_or(1e9), t.due - now);
-    if (!s.frames.empty()) in = std::min(in.value_or(1e9), s.last_frames + 16 - now);
+    for (const Impl::Timer& t : s.timers) in = std::min(in.value_or(1e9), std::max(t.due, s.hidden ? s.hidden_timers_at : 0.0) - now);
+    if (!s.frames.empty() && !s.hidden) in = std::min(in.value_or(1e9), s.last_frames + 16 - now);
     if (s.load_waits) in = std::min(in.value_or(1e9), s.load_images.empty() && s.load_scripts.empty() ? 0.0 : s.load_by - now);
     // XWEB_PROBE's time (see tick), on a page with nothing else to do.
     static const bool probing = std::getenv("XWEB_PROBE") != nullptr;
@@ -2646,7 +2660,7 @@ std::optional<double> PageScript::rest(double quiet_ms) {
     return std::nullopt;
 }
 
-bool PageScript::framesDue() const { return !impl_->frames.empty() && impl_->now() - impl_->last_frames >= 15; }
+bool PageScript::framesDue() const { return !impl_->hidden && !impl_->frames.empty() && impl_->now() - impl_->last_frames >= 15; }
 
 void PageScript::tick(bool draw) {
     Impl& s = *impl_;
@@ -2701,14 +2715,16 @@ void PageScript::tick(bool draw) {
         s.drainMicrotasks();
     }
     // Tasks in their order, and due timers, earliest first, by turns; for so long a tick,
-    // so the page can't starve the window.
+    // so the page can't starve the window. (Hidden: its timers once a second at most.)
+    const bool timers_wait = s.hidden && now < s.hidden_timers_at;
+    if (s.hidden && !timers_wait) s.hidden_timers_at = now + 1000;
     bool task_turn = true;
     for (int ran = 0; ran < 5000 && (ran == 0 || s.now() - now < 30); ++ran, task_turn = !task_turn) {
         const double at = s.now();
         auto it = std::min_element(s.timers.begin(), s.timers.end(), [](const Impl::Timer& a, const Impl::Timer& b) {
             return a.due < b.due || (a.due == b.due && a.id < b.id);
         });
-        const bool timer_due = it != s.timers.end() && it->due <= at;
+        const bool timer_due = !timers_wait && it != s.timers.end() && it->due <= at;
         if (!s.tasks.empty() && (task_turn || !timer_due)) {
             const Value fn = s.tasks.front();
             s.tasks.pop_front();
@@ -2736,7 +2752,7 @@ void PageScript::tick(bool draw) {
             s.drainMicrotasks();
         }
     }
-    if (!s.frames.empty() && draw) {
+    if (!s.frames.empty() && draw && !s.hidden) {
         s.last_frames = s.now();
         s.running_frames.clear();
         s.running_frames.swap(s.frames);

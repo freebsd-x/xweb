@@ -439,6 +439,8 @@ struct PageScript::Impl {
     // The window's "load", once the scripts have run: waits for the pictures on their way
     // (by URL), until a time when it comes anyway.
     bool load_waits = false, load_said = false;
+    bool hidden = false;        // its tab is behind another (setHidden)
+    double hidden_timers_at = 0;   // while hidden: when its timers may run next
     double load_by = 0;
     std::unordered_set<std::string> load_images;
     std::unordered_set<const Node*> load_scripts;   // the page's async scripts, on their way (as the pictures)

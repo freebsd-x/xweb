@@ -19,6 +19,7 @@ struct Page {
     FormState forms;
     std::string console;
     std::string navigated;
+    std::vector<std::string> opened;   // window.open's, as the browser was asked
     std::vector<const Node*> activated, submitted;
     std::vector<std::string> fetched;
     std::vector<std::function<void()>> pending;   // network answers, delivered by deliver()
@@ -41,6 +42,7 @@ struct Page {
         host.forms = &forms;
         host.console = [this](std::string_view level, const std::string& text) { console += std::string(level) + ":" + text + "\n"; };
         host.navigate = [this](const std::string& url) { navigated = url; };
+        host.open_window = [this](const std::string& url) { opened.push_back(url); };
         host.rect = [](const Node*) { return std::optional<ElementRect>(ElementRect{10, 20, 300, 40}); };
         // A pretend text layout: every text node one line 100px wide at (10, 20).
         host.text_rects = [](const Node*) { return std::vector<ElementRect>{ElementRect{10, 20, 100, 16}}; };
@@ -339,6 +341,45 @@ TEST(Script, RestFreesWhatsLeftOver) {
     EXPECT_FALSE(p.script->rest(60'000).has_value());
     const auto r = p.script->rest(0);
     EXPECT_FALSE(r.has_value());   // so little is left that it isn't worth another
+}
+
+TEST(Script, WindowOpenAsksTheBrowser) {
+    // A page's window.open goes to the browser (a tab, if it allows one), with the address
+    // made whole; the page gets no window back. Without an address, nothing's asked for.
+    Page p(R"(<body><script>
+        console.log(window.open('next.html?x=1', '_blank'), window.open());
+        </script>)");
+    EXPECT_EQ(p.console, "log:null null\n");
+    ASSERT_EQ(p.opened.size(), 1u);
+    EXPECT_EQ(p.opened[0], "https://example.org/dir/next.html?x=1");
+}
+
+TEST(Script, HiddenPagesSayItAndSlowDown) {
+    // Behind another tab: document.hidden, visibilityState and visibilitychange say so; a
+    // 10 ms interval waits (at most once a second) and animation frames wait. Shown: as
+    // before. Each change logs what ran since the last.
+    Page p(R"(<body><script>
+        let ticks = 0, frames = 0;
+        document.addEventListener('visibilitychange', () => {
+            console.log(document.hidden, document.visibilityState, ticks > 5 ? 'many' : ticks, frames > 0 ? 'ran' : frames);
+            ticks = 0;
+            frames = 0;
+            requestAnimationFrame(() => ++frames);
+        });
+        setInterval(() => ++ticks, 10);
+        </script>)");
+    const auto run = [&](int ms) {
+        for (int i = 0; i < ms / 10; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            p.script->tick();
+        }
+    };
+    p.script->setHidden(true);
+    run(600);
+    p.script->setHidden(false);
+    run(300);
+    p.script->setHidden(true);
+    EXPECT_EQ(p.console, "log:true hidden 0 0\nlog:false visible 0 0\nlog:true hidden many ran\n");
 }
 
 TEST(Script, TimersRunInOrder) {
