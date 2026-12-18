@@ -4268,7 +4268,7 @@ public:
         fbx::xkit::openTab(state({{url, 0}}, 0, 0), tabsChanged, behind);
     }
 
-    // This page again in a new tab, a process of its own.
+    // A blank new tab (Ctrl+T, the + button), a process of its own.
     void newTab() {
         fbx::xkit::openTab(state({{kNewTab, 0}}, 0, 0), tabsChanged);
     }
@@ -6058,20 +6058,17 @@ struct TabStrip {
     }
 };
 
-// Colours, from the theme's: the strip a shade darker than the window, the shown tab
-// and the toolbar the window's surface.
+// Colours, from the theme's roles (sdk/xkit docs/DESIGN.md): the strip the window's
+// background, the shown tab and the toolbar a surface on it, as in Windows 11.
 struct TabColours {
     Color strip, shown, hover, text, dim, line, accent;
 };
 static TabColours tabColours() {
     const Theme& th = ThemeManager::getInstance().getCurrentTheme();
-    const Color bg = th.background;
-    const bool dark = 0.2126f * bg.r + 0.7152f * bg.g + 0.0722f * bg.b < 0.5f;
-    if (dark)
-        return {{0.110f, 0.110f, 0.122f, 1}, {0.180f, 0.180f, 0.196f, 1}, {0.149f, 0.149f, 0.161f, 1},
-                {0.95f, 0.95f, 0.96f, 1}, {0.74f, 0.74f, 0.76f, 1}, {0.26f, 0.26f, 0.28f, 1}, th.accent};
-    return {{0.898f, 0.902f, 0.914f, 1}, {0.976f, 0.976f, 0.984f, 1}, {0.937f, 0.937f, 0.945f, 1},
-            {0.10f, 0.10f, 0.12f, 1}, {0.32f, 0.32f, 0.36f, 1}, {0.78f, 0.78f, 0.80f, 1}, th.accent};
+    const auto mix = [](Color a, Color b, float f) {
+        return Color{a.r + (b.r - a.r) * f, a.g + (b.g - a.g) * f, a.b + (b.b - a.b) * f, 1};
+    };
+    return {th.background, th.surface, mix(th.background, th.surface, 0.5f), th.text, th.textSecondary, th.border, th.accent};
 }
 
 static Color newTabGround() { return tabColours().shown; }
@@ -7013,9 +7010,12 @@ int webViewMain(int argc, char** argv) {
     root->addChild(toolbar);
     root->addChild(std::make_shared<FlexibleWidget>(scroll));
 
-    XApplication::setOnFrame([toolbar] {
-        // (The theme comes after the window does, and may change: the toolbar's the shown tab's.)
-        toolbar->setBackgroundColor(tabColours().shown);
+    XApplication::setOnFrame([toolbar, address] {
+        // (The theme comes after the window does, and may change: the toolbar's the shown tab's,
+        // the address field the strip's, so it shows on the toolbar as in Windows 11.)
+        const TabColours c = tabColours();
+        toolbar->setBackgroundColor(c.shown);
+        address->setBackgroundColor(c.strip);
         browser.onFrame();
     });
     XApplication::setDrawNeeded([] { return browser.drawNeeded(); });
