@@ -1047,6 +1047,10 @@ private:
 constexpr const char* kSrcdoc = "about:srcdoc";
 // What's said to be shown in a blank frame whose document is its page's scripts' making.
 constexpr const char* kLive = "about:live";
+// A new tab's page (Ctrl+T, the + button): blank, in the window's colour, the address
+// field empty and ready for one.
+constexpr const char* kNewTab = "about:newtab";
+static Color newTabGround();   // (from the theme: see tabColours)
 
 class RenderWebPage : public RenderNode {
 public:
@@ -4266,10 +4270,7 @@ public:
 
     // This page again in a new tab, a process of its own.
     void newTab() {
-        const std::string url = currentUrl();
-        const web::Url u = web::parseUrl(url);
-        if (u.scheme != "http" && u.scheme != "https") return;
-        fbx::xkit::openTab(state({{url, 0}}, 0, 0), tabsChanged);
+        fbx::xkit::openTab(state({{kNewTab, 0}}, 0, 0), tabsChanged);
     }
 
 
@@ -4284,6 +4285,7 @@ public:
             }
             keep_bounces_ = true;
             navigate(history_[index_].url, Mode::History);
+            if (history_[index_].url == kNewTab && address_) XApplication::focusWidget(address_);
             tabsChanged();   // (this process's place in the group is known now)
         });
     }
@@ -4692,7 +4694,7 @@ private:
         const size_t index = static_cast<size_t>(std::strtoul(lines[2].c_str(), nullptr, 10));
         if (index >= history.size()) return false;
         const web::Url u = web::parseUrl(history[index].url);
-        if (u.scheme != "http" && u.scheme != "https") return false;
+        if (u.scheme != "http" && u.scheme != "https" && history[index].url != kNewTab) return false;   // (a web page, or a new tab's blank one)
         bounces_ = std::atoi(lines[1].c_str());
         history_ = std::move(history);
         index_ = index;
@@ -4754,7 +4756,7 @@ private:
     }
 
     void showAddress(const std::string& url) {
-        if (address_) address_->setText(url);
+        if (address_) address_->setText(url == kNewTab ? std::string{} : url);
     }
 
     void scrollToFragment(const std::string& fragment) {
@@ -4789,7 +4791,14 @@ private:
         web::js::forgetParsed();   // the last page's, never run
         load_started_ = std::chrono::steady_clock::now();
         const float restore = mode == Mode::History ? history_[index_].scroll : (mode == Mode::Reload ? node_->scrollY() : 0);
-        std::thread([this, url, mine, restore, post = std::move(post), site_url, may_bounce] {
+        std::optional<std::string> built_in;
+        if (url == kNewTab) {
+            const Color c = newTabGround();
+            char css[64];
+            std::snprintf(css, sizeof(css), "rgb(%d,%d,%d)", static_cast<int>(c.r * 255 + 0.5f), static_cast<int>(c.g * 255 + 0.5f), static_cast<int>(c.b * 255 + 0.5f));
+            built_in = std::string("<!doctype html><title>New tab</title><body style='margin:0;height:100vh;background:") + css + "'>";
+        }
+        std::thread([this, url, mine, restore, post = std::move(post), site_url, may_bounce, built_in = std::move(built_in)] {
             // XWEB_DEBUG_PERF: how long each step of the load took.
             static const bool perf = std::getenv("XWEB_DEBUG_PERF") != nullptr;
             const auto t0 = std::chrono::steady_clock::now();
@@ -4798,7 +4807,15 @@ private:
                                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
             };
             auto page = std::make_shared<Page>();
-            Resource got = post ? loadPost(*post) : load(url, true);
+            Resource got;
+            if (built_in) {
+                got.ok = true;
+                got.body = *built_in;
+                got.content_type = "text/html";
+                got.final_url = url;
+            } else {
+                got = post ? loadPost(*post) : load(url, true);
+            }
             mark("page fetched");
             if (generation_.load() != mine) return;
             // Sent on to another site: what it answered came without its cookies, so
@@ -6056,6 +6073,8 @@ static TabColours tabColours() {
     return {{0.898f, 0.902f, 0.914f, 1}, {0.976f, 0.976f, 0.984f, 1}, {0.937f, 0.937f, 0.945f, 1},
             {0.10f, 0.10f, 0.12f, 1}, {0.32f, 0.32f, 0.36f, 1}, {0.78f, 0.78f, 0.80f, 1}, th.accent};
 }
+
+static Color newTabGround() { return tabColours().shown; }
 
 // A tab's or the new tab button's ground: a control (a hand over it), so clicks there
 // aren't the window's to move it by.
