@@ -4658,6 +4658,25 @@ public:
         typed_ = text;
         suggestFor(text);
     }
+
+    // Typing in the address field goes first. The page's heavy work (a page come to be
+    // shown, laying it out again, its scripts) runs on this thread too: a big page's took
+    // most of a second, keys waiting behind it. While an address is being typed (the
+    // field has the keys, and what's in it isn't the page's), that work waits; Enter, Esc
+    // or a click on the page ends it.
+    std::string address_shown_;           // what showAddress put there
+    std::vector<std::function<void()>> held_;   // in the order they came
+    bool holdForTyping() {
+        if (!address_) return false;
+        const auto focused = XApplication::getFocusedElement();
+        return focused && focused->sourceWidget() == address_ && address_->text() != address_shown_;
+    }
+    // Esc in the address field: the page's address back (as Edge).
+    void revertAddress() { showAddress(currentUrl()); }
+    void whenNotTyping(std::function<void()> work) {
+        if (!held_.empty() || holdForTyping()) held_.push_back(std::move(work));
+        else work();
+    }
     void refreshDownloads() {
         if (downloads_asking_) return;
         downloads_asking_ = true;
@@ -4771,6 +4790,40 @@ public:
     void newTab() {
         fbx::xkit::openTab(state({{kNewTab, 0}}, 0, 0), tabsChanged);
     }
+
+    // The tab closed last, open again (Ctrl+Shift+T) with its history, after this one.
+    void reopenClosedTab() {
+        fbx::xkit::reopenClosedTab([](std::optional<std::string> state) {
+            if (state) fbx::xkit::openTab(*state, tabsChanged);
+        });
+    }
+
+    // The tabs open when the Browser last ended, back as it starts (as Edge's "Continue
+    // where you left off"). Started with an address, they open behind it; on its own, the
+    // first is this one.
+    void restoreSession(bool here) {
+        fbx::xkit::restoreSession([this, here](std::vector<std::string> states) {
+            if (states.empty()) return;
+            size_t first = 0;
+            if (here && restore(states[0])) {
+                navigate(history_[index_].url, Mode::History);
+                first = 1;
+            }
+            // One at a time (the compositor starts a few at once at most), each right after
+            // this one: the last first, so they're in their order.
+            auto rest = std::make_shared<std::vector<std::string>>(states.begin() + static_cast<std::ptrdiff_t>(first), states.end());
+            auto next = std::make_shared<std::function<void()>>();
+            *next = [rest, weak = std::weak_ptr<std::function<void()>>(next)] {
+                if (rest->empty()) return tabsChanged(true);
+                std::string s = std::move(rest->back());
+                rest->pop_back();
+                fbx::xkit::openTab(s, [weak](bool) { if (auto n = weak.lock()) (*n)(); }, true);
+            };
+            pending_restore_ = next;
+            (*next)();
+        });
+    }
+    std::shared_ptr<std::function<void()>> pending_restore_;
 
 
     // Started to carry on from another process ("xweb-handoff:<token>"): its history,
@@ -5041,6 +5094,9 @@ public:
         refreshIfDue();
         zoomForSite();
         watchDownloads();
+        if (holdForTyping()) return;   // (the page's work after a pause in the keys)
+        if (!held_.empty())
+            for (auto& work : std::exchange(held_, {})) work();
         static const char* debug_frames = std::getenv("XWEB_DEBUG_FRAMES");
         if (debug_frames && *debug_frames == '2') {
             static auto last = std::chrono::steady_clock::now();
@@ -5260,7 +5316,8 @@ private:
     }
 
     void showAddress(const std::string& url) {
-        if (address_) address_->setText(url == kNewTab ? std::string{} : url);
+        address_shown_ = url == kNewTab ? std::string{} : url;
+        if (address_) address_->setText(address_shown_);
         hideSuggestions();
         if (on_library) on_library();   // (the star: whether this one's kept)
     }
@@ -5380,19 +5437,23 @@ private:
             if (generation_.load() == mine) {
                 std::vector<std::string> images = imageSources(*page);
                 XApplication::post([this, page, mine, restore, images = std::move(images), t0]() mutable {
+                    whenNotTyping([this, page, mine, restore, images = std::move(images), t0]() mutable {
                     if (generation_.load() != mine) return;
                     install(page, restore);
                     if (perf) std::fprintf(stderr, "[perf] load shown at %.0f ms\n",
                                            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
                     loadImages(page, std::move(images), mine);
+                    });
                 });
             }
             scripts.join();
             if (generation_.load() != mine) return;
             XApplication::post([this, page, mine] {
-                if (generation_.load() != mine || node_->page() != page.get()) return;
-                scripts_pending_ = page;
-                scripts_wait_frames_ = 1;   // after it's been painted as it came
+                whenNotTyping([this, page, mine] {   // (after it's shown: in order)
+                    if (generation_.load() != mine || node_->page() != page.get()) return;
+                    scripts_pending_ = page;
+                    scripts_wait_frames_ = 1;   // after it's been painted as it came
+                });
             });
         }).detach();
     }
@@ -5429,6 +5490,8 @@ private:
             XApplication::setTitle(node_->title().empty() ? "Web" : node_->title());
             if (keepable(url)) fbx::xkit::webdata::visited(url, node_->title());   // (into History)
         });
+        // Kept by the compositor: for Ctrl+Shift+T once it's closed, and the next start.
+        fbx::xkit::saveTabState(state(history_, index_, bounces_));
     }
 
     // The page's scripts run once it's shown, in its own world; what they ask of the
@@ -7634,7 +7697,8 @@ int webViewMain(int argc, char** argv) {
         if (tabs->titles.size() <= 1) std::_Exit(0);
         if (i == tabs->shown) {
             const size_t next = i + 1 < tabs->titles.size() ? i + 1 : i - 1;
-            fbx::xkit::showTab(static_cast<uint32_t>(next), [](bool) { std::_Exit(0); });
+            // (Kept to open again first: Ctrl+Shift+T.)
+            fbx::xkit::tabClosing([next] { fbx::xkit::showTab(static_cast<uint32_t>(next), [](bool) { std::_Exit(0); }); });
         }
     };
     tabs->add = [] { browser.newTab(); };
@@ -8059,6 +8123,11 @@ int webViewMain(int argc, char** argv) {
                 return true;
             }
         }
+        if (in_address && key.value_a_ == kEsc && browser.library() == Browser::Library::Closed && !browser.downloadsOpen()) {
+            // (An open list closes first.)
+            browser.revertAddress();
+            return true;
+        }
         if ((key.modifiers_ & kCtrl) && !(key.modifiers_ & kAlt)) {
             if (key.value_a_ == kD && !(key.modifiers_ & 1)) {
                 browser.toggleBookmark();
@@ -8095,7 +8164,10 @@ int webViewMain(int argc, char** argv) {
             browser.reload();
             return true;
         }
-        if (key.value_a_ == kL && (key.modifiers_ & kCtrl)) {
+        // The address field: Ctrl+L, Alt+D or F6, as in Edge.
+        constexpr int kAddressD = 32, kF6 = 64;
+        if ((key.value_a_ == kL && (key.modifiers_ & kCtrl)) || (key.value_a_ == kAddressD && (key.modifiers_ & kAlt) && !(key.modifiers_ & kCtrl)) ||
+            (key.value_a_ == kF6 && !(key.modifiers_ & (kCtrl | kAlt)))) {
             if (!XApplication::focusWidget(address)) return false;
             address->selectAll();
             return true;
@@ -8105,6 +8177,7 @@ int webViewMain(int argc, char** argv) {
         constexpr uint32_t kShift = 1;
         if (key.modifiers_ & kCtrl) {
             const size_t n = tabs->titles.size();
+            if (key.value_a_ == kT && (key.modifiers_ & kShift)) { browser.reopenClosedTab(); return true; }
             if (key.value_a_ == kT) { browser.newTab(); return true; }
             if (key.value_a_ == kTab && n > 1) {
                 tabs->select((key.modifiers_ & kShift) ? (tabs->shown + n - 1) % n : (tabs->shown + 1) % n);
@@ -8171,7 +8244,11 @@ int webViewMain(int argc, char** argv) {
         if (fonts.joinable()) fonts.join();
         browser.loadZooms();
         if (start.starts_with("xweb-handoff:")) XApplication::post([token = start.substr(13)] { browser.takeOver(token); });
-        else if (!start.empty()) XApplication::post([start] { browser.go(start); });
+        else XApplication::post([start] {
+            // (Asked first: this tab's own state, once shown, is the session's too.)
+            browser.restoreSession(start.empty());
+            if (!start.empty()) browser.go(start);
+        });
     });
     // Loads may still be running on other threads, using what would be destroyed here.
     std::_Exit(status);
