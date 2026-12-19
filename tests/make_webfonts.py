@@ -10,8 +10,9 @@ real fonts instead (see README).
 """
 import os, struct, sys, zlib
 
-SOURCES = ["/usr/local/share/fonts/dejavu", "/usr/share/fonts/dejavu", "/usr/share/fonts/truetype/dejavu",
-           "/usr/local/share/fonts/urw-base35-fonts", "/usr/share/fonts/urw-base35"]
+# DejaVu only (its licence is Bitstream Vera's, a permissive one): the mono one was URW's
+# Nimbus Mono, from gsfonts, which is GPL and not otherwise needed here.
+SOURCES = ["/usr/local/share/fonts/dejavu", "/usr/share/fonts/dejavu", "/usr/share/fonts/truetype/dejavu"]
 
 
 def source(name):
@@ -54,7 +55,7 @@ def main():
     os.makedirs(out, exist_ok=True)
     made = {
         "serif.woff": woff1(open(source("DejaVuSerifCondensed.ttf"), "rb").read()),
-        "mono-bold.woff": woff1(open(source("NimbusMonoPS-Bold.otf"), "rb").read()),
+        "mono-bold.woff": woff1(open(source("DejaVuSansMono-Bold.ttf"), "rb").read()),
         "serif-italic.woff": woff1(open(source("DejaVuSerif-Italic.ttf"), "rb").read()),
         "sans.ttf": open(source("DejaVuSans-Bold.ttf"), "rb").read(),
     }
