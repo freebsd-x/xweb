@@ -25,6 +25,7 @@
 #include <xkit/render_node.h>
 #include <xkit/shared_image.h>
 #include <xkit/video_decoder.h>
+#include <xkit/web_data.h>
 #include <xkit/widget.h>
 #include <xkit/xbus_client.h>
 
@@ -4542,8 +4543,120 @@ public:
     [[nodiscard]] bool downloadsOpen() const { return downloads_open_; }
     void showDownloads(bool open) {
         downloads_open_ = open;
+        if (open && library_ != Library::Closed) showLibrary(Library::Closed);
         refreshDownloads();
         if (on_downloads) on_downloads();
+    }
+    // Bookmarks and history, as Edge has them (the compositor keeps them, for every tab):
+    // the star in the address field or Ctrl+D, the list under Favourites (Ctrl+Shift+O)
+    // or History (Ctrl+H), and what's suggested as an address is typed.
+    enum class Library { Closed, Favourites, History };
+    std::vector<fbx::xkit::webdata::Page> bookmarks_, history_shown_, suggestions_;
+    Library library_ = Library::Closed;
+    std::string history_query_;
+    uint32_t suggest_asked_ = 0;          // (an answer to an older one is dropped)
+    int suggestion_ = -1;                 // the one picked with the arrows; -1 none
+    std::function<void()> on_library;     // main(): the star, and the list if it's open
+    std::function<void()> on_suggestions;
+    [[nodiscard]] Library library() const { return library_; }
+    [[nodiscard]] const std::vector<fbx::xkit::webdata::Page>& bookmarkList() const { return bookmarks_; }
+    [[nodiscard]] const std::vector<fbx::xkit::webdata::Page>& historyShown() const { return history_shown_; }
+    [[nodiscard]] const std::vector<fbx::xkit::webdata::Page>& suggestions() const { return suggestions_; }
+    [[nodiscard]] int suggestion() const { return suggestion_; }
+    [[nodiscard]] static bool keepable(const std::string& url) {
+        return url.starts_with("http://") || url.starts_with("https://");
+    }
+    [[nodiscard]] bool bookmarked(const std::string& url) const {
+        return std::any_of(bookmarks_.begin(), bookmarks_.end(), [&](const auto& b) { return b.url == url; });
+    }
+    void libraryChanged() {
+        if (on_library) on_library();
+        XApplication::requestFrame();
+    }
+    void loadBookmarks() {
+        fbx::xkit::webdata::bookmarks([this](std::vector<fbx::xkit::webdata::Page> list) {
+            bookmarks_ = std::move(list);
+            libraryChanged();
+        });
+    }
+    void refreshHistory() {
+        fbx::xkit::webdata::history(history_query_, 14, [this, asked = history_query_](std::vector<fbx::xkit::webdata::Page> list) {
+            if (asked != history_query_) return;
+            history_shown_ = std::move(list);
+            libraryChanged();
+        });
+    }
+    // Another tab, or this one, changed them.
+    void webDataChanged() {
+        loadBookmarks();
+        if (library_ == Library::History) refreshHistory();
+    }
+    void toggleBookmark() {
+        const std::string url = currentUrl();
+        if (!keepable(url)) return;
+        const bool add = !bookmarked(url);
+        // Shown at once; what's kept comes back with the broadcast.
+        if (add) bookmarks_.push_back({url, node_->title(), 0, 0, true});
+        else std::erase_if(bookmarks_, [&](const auto& b) { return b.url == url; });
+        libraryChanged();
+        fbx::xkit::webdata::setBookmark(url, node_->title(), add, [this](bool ok) { if (!ok) loadBookmarks(); });
+    }
+    void removeBookmark(const std::string& url) {
+        std::erase_if(bookmarks_, [&](const auto& b) { return b.url == url; });
+        libraryChanged();
+        fbx::xkit::webdata::setBookmark(url, {}, false, [this](bool ok) { if (!ok) loadBookmarks(); });
+    }
+    void forgetPage(const std::string& url) {   // "" all
+        if (url.empty()) history_shown_.clear();
+        else std::erase_if(history_shown_, [&](const auto& h) { return h.url == url; });
+        libraryChanged();
+        fbx::xkit::webdata::forget(url);
+    }
+    void showLibrary(Library which) {
+        library_ = which;
+        if (which != Library::Closed && downloads_open_) showDownloads(false);
+        if (which == Library::History) refreshHistory();
+        else if (which == Library::Favourites) loadBookmarks();
+        libraryChanged();
+    }
+    void searchHistory(const std::string& words) {
+        history_query_ = words;
+        refreshHistory();
+    }
+    void suggestFor(const std::string& typed) {
+        const uint32_t asked = ++suggest_asked_;
+        suggestion_ = -1;
+        if (typed.find_first_not_of(' ') == std::string::npos) {
+            hideSuggestions();
+            return;
+        }
+        fbx::xkit::webdata::suggest(typed, 6, [this, asked](std::vector<fbx::xkit::webdata::Page> list) {
+            if (asked != suggest_asked_) return;
+            suggestions_ = std::move(list);
+            if (on_suggestions) on_suggestions();
+            XApplication::requestFrame();
+        });
+    }
+    void hideSuggestions() {
+        ++suggest_asked_;
+        suggestion_ = -1;
+        if (suggestions_.empty()) return;
+        suggestions_.clear();
+        if (on_suggestions) on_suggestions();
+        XApplication::requestFrame();
+    }
+    void pickSuggestion(int step) {
+        if (suggestions_.empty()) return;
+        const int n = static_cast<int>(suggestions_.size());
+        suggestion_ = (suggestion_ + 1 + step + n + 1) % (n + 1) - 1;   // (after the last, what was typed)
+        if (address_) address_->setText(suggestion_ >= 0 ? suggestions_[static_cast<size_t>(suggestion_)].url : typed_);
+        if (on_suggestions) on_suggestions();
+        XApplication::requestFrame();
+    }
+    std::string typed_;                   // what was typed, before the arrows picked one
+    void typed(const std::string& text) {
+        typed_ = text;
+        suggestFor(text);
     }
     void refreshDownloads() {
         if (downloads_asking_) return;
@@ -5148,6 +5261,8 @@ private:
 
     void showAddress(const std::string& url) {
         if (address_) address_->setText(url == kNewTab ? std::string{} : url);
+        hideSuggestions();
+        if (on_library) on_library();   // (the star: whether this one's kept)
     }
 
     void scrollToFragment(const std::string& fragment) {
@@ -5309,9 +5424,10 @@ private:
         node_->scrollTo(scroll);
         const web::Url url = web::parseUrl(page->url);
         if (url.has_fragment && scroll == 0) scrollToFragment(url.fragment);
-        XApplication::post([this] {
+        XApplication::post([this, url = page->url] {
             // The title comes out of layout, which has just run.
             XApplication::setTitle(node_->title().empty() ? "Web" : node_->title());
+            if (keepable(url)) fbx::xkit::webdata::visited(url, node_->title());   // (into History)
         });
     }
 
@@ -7436,7 +7552,12 @@ int webViewMain(int argc, char** argv) {
     address->setPlaceholder("Address");
     address->setFontSize(14);
     address->setPadding(6);
-    address->setOnSubmit([](const std::string& text) { browser.go(text); });
+    address->setOnSubmit([](const std::string& text) {
+        const int picked = browser.suggestion();
+        browser.go(picked >= 0 && static_cast<size_t>(picked) < browser.suggestions().size()
+                       ? browser.suggestions()[static_cast<size_t>(picked)].url : text);
+    });
+    address->setOnChanged([](const std::string& text) { browser.typed(text); });
     browser.setAddressField(address);
 
     auto toolbar = std::make_shared<FlexRow>();
@@ -7459,15 +7580,25 @@ int webViewMain(int argc, char** argv) {
     zoom_badge->setFixedSize(56, 24);
     zoom_badge->setFontSize(12);
     zoom_badge->setStackAnchor(StackAnchor::TopRight);
-    zoom_badge->setMargin(3, 3, 0, 0);
+    zoom_badge->setMargin(3, 3 + 28 + 2, 0, 0);
     zoom_badge->setVisibility(false);
     address->setFlexGrow(1.0f);   // (in a row of its own: a stack gives no more than the text needs)
     auto address_row = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{address});
     address_row->setFlexGrow(1.0f);
-    auto address_area = std::make_shared<StackWidget>(std::vector<std::shared_ptr<Widget>>{address_row, zoom_badge});
+    // The star: this page kept as a favourite or not (Ctrl+D), as in Edge.
+    static auto star = std::make_shared<ButtonWidget>("☆", [] { browser.toggleBookmark(); });
+    star->setFixedSize(28, 24);
+    star->setFontSize(15);
+    star->setStackAnchor(StackAnchor::TopRight);
+    star->setMargin(3, 3, 0, 0);
+    star->setAccessibilityLabel("Add this page to favourites");
+    auto address_area = std::make_shared<StackWidget>(std::vector<std::shared_ptr<Widget>>{address_row, zoom_badge, star});
     address_area->setFixedSize(0, 30);
     address_area->setFlexGrow(1.0f);
     toolbar->addChild(address_area);
+    button("Favourites", 84, [] {   // and History: Ctrl+Shift+O, Ctrl+H
+        browser.showLibrary(browser.library() == Browser::Library::Closed ? Browser::Library::Favourites : Browser::Library::Closed);
+    });
     button("↓", 36, [] { browser.showDownloads(!browser.downloadsOpen()); });   // Downloads (Ctrl+J)
     button("Open in Chromium", kChromiumButtonWidth, [] { openInChromium(browser.currentUrl()); });
 
@@ -7688,7 +7819,167 @@ int webViewMain(int argc, char** argv) {
         }
         XApplication::requestFrame();
     };
-    auto page_area = std::make_shared<StackWidget>(std::vector<std::shared_ptr<Widget>>{scroll, find_box, downloads_box});
+    // A text cut to fit a row (at a character, not inside one).
+    const auto fit = [](const std::string& text, size_t most) {
+        if (text.size() <= most) return text;
+        size_t keep = most;
+        while (keep > 0 && (static_cast<unsigned char>(text[keep]) & 0xC0) == 0x80) --keep;
+        return text.substr(0, keep) + "…";
+    };
+    const auto bare = [](std::string url) {   // as Edge lists it: no https://
+        if (url.starts_with("https://")) url.erase(0, 8);
+        else if (url.starts_with("http://")) url.erase(0, 7);
+        return url;
+    };
+
+    // Favourites and History, as in Edge: a list under the toolbar's Favourites (Ctrl+Shift+O)
+    // or Ctrl+H; a row goes there, its ✕ takes it away.
+    using Library = Browser::Library;
+    static std::shared_ptr<FlexColumn> library_box;
+    static std::shared_ptr<FlexColumn> library_panel;
+    constexpr float kLibraryWidth = 400;
+    auto library_rows = std::make_shared<FlexColumn>();
+    library_rows->setGap(2);
+    auto show_favourites = std::make_shared<ButtonWidget>("Favourites", [] { browser.showLibrary(Library::Favourites); });
+    show_favourites->setFixedSize(96, 28);
+    auto show_history = std::make_shared<ButtonWidget>("History", [] { browser.showLibrary(Library::History); });
+    show_history->setFixedSize(80, 28);
+    auto library_head = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{show_favourites, show_history});
+    library_head->setCrossAxisAlignment(CrossAxisAlignment::Center);
+    library_head->setGap(6);
+    library_head->addChild(std::make_shared<Spacer>(0, 1, true));
+    {
+        auto close = std::make_shared<ButtonWidget>("✕", [] { browser.showLibrary(Library::Closed); });
+        close->setFixedSize(28, 28);
+        library_head->addChild(close);
+    }
+    static auto history_search = std::make_shared<TextInputWidget>();
+    history_search->setPlaceholder("Search history");
+    history_search->setFontSize(13);
+    history_search->setPadding(5);
+    history_search->setFlexGrow(1.0f);
+    history_search->setOnChanged([](const std::string& words) { browser.searchHistory(words); });
+    auto clear_history = std::make_shared<ButtonWidget>("Clear all", [] { browser.forgetPage({}); });
+    clear_history->setFixedSize(76, 28);
+    clear_history->setFontSize(12);
+    static auto history_tools = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{history_search, clear_history});
+    history_tools->setGap(6);
+    history_tools->setCrossAxisAlignment(CrossAxisAlignment::Center);
+    history_tools->setFixedSize(kLibraryWidth - 20, 28);
+    library_panel = std::make_shared<FlexColumn>();
+    library_panel->setPadding(10);
+    library_panel->setGap(10);
+    library_panel->setBorderRadius(8);
+    library_panel->setFixedSize(kLibraryWidth, 0);
+    library_box = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{library_panel});
+    library_box->setPadding(1);
+    library_box->setBorderRadius(9);
+    library_box->setStackAnchor(StackAnchor::TopRight);
+    library_box->setMargin(8, 24, 0, 0);
+    library_box->setVisibility(false);
+    browser.on_library = [library_head, library_rows, show_favourites, show_history, fit, bare] {
+        const TabColours c = tabColours();
+        const bool kept = browser.bookmarked(browser.currentUrl());
+        const char* mark = kept ? "★" : "☆";
+        if (star->getText() != mark) star->setText(mark);
+        star->setAccessibilityLabel(kept ? "Remove this page from favourites" : "Add this page to favourites");
+        star->setVisibility(Browser::keepable(browser.currentUrl()));
+        const Library which = browser.library();
+        library_box->setVisibility(which != Library::Closed);
+        if (which == Library::Closed) return XApplication::requestFrame();
+        library_box->setBackgroundColor(c.line);
+        library_panel->setBackgroundColor(c.shown);
+        show_favourites->setBackgroundColor(which == Library::Favourites ? c.accent : c.strip);
+        show_history->setBackgroundColor(which == Library::History ? c.accent : c.strip);
+        // (A hidden row would still take its room: the search is there for History only.)
+        library_panel->clearChildren();
+        library_panel->addChild(library_head);
+        if (which == Library::History) library_panel->addChild(history_tools);
+        library_panel->addChild(library_rows);
+        history_search->setBackgroundColor(c.strip);
+        library_rows->clearChildren();
+        const auto& list = which == Library::Favourites ? browser.bookmarkList() : browser.historyShown();
+        if (list.empty()) {
+            auto none = std::make_shared<TextWidget>(which == Library::Favourites ? "No favourites yet: ☆ in the address field, or Ctrl+D"
+                                                                                  : "Nothing in history", 13.0f);
+            none->setColor(c.dim);
+            library_rows->addChild(none);
+        }
+        constexpr size_t kShown = 14;
+        // Favourites: the newest at the top, as in Edge's list.
+        for (size_t i = 0; i < list.size() && i < kShown; ++i) {
+            const auto& p = which == Library::Favourites ? list[list.size() - 1 - i] : list[i];
+            auto title = std::make_shared<TextWidget>(fit(p.title.empty() ? bare(p.url) : p.title, 46), 14.0f);
+            title->setColor(c.text);
+            auto where = std::make_shared<TextWidget>(fit(bare(p.url), 56), 12.0f);
+            where->setColor(c.dim);
+            const std::string url = p.url;
+            auto remove = std::make_shared<ButtonWidget>("✕", [url, which] {
+                if (which == Library::Favourites) browser.removeBookmark(url);
+                else browser.forgetPage(url);
+            });
+            remove->setFixedSize(26, 26);
+            remove->setFontSize(12);
+            remove->setAccessibilityLabel(which == Library::Favourites ? "Remove from favourites" : "Remove from history");
+            auto row = std::make_shared<ListTileWidget>();
+            row->setTitle(title).setSubtitle(where).setTrailing(remove).setOnTap([url] {
+                browser.showLibrary(Library::Closed);
+                browser.go(url);
+            });
+            row->setFixedSize(kLibraryWidth - 20, 0);
+            library_rows->addChild(row);
+        }
+        XApplication::requestFrame();
+    };
+
+    // Suggestions: under the address field as it's typed in; the arrows pick one.
+    static std::shared_ptr<FlexColumn> suggest_box;
+    static std::shared_ptr<FlexColumn> suggest_rows;
+    suggest_rows = std::make_shared<FlexColumn>();
+    suggest_rows->setPadding(4);
+    suggest_rows->setGap(0);
+    suggest_rows->setBorderRadius(6);
+    suggest_box = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{suggest_rows});
+    suggest_box->setPadding(1);
+    suggest_box->setBorderRadius(7);
+    suggest_box->setStackAnchor(StackAnchor::TopLeft);
+    suggest_box->setVisibility(false);
+    browser.on_suggestions = [fit, bare] {
+        const TabColours c = tabColours();
+        const auto& list = browser.suggestions();
+        suggest_box->setVisibility(!list.empty());
+        suggest_box->setBackgroundColor(c.line);
+        suggest_rows->setBackgroundColor(c.shown);
+        suggest_rows->clearChildren();
+        // As wide as the address field: the window's, less the buttons either side of it.
+        const float left = 6 + 56 + 6 + 72 + 6 + 64 + 6, right = 6 + 84 + 6 + 36 + 6 + kChromiumButtonWidth + 6;
+        int window_w = 0, window_h = 0;
+        XApplication::windowSize(window_w, window_h);
+        const float width = std::max(240.0f, static_cast<float>(window_w) - left - right);
+        suggest_box->setMargin(-2, 0, 0, left);
+        for (size_t i = 0; i < list.size(); ++i) {
+            const auto& p = list[i];
+            auto mark = std::make_shared<TextWidget>(p.bookmark ? "★" : "↺", 13.0f);
+            mark->setColor(c.dim);
+            mark->setFixedSize(18, 0);
+            auto where = std::make_shared<TextWidget>(fit(bare(p.url), 70), 14.0f);
+            where->setColor(c.text);
+            auto title = std::make_shared<TextWidget>(p.title.empty() ? std::string{} : "  –  " + fit(p.title, 60), 13.0f);
+            title->setColor(c.dim);
+            auto line = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{mark, where, title});
+            line->setCrossAxisAlignment(CrossAxisAlignment::Center);
+            const std::string url = p.url;
+            auto row = std::make_shared<ListTileWidget>();
+            row->setTitle(line).setOnTap([url] { browser.go(url); });
+            row->setFixedSize(width - 10, 40);
+            row->setBorderRadius(4);
+            if (static_cast<int>(i) == browser.suggestion()) row->setBackgroundColor(Color{c.accent.r, c.accent.g, c.accent.b, 0.35f});
+            suggest_rows->addChild(row);
+        }
+        XApplication::requestFrame();
+    };
+
+    auto page_area = std::make_shared<StackWidget>(std::vector<std::shared_ptr<Widget>>{scroll, find_box, downloads_box, library_box, suggest_box});
 
     auto root = std::make_shared<FlexColumn>();
     root->addChild(tab_row);
@@ -7717,6 +8008,18 @@ int webViewMain(int argc, char** argv) {
             if (said != find_count->text()) find_count->setText(std::move(said));
             find_count->setColor(count == 0 && !find_field->text().empty() ? c.dim : c.text);
         }
+        static bool hooked = false;
+        if (!hooked && XApplication::getBus()) {
+            hooked = true;
+            XApplication::getBus()->OnBroadcast([](const fbx::shared::XBusMessage& m) {
+                if (fbx::xkit::webdata::isChange(m.service_name_, m.opcode_)) browser.webDataChanged();
+            });
+            browser.loadBookmarks();
+        }
+        if (!browser.suggestions().empty()) {
+            const auto focused = XApplication::getFocusedElement();
+            if (!focused || focused->sourceWidget() != address) browser.hideSuggestions();
+        }
         browser.onFrame();
     });
     XApplication::setDrawNeeded([] { return browser.drawNeeded(); });
@@ -7740,6 +8043,35 @@ int webViewMain(int argc, char** argv) {
         }
         if (in_find && key.value_a_ == kEsc) {
             close_find();
+            return true;
+        }
+        // Favourites and History: Ctrl+D keeps this page (or not), Ctrl+Shift+O and Ctrl+H
+        // open their lists; Esc closes one, and the suggestions.
+        constexpr int kD = 32, kH = 35, kO = 24, kUp = 103, kDown = 108;
+        const bool in_address = focused && focused->sourceWidget() == address;
+        if (in_address && !browser.suggestions().empty()) {
+            if (key.value_a_ == kDown || key.value_a_ == kUp) {
+                browser.pickSuggestion(key.value_a_ == kDown ? 1 : -1);
+                return true;
+            }
+            if (key.value_a_ == kEsc) {
+                browser.hideSuggestions();
+                return true;
+            }
+        }
+        if ((key.modifiers_ & kCtrl) && !(key.modifiers_ & kAlt)) {
+            if (key.value_a_ == kD && !(key.modifiers_ & 1)) {
+                browser.toggleBookmark();
+                return true;
+            }
+            const auto toggle = [](Browser::Library which) {
+                browser.showLibrary(browser.library() == which ? Browser::Library::Closed : which);
+            };
+            if (key.value_a_ == kH && !(key.modifiers_ & 1)) { toggle(Browser::Library::History); return true; }
+            if (key.value_a_ == kO && (key.modifiers_ & 1)) { toggle(Browser::Library::Favourites); return true; }
+        }
+        if (key.value_a_ == kEsc && browser.library() != Browser::Library::Closed) {
+            browser.showLibrary(Browser::Library::Closed);
             return true;
         }
         // Downloads: Ctrl+J opens or closes the list, Esc closes it.
