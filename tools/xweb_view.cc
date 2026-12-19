@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #include <xkit/application.h>
+#include <xkit/app_settings.h>
 #include <xkit/clipboard.h>
 #include <xkit/text_edit.h>
 #include <xkit/element.h>
@@ -74,6 +75,23 @@ constexpr float kOffscreenMargin = 256;     // painted past the window, for smoo
 constexpr float kMaxWindowHeight = 8192;
 constexpr float kTabRowHeight = 40;   // the tabs: the window's title bar, over the toolbar
 constexpr float kToolbarHeight = 44 + kTabRowHeight;
+// The page's zoom (Ctrl+plus, Ctrl+minus, Ctrl+0): a CSS pixel is this many of the
+// window's. The page is laid out as if the window were 1/zoom its size and drawn zoom
+// times as large, so text stays sharp and wraps to the window. One per tab (a process
+// each). What the page reckons in (window sizes, where it is on the screen, the
+// toolbar's height) is in its pixels: the window's divided by the zoom.
+float g_zoom = 1.0f;
+// The window's size in the page's pixels (0 while it isn't known).
+std::pair<float, float> pageWindowSize() {
+    int w = 0, h = 0;
+    XApplication::windowSize(w, h);
+    return {w > 0 ? static_cast<float>(w) / g_zoom : 0.0f, h > 0 ? static_cast<float>(h) / g_zoom : 0.0f};
+}
+// The page's viewport, as media queries and scripts see it.
+std::pair<float, float> pageViewport() {
+    const auto [w, h] = pageWindowSize();
+    return {w > 0 ? w : 1000.0f, h > 0 ? h - kToolbarHeight / g_zoom : 800.0f};
+}
 // The tab row asked for again, at once: after a tab is opened, shown, moved, or this
 // process has taken one over (set in webViewMain; it's asked for every second anyway).
 std::function<void()> g_tabs_changed;
@@ -916,9 +934,8 @@ const web::SvgTextResolver& svgTexts() {
 
 std::vector<std::string> imageSources(const Page& page) {
     std::vector<std::string> out;
-    int win_w = 0, win_h = 0;
-    XApplication::windowSize(win_w, win_h);
-    const web::css::MediaContext viewport{win_w > 0 ? static_cast<float>(win_w) : 1000, win_h > 0 ? static_cast<float>(win_h) - kToolbarHeight : 800};
+    const auto [view_w, view_h] = pageViewport();
+    const web::css::MediaContext viewport{view_w, view_h};
     std::set<std::string> seen;
     std::vector<const web::Node*> todo{page.doc->root()};
     while (!todo.empty() && out.size() < kMaxImages) {
@@ -1246,13 +1263,12 @@ public:
         if (!animates() || !styles_ || !animator_.running()) return std::nullopt;
         bool seen = animator_.finiteRunning();
         if (!seen) {
-            int win_w = 0, win_h = 0;
-            XApplication::windowSize(win_w, win_h);
+            const auto [win_w, win_h] = pageWindowSize();
             const auto shown = animator_.moving();
-            const float top = viewportTop(), at = getAbsoluteOffset().y_;
+            const float top = viewportTop(), at = pageOffset().y_;
             const std::set<const web::Node*> nodes(shown.begin(), shown.end());
             for (const web::ElementBox& b : layout_.boxes)
-                if (nodes.count(b.node) && b.y + at + b.h > top && b.y + at < static_cast<float>(win_h) && b.x < static_cast<float>(win_w) && b.x + b.w > 0) {
+                if (nodes.count(b.node) && b.y + at + b.h > top && b.y + at < win_h && b.x < win_w && b.x + b.w > 0) {
                     seen = true;
                     break;
                 }
@@ -1307,13 +1323,15 @@ public:
     [[nodiscard]] std::shared_ptr<Page> sharedPage() const { return page_; }
 
     [[nodiscard]] Size performLayout(const Constraints& c) noexcept override {
-        const float width = c.max_width_ < 1e6f ? c.max_width_ : 1000.0f;
+        // (In the page's pixels: the window's over the zoom.)
+        const float width = (c.max_width_ < 1e6f ? c.max_width_ : 1000.0f) / g_zoom;
         int window_w = 0, window_h = 0;
         XApplication::windowSize(window_w, window_h);
-        const float height = window_h > 0 ? static_cast<float>(window_h) - kToolbarHeight : 800.0f;
+        const float shown_h = window_h > 0 ? static_cast<float>(window_h) - kToolbarHeight : 800.0f;
+        const float height = shown_h / g_zoom;
         // The scroll view shows the window's worth, not the page's height: it would be
         // nothing to scroll otherwise.
-        if (RenderNode* scroll = parentNode()) scroll->setFixedSize(0, height);
+        if (RenderNode* scroll = parentNode()) scroll->setFixedSize(0, shown_h);
         // Laid out for a script's question since the last change: that layout stands.
         if (dirty_ && fresh_gen_ == change_gen_ && width == laid_out_width_ && height == laid_out_height_) dirty_ = false;
         if (dirty_ || width != laid_out_width_ || height != laid_out_height_) {
@@ -1326,7 +1344,12 @@ public:
         }
         finishPainting();
         if (frames_dirty_) spliceAgain();
-        return c.clamp({width, layout_.height});
+        if (zoom_scroll_ >= 0) {   // (a new zoom: the same part of the page shown)
+            const float y = zoom_scroll_;
+            zoom_scroll_ = -1;
+            if (auto* scroll = dynamic_cast<RenderScrollView*>(parentNode())) scroll->setScrollY(y * g_zoom);
+        }
+        return c.clamp({width * g_zoom, layout_.height * g_zoom});
     }
 
     // XWEB_DEBUG_PERF=1: every five seconds, how many paints and layouts there were and
@@ -1459,9 +1482,8 @@ public:
     void wantNearImages(Offset at) {
         if (layout_.lazy_images.empty() || !page_ || !on_images_) return;
         constexpr float kNear = 2000;
-        int win_w = 0, win_h = 0;
-        XApplication::windowSize(win_w, win_h);
-        const float bottom = win_h > 0 ? static_cast<float>(win_h) : 1200;
+        const float win_h = pageWindowSize().second;
+        const float bottom = win_h > 0 ? win_h : 1200;
         std::vector<std::string> wanted;
         std::vector<std::string> shown;
         const float top = viewportTop();
@@ -1484,6 +1506,38 @@ public:
     }
 
     void paintSelf(fbx::xrender::DisplayList& dl, Offset at) noexcept override {
+        if (g_zoom == 1.0f) return paintPage(dl, at);
+        // Zoomed: drawn where the page's pixels put it, then all of it made zoom times as
+        // large (text at the larger size, so it's sharp).
+        fbx::xrender::DisplayList zoomed;
+        paintPage(zoomed, {at.x_ / g_zoom, at.y_ / g_zoom});
+        zoomed.scaleGeometry(g_zoom);
+        const auto data = zoomed.getDataBuffer();
+        for (const auto& cmd : zoomed.getCommands())
+            if (cmd.data_offset_ + cmd.data_size_ <= data.size())
+                dl.addCommand(cmd.type_, data.subspan(cmd.data_offset_, cmd.data_size_));
+    }
+    // The page's width and height in its own pixels.
+    [[nodiscard]] float pageWidth() const { return size_.width_ / g_zoom; }
+    [[nodiscard]] float pageHeight() const { return size_.height_ / g_zoom; }
+    // Where the page is in the window, in its pixels.
+    [[nodiscard]] Offset pageOffset() const {
+        const Offset o = getAbsoluteOffset();
+        return {o.x_ / g_zoom, o.y_ / g_zoom};
+    }
+    // A new zoom: laid out and drawn at it, the part of the page that was at the top
+    // still there.
+    void zoomTo(float zoom) {
+        if (zoom_scroll_ < 0) zoom_scroll_ = scrollY();
+        g_zoom = zoom;
+        computed_cache_.clear();
+        computed_values_.clear();
+        XApplication::requestFrame();
+        invalidate();
+        stale_ = true;
+    }
+
+    void paintPage(fbx::xrender::DisplayList& dl, Offset at) noexcept {
         finishPainting();
         wantNearImages(at);
         // (Not by a draw before the next may be, for a video's new frame: one after another,
@@ -1496,17 +1550,16 @@ public:
         ++paint_frame_;
         // (As far down as the window goes: a tall page's next 8000 px were drawn too,
         // most of naver.com's frame.)
-        int win_w = 0, win_h = 0;
-        XApplication::windowSize(win_w, win_h);
-        view_bottom_ = win_h > 0 ? std::min(static_cast<float>(win_h), kMaxWindowHeight) : kMaxWindowHeight;
-        fill(dl, at.x_, at.y_, size_.width_, size_.height_, layout_.canvas);
+        const float win_h = pageWindowSize().second;
+        view_bottom_ = win_h > 0 ? std::min(win_h, kMaxWindowHeight) : kMaxWindowHeight;
+        fill(dl, at.x_, at.y_, pageWidth(), pageHeight(), layout_.canvas);
         // Clips nest, but the engine only has "set" and "reset": each is set to what it
         // and its parents leave, and a pop goes back to the one before. The bottom of the
         // stack is the scroll view's own area, so a pop never uncovers the toolbar.
         std::vector<web::PaintOp> clips;
         const Offset view_at = at;   // (`at` moves with a fixed or sticky box; the screen doesn't)
         const auto applyClip = [&] {
-            float l = -view_at.x_, t = -view_at.y_, r = l + size_.width_, b = t + kMaxWindowHeight;
+            float l = -view_at.x_, t = -view_at.y_, r = l + pageWidth(), b = t + kMaxWindowHeight;
             for (const auto& c : clips) {
                 l = std::max(l, c.x);
                 t = std::max(t, c.y);
@@ -1661,8 +1714,9 @@ public:
 
     // The window's another size: laid out at it, for the next frame or the first question
     // of a script told of it.
+    // (In the page's pixels.)
     void resizeTo(float width, float height) {
-        if (RenderNode* scroll = parentNode()) scroll->setFixedSize(0, height);
+        if (RenderNode* scroll = parentNode()) scroll->setFixedSize(0, height * g_zoom);
         if (laid_out_width_ <= 0) return;   // (nothing laid out yet)
         laid_out_width_ = width;
         laid_out_height_ = height;
@@ -2220,10 +2274,10 @@ public:
         const Offset at = getAbsoluteOffset();
         const web::ElementBox* b = boxOf(control);
         const web::ComputedStyle* st = styles_ ? styles_->styleOf(control) : nullptr;
-        if (!b || !st) return {at.x_, viewportTop(), 16.0f};
+        if (!b || !st) return {at.x_, kToolbarHeight, 16.0f};
         const std::string_view line = std::string_view(value).substr(0, std::min(caret, value.find('\n')));
         const float x = b->x + st->border_width[web::Left] + st->padding[web::Left].resolve(0) + measurer_.width(line, fontFor(*st));
-        return {at.x_ + std::min(x, b->x + b->w), at.y_ + b->y, b->h};
+        return {at.x_ + std::min(x, b->x + b->w) * g_zoom, at.y_ + b->y * g_zoom, b->h * g_zoom};
     }
 
     // The list a <select> opens, drawn over the page.
@@ -2272,15 +2326,16 @@ public:
         return std::nullopt;
     }
 
+    // (In the page's pixels; the scroll view's are the window's.)
     void scrollTo(float y) {
-        if (auto* scroll = dynamic_cast<RenderScrollView*>(parentNode())) scroll->setScrollY(y);
+        if (auto* scroll = dynamic_cast<RenderScrollView*>(parentNode())) scroll->setScrollY(y * g_zoom);
     }
     void scrollBy(float dy) {
-        if (auto* scroll = dynamic_cast<RenderScrollView*>(parentNode())) scroll->setScrollY(scroll->getScrollY() + dy);
+        if (auto* scroll = dynamic_cast<RenderScrollView*>(parentNode())) scroll->setScrollY(scroll->getScrollY() + dy * g_zoom);
     }
     [[nodiscard]] float scrollY() {
         auto* scroll = dynamic_cast<RenderScrollView*>(parentNode());
-        return scroll ? scroll->getScrollY() : 0;
+        return scroll ? scroll->getScrollY() / g_zoom : 0;
     }
 
     // ── Find on the page (Ctrl+F) ──
@@ -2424,9 +2479,7 @@ private:
             if (p.match != find_current_) continue;
             if (p.pin >= 0) return;
             const web::PaintOp& op = layout_.ops[p.op];
-            int win_w = 0, win_h = 0;
-            XApplication::windowSize(win_w, win_h);
-            const float view = std::max(100.0f, static_cast<float>(win_h) - viewportTop());
+            const float view = std::max(100.0f / g_zoom, pageWindowSize().second - viewportTop());
             const float top = scrollY();
             if (op.y >= top + 8 && op.y + op.h <= top + view - 8) return;
             scrollTo(std::max(0.0f, op.y - view / 3));
@@ -2494,7 +2547,7 @@ private:
         }
     }
 
-    [[nodiscard]] float viewportTop() const { return kToolbarHeight; }
+    [[nodiscard]] float viewportTop() const { return kToolbarHeight / g_zoom; }   // (in the page's pixels)
 
     RenderNode* parentNode() const { return parent_.lock().get(); }
 
@@ -2847,11 +2900,10 @@ private:
         // and 36th: 11st.co.kr's were asked for in order, four at a time, seconds apart).
         std::vector<std::pair<float, std::string>> by_distance;
         {
-            int win_w = 0, win_h = 0;
-            XApplication::windowSize(win_w, win_h);
+            const float win_h = pageWindowSize().second;
             // (On the screen: the page's y plus where it is, scrolled.)
-            const float at = getAbsoluteOffset().y_;
-            const float top = viewportTop() - at, bottom = (win_h > 0 ? static_cast<float>(win_h) : 1000.0f) - at, right = laid_out_width_;
+            const float at = pageOffset().y_;
+            const float top = viewportTop() - at, bottom = (win_h > 0 ? win_h : 1000.0f) - at, right = laid_out_width_;
             std::unordered_set<std::string> shown;
             for (size_t i = 0; i < layout_.images_wanted.size(); ++i) {
                 std::string url = web::resolveUrl(page.base, layout_.images_wanted[i]);
@@ -3120,6 +3172,7 @@ private:
         std::string key;
     };
     float view_bottom_ = kMaxWindowHeight;   // where the window ends, as of this paint
+    float zoom_scroll_ = -1;   // after a new zoom: where the page was scrolled to, in its pixels
     std::vector<OpMemo> op_memo_;
     uint64_t op_memo_gen_ = ~0ull;
     OpMemo* memoFor(const web::PaintOp& op) {
@@ -3681,7 +3734,7 @@ private:
         if (!box.filter) return;
         // The part of it in the window, in whole pixels of the page as it's scrolled.
         const float left = box.x, top = box.y + (at.y_ - page_at.y_);
-        const float l = std::max(left, -page_at.x_), r = std::min(left + box.w, -page_at.x_ + size_.width_);
+        const float l = std::max(left, -page_at.x_), r = std::min(left + box.w, -page_at.x_ + pageWidth());
         const float t = std::max(top, std::floor(-page_at.y_)), b = std::min(top + box.h, std::ceil(-page_at.y_ + view_bottom_));
         const float w = r - l, h = b - t;
         if (!(w >= 1) || !(h >= 1)) return;
@@ -3811,7 +3864,7 @@ private:
         // slides came out blank (11st.co.kr's banner). Rounded out to 512 px, so a list
         // moving a little is drawn again only now and then.
         {
-            const float vl = (-at.x_ - kOffscreenMargin - m0.e) / m0.a, vr = (-at.x_ + size_.width_ + kOffscreenMargin - m0.e) / m0.a;
+            const float vl = (-at.x_ - kOffscreenMargin - m0.e) / m0.a, vr = (-at.x_ + pageWidth() + kOffscreenMargin - m0.e) / m0.a;
             const float vt = (-at.y_ - kOffscreenMargin - m0.f) / m0.d, vb = (-at.y_ + kMaxWindowHeight + kOffscreenMargin - m0.f) / m0.d;
             const auto down = [](float v) { return std::floor(v / 512) * 512; };
             const auto up = [](float v) { return std::ceil(v / 512) * 512; };
@@ -3987,7 +4040,7 @@ private:
             const auto down = [](float v) { return std::floor(v / 512) * 512; };
             const auto up = [](float v) { return std::ceil(v / 512) * 512; };
             l = std::max(l, down(-at.x_));
-            r = std::min(r, up(-at.x_ + size_.width_));
+            r = std::min(r, up(-at.x_ + pageWidth()));
             t = std::max(t, down(-at.y_ - kOffscreenMargin));
             b = std::min(b, up(-at.y_ + kMaxWindowHeight));
             if (!(r > l && b > t)) return true;
@@ -4438,6 +4491,81 @@ public:
     void endFind() { node_->endFind(); }
     [[nodiscard]] std::pair<size_t, size_t> findCount() { return node_->findCount(); }
 
+    // ── Zoom (Ctrl+plus, Ctrl+minus, Ctrl+0, Ctrl+wheel) ──
+    // Edge's steps. Each site's kept (AppSettings "zoom-sites": "host=125,host=90", the
+    // latest first, as many as fit), and a page from there is shown at it.
+    static constexpr float kZoomSteps[] = {0.25f, 0.33f, 0.5f, 0.67f, 0.75f, 0.8f, 0.9f, 1.0f, 1.1f,
+                                           1.25f, 1.5f, 1.75f, 2.0f, 2.5f, 3.0f, 4.0f, 5.0f};
+    [[nodiscard]] static float zoom() { return g_zoom; }
+    void zoomStep(int step) {
+        size_t i = 0;   // the step nearest the zoom now
+        for (size_t k = 1; k < std::size(kZoomSteps); ++k)
+            if (std::fabs(kZoomSteps[k] - g_zoom) < std::fabs(kZoomSteps[i] - g_zoom)) i = k;
+        const long to = std::clamp(static_cast<long>(i) + step, 0L, static_cast<long>(std::size(kZoomSteps)) - 1);
+        setZoom(kZoomSteps[static_cast<size_t>(to)], true);
+    }
+    void zoomReset() { setZoom(1.0f, true); }
+    void setZoom(float zoom, bool remember) {
+        if (remember) rememberZoom(zoomSite(currentUrl()), zoom);
+        if (zoom == g_zoom) return;
+        node_->zoomTo(zoom);
+        int w = 0, h = 0;
+        XApplication::windowSize(w, h);
+        if (w > 0 && h > 0) windowResized(w, h);   // (its scripts told the viewport's new size)
+    }
+    // Whose zoom a page has: its host ("" for a file or a blank page: those stay at 100%).
+    static std::string zoomSite(const std::string& url) {
+        const web::Url u = web::parseUrl(url);
+        if (u.scheme != "http" && u.scheme != "https") return {};
+        return u.authority;
+    }
+    // The sites' zooms, when they've come; each page's, once it's shown.
+    void loadZooms() {
+        zooms_loaded_ = true;   // (none kept: no answer comes)
+        AppSettings::load("zoom-sites", [this](const std::string& v) {
+            site_zooms_.clear();
+            size_t at = 0;
+            while (at < v.size()) {
+                size_t end = v.find(',', at);
+                if (end == std::string::npos) end = v.size();
+                const std::string_view item(v.data() + at, end - at);
+                if (const size_t eq = item.find('='); eq != std::string_view::npos && eq > 0) {
+                    const int pct = std::atoi(std::string(item.substr(eq + 1)).c_str());
+                    if (pct >= 25 && pct <= 500) site_zooms_.emplace_back(std::string(item.substr(0, eq)), pct / 100.0f);
+                }
+                at = end + 1;
+            }
+            zooms_loaded_ = true;
+            zoom_site_shown_.reset();   // (the page now shown: at its site's)
+            XApplication::requestFrame();
+        });
+    }
+    void rememberZoom(const std::string& site, float zoom) {
+        if (site.empty()) return;
+        std::erase_if(site_zooms_, [&](const auto& e) { return e.first == site; });
+        if (zoom != 1.0f) site_zooms_.emplace(site_zooms_.begin(), site, zoom);
+        zoom_site_shown_ = site;
+        std::string v;
+        for (const auto& [host, z] : site_zooms_) {
+            std::string item = host + "=" + std::to_string(std::lround(z * 100));
+            if (v.size() + item.size() + 1 > 215) break;   // (AppSettings' most; the oldest go)
+            if (!v.empty()) v += ',';
+            v += item;
+        }
+        AppSettings::save("zoom-sites", v);
+    }
+    // Each frame: a page from another site shown at that site's zoom.
+    void zoomForSite() {
+        if (!zooms_loaded_) return;
+        const std::string site = zoomSite(currentUrl());
+        if (zoom_site_shown_ && *zoom_site_shown_ == site) return;
+        zoom_site_shown_ = site;
+        float zoom = 1.0f;
+        for (const auto& [host, z] : site_zooms_)
+            if (host == site) zoom = z;
+        setZoom(zoom, false);
+    }
+
     // A blank new tab (Ctrl+T, the + button), a process of its own.
     void newTab() {
         fbx::xkit::openTab(state({{kNewTab, 0}}, 0, 0), tabsChanged);
@@ -4696,7 +4824,7 @@ public:
 
     // The window's been resized: the page is laid out for it, and its scripts told.
     void windowResized(int w, int h) {
-        const float width = static_cast<float>(w), height = std::max(1.0f, static_cast<float>(h) - kToolbarHeight);
+        const float width = static_cast<float>(w) / g_zoom, height = std::max(1.0f, static_cast<float>(h) - kToolbarHeight) / g_zoom;
         node_->resizeTo(width, height);
         // (Kept while its scripts run.)
         const std::shared_ptr<Page> page = node_->sharedPage();
@@ -4707,6 +4835,7 @@ public:
 
     void onFrame() {
         refreshIfDue();
+        zoomForSite();
         static const char* debug_frames = std::getenv("XWEB_DEBUG_FRAMES");
         if (debug_frames && *debug_frames == '2') {
             static auto last = std::chrono::steady_clock::now();
@@ -5096,10 +5225,7 @@ private:
         web::PageScript::Host host;
         host.url = page->url;
         host.base = page->base;
-        int w = 0, h = 0;
-        XApplication::windowSize(w, h);
-        host.viewport_w = w > 0 ? static_cast<float>(w) : 1000;
-        host.viewport_h = h > 0 ? static_cast<float>(h) - kToolbarHeight : 800;
+        std::tie(host.viewport_w, host.viewport_h) = pageViewport();
         if (frame) {
             if (const std::string* name = frame->attr("name")) host.window_name = *name;
             const auto [fw, fh] = node_->frameSize(frame);
@@ -5999,9 +6125,8 @@ private:
         // Those wanted by an <img crossorigin> in the page, when there's another site's here.
         // (A script's asking says which it is, each time.)
         if (!from_script && page->doc && std::any_of(sources.begin(), sources.end(), [&](const std::string& url) { return !sameOrigin(page->url, url); })) {
-            int win_w = 0, win_h = 0;
-            XApplication::windowSize(win_w, win_h);
-            const web::css::MediaContext viewport{win_w > 0 ? static_cast<float>(win_w) : 1000, win_h > 0 ? static_cast<float>(win_h) - kToolbarHeight : 800};
+            const auto [view_w, view_h] = pageViewport();
+            const web::css::MediaContext viewport{view_w, view_h};
             std::vector<const web::Node*> todo{page->doc->root()};
             while (!todo.empty()) {
                 const web::Node* n = todo.back();
@@ -6171,6 +6296,9 @@ private:
     std::shared_ptr<TextInputWidget> address_;
     std::vector<Entry> history_;
     size_t index_ = 0;
+    std::vector<std::pair<std::string, float>> site_zooms_;   // each site's zoom, the latest first
+    bool zooms_loaded_ = false;
+    std::optional<std::string> zoom_site_shown_;   // the site whose zoom is shown
     std::string site_url_;            // the first page's: this process's site
     bool handing_off_ = false;
     int bounces_ = 0;                 // redirects to another site, process to process
@@ -6442,9 +6570,20 @@ public:
         using fbx::shared::InputEventType;
         if (browser_) browser_->touched();
         const auto at = node_->getAbsoluteOffset();
-        const float x = static_cast<float>(event.value_a_) - at.x_;
-        const float y = static_cast<float>(event.value_b_) - at.y_;
+        const float x = (static_cast<float>(event.value_a_) - at.x_) / g_zoom;   // (in the page's pixels)
+        const float y = (static_cast<float>(event.value_b_) - at.y_) / g_zoom;
         Page* page = node_->page();
+        // Ctrl+wheel: zoom, a step a notch (a touchpad's small moves added up to one).
+        if (event.type_ == InputEventType::MouseWheel) {
+            if (!(event.modifiers_ & 2) || !browser_) return false;
+            wheel_zoom_ += event.value_b_;
+            while (std::abs(wheel_zoom_) >= fbx::shared::kWheelNotch) {
+                const int step = wheel_zoom_ > 0 ? -1 : 1;   // (down is out)
+                wheel_zoom_ += step * fbx::shared::kWheelNotch;
+                browser_->zoomStep(step);
+            }
+            return true;
+        }
         if ((event.type_ == InputEventType::MouseMove || event.type_ == InputEventType::MouseButton) && page && !node_->openPopup())
             if (handleFramePointer(event, x, y)) return true;
         if (event.type_ == InputEventType::MouseMove) {
@@ -6772,6 +6911,7 @@ private:
         const web::Node* control = nullptr;   // the form control pressed on
     };
     std::weak_ptr<Page> key_frame_;   // the frame typed into (none: the page)
+    int wheel_zoom_ = 0;   // Ctrl+wheel turned, not yet a step of zoom
     FramePress frame_press_;
     std::weak_ptr<Page> frame_over_;
     web::Node* frame_over_node_ = nullptr;
@@ -7114,8 +7254,21 @@ int webViewMain(int argc, char** argv) {
     button("Forward", 72, [] { browser.forward(); });
     button("Reload", 64, [] { browser.reload(); });
     address->setFixedSize(0, 30);   // (as wide as the buttons leave it)
-    address->setFlexGrow(1.0f);
-    toolbar->addChild(address);
+    // The zoom, when it isn't 100%: at the address field's right end, as in Edge; a click
+    // puts it back to 100%.
+    static auto zoom_badge = std::make_shared<ButtonWidget>("100%", [] { browser.zoomReset(); });
+    zoom_badge->setFixedSize(56, 24);
+    zoom_badge->setFontSize(12);
+    zoom_badge->setStackAnchor(StackAnchor::TopRight);
+    zoom_badge->setMargin(3, 3, 0, 0);
+    zoom_badge->setVisibility(false);
+    address->setFlexGrow(1.0f);   // (in a row of its own: a stack gives no more than the text needs)
+    auto address_row = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{address});
+    address_row->setFlexGrow(1.0f);
+    auto address_area = std::make_shared<StackWidget>(std::vector<std::shared_ptr<Widget>>{address_row, zoom_badge});
+    address_area->setFixedSize(0, 30);
+    address_area->setFlexGrow(1.0f);
+    toolbar->addChild(address_area);
     button("Open in Chromium", kChromiumButtonWidth, [] { openInChromium(browser.currentUrl()); });
 
     // The toolbar is the window's title bar too: some of it to move the window by, and
@@ -7235,6 +7388,12 @@ int webViewMain(int argc, char** argv) {
         find_box->setBackgroundColor(c.line);
         find_row->setBackgroundColor(c.shown);
         find_field->setBackgroundColor(c.strip);
+        const bool zoomed = Browser::zoom() != 1.0f;
+        if (zoomed) {
+            std::string said = std::to_string(std::lround(Browser::zoom() * 100)) + "%";
+            if (said != zoom_badge->getText()) zoom_badge->setText(std::move(said));
+        }
+        if (zoomed != zoom_badge->isVisible()) zoom_badge->setVisibility(zoomed);
         if (find_box->isVisible()) {
             const auto [current, count] = browser.findCount();
             std::string said = find_field->text().empty() ? std::string{}
@@ -7266,6 +7425,13 @@ int webViewMain(int argc, char** argv) {
         if (in_find && key.value_a_ == kEsc) {
             close_find();
             return true;
+        }
+        // Zoom: Ctrl+plus (or =), Ctrl+minus, Ctrl+0, on the keypad too.
+        constexpr int kMinus = 12, kEqual = 13, k0 = 11, kPadMinus = 74, kPadPlus = 78, kPad0 = 82;
+        if (key.modifiers_ & kCtrl) {
+            if (key.value_a_ == kEqual || key.value_a_ == kPadPlus) { browser.zoomStep(1); return true; }
+            if (key.value_a_ == kMinus || key.value_a_ == kPadMinus) { browser.zoomStep(-1); return true; }
+            if (key.value_a_ == k0 || key.value_a_ == kPad0) { browser.zoomReset(); return true; }
         }
         if (key.value_a_ == kF5 || (key.value_a_ == kR && (key.modifiers_ & kCtrl))) {
             browser.reload();
@@ -7345,6 +7511,7 @@ int webViewMain(int argc, char** argv) {
         if (webgl_driver.joinable()) webgl_driver.join();
         // The last chance to open font files: the sandbox closes right after this.
         if (fonts.joinable()) fonts.join();
+        browser.loadZooms();
         if (start.starts_with("xweb-handoff:")) XApplication::post([token = start.substr(13)] { browser.takeOver(token); });
         else if (!start.empty()) XApplication::post([start] { browser.go(start); });
     });
