@@ -188,6 +188,9 @@ struct Resource {
     bool ok = false;
     std::string body, final_url, content_type, error;
     uint32_t http_status = 0;
+    // A page gone to that's a file to keep (load's `page`): nothing of it fetched.
+    bool download = false;
+    std::string download_name;
 };
 
 // Whether a stylesheet's response is one, as HTML has it: an ok status, and text/css (or
@@ -264,8 +267,9 @@ std::string referrerFor(const std::string& page_url, const std::string& target) 
 }
 
 // `cookies`: for a page or the page's own site's files (see kFetchCookies). `referrer`:
-// the Referer it's sent with, if any.
-Resource load(const std::string& address, bool cookies = false, const std::string& referrer = {}) {
+// the Referer it's sent with, if any. `page`: a page gone to, which may turn out to be a
+// file to keep (then `download`, and nothing more is fetched).
+Resource load(const std::string& address, bool cookies = false, const std::string& referrer = {}, bool page = false) {
     {
         Resource inline_data;
         if (web::decodeDataUrl(address, inline_data.body, inline_data.content_type)) {
@@ -283,10 +287,17 @@ Resource load(const std::string& address, bool cookies = false, const std::strin
         return r;
     }
     // A fragment isn't sent to the server.
-    auto got = referrer.empty() ? fetchWebBlocking(url.withoutFragment(), cookies)
-                                : fbx::xkit::scriptWebBlocking("GET", url.withoutFragment(), {{"Referer", referrer}}, {}, cookies);
+    auto got = !referrer.empty() ? fbx::xkit::scriptWebBlocking("GET", url.withoutFragment(), {{"Referer", referrer}}, {}, cookies)
+             : page              ? fbx::xkit::fetchPageBlocking(url.withoutFragment(), cookies)
+                                 : fetchWebBlocking(url.withoutFragment(), cookies);
     r.http_status = got.http_status;
     switch (got.status) {
+        case fbx::shared::FetchStatus::Download:
+            r.download = true;
+            r.final_url = got.final_url.empty() ? url.withoutFragment() : got.final_url;
+            r.content_type = lowerCase(got.content_type);
+            r.download_name = got.download_name;
+            break;
         case fbx::shared::FetchStatus::Ok:
             r.ok = true;
             r.body = std::move(got.body);
@@ -4520,6 +4531,82 @@ public:
         if (u.scheme != "http" && u.scheme != "https") return {};
         return u.authority;
     }
+    // Downloads: the compositor keeps them (a tab may close); the list shown is asked for
+    // every half second while one's coming or the list is open.
+    std::vector<fbx::xkit::DownloadInfo> downloads_;
+    bool downloads_open_ = false;      // the list shown
+    bool downloads_asking_ = false;    // a listDownloads unanswered
+    std::chrono::steady_clock::time_point downloads_asked_;
+    std::function<void()> on_downloads;   // main(): the list and its button shown anew
+    [[nodiscard]] const std::vector<fbx::xkit::DownloadInfo>& downloads() const { return downloads_; }
+    [[nodiscard]] bool downloadsOpen() const { return downloads_open_; }
+    void showDownloads(bool open) {
+        downloads_open_ = open;
+        refreshDownloads();
+        if (on_downloads) on_downloads();
+    }
+    void refreshDownloads() {
+        if (downloads_asking_) return;
+        downloads_asking_ = true;
+        downloads_asked_ = std::chrono::steady_clock::now();
+        fbx::xkit::listDownloads([this](std::vector<fbx::xkit::DownloadInfo> list) {
+            downloads_asking_ = false;
+            downloads_ = std::move(list);
+            if (on_downloads) on_downloads();
+            XApplication::requestFrame();
+        });
+    }
+    [[nodiscard]] bool downloadsComing() const {
+        return std::any_of(downloads_.begin(), downloads_.end(),
+                           [](const fbx::xkit::DownloadInfo& d) { return d.state == fbx::shared::DownloadState::Active; });
+    }
+    void watchDownloads() {
+        if (!downloads_open_ && !downloadsComing()) return;
+        constexpr auto kEvery = std::chrono::milliseconds(500);
+        if (std::chrono::steady_clock::now() - downloads_asked_ >= kEvery) refreshDownloads();
+        XApplication::wakeIn(static_cast<double>(kEvery.count()));
+    }
+    // A file to keep, into the Downloads folder (`name`: what it's called, if it says).
+    void download(const std::string& url, const std::string& name) {
+        fbx::xkit::startDownload(url, name, true, [this](std::optional<fbx::xkit::DownloadInfo> d) {
+            if (!d) {
+                std::fprintf(stderr, "[download] couldn't start\n");
+                return;
+            }
+            std::fprintf(stderr, "[download] %u: %s\n", d->id, d->name.c_str());
+            downloads_.insert(downloads_.begin(), *d);
+            showDownloads(true);   // (as Edge: the list opens, showing it coming)
+        });
+    }
+    // What was gone to is a file: it's downloaded, and the page that was here stays.
+    // (`was_new`: gone to anew, its place in history just made.)
+    void downloadInstead(const Resource& got, bool was_new) {
+        download(got.final_url, got.download_name);
+        bool dropped = false;   // its place in history
+        if (was_new && index_ > 0 && index_ < history_.size()) {
+            history_.erase(history_.begin() + static_cast<long>(index_));
+            --index_;
+            dropped = true;
+        }
+        if (node_->page()) {
+            showAddress(currentUrl());
+            XApplication::setTitle(node_->title().empty() ? "Web" : node_->title());
+            return;
+        }
+        if (dropped) {   // (a new process for it: the page before, again)
+            navigate(history_[index_].url, Mode::History);
+            return;
+        }
+        auto page = std::make_shared<Page>();
+        page->url = got.final_url;
+        std::string name = got.download_name.empty() ? got.final_url : got.download_name;
+        page->doc = web::parseHtml("<!doctype html><title>Downloading</title><style>body{font-family:sans-serif;margin:64px;color:#333}"
+                                   "h1{font-size:24px;font-weight:600}p{color:#666;word-break:break-all}</style><h1>Downloading " +
+                                   escapeHtml(name) + "</h1><p>It goes to your Downloads folder.</p>", web::ParseOptions{});
+        page->base = findBase(*page->doc, page->url);
+        install(page, 0);
+    }
+
     // The sites' zooms, when they've come; each page's, once it's shown.
     void loadZooms() {
         zooms_loaded_ = true;   // (none kept: no answer comes)
@@ -4840,6 +4927,7 @@ public:
     void onFrame() {
         refreshIfDue();
         zoomForSite();
+        watchDownloads();
         static const char* debug_frames = std::getenv("XWEB_DEBUG_FRAMES");
         if (debug_frames && *debug_frames == '2') {
             static auto last = std::chrono::steady_clock::now();
@@ -5101,7 +5189,7 @@ private:
             std::snprintf(css, sizeof(css), "rgb(%d,%d,%d)", static_cast<int>(c.r * 255 + 0.5f), static_cast<int>(c.g * 255 + 0.5f), static_cast<int>(c.b * 255 + 0.5f));
             built_in = std::string("<!doctype html><title>New tab</title><body style='margin:0;height:100vh;background:") + css + "'>";
         }
-        std::thread([this, url, mine, restore, post = std::move(post), site_url, may_bounce, built_in = std::move(built_in)] {
+        std::thread([this, url, mine, mode, restore, post = std::move(post), site_url, may_bounce, built_in = std::move(built_in)] {
             // XWEB_DEBUG_PERF: how long each step of the load took.
             static const bool perf = std::getenv("XWEB_DEBUG_PERF") != nullptr;
             const auto t0 = std::chrono::steady_clock::now();
@@ -5117,10 +5205,16 @@ private:
                 got.content_type = "text/html";
                 got.final_url = url;
             } else {
-                got = post ? loadPost(*post) : load(url, true);
+                got = post ? loadPost(*post) : load(url, true, {}, true);
             }
             mark("page fetched");
             if (generation_.load() != mine) return;
+            if (got.download) {   // a file to keep: downloaded, and the page stays
+                XApplication::post([this, mine, mode, got] {
+                    if (generation_.load() == mine) downloadInstead(got, mode == Mode::New);
+                });
+                return;
+            }
             // Sent on to another site: what it answered came without its cookies, so
             // it's loaded again in a process of its own.
             if (got.ok && !post && may_bounce && !got.final_url.empty() && !web::sameSite(site_url, got.final_url)) {
@@ -6983,6 +7077,7 @@ private:
             const std::string url = web::resolveUrl(page->base, *href);
             items.push_back({"Open link in new tab", [browser, url] { XApplication::post([browser, url] { browser->openInTab(url, true); }); }});
             items.push_back({"Copy link address", [copy, url] { copy(url); }});
+            items.push_back({"Download link", [browser, url] { XApplication::post([browser, url] { browser->download(url, ""); }); }});
             items.push_back(MenuItem::sep());
         }
         for (const web::Node* n = target; n; n = n->parent)
@@ -7022,11 +7117,23 @@ private:
             // or the middle button. Not from inside the event: following it replaces what's
             // being clicked on.
             std::string where;
+            const std::string* download_as = nullptr;   // <a download>: kept, not gone to
             for (const web::Node* a = node_->nodeAt(x, y); a; a = a->parent)
                 if (a->isHtml("a") || a->isHtml("area")) {
                     if (const std::string* t = a->attr("target")) where = *t;
+                    download_as = a->attr("download");
                     break;
                 }
+            if (Page* page = node_->page(); download_as && page && browser_) {
+                // (Only for its own site's files, as browsers have it; another's is gone to,
+                // and downloaded then if it's a file.)
+                const std::string url = web::resolveUrl(page->base, href);
+                if (web::sameSite(page->url, url)) {
+                    Browser* browser = browser_;
+                    XApplication::post([browser, url, name = *download_as] { browser->download(url, name); });
+                    return true;
+                }
+            }
             for (char& ch : where) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
             constexpr uint32_t kCtrl = 2, kMiddleButton = 274;
             const bool behind = (modifiers & kCtrl) || (modifiers >> 16) == kMiddleButton;
@@ -7361,6 +7468,7 @@ int webViewMain(int argc, char** argv) {
     address_area->setFixedSize(0, 30);
     address_area->setFlexGrow(1.0f);
     toolbar->addChild(address_area);
+    button("↓", 36, [] { browser.showDownloads(!browser.downloadsOpen()); });   // Downloads (Ctrl+J)
     button("Open in Chromium", kChromiumButtonWidth, [] { openInChromium(browser.currentUrl()); });
 
     // The toolbar is the window's title bar too: some of it to move the window by, and
@@ -7465,7 +7573,122 @@ int webViewMain(int argc, char** argv) {
         browser.find(find_field->text());
     };
     browser.on_find = open_find;   // (the right-click menu's Find on page)
-    auto page_area = std::make_shared<StackWidget>(std::vector<std::shared_ptr<Widget>>{scroll, find_box});
+
+    // Downloads, as in Edge: a list under the toolbar's ↓ (or Ctrl+J), each file with how
+    // far it's come and what to do with it. The compositor keeps them: every tab's are here.
+    static std::shared_ptr<FlexColumn> downloads_box;   // (its frame: a line round it)
+    static std::shared_ptr<FlexColumn> downloads_panel;
+    constexpr float kDownloadsWidth = 380;
+    auto downloads_rows = std::make_shared<FlexColumn>();
+    downloads_rows->setGap(8);
+    auto downloads_title = std::make_shared<TextWidget>("Downloads", 15.0f);
+    downloads_title->setFlexGrow(1.0f);
+    auto downloads_head = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{downloads_title});
+    downloads_head->setCrossAxisAlignment(CrossAxisAlignment::Center);
+    downloads_head->setGap(6);
+    {
+        auto folder = std::make_shared<ButtonWidget>("Open folder", [] {
+            if (!browser.downloads().empty()) openDownload(browser.downloads().front().id, false);
+        });
+        folder->setFixedSize(100, 28);
+        downloads_head->addChild(folder);
+        auto close = std::make_shared<ButtonWidget>("✕", [] { browser.showDownloads(false); });
+        close->setFixedSize(28, 28);
+        downloads_head->addChild(close);
+    }
+    downloads_panel = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{downloads_head, downloads_rows});
+    downloads_panel->setPadding(10);
+    downloads_panel->setGap(10);
+    downloads_panel->setBorderRadius(8);
+    downloads_panel->setFixedSize(kDownloadsWidth, 0);
+    downloads_box = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{downloads_panel});
+    downloads_box->setPadding(1);
+    downloads_box->setBorderRadius(9);
+    downloads_box->setStackAnchor(StackAnchor::TopRight);
+    downloads_box->setMargin(8, 24, 0, 0);
+    downloads_box->setVisibility(false);
+    browser.on_downloads = [downloads_rows, downloads_title] {
+        const TabColours c = tabColours();
+        downloads_box->setVisibility(browser.downloadsOpen());
+        downloads_box->setBackgroundColor(c.line);
+        downloads_panel->setBackgroundColor(c.shown);
+        downloads_title->setColor(c.text);
+        downloads_rows->clearChildren();
+        const auto size = [](uint64_t b) {
+            char out[32];
+            if (b < 1024) std::snprintf(out, sizeof(out), "%llu B", static_cast<unsigned long long>(b));
+            else if (b < 1024 * 1024) std::snprintf(out, sizeof(out), "%.0f KB", static_cast<double>(b) / 1024);
+            else if (b < 1024ull * 1024 * 1024) std::snprintf(out, sizeof(out), "%.1f MB", static_cast<double>(b) / (1024 * 1024));
+            else std::snprintf(out, sizeof(out), "%.2f GB", static_cast<double>(b) / (1024.0 * 1024 * 1024));
+            return std::string(out);
+        };
+        const auto& list = browser.downloads();
+        if (list.empty()) {
+            auto none = std::make_shared<TextWidget>("Nothing downloaded yet", 13.0f);
+            none->setColor(c.dim);
+            downloads_rows->addChild(none);
+        }
+        constexpr size_t kShown = 6;
+        for (size_t i = 0; i < list.size() && i < kShown; ++i) {
+            const fbx::xkit::DownloadInfo& d = list[i];
+            using St = fbx::shared::DownloadState;
+            auto name = std::make_shared<TextWidget>(d.name, 14.0f);
+            name->setColor(d.state == St::Failed || d.state == St::Cancelled ? c.dim : c.text);
+            std::string said;
+            switch (d.state) {
+                case St::Active:
+                    said = d.total ? size(d.received) + " of " + size(d.total) + "  ·  " +
+                                         std::to_string(std::min<uint64_t>(100, d.received * 100 / d.total)) + "%"
+                                   : size(d.received);
+                    break;
+                case St::Done: said = size(d.received) + "  ·  Done"; break;
+                case St::Failed: said = "Failed"; break;
+                case St::Cancelled: said = "Cancelled"; break;
+            }
+            auto status = std::make_shared<TextWidget>(said, 12.0f);
+            status->setColor(c.dim);
+            auto row = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{name, status});
+            row->setGap(4);
+            row->setPadding(8);
+            row->setBorderRadius(6);
+            row->setBackgroundColor(c.strip);
+            row->setFixedSize(kDownloadsWidth - 20, 0);   // every row the panel's width (not only one with a bar)
+            constexpr float kInner = kDownloadsWidth - 20 - 16;
+            if (d.state == St::Active) {
+                auto bar = std::make_shared<FlexRow>();
+                bar->setFixedSize(kInner, 4);
+                bar->setBorderRadius(2);
+                bar->setBackgroundColor(c.line);
+                if (d.total) {
+                    auto done = std::make_shared<FlexRow>();
+                    done->setFixedSize(std::max(2.0f, kInner * static_cast<float>(std::min(d.received, d.total)) / static_cast<float>(d.total)), 4);
+                    done->setBorderRadius(2);
+                    done->setBackgroundColor(c.accent);
+                    bar->addChild(done);
+                }
+                row->addChild(bar);
+            }
+            auto actions = std::make_shared<FlexRow>();
+            actions->setGap(6);
+            const uint32_t id = d.id;
+            const auto act = [&actions](const char* label, float width, std::function<void()> f) {
+                auto b = std::make_shared<ButtonWidget>(label, std::move(f));
+                b->setFixedSize(width, 26);
+                b->setFontSize(12);
+                actions->addChild(b);
+            };
+            if (d.state == St::Active) {
+                act("Cancel", 64, [id] { cancelDownload(id); browser.refreshDownloads(); });
+            } else if (d.state == St::Done) {
+                act("Open", 56, [id] { openDownload(id, true); });
+                act("Show in folder", 108, [id] { openDownload(id, false); });
+            }
+            if (actions->childCount() > 0) row->addChild(actions);
+            downloads_rows->addChild(row);
+        }
+        XApplication::requestFrame();
+    };
+    auto page_area = std::make_shared<StackWidget>(std::vector<std::shared_ptr<Widget>>{scroll, find_box, downloads_box});
 
     auto root = std::make_shared<FlexColumn>();
     root->addChild(tab_row);
@@ -7517,6 +7740,16 @@ int webViewMain(int argc, char** argv) {
         }
         if (in_find && key.value_a_ == kEsc) {
             close_find();
+            return true;
+        }
+        // Downloads: Ctrl+J opens or closes the list, Esc closes it.
+        constexpr int kJ = 36;
+        if (key.value_a_ == kJ && (key.modifiers_ & kCtrl)) {
+            browser.showDownloads(!browser.downloadsOpen());
+            return true;
+        }
+        if (key.value_a_ == kEsc && browser.downloadsOpen()) {
+            browser.showDownloads(false);
             return true;
         }
         // Zoom: Ctrl+plus (or =), Ctrl+minus, Ctrl+0, on the keypad too.
