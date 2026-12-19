@@ -21,6 +21,7 @@
 #include <xkit/element.h>
 #include <xkit/fetch.h>
 #include <xkit/media_file.h>
+#include <xkit/menu.h>
 #include <xkit/render_node.h>
 #include <xkit/shared_image.h>
 #include <xkit/video_decoder.h>
@@ -4660,6 +4661,9 @@ public:
 
     void back() { travel(-1); }
     void forward() { travel(1); }
+    [[nodiscard]] bool canGoBack() const { return index_ > 0 && index_ < history_.size(); }
+    [[nodiscard]] bool canGoForward() const { return index_ + 1 < history_.size(); }
+    std::function<void()> on_find;   // (the find box opened: main() has it)
     void reload() {
         if (index_ < history_.size()) navigate(history_[index_].url, Mode::Reload);
     }
@@ -6584,6 +6588,12 @@ public:
             }
             return true;
         }
+        // The right button: the page's menu, on letting go (as in Windows). It isn't a click.
+        constexpr uint32_t kRightButton = 273;
+        if (event.type_ == InputEventType::MouseButton && (event.modifiers_ >> 16) == kRightButton) {
+            if (event.char_value_ == 0) contextMenu(static_cast<float>(event.value_a_), static_cast<float>(event.value_b_), x, y);
+            return true;
+        }
         if ((event.type_ == InputEventType::MouseMove || event.type_ == InputEventType::MouseButton) && page && !node_->openPopup())
             if (handleFramePointer(event, x, y)) return true;
         if (event.type_ == InputEventType::MouseMove) {
@@ -6915,6 +6925,88 @@ private:
     FramePress frame_press_;
     std::weak_ptr<Page> frame_over_;
     web::Node* frame_over_node_ = nullptr;
+
+    // The right-click menu at (wx, wy) in the window, for what's at (x, y) on the page: a
+    // field's editing, a link's or an image's, or the page's. The page's scripts hear
+    // contextmenu first, and one that cancels it shows its own.
+    void contextMenu(float wx, float wy, float x, float y) {
+        Page* page = node_->page();
+        if (!page || !browser_) return;
+        if (node_->openPopup()) {
+            node_->closeSelect();
+            changed();
+        }
+        web::Node* target = node_->nodeAt(x, y);
+        if (page->script && target) {
+            const bool go_on = page->script->contextMenu(target, x, y);
+            if (dirtied(page)) changed();
+            if (!go_on) return;
+        }
+        Browser* browser = browser_;
+        const std::weak_ptr<Element> self = shared_from_this();
+        const auto copy = [](const std::string& text) {
+            if (auto* bus = XApplication::getBus()) Clipboard::setString(*bus, text);
+        };
+        std::vector<MenuItem> items;
+        const web::Node* control = node_->controlAt(x, y);
+        const web::ControlKind kind = web::controlKind(control);
+        if (control && web::isTypedInto(kind) && !web::isDisabled(control)) {
+            // A field: as its keys do. (Its text is all or nothing: Select all, then Cut.)
+            if (page->forms.focused != control) focusField(control, node_->caretAt(control, x));
+            const bool hidden = kind == web::ControlKind::Password;
+            const std::string value = page->forms.value(control);
+            MenuItem cut{"Cut", [this, self, copy, value] {
+                if (!self.lock()) return;
+                copy(value);
+                edit([](TextEditState& e) { e.selectAll(); e.deleteSelection(); });
+            }};
+            cut.disabled = hidden || value.empty() || !selecting_all_;
+            MenuItem copy_item{"Copy", [copy, value] { copy(value); }};
+            copy_item.disabled = hidden || value.empty();
+            items.push_back(std::move(cut));
+            items.push_back(std::move(copy_item));
+            items.push_back({"Paste", [this, self] {
+                auto* bus = XApplication::getBus();
+                if (!bus || !self.lock()) return;
+                Clipboard::getString(*bus, [this, self](const std::string& pasted) {
+                    if (self.lock()) edit([&](TextEditState& e) { e.insert(pasted); });
+                });
+            }});
+            items.push_back(MenuItem::sep());
+            items.push_back({"Select all", [this, self] {
+                if (self.lock()) edit([](TextEditState& e) { e.selectAll(); });
+            }});
+            Menu::showAt(wx, wy, std::move(items));
+            return;
+        }
+        if (const std::string* href = node_->linkAt(x, y)) {
+            const std::string url = web::resolveUrl(page->base, *href);
+            items.push_back({"Open link in new tab", [browser, url] { XApplication::post([browser, url] { browser->openInTab(url, true); }); }});
+            items.push_back({"Copy link address", [copy, url] { copy(url); }});
+            items.push_back(MenuItem::sep());
+        }
+        for (const web::Node* n = target; n; n = n->parent)
+            if (n->isHtml("img")) {
+                if (const std::string* src = n->attr("src"); src && !src->empty()) {
+                    const std::string url = web::resolveUrl(page->base, *src);
+                    items.push_back({"Open image in new tab", [browser, url] { XApplication::post([browser, url] { browser->openInTab(url, true); }); }});
+                    items.push_back({"Copy image address", [copy, url] { copy(url); }});
+                    items.push_back(MenuItem::sep());
+                }
+                break;
+            }
+        MenuItem back{"Back", [browser] { XApplication::post([browser] { browser->back(); }); }};
+        back.disabled = !browser->canGoBack();
+        MenuItem forward{"Forward", [browser] { XApplication::post([browser] { browser->forward(); }); }};
+        forward.disabled = !browser->canGoForward();
+        items.push_back(std::move(back));
+        items.push_back(std::move(forward));
+        items.push_back({"Reload", [browser] { XApplication::post([browser] { browser->reload(); }); }});
+        items.push_back(MenuItem::sep());
+        items.push_back({"Find on page", [browser] { if (browser->on_find) browser->on_find(); }});
+        items.push_back({"Open in Chromium", [browser] { openInChromium(browser->currentUrl()); }});
+        Menu::showAt(wx, wy, std::move(items));
+    }
 
     bool handleLinkClick(bool down, float x, float y, uint32_t modifiers) {
         // A click: pressed and released on the same link.
@@ -7372,6 +7464,7 @@ int webViewMain(int argc, char** argv) {
         find_field->selectAll();
         browser.find(find_field->text());
     };
+    browser.on_find = open_find;   // (the right-click menu's Find on page)
     auto page_area = std::make_shared<StackWidget>(std::vector<std::shared_ptr<Widget>>{scroll, find_box});
 
     auto root = std::make_shared<FlexColumn>();

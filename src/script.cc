@@ -2414,7 +2414,7 @@ bool PageScript::Impl::firePointer(Node* target, const std::u16string& type, boo
         for (auto [k, v] : std::initializer_list<std::pair<const char16_t*, double>>{
                  {u"clientX", page_x}, {u"clientY", page_y - sy}, {u"x", page_x}, {u"y", page_y - sy}, {u"pageX", page_x}, {u"pageY", page_y},
                  {u"screenX", page_x}, {u"screenY", page_y - sy}, {u"movementX", 0}, {u"movementY", 0},
-                 {u"button", 0}, {u"buttons", static_cast<double>(buttons)}, {u"detail", type == u"click" || type == u"mousedown" || type == u"mouseup" ? 1 : 0}})
+                 {u"button", static_cast<double>(pointer_button)}, {u"buttons", static_cast<double>(buttons)}, {u"detail", type == u"click" || type == u"mousedown" || type == u"mouseup" ? 1 : 0}})
             rt.put(e, k, Value::number(v), js::kEnumerable);
         for (const char16_t* k : {u"ctrlKey", u"shiftKey", u"altKey", u"metaKey"}) rt.put(e, k, Value::boolean(false), js::kEnumerable);
         rt.put(e, u"relatedTarget", related ? wrap(related) : Value::null(), js::kEnumerable);
@@ -2429,6 +2429,14 @@ bool PageScript::Impl::firePointer(Node* target, const std::u16string& type, boo
 bool PageScript::click(Node* target, float page_x, float page_y) {
     if (!target) return true;
     return impl_->firePointer(target, u"click", true, page_x, page_y, 0, nullptr, true);
+}
+
+bool PageScript::contextMenu(Node* target, float page_x, float page_y) {
+    if (!target) return true;
+    impl_->pointer_button = 2;
+    const bool go_on = impl_->firePointer(target, u"contextmenu", true, page_x, page_y, 2, nullptr, true);
+    impl_->pointer_button = 0;
+    return go_on;
 }
 
 void PageScript::pointerMoved(Node* target, Node* from, float page_x, float page_y) {

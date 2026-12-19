@@ -186,6 +186,8 @@ public:
 
     // The user's doing, as events. Each returns false if a script cancelled the default.
     bool click(Node* target, float page_x, float page_y);
+    // A right click: contextmenu (button 2). False: the page shows its own menu.
+    bool contextMenu(Node* target, float page_x, float page_y);
     // The pointer moved over `target` from `from` (what it was over): mousemove, and
     // over/out, enter/leave when they differ. Pressed or let go: mousedown, mouseup.
     void pointerMoved(Node* target, Node* from, float page_x, float page_y);

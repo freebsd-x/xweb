@@ -1252,6 +1252,7 @@ struct PageScript::Impl {
     }
 
     bool firePointer(Node* target, const std::u16string& type, bool bubbles, float page_x, float page_y, int buttons, Node* related, bool cancelable);
+    int pointer_button = 0;   // (event.button: 2 for a right click's contextmenu)
 
     // ── Scripts ──
 
