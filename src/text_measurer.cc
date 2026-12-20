@@ -292,13 +292,16 @@ void drawnRuns(std::string_view utf8, const FontSpec& font, std::vector<DrawnRun
     for (size_t i = 0; i < utf8.size();) {
         const size_t at = i;
         const uint32_t cp = nextCodePoint(utf8, i);
-        // Spaces go with what's around them, unless nothing is yet.
+        // Spaces go with what's around them, unless nothing is yet, or that's a piece of a
+        // web font without them: a font split by unicode-range (hani.co.kr's Pretendard, its
+        // Hangul in ninety files) has its space in one piece, and the others drew it as a
+        // missing letter, a whole em wide, between every two words.
         const bool blank = cp == ' ' || cp == '\t' || cp == '\n' || cp == 0xA0;
-        if (blank && !out.empty()) {
+        const uint32_t family = drawnForCodePoint(font, runs, cp);
+        if (blank && !out.empty() && (out.back().family == family || !g_drawn_families[out.back().family].starts_with("xweb:"))) {
             out.back().end = i;
             continue;
         }
-        const uint32_t family = drawnForCodePoint(font, runs, cp);
         if (!out.empty() && out.back().family == family) out.back().end = i;
         else out.push_back({at, i, family});
     }
