@@ -1731,6 +1731,91 @@ TEST(Restyle, AttributesOnly) {
     EXPECT_GT(parts, static_cast<size_t>(rounds) * 10);
 }
 
+// A page with shadow trees is restyled in part where a change is away from them (daum.net's
+// web components had all its 3000 elements styled again at each of its carousels' steps);
+// a change in one, to a host, or to what's slotted into one styles the whole page, and
+// either way the styles are as the whole page styled afresh has them.
+TEST(Restyle, BesideShadowTrees) {
+    uint32_t seed = 91;
+    const auto rnd = [&seed](uint32_t n) {
+        seed = seed * 1664525 + 1013904223;
+        return (seed >> 8) % n;
+    };
+    auto doc = parseHtml(R"(<!doctype html><style>
+        .on { color: rgb(200, 0, 0) } .a .b { font-weight: 700 } .on + p { width: 9px }
+        x-card.on { font-size: 30px } x-card::part(t) { opacity: .5 } x-card .on { margin-top: 3px }
+      </style>
+      <div id=light><p class=a>1<b>2</b></p><p>3</p><span class=b>4</span><div><i>5</i><u>6</u></div></div>
+      <x-card id=h1><template shadowrootmode=open><style>
+          :host { width: 50px } :host(.on) b { font-size: 21px } ::slotted(.on) { opacity: .25 }
+          .in { color: rgb(0, 0, 200) } b.on { margin-top: 8px }
+        </style><b part=t>t</b><i class=in>i</i><slot></slot></template><em>slotted</em><strong>too</strong></x-card>
+      <div id=more><x-card id=h2><template shadowrootmode=open><style>:host { display: block } u.on { width: 7px }</style><u>u</u><slot></slot></template><q>q</q></x-card></div>)");
+    attachDeclarativeShadowRoots(*doc);
+    std::vector<Node*> light, near;   // away from the shadow trees; and in, on or slotted into one
+    std::vector<Node*> todo{doc->root()};
+    while (!todo.empty()) {
+        Node* n = todo.back();
+        todo.pop_back();
+        if (n->shadow_root) todo.push_back(n->shadow_root);
+        for (Node* c : n->children) todo.push_back(c);
+        if (!n->isElement() || n->name == "style" || n->name == "slot" || n->name == "template") continue;
+        bool by_shadow = n->containingShadowRoot() != nullptr;
+        for (const Node* p = n; p && !by_shadow; p = p->parent) by_shadow = p->shadow_root != nullptr;
+        for (const Node* c = n; c && !by_shadow; c = nullptr)
+            for (const Node* d : c->children) by_shadow = by_shadow || d->shadow_root != nullptr;
+        // (Nor #light: a sibling rule has the hosts after it styled with it. Nor what's
+        // around the hosts.)
+        const std::string* id = n->attr("id");
+        if (n->name == "html" || n->name == "body" || n->name == "head" || (id && (*id == "more" || *id == "light"))) continue;
+        (by_shadow ? near : light).push_back(n);
+    }
+    ASSERT_GE(light.size(), 6u);
+    ASSERT_GE(near.size(), 8u);
+    static const char* const kClasses[] = {"", "on", "a", "b", "a on"};
+    auto styles = std::make_unique<StyledDocument>(*doc, css::MediaContext{800, 600});
+    ASSERT_TRUE(styles->hasShadowTrees());
+    size_t parts = 0, light_steps = 0;
+    for (int step = 0; step < 120; ++step) {
+        const bool away = rnd(3) != 0;
+        Node* n = away ? light[rnd(static_cast<uint32_t>(light.size()))] : near[rnd(static_cast<uint32_t>(near.size()))];
+        setAttribute(n, "class", kClasses[rnd(std::size(kClasses))]);
+        auto next = StyledDocument::withStyleAttributes({}, {n}, *doc, css::MediaContext{800, 600}, {}, {}, nullptr, *styles);
+        const std::string what = std::to_string(step) + " " + n->name + (away ? " away" : " near");
+        if (away) ++light_steps;
+        if (next) ++parts;
+        else {
+            EXPECT_FALSE(away) << what << ": not styled in part";
+            next = std::make_unique<StyledDocument>(*doc, css::MediaContext{800, 600}, StyledDocument::SheetLoader{}, StyledDocument::ChMeasure{}, nullptr, styles.get());
+        }
+        EXPECT_TRUE(next->hasShadowTrees()) << what;
+        // (Into the shadow trees too, and what the rules above set.)
+        const StyledDocument fresh(*doc, css::MediaContext{800, 600});
+        std::vector<const Node*> walk{doc->root()};
+        while (!walk.empty()) {
+            const Node* e = walk.back();
+            walk.pop_back();
+            if (e->shadow_root) walk.push_back(e->shadow_root);
+            walk.insert(walk.end(), e->children.begin(), e->children.end());
+            if (!e->isElement()) continue;
+            const ComputedStyle *a = next->styleOf(e), *b = fresh.styleOf(e);
+            ASSERT_EQ(a == nullptr, b == nullptr) << what << " <" << e->name << ">";
+            if (!a) continue;
+            EXPECT_EQ(a->color, b->color) << what << " <" << e->name << ">";
+            EXPECT_EQ(a->display, b->display) << what << " <" << e->name << ">";
+            EXPECT_FLOAT_EQ(a->font_size, b->font_size) << what << " <" << e->name << ">";
+            EXPECT_EQ(a->font_weight, b->font_weight) << what << " <" << e->name << ">";
+            EXPECT_FLOAT_EQ(a->width.px, b->width.px) << what << " <" << e->name << ">";
+            EXPECT_FLOAT_EQ(a->margin[0].px, b->margin[0].px) << what << " <" << e->name << ">";
+            EXPECT_FLOAT_EQ(a->opacity, b->opacity) << what << " <" << e->name << ">";
+        }
+        if (HasFailure()) return;
+        styles = std::move(next);
+    }
+    EXPECT_EQ(parts, light_steps);
+    EXPECT_GT(light_steps, 50u);
+}
+
 // A data- attribute no selector asks about changes no style: everything's kept (one on
 // <html> restyled all of github.com). One a selector asks about isn't ignored.
 TEST(Restyle, UnaskedDataAttributesKeepStyles) {

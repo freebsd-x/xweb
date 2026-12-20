@@ -2861,6 +2861,10 @@ public:
         out_.asks_fonts_ = previous.asks_fonts_;
         keepGenerations(previous);
         previous_ = &previous;
+        // Shadow trees: still there, their scopes not made here (restyle styles nothing in
+        // or around one, see shadowBar).
+        out_.has_hosts_ = previous.has_hosts_;
+        scopes_made_ = false;
         if (!again.maps) return;
         out_.styles_ = previous.styles_;
         out_.font_users_ = previous.font_users_;
@@ -2877,19 +2881,33 @@ public:
     }
     // Whether that can be told of this one.
     // (XWEB_DEBUG_RESTYLE: why canStyleAgain or restyle said no.)
-    static const char* whyNotAgain(const StyledDocument& previous, const StyledDocument& now) {
+    static const char* whyNotAgain(const StyledDocument& previous, const StyledDocument& now, bool hosts_ok = false) {
         if (!previous.reusable_) return "the last styles can't be reused";
-        if (previous.has_hosts_) return "shadow trees";
+        if (previous.has_hosts_ && !hosts_ok) return "shadow trees";
         if (!previous.index_kept_) return "no rules kept";
         if (previous.media_.width != now.media_.width || previous.media_.height != now.media_.height) return "another size";
         if (previous.forms_ != now.forms_) return "other form state";
         return "a selector asks about style attributes";
     }
     const char* why_not_ = "";
+    // Why restyle can't style `n` again by itself on a page with shadow trees (their
+    // scopes are made only when the whole page is styled): it's in one, or it's slotted
+    // into one (::slotted rules), or it's inside a host (styled from its slot). Null if
+    // it can; a host in what's under it is found as it's walked (met_host_).
+    static const char* shadowBar(const Node* n) {
+        if (n->containingShadowRoot()) return "in a shadow tree";
+        for (const Node* p = n; p; p = p->parent)
+            if (p->shadow_root) return p == n ? "a shadow host to style" : "in a shadow host";
+        return nullptr;
+    }
+    bool scopes_made_ = true;   // shadow_scopes_ made for this styling (not for restyle's)
+    bool met_host_ = false;     // walk met a shadow host without them
     // `style_selectors`: whether one that asks about style attributes may be among the
     // rules (restyle then takes their changes as any other attribute's).
-    static bool canStyleAgain(const StyledDocument& previous, const StyledDocument& now, bool style_selectors = false) {
-        if (!previous.reusable_ || previous.has_hosts_ || !previous.index_kept_ ||
+    // `hosts_ok`: a page with shadow trees too (restyle: it says no for what's in or
+    // around one).
+    static bool canStyleAgain(const StyledDocument& previous, const StyledDocument& now, bool style_selectors = false, bool hosts_ok = false) {
+        if (!previous.reusable_ || (previous.has_hosts_ && !hosts_ok) || !previous.index_kept_ ||
             previous.media_.width != now.media_.width || previous.media_.height != now.media_.height || previous.forms_ != now.forms_)
             return false;
         // (A selector that asks for style attributes sees them from anywhere.)
@@ -2923,6 +2941,13 @@ public:
             attributes.insert(attributes.end(), changed.begin(), changed.end());
             changed.clear();
         }
+        if (out_.has_hosts_)
+            for (const auto* list : {&changed, &attributes})
+                for (const Node* n : *list)
+                    if (const char* bar = shadowBar(n)) {
+                        why_not_ = bar;
+                        return false;
+                    }
         std::unordered_set<const Node*> all(changed.begin(), changed.end());
         if (!attributes.empty()) {
             // A :has() whose anchors are told by their own tag, ID, class or attribute: those
@@ -2988,6 +3013,11 @@ public:
             }
             // Done with the one it's inside of; or not in the page; or somewhere deep.
             if (inside || !here) continue;
+            if (out_.has_hosts_)
+                if (const char* bar = shadowBar(n)) {
+                    why_not_ = bar;
+                    return false;
+                }
             if (chain.size() > kMaxStyledDepth) { why_not_ = "too deep"; return false; }
             std::reverse(chain.begin(), chain.end());
             ComputedStyle initial;
@@ -3051,6 +3081,10 @@ public:
                 same = same && now == had && dbg_kept_ - kept == now;
             }
             while (pushed--) bloomPop();
+        }
+        if (met_host_) {
+            why_not_ = "a shadow host to style";
+            return false;
         }
         // (Visited again, some of them more than once; or styled no more.)
         std::unordered_set<const Node*> seen;
@@ -7798,6 +7832,10 @@ private:
             return;
         }
         if (el->shadow_root) {
+            if (!scopes_made_) {
+                met_host_ = true;   // (restyle says no: what's in it is the whole page's to style)
+                return;
+            }
             const auto it = shadow_scopes_.find(el->shadow_root);
             const Scope* inner = it == shadow_scopes_.end() ? scope : it->second.get();
             for (const Node* c : el->shadow_root->children)
@@ -8084,8 +8122,8 @@ std::unique_ptr<StyledDocument> StyledDocument::withStyleAttributes(const std::v
     static const bool no_reuse = std::getenv("XWEB_NO_STYLE_REUSE") != nullptr;
     std::unique_ptr<StyledDocument> out(new StyledDocument(media, measure_ch, forms));
     static const bool dbg = std::getenv("XWEB_DEBUG_RESTYLE") != nullptr;
-    if (no_reuse || !StyleResolver::canStyleAgain(previous, *out, true)) {
-        if (dbg) std::fprintf(stderr, "[restyle] not in part: %s\n", StyleResolver::whyNotAgain(previous, *out));
+    if (no_reuse || !StyleResolver::canStyleAgain(previous, *out, true, true)) {
+        if (dbg) std::fprintf(stderr, "[restyle] not in part: %s\n", StyleResolver::whyNotAgain(previous, *out, true));
         return nullptr;
     }
     StyleResolver resolver(doc, *out, loader, previous, StyleResolver::Again{});
