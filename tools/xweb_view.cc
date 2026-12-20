@@ -5180,7 +5180,7 @@ public:
         return focused && focused->sourceWidget() == address_ && address_->text() != address_shown_;
     }
     // Esc in the address field: the page's address back (as Edge).
-    void revertAddress() { showAddress(currentUrl()); }
+    void revertAddress() { showAddress(currentUrl(), true); }
     void whenNotTyping(std::function<void()> work) {
         if (!held_.empty() || holdForTyping()) held_.push_back(std::move(work));
         else work();
@@ -5488,6 +5488,7 @@ public:
     void go(const std::string& typed) {
         const std::string url = normalize(typed);
         if (url.empty()) return;
+        if (address_) address_shown_ = address_->text();   // (done typing: the field's to show where it goes)
         navigate(url, Mode::New);
     }
 
@@ -6011,9 +6012,23 @@ private:
         navigate(history_[index_].url, Mode::History);
     }
 
-    void showAddress(const std::string& url) {
+    // (`over_typing`: even over what's being typed in the field, as Esc does. Otherwise
+    // that's kept, as Chromium keeps an edit: a page going on by itself mustn't take it.)
+    void showAddress(const std::string& url, bool over_typing = false) {
+        const bool typing = !over_typing && holdForTyping();
         address_shown_ = url == kNewTab ? std::string{} : url;
-        if (address_) address_->setText(address_shown_);
+        if (typing) {
+            if (on_library) on_library();
+            return;
+        }
+        if (address_) {
+            address_->setText(address_shown_);
+            // In the field, not typed in yet (Alt+D, a click): still all chosen, so what's
+            // typed next replaces it. (A redirect just after Alt+D put the caret at the end,
+            // and the address typed was added to the new one.)
+            const auto focused = XApplication::getFocusedElement();
+            if (focused && focused->sourceWidget() == address_) address_->selectAll();
+        }
         hideSuggestions();
         if (on_library) on_library();   // (the star: whether this one's kept)
     }
@@ -6216,7 +6231,14 @@ private:
         host.breathe = [] { XApplication::breathe(); };
         host.wake = [] { XApplication::post([] {}); };
         host.console = [](std::string_view level, const std::string& text) { std::cerr << "[page " << level << "] " << text << "\n"; };
-        host.navigate = [this](const std::string& url) { XApplication::post([this, url] { navigate(url, Mode::New); }); };
+        // (Not once something else is being gone to: a page's own redirect, its script's
+        // timer, mustn't take over the address the user has just typed, nor a link clicked.)
+        host.navigate = [this, mine = generation_.load()](const std::string& url) {
+            XApplication::post([this, url, mine] {
+                if (generation_.load() == mine) navigate(url, Mode::New);
+                else std::fprintf(stderr, "[nav] a page's own going to %s dropped: another was gone to\n", url.substr(0, 120).c_str());
+            });
+        };
         // A page's window.open: a tab, but only just after a click (pop-ups not asked for
         // are blocked, as every browser does).
         host.open_window = [this](const std::string& url) {
