@@ -302,7 +302,7 @@ void FormState::select(const Node* select, int index) {
 void FormState::reset(const Node* form) {
     ++version;
     for (const Node* c : controlsOf(form)) states_.erase(c);
-    if (focused && formOwner(focused) == form) caret = value(focused).size();
+    if (focused && formOwner(focused) == form) anchor = caret = value(focused).size();
 }
 
 // ── Submission ────────────────────────────────────────────────────────────────

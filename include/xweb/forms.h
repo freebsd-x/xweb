@@ -67,6 +67,9 @@ public:
     // The control being typed into, and where in it (a byte offset into value()).
     const Node* focused = nullptr;
     size_t caret = 0;
+    // The selection's other end (a byte offset too): the caret's own when nothing's selected.
+    // Whatever moves the caret but to select moves this with it.
+    size_t anchor = 0;
     // What the pointer is over, and what it's pressed on: :hover, :active.
     const Node* hovered = nullptr;
     const Node* pressed = nullptr;

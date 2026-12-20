@@ -5361,6 +5361,9 @@ private:
 
     // A form control's insides: its text (or what it's waiting for), a caret if it's
     // being typed into, a check, a dot or an arrow.
+    // What's selected in a field: Windows' light selection blue, behind the text.
+    static constexpr Color kFieldSelection{173, 214, 255, 255};
+
     void paintControl(const Box& b, float x, float y, float cx, float cy, float opacity) {
         const ComputedStyle& s = *b.style;
         const Node* n = b.node;
@@ -5398,6 +5401,7 @@ private:
         const auto text = [&](float tx, float ty, const std::string& t, Color c) {
             PaintOp op;
             op.kind = PaintKind::Text;
+            op.node = n;   // (the control: its text isn't the page's, to select)
             op.x = tx;
             op.y = ty;
             op.text = t;
@@ -5412,17 +5416,20 @@ private:
             const std::string value = st.value(n);
             std::string shown = value;
             size_t caret = std::min(st.caret, value.size());
+            size_t anchor = std::min(st.anchor, value.size());
             if (kind == ControlKind::Password) {
-                // A dot for each character, and the caret after as many.
+                // A dot for each character, and the caret (and the selection's end) after as many.
                 std::string dots;
-                size_t dot_caret = 0;
+                size_t dot_caret = 0, dot_anchor = 0;
                 for (size_t i = 0; i < value.size(); ++i)
                     if ((static_cast<unsigned char>(value[i]) & 0xC0) != 0x80) {
                         if (i < caret) dot_caret += 3;
+                        if (i < anchor) dot_anchor += 3;
                         dots += "\u2022";
                     }
                 shown = dots;
                 caret = dot_caret;
+                anchor = dot_anchor;
             }
             // The text's own box in the middle (a line-height bigger than the text, melon.com's
             // 38px for 13px, left it at the top), the caret the line's height round it.
@@ -5446,6 +5453,11 @@ private:
                 else if (text_align == TextAlign::Right) align = b.width - shown_w;
             }
             clipped([&] {
+                if (focused && anchor != caret && !shown.empty()) {   // what's selected, lit behind it
+                    const size_t from = std::min(anchor, caret), to = std::max(anchor, caret);
+                    const float x0 = text_.width(shown.substr(0, from), font), x1 = text_.width(shown.substr(0, to), font);
+                    addRect(cx + align + x0 - scroll, caret_y, x1 - x0, line_h, kFieldSelection);
+                }
                 if (shown.empty()) {
                     if (placeholder) text(cx + align, ty, *ph, placeholderColor(n));
                 } else {
@@ -5458,6 +5470,8 @@ private:
         if (kind == ControlKind::TextArea) {
             const std::string value = st.value(n);
             const size_t caret = std::min(st.caret, value.size());
+            const size_t sel_from = focused ? std::min({st.anchor, caret, value.size()}) : 0;
+            const size_t sel_to = focused ? std::min(std::max(st.anchor, caret), value.size()) : 0;
             clipped([&] {
                 if (value.empty()) {
                     if (const std::string* ph = n->attr("placeholder"); ph && !ph->empty()) text(cx, cy, *ph, placeholderColor(n));
@@ -5468,6 +5482,13 @@ private:
                     size_t end = value.find('\n', start);
                     if (end == std::string::npos) end = value.size();
                     const std::string part = value.substr(start, end - start);
+                    if (sel_from < sel_to && sel_from <= end && sel_to >= start) {   // the selection's piece of this line
+                        const size_t a = std::max(sel_from, start), z = std::min(sel_to, end);
+                        const float x0 = text_.width(value.substr(start, a - start), font);
+                        // (Its line end selected too: a little past the text, as Edge shows it.)
+                        const float x1 = text_.width(value.substr(start, z - start), font) + (sel_to > end ? 4.0f : 0.0f);
+                        if (x1 > x0) addRect(cx + x0, ly, x1 - x0, line_h, kFieldSelection);
+                    }
                     if (!part.empty()) text(cx, ly, part, s.color);
                     if (focused && caret >= start && caret <= end) addRect(cx + text_.width(value.substr(start, caret - start), font), ly, 1, line_h, faded(s.color, opacity));
                     start = end + 1;

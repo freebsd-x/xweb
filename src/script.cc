@@ -854,7 +854,7 @@ void PageScript::Impl::installElement() {
             self->host.forms->select(n, pick);
         } else if (isTypedInto(k) && self->host.forms) {
             self->host.forms->setValue(n, v);
-            if (self->host.forms->focused == n) self->host.forms->caret = self->host.forms->value(n).size();
+            if (self->host.forms->focused == n) self->host.forms->anchor = self->host.forms->caret = self->host.forms->value(n).size();
         } else {
             self->setAttr(n, "value", v);
         }
@@ -2118,7 +2118,7 @@ void PageScript::Impl::installWindow() {
         size_t at = static_cast<size_t>(std::clamp(rt.toIntegerOrInfinity(arg(a, 1)), 0.0, static_cast<double>(wide.size())));
         if (at > 0 && at < wide.size() && wide[at] >= 0xDC00 && wide[at] < 0xE000) --at;   // (not inside a pair)
         wide.resize(at);
-        forms->caret = js::utf8(wide).size();
+        forms->anchor = forms->caret = js::utf8(wide).size();
         if (self->inDocument(n)) self->dirty.attribute(n);
         return Value::undefined();
     });
