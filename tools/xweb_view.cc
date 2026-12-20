@@ -5353,12 +5353,17 @@ public:
                 const std::string url = space == std::string::npos ? std::string{} : entry.substr(space + 1);
                 return !keepable(url) && url != kNewTab;
             });
-            if (states.empty()) return;
             size_t first = 0;
-            if (here && restore(states[0])) {
+            if (here && !states.empty() && restore(states[0])) {
                 navigate(history_[index_].url, Mode::History);
                 first = 1;
+            } else if (here) {
+                // Nothing to carry on with (no session, or another Browser has it): a New
+                // tab, as Edge starts, not an empty window.
+                navigate(kNewTab, Mode::New);
+                if (address_) XApplication::focusWidget(address_);
             }
+            if (states.size() <= first) return;
             // One at a time (the compositor starts a few at once at most), each right after
             // this one: the last first, so they're in their order.
             auto rest = std::make_shared<std::vector<std::string>>(states.begin() + static_cast<std::ptrdiff_t>(first), states.end());
