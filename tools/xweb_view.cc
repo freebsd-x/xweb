@@ -4996,7 +4996,8 @@ public:
         const long to = std::clamp(static_cast<long>(i) + step, 0L, static_cast<long>(std::size(kZoomSteps)) - 1);
         setZoom(kZoomSteps[static_cast<size_t>(to)], true);
     }
-    void zoomReset() { setZoom(1.0f, true); }
+    void zoomReset() { setZoom(default_zoom_, true); }
+    [[nodiscard]] float defaultZoom() const { return default_zoom_; }
     void setZoom(float zoom, bool remember) {
         if (remember) rememberZoom(zoomSite(currentUrl()), zoom);
         if (zoom == g_zoom) return;
@@ -5054,7 +5055,7 @@ public:
     // Bookmarks and history, as Edge has them (the compositor keeps them, for every tab):
     // the star in the address field or Ctrl+D, the list under Favourites (Ctrl+Shift+O)
     // or History (Ctrl+H), and what's suggested as an address is typed.
-    enum class Library { Closed, Favourites, History };
+    enum class Library { Closed, Favourites, History, Settings };
     std::vector<fbx::xkit::webdata::Page> bookmarks_, history_shown_, suggestions_;
     Library library_ = Library::Closed;
     std::string history_query_;
@@ -5121,6 +5122,9 @@ public:
         if (which != Library::Closed && downloads_open_) showDownloads(false);
         if (which == Library::History) refreshHistory();
         else if (which == Library::Favourites) loadBookmarks();
+        else if (which == Library::Settings) loadSettings();
+        cookies_asked_ = false;
+        cleared_.clear();
         libraryChanged();
     }
     void searchHistory(const std::string& words) {
@@ -5205,10 +5209,15 @@ public:
     }
     // A file to keep, into the Downloads folder (`name`: what it's called, if it says).
     // `open`: opened in its app once it's here (a PDF gone to), the list not opened for it.
+    // (One to open, a PDF shown, isn't asked about: it goes in Downloads, as Edge's.)
     void download(const std::string& url, const std::string& name, bool open = false) {
         fbx::xkit::startDownload(url, name, true, [this, open](std::optional<fbx::xkit::DownloadInfo> d) {
             if (!d) {
                 std::fprintf(stderr, "[download] couldn't start\n");
+                return;
+            }
+            if (d->id == 0) {
+                std::fprintf(stderr, "[download] no place picked\n");
                 return;
             }
             std::fprintf(stderr, "[download] %u: %s%s\n", d->id, d->name.c_str(), open ? " (to open)" : "");
@@ -5220,7 +5229,7 @@ public:
             } else {
                 showDownloads(true);   // (as Edge: the list opens, showing it coming)
             }
-        });
+        }, ask_where_ && !open);
     }
     // The downloads to open once here: opened when they are (gone, if they failed).
     void openFinished() {
@@ -5274,6 +5283,7 @@ public:
 
     // The sites' zooms, when they've come; each page's, once it's shown.
     void loadZooms() {
+        loadSettings();
         zooms_loaded_ = true;   // (none kept: no answer comes)
         AppSettings::load("zoom-sites", [this](const std::string& v) {
             site_zooms_.clear();
@@ -5293,10 +5303,71 @@ public:
             XApplication::requestFrame();
         });
     }
+    // Settings (the panel's third part), kept in AppSettings: the zoom for pages no site's
+    // zoom is kept for ("zoom-default", a percentage), and whether each download asks
+    // where it goes ("ask-where", "1"). Asked again as each new site is shown: another
+    // tab may have changed them.
+    void loadSettings() {
+        AppSettings::load("zoom-default", [this](const std::string& v) {
+            const int pct = std::atoi(v.c_str());
+            const float z = pct >= 25 && pct <= 500 ? pct / 100.0f : 1.0f;
+            if (z == default_zoom_) return;
+            default_zoom_ = z;
+            zoom_site_shown_.reset();   // (the page shown: at it, unless its site has its own)
+            if (on_library) on_library();
+            XApplication::requestFrame();
+        });
+        AppSettings::load("ask-where", [this](const std::string& v) {
+            if ((v == "1") == ask_where_) return;
+            ask_where_ = v == "1";
+            if (on_library) on_library();
+        });
+    }
+    void setDefaultZoom(int step) {
+        size_t i = 0;
+        for (size_t k = 1; k < std::size(kZoomSteps); ++k)
+            if (std::fabs(kZoomSteps[k] - default_zoom_) < std::fabs(kZoomSteps[i] - default_zoom_)) i = k;
+        const long to = std::clamp(static_cast<long>(i) + step, 0L, static_cast<long>(std::size(kZoomSteps)) - 1);
+        default_zoom_ = kZoomSteps[static_cast<size_t>(to)];
+        AppSettings::save("zoom-default", std::to_string(std::lround(default_zoom_ * 100)));
+        zoom_site_shown_.reset();
+        if (on_library) on_library();
+        XApplication::requestFrame();
+    }
+    [[nodiscard]] bool askWhere() const { return ask_where_; }
+    [[nodiscard]] const std::string& cleared() const { return cleared_; }
+    void setAskWhere(bool ask) {
+        ask_where_ = ask;
+        AppSettings::save("ask-where", ask ? "1" : "0");
+        if (on_library) on_library();
+    }
+    // Clearing, from the settings: what was cleared said there for a while.
+    std::string cleared_;
+    bool cookies_asked_ = false;   // "Clear cookies" pressed once: again to clear them
+    void sayCleared(std::string what) {
+        cleared_ = std::move(what);
+        if (on_library) on_library();
+    }
+    void clearHistory() {
+        forgetPage({});
+        sayCleared("History cleared");
+    }
+    void clearCookies() {
+        if (!std::exchange(cookies_asked_, true)) {
+            sayCleared("Signs you out of every site: press Clear cookies again");
+            return;
+        }
+        cookies_asked_ = false;
+        fbx::xkit::clearCookies([this](bool ok) {
+            sayCleared(ok ? "Cookies cleared: you're signed out of sites" : "Couldn't clear cookies");
+            std::fprintf(stderr, "[settings] cookies %s\n", ok ? "cleared" : "not cleared");
+        });
+    }
+
     void rememberZoom(const std::string& site, float zoom) {
         if (site.empty()) return;
         std::erase_if(site_zooms_, [&](const auto& e) { return e.first == site; });
-        if (zoom != 1.0f) site_zooms_.emplace(site_zooms_.begin(), site, zoom);
+        if (zoom != default_zoom_) site_zooms_.emplace(site_zooms_.begin(), site, zoom);
         zoom_site_shown_ = site;
         std::string v;
         for (const auto& [host, z] : site_zooms_) {
@@ -5312,8 +5383,9 @@ public:
         if (!zooms_loaded_) return;
         const std::string site = zoomSite(currentUrl());
         if (zoom_site_shown_ && *zoom_site_shown_ == site) return;
+        if (zoom_site_shown_) loadSettings();   // (not on the first: loadZooms just asked)
         zoom_site_shown_ = site;
-        float zoom = 1.0f;
+        float zoom = default_zoom_;
         for (const auto& [host, z] : site_zooms_)
             if (host == site) zoom = z;
         setZoom(zoom, false);
@@ -7132,6 +7204,8 @@ private:
     size_t index_ = 0;
     std::vector<std::pair<std::string, float>> site_zooms_;   // each site's zoom, the latest first
     bool zooms_loaded_ = false;
+    float default_zoom_ = 1.0f;
+    bool ask_where_ = false;
     std::optional<std::string> zoom_site_shown_;   // the site whose zoom is shown
     std::string site_url_;            // the first page's: this process's site
     bool handing_off_ = false;
@@ -8552,7 +8626,9 @@ int webViewMain(int argc, char** argv) {
     show_favourites->setFixedSize(96, 28);
     auto show_history = std::make_shared<ButtonWidget>("History", [] { browser.showLibrary(Library::History); });
     show_history->setFixedSize(80, 28);
-    auto library_head = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{show_favourites, show_history});
+    auto show_settings = std::make_shared<ButtonWidget>("Settings", [] { browser.showLibrary(Library::Settings); });
+    show_settings->setFixedSize(84, 28);
+    auto library_head = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{show_favourites, show_history, show_settings});
     library_head->setCrossAxisAlignment(CrossAxisAlignment::Center);
     library_head->setGap(6);
     library_head->addChild(std::make_shared<Spacer>(0, 1, true));
@@ -8585,7 +8661,7 @@ int webViewMain(int argc, char** argv) {
     library_box->setStackAnchor(StackAnchor::TopRight);
     library_box->setMargin(8, 24, 0, 0);
     library_box->setVisibility(false);
-    browser.on_library = [library_head, library_rows, show_favourites, show_history, fit, bare] {
+    browser.on_library = [library_head, library_rows, show_favourites, show_history, show_settings, fit, bare] {
         const TabColours c = tabColours();
         const bool kept = browser.bookmarked(browser.currentUrl());
         const char* mark = kept ? "★" : "☆";
@@ -8599,6 +8675,7 @@ int webViewMain(int argc, char** argv) {
         library_panel->setBackgroundColor(c.shown);
         show_favourites->setBackgroundColor(which == Library::Favourites ? c.accent : c.strip);
         show_history->setBackgroundColor(which == Library::History ? c.accent : c.strip);
+        show_settings->setBackgroundColor(which == Library::Settings ? c.accent : c.strip);
         // (A hidden row would still take its room: the search is there for History only.)
         library_panel->clearChildren();
         library_panel->addChild(library_head);
@@ -8606,6 +8683,57 @@ int webViewMain(int argc, char** argv) {
         library_panel->addChild(library_rows);
         history_search->setBackgroundColor(c.strip);
         library_rows->clearChildren();
+        if (which == Library::Settings) {
+            // As Edge's: the zoom for pages, where downloads go, clearing what's kept.
+            const auto heading = [&](const char* text) {
+                auto t = std::make_shared<TextWidget>(text, 14.0f);
+                t->setColor(c.text);
+                t->setFontWeight(600);
+                t->setMargin(6, 0, 0, 0);
+                library_rows->addChild(t);
+            };
+            const auto note = [&](const std::string& text) {
+                auto t = std::make_shared<TextWidget>(text, 12.0f);
+                t->setColor(c.dim);
+                library_rows->addChild(t);
+            };
+            const auto small = [&](const std::string& text, float w, std::function<void()> act) {
+                auto b = std::make_shared<ButtonWidget>(text, std::move(act));
+                b->setFixedSize(w, 28);
+                b->setFontSize(13);
+                b->setBackgroundColor(c.strip);
+                return b;
+            };
+            heading("Page zoom");
+            auto less = small("−", 32, [] { browser.setDefaultZoom(-1); });
+            less->setAccessibilityLabel("Zoom pages out");
+            auto more = small("+", 32, [] { browser.setDefaultZoom(1); });
+            more->setAccessibilityLabel("Zoom pages in");
+            auto pct = std::make_shared<TextWidget>(std::to_string(std::lround(browser.defaultZoom() * 100)) + "%", 14.0f);
+            pct->setColor(c.text);
+            pct->setFixedSize(48, 0);
+            auto zoom_row = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{less, pct, more});
+            zoom_row->setGap(6);
+            zoom_row->setCrossAxisAlignment(CrossAxisAlignment::Center);
+            library_rows->addChild(zoom_row);
+            note("Sites you've zoomed (Ctrl+plus, Ctrl+minus) keep their own");
+
+            heading("Downloads");
+            auto ask = small(std::string(browser.askWhere() ? "☑" : "☐") + "  Ask where to save each file", kLibraryWidth - 20,
+                             [] { browser.setAskWhere(!browser.askWhere()); });
+            ask->setAccessibilityLabel(browser.askWhere() ? "Ask where to save each file: on" : "Ask where to save each file: off");
+            library_rows->addChild(ask);
+            note(browser.askWhere() ? "A PDF you open still goes to Downloads" : "Files go to your Downloads folder");
+
+            heading("Clear browsing data");
+            auto clear_row = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{
+                small("Clear history", 120, [] { browser.clearHistory(); }),
+                small("Clear cookies", 120, [] { browser.clearCookies(); })});
+            clear_row->setGap(8);
+            library_rows->addChild(clear_row);
+            if (!browser.cleared().empty()) note(browser.cleared());
+            return XApplication::requestFrame();
+        }
         const auto& list = which == Library::Favourites ? browser.bookmarkList() : browser.historyShown();
         if (list.empty()) {
             auto none = std::make_shared<TextWidget>(which == Library::Favourites ? "No favourites yet: ☆ in the address field, or Ctrl+D"
@@ -8703,7 +8831,7 @@ int webViewMain(int argc, char** argv) {
         find_box->setBackgroundColor(c.line);
         find_row->setBackgroundColor(c.shown);
         find_field->setBackgroundColor(c.strip);
-        const bool zoomed = Browser::zoom() != 1.0f;
+        const bool zoomed = Browser::zoom() != browser.defaultZoom();   // (as Edge: off the default)
         if (zoomed) {
             std::string said = std::to_string(std::lround(Browser::zoom() * 100)) + "%";
             if (said != zoom_badge->getText()) zoom_badge->setText(std::move(said));
