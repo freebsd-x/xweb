@@ -5317,6 +5317,11 @@ public:
             if (on_library) on_library();
             XApplication::requestFrame();
         });
+        AppSettings::load("search-engine", [this](const std::string& v) {
+            if (v == engine_) return;
+            engine_ = v;
+            if (on_library) on_library();
+        });
         AppSettings::load("ask-where", [this](const std::string& v) {
             if ((v == "1") == ask_where_) return;
             ask_where_ = v == "1";
@@ -5335,6 +5340,17 @@ public:
         XApplication::requestFrame();
     }
     [[nodiscard]] bool askWhere() const { return ask_where_; }
+    [[nodiscard]] const char* engineName() const { return engine().name; }
+    [[nodiscard]] static std::vector<std::pair<std::string, std::string>> engines() {   // (name, id)
+        std::vector<std::pair<std::string, std::string>> out;
+        for (const auto& e : kEngines) out.emplace_back(e.name, e.id);
+        return out;
+    }
+    void setEngine(const std::string& id) {
+        engine_ = id;
+        AppSettings::save("search-engine", engine_);
+        if (on_library) on_library();
+    }
     [[nodiscard]] const std::string& cleared() const { return cleared_; }
     void setAskWhere(bool ask) {
         ask_where_ = ask;
@@ -5833,12 +5849,64 @@ private:
         float scroll = 0;
     };
 
-    static std::string normalize(std::string typed) {
+    // What's typed in the address field: an address, or words to search for with the
+    // engine picked in Settings, as Chromium's: "example.com", "localhost:8000/x",
+    // "192.168.0.1" and anything with a scheme are addresses; words, or one word with no
+    // dot ("freebsd"), are searched for; "?" first searches whatever follows.
+    struct SearchEngine { const char* name; const char* id; const char* url; };
+    static constexpr SearchEngine kEngines[] = {
+        {"Google", "google", "https://www.google.com/search?q="},
+        {"Naver", "naver", "https://search.naver.com/search.naver?query="},
+        {"Bing", "bing", "https://www.bing.com/search?q="},
+        {"DuckDuckGo", "duckduckgo", "https://duckduckgo.com/?q="},
+    };
+    [[nodiscard]] const SearchEngine& engine() const {
+        for (const auto& e : kEngines)
+            if (engine_ == e.id) return e;
+        return kEngines[1];   // (Naver: see engine_)
+    }
+    [[nodiscard]] static bool looksLikeAddress(const std::string& typed) {
+        if (typed.find_first_of(" \t") != std::string::npos) return false;
+        const web::Url parsed = web::parseUrl(typed);
+        if (parsed.scheme == "http" || parsed.scheme == "https" || parsed.scheme == "file" || parsed.scheme == "about") return true;
+        const size_t end = typed.find_first_of("/?#");
+        std::string host = typed.substr(0, end);
+        if (const size_t colon = host.rfind(':'); colon != std::string::npos) {
+            const std::string port = host.substr(colon + 1);
+            if (port.empty() || port.find_first_not_of("0123456789") != std::string::npos) return false;   // ("a:b": no)
+            host.erase(colon);
+        }
+        if (host == "localhost") return true;
+        const size_t dot = host.rfind('.');
+        if (dot == std::string::npos || dot == 0 || dot + 1 >= host.size()) return false;
+        const std::string last = host.substr(dot + 1);
+        if (std::all_of(last.begin(), last.end(), [](unsigned char c) { return std::isdigit(c); }))
+            return std::count(host.begin(), host.end(), '.') == 3;   // an IPv4 address
+        // A top-level name: letters (or "xn--" for one in another script), two or more.
+        return last.size() >= 2 && (last.starts_with("xn--") ||
+               std::all_of(last.begin(), last.end(), [](unsigned char c) { return std::isalpha(c) || c >= 0x80; }));
+    }
+    [[nodiscard]] std::string searchFor(const std::string& words) const {
+        std::string q;
+        static const char* hex = "0123456789ABCDEF";
+        for (unsigned char c : words) {
+            if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') q += static_cast<char>(c);
+            else if (c == ' ') q += '+';
+            else { q += '%'; q += hex[c >> 4]; q += hex[c & 15]; }
+        }
+        return std::string(engine().url) + q;
+    }
+    [[nodiscard]] std::string normalize(std::string typed) const {
         const size_t begin = typed.find_first_not_of(" \t\n");
         if (begin == std::string::npos) return {};
         typed = typed.substr(begin, typed.find_last_not_of(" \t\n") - begin + 1);
+        if (typed.starts_with('?')) {
+            const std::string words = typed.substr(typed.find_first_not_of("? "));
+            return words.empty() || typed.find_first_not_of("? ") == std::string::npos ? std::string{} : searchFor(words);
+        }
+        if (!looksLikeAddress(typed)) return searchFor(typed);
         const web::Url parsed = web::parseUrl(typed);
-        if (parsed.scheme == "http" || parsed.scheme == "https" || parsed.scheme == "file") return web::resolveUrl(typed, "");
+        if (parsed.scheme == "http" || parsed.scheme == "https" || parsed.scheme == "file" || parsed.scheme == "about") return web::resolveUrl(typed, "");
         // "example.com" or "localhost:8000/x" mean the web, and "example.com:8000" isn't a scheme.
         return web::resolveUrl("https://" + typed, "");
     }
@@ -7205,6 +7273,10 @@ private:
     std::vector<std::pair<std::string, float>> site_zooms_;   // each site's zoom, the latest first
     bool zooms_loaded_ = false;
     float default_zoom_ = 1.0f;
+    // Naver unless another's picked: Google's search answers this engine with a check
+    // for robots (its page's script test isn't passed yet), so searching from the
+    // address field wouldn't work at all with it.
+    std::string engine_ = "naver";
     bool ask_where_ = false;
     std::optional<std::string> zoom_site_shown_;   // the site whose zoom is shown
     std::string site_url_;            // the first page's: this process's site
@@ -8704,6 +8776,21 @@ int webViewMain(int argc, char** argv) {
                 b->setBackgroundColor(c.strip);
                 return b;
             };
+            heading("Search engine");
+            {
+                auto row = std::make_shared<FlexRow>();
+                row->setGap(6);
+                for (const auto& [name, id] : Browser::engines()) {
+                    auto b = small(name, name == "DuckDuckGo" ? 100 : 72, [id] { browser.setEngine(id); });
+                    const bool on = browser.engineName() == name;
+                    if (on) b->setBackgroundColor(c.accent);
+                    b->setAccessibilityLabel(name + (on ? ": chosen" : ""));
+                    row->addChild(b);
+                }
+                library_rows->addChild(row);
+            }
+            note("Words typed in the address field are searched for with it");
+
             heading("Page zoom");
             auto less = small("−", 32, [] { browser.setDefaultZoom(-1); });
             less->setAccessibilityLabel("Zoom pages out");
