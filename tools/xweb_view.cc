@@ -193,6 +193,7 @@ struct Resource {
     // A page gone to that's a file to keep (load's `page`): nothing of it fetched.
     bool download = false;
     std::string download_name;
+    bool download_attachment = false;   // the site said it's to keep (not to show)
 };
 
 // Whether a stylesheet's response is one, as HTML has it: an ok status, and text/css (or
@@ -299,6 +300,7 @@ Resource load(const std::string& address, bool cookies = false, const std::strin
             r.final_url = got.final_url.empty() ? url.withoutFragment() : got.final_url;
             r.content_type = lowerCase(got.content_type);
             r.download_name = got.download_name;
+            r.download_attachment = got.download_attachment;
             break;
         case fbx::shared::FetchStatus::Ok:
             r.ok = true;
@@ -4953,6 +4955,7 @@ public:
         fbx::xkit::listDownloads([this](std::vector<fbx::xkit::DownloadInfo> list) {
             downloads_asking_ = false;
             downloads_ = std::move(list);
+            openFinished();
             if (on_downloads) on_downloads();
             XApplication::requestFrame();
         });
@@ -4962,27 +4965,52 @@ public:
                            [](const fbx::xkit::DownloadInfo& d) { return d.state == fbx::shared::DownloadState::Active; });
     }
     void watchDownloads() {
-        if (!downloads_open_ && !downloadsComing()) return;
+        if (!downloads_open_ && !downloadsComing() && to_open_.empty()) return;
         constexpr auto kEvery = std::chrono::milliseconds(500);
         if (std::chrono::steady_clock::now() - downloads_asked_ >= kEvery) refreshDownloads();
         XApplication::wakeIn(static_cast<double>(kEvery.count()));
     }
     // A file to keep, into the Downloads folder (`name`: what it's called, if it says).
-    void download(const std::string& url, const std::string& name) {
-        fbx::xkit::startDownload(url, name, true, [this](std::optional<fbx::xkit::DownloadInfo> d) {
+    // `open`: opened in its app once it's here (a PDF gone to), the list not opened for it.
+    void download(const std::string& url, const std::string& name, bool open = false) {
+        fbx::xkit::startDownload(url, name, true, [this, open](std::optional<fbx::xkit::DownloadInfo> d) {
             if (!d) {
                 std::fprintf(stderr, "[download] couldn't start\n");
                 return;
             }
-            std::fprintf(stderr, "[download] %u: %s\n", d->id, d->name.c_str());
+            std::fprintf(stderr, "[download] %u: %s%s\n", d->id, d->name.c_str(), open ? " (to open)" : "");
             downloads_.insert(downloads_.begin(), *d);
-            showDownloads(true);   // (as Edge: the list opens, showing it coming)
+            if (open) {
+                to_open_.push_back(d->id);
+                openFinished();
+                XApplication::wakeIn(500);
+            } else {
+                showDownloads(true);   // (as Edge: the list opens, showing it coming)
+            }
         });
     }
+    // The downloads to open once here: opened when they are (gone, if they failed).
+    void openFinished() {
+        std::erase_if(to_open_, [&](uint32_t id) {
+            const auto d = std::find_if(downloads_.begin(), downloads_.end(), [&](const fbx::xkit::DownloadInfo& i) { return i.id == id; });
+            if (d == downloads_.end()) return false;
+            if (d->state == fbx::shared::DownloadState::Active) return false;
+            if (d->state == fbx::shared::DownloadState::Done) {
+                std::fprintf(stderr, "[download] %u opened\n", id);
+                fbx::xkit::openDownload(id, true);
+            }
+            return true;
+        });
+    }
+    std::vector<uint32_t> to_open_;
     // What was gone to is a file: it's downloaded, and the page that was here stays.
     // (`was_new`: gone to anew, its place in history just made.)
     void downloadInstead(const Resource& got, bool was_new) {
-        download(got.final_url, got.download_name);
+        // A PDF shown, as Edge shows one: in the PDF Viewer, once it's here (kept in
+        // Downloads). One the site says is to keep is only downloaded.
+        const std::string type = got.content_type.substr(0, got.content_type.find(';'));
+        const bool pdf = !got.download_attachment && (type == "application/pdf" || type == "application/x-pdf");
+        download(got.final_url, got.download_name, pdf);
         bool dropped = false;   // its place in history
         if (was_new && index_ > 0 && index_ < history_.size()) {
             history_.erase(history_.begin() + static_cast<long>(index_));
@@ -5001,9 +5029,12 @@ public:
         auto page = std::make_shared<Page>();
         page->url = got.final_url;
         std::string name = got.download_name.empty() ? got.final_url : got.download_name;
-        page->doc = web::parseHtml("<!doctype html><title>Downloading</title><style>body{font-family:sans-serif;margin:64px;color:#333}"
-                                   "h1{font-size:24px;font-weight:600}p{color:#666;word-break:break-all}</style><h1>Downloading " +
-                                   escapeHtml(name) + "</h1><p>It goes to your Downloads folder.</p>", web::ParseOptions{});
+        page->doc = web::parseHtml(pdf ? "<!doctype html><title>Opening in PDF Viewer</title><style>body{font-family:sans-serif;margin:64px;color:#333}"
+                                         "h1{font-size:24px;font-weight:600}p{color:#666;word-break:break-all}</style><h1>Opening " +
+                                         escapeHtml(name) + " in PDF Viewer</h1><p>It's kept in your Downloads folder.</p>"
+                                       : "<!doctype html><title>Downloading</title><style>body{font-family:sans-serif;margin:64px;color:#333}"
+                                         "h1{font-size:24px;font-weight:600}p{color:#666;word-break:break-all}</style><h1>Downloading " +
+                                         escapeHtml(name) + "</h1><p>It goes to your Downloads folder.</p>", web::ParseOptions{});
         page->base = findBase(*page->doc, page->url);
         install(page, 0);
     }
