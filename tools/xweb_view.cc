@@ -4803,6 +4803,23 @@ public:
     // first is this one.
     void restoreSession(bool here) {
         fbx::xkit::restoreSession([this, here](std::vector<std::string> states) {
+            // Only what restore() would take (saved by a version that kept more, or damaged).
+            std::erase_if(states, [](const std::string& st) {
+                std::vector<std::string> lines;
+                for (size_t at = 0; at < st.size() && lines.size() < 1004;) {
+                    size_t eol = st.find('\n', at);
+                    if (eol == std::string::npos) eol = st.size();
+                    lines.push_back(st.substr(at, eol - at));
+                    at = eol + 1;
+                }
+                if (lines.size() < 4 || lines[0] != kHandoffMagic) return true;
+                const size_t index = std::strtoul(lines[2].c_str(), nullptr, 10);
+                if (index + 3 >= lines.size()) return true;
+                const std::string& entry = lines[index + 3];
+                const size_t space = entry.find(' ');
+                const std::string url = space == std::string::npos ? std::string{} : entry.substr(space + 1);
+                return !keepable(url) && url != kNewTab;
+            });
             if (states.empty()) return;
             size_t first = 0;
             if (here && restore(states[0])) {
@@ -5491,7 +5508,8 @@ private:
             if (keepable(url)) fbx::xkit::webdata::visited(url, node_->title());   // (into History)
         });
         // Kept by the compositor: for Ctrl+Shift+T once it's closed, and the next start.
-        fbx::xkit::saveTabState(state(history_, index_, bounces_));
+        // (A web page or a new tab's: a file, or a page made here, can't be opened again so.)
+        if (keepable(page->url) || page->url == kNewTab) fbx::xkit::saveTabState(state(history_, index_, bounces_));
     }
 
     // The page's scripts run once it's shown, in its own world; what they ask of the
