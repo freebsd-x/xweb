@@ -5308,6 +5308,7 @@ private:
                 PaintOp op;
                 op.kind = PaintKind::Image;
                 op.text = *src;
+                op.node = n;   // (the page's own picture: printed, where a background isn't)
                 op.color = fadedRaw(Color{255, 255, 255, 255}, opacity);
                 op.filter = pictureFilters(s);
                 fitPicture(op, s, cx, cy, b.width, b.height, *src);

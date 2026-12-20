@@ -2616,6 +2616,7 @@ public:
     struct Cached {
         std::vector<SheetUse> uses;
         float width = 0, height = 0;
+        bool print = false;   // (@media print's rules in it, not screen's)
         std::shared_ptr<Scope> ua, doc;
         std::vector<WebFontFace> fonts;
         size_t order = 0;
@@ -2772,7 +2773,7 @@ public:
         static std::vector<std::shared_ptr<const Cached>> recent;
         constexpr size_t kRecent = 8;
         const auto same = [&](const Cached& c) {
-            if (c.width != out_.media_.width || c.height != out_.media_.height || c.uses.size() != uses_.size()) return false;
+            if (c.width != out_.media_.width || c.height != out_.media_.height || c.print != out_.media_.print || c.uses.size() != uses_.size()) return false;
             for (size_t i = 0; i < uses_.size(); ++i)
                 if (c.uses[i].sheet != uses_[i].sheet || c.uses[i].origin != uses_[i].origin || c.uses[i].to_ua != uses_[i].to_ua ||
                     c.uses[i].url != uses_[i].url)
@@ -2818,6 +2819,7 @@ public:
         target_ = nullptr;
         made->width = out_.media_.width;
         made->height = out_.media_.height;
+        made->print = out_.media_.print;
         made->fonts = out_.font_faces_;
         made->order = order_;
         made->notes = *this;

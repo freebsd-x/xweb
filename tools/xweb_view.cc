@@ -23,6 +23,8 @@
 #include <xkit/fetch.h>
 #include <xkit/media_file.h>
 #include <xkit/menu.h>
+#include <xkit/print.h>
+#include <xkit/print_pdf.h>
 #include <xkit/render_node.h>
 #include <xkit/shared_image.h>
 #include <xkit/video_decoder.h>
@@ -2411,6 +2413,89 @@ public:
         return {find_count_ ? find_current_ + 1 : 0, find_count_};
     }
 
+    // ── Printing, as Edge prints a page ──────────────────────────────────────────────
+    // The page laid out again for paper: its @media print rules, as wide as the paper
+    // (less its margins) is at 96 to the inch, cut into pages where no line of text is
+    // cut in two. Its text stays text; its pictures are pictures; backgrounds aren't
+    // printed (Edge's "Background graphics", off at first). At the top of each page the
+    // date and the page's title, at the bottom its address and "2 / 5".
+    static constexpr float kPrintMargin = 36;      // points, each side (half an inch)
+    static constexpr float kPointsPerPx = 0.75f;   // 72 points, 96 CSS pixels to the inch
+
+    // Print-only style sheets of the page not here yet, asked for now: how many.
+    size_t printSheetsComing() {
+        if (!page_ || !page_->doc) return 0;
+        std::vector<std::string> missing;
+        (void)printStyles(800, 1000, missing);
+        if (!missing.empty() && on_sheets_) {
+            for (const std::string& url : missing) page_->sheets_requested.insert(url);
+            on_sheets_(page_, missing);
+        }
+        size_t coming = 0;
+        for (const std::string& url : page_->sheets_requested)
+            if (!page_->sheets.count(url)) ++coming;
+        return coming;
+    }
+
+    std::string printPdf(fbx::xkit::Paper paper, fbx::xkit::PrintRange range, const std::string& title, const std::string& url, std::string& error) {
+        if (!page_ || !page_->doc) {
+            error = "There's no page to print.";
+            return {};
+        }
+        const fbx::xkit::PaperSize size = fbx::xkit::paperSize(paper);
+        const float content_w = size.width - 2 * kPrintMargin, content_h = size.height - 2 * kPrintMargin;
+        const float width = std::floor(content_w / kPointsPerPx);
+        std::vector<std::string> missing;
+        const std::unique_ptr<web::StyledDocument> styles = printStyles(width, content_h / kPointsPerPx, missing);
+        const web::PageLayout laid = web::layoutPage(*page_->doc, *styles, measurer_, &images_, width, content_h / kPointsPerPx, &page_->forms);
+        // Wider than the paper (a page with a fixed width): made smaller to fit, as Edge does
+        // (to half its size at most).
+        float extent = width, bottom = laid.height;
+        for (const web::PaintOp& op : laid.ops)
+            if (op.kind == web::PaintKind::Text || op.kind == web::PaintKind::Image || op.kind == web::PaintKind::Svg) {
+                extent = std::max(extent, op.x + op.w);
+                bottom = std::max(bottom, op.y + op.h);
+            }
+        const float scale = content_w / std::min(extent, 2 * width);   // points a pixel
+        const float page_px = content_h / scale;
+        const std::vector<float> breaks = printBreaks(laid, page_px, bottom);
+        const int pages = static_cast<int>(breaks.size()) - 1;
+        const int from = range.from > 0 ? range.from : 1, to = range.to > 0 ? std::min(range.to, pages) : pages;
+        if (from > pages || from > to) {
+            error = "The page has " + std::to_string(pages) + (pages == 1 ? " page" : " pages") + " to print.";
+            return {};
+        }
+        fbx::xkit::PdfWriter pdf;
+        auto* plain = fbx::xrender::FontManager::getFace("", fbx::xrender::FontWeight::Regular, fbx::xrender::FontStyle::Normal);
+        char date[64] = "";
+        const std::time_t now = std::time(nullptr);
+        std::tm local{};
+        if (localtime_r(&now, &local)) std::strftime(date, sizeof date, "%Y-%m-%d %H:%M", &local);
+        web::FontSpec small;
+        small.size = 9 / kPointsPerPx;   // (measured as pixels: 9 points)
+        const auto measure = [&](const std::string& t) { return measurer_.width(t, small) * kPointsPerPx; };
+        const auto fit = [](std::string t, size_t most) {
+            if (t.size() <= most) return t;
+            size_t keep = most;
+            while (keep > 0 && (static_cast<unsigned char>(t[keep]) & 0xC0) == 0x80) --keep;
+            return t.substr(0, keep) + "…";
+        };
+        const std::string head = fit(title, 90), foot = fit(url, 110);
+        constexpr fbx::xkit::PdfColor kGrey{0.35f, 0.35f, 0.35f};
+        for (int p = from; p <= to; ++p) {
+            pdf.newPage(size.width, size.height);
+            if (plain) {
+                pdf.text(kPrintMargin, 22, 9, date, plain, kGrey);
+                if (!head.empty()) pdf.text(std::max(kPrintMargin + measure(date) + 18, (size.width - measure(head)) / 2), 22, 9, head, plain, kGrey);
+                pdf.text(kPrintMargin, size.height - 16, 9, foot, plain, kGrey);
+                const std::string count = std::to_string(p) + " / " + std::to_string(pages);
+                pdf.text(size.width - kPrintMargin - measure(count), size.height - 16, 9, count, plain, kGrey);
+            }
+            printPage(pdf, laid, styles.get(), breaks[static_cast<size_t>(p - 1)], breaks[static_cast<size_t>(p)], scale);
+        }
+        return pdf.finish(title);
+    }
+
     // ── Text selected with the mouse, as in Edge ─────────────────────────────────────
     // A place in the page's text: a text run (an op) and a byte in it, at a character's
     // start. The page's text is its runs in the order they're drawn, as find has it.
@@ -2513,6 +2598,128 @@ public:
 
 private:
     static constexpr int kPopupRows = 12;
+
+    std::unique_ptr<web::StyledDocument> printStyles(float width, float height, std::vector<std::string>& missing) {
+        web::css::MediaContext media{width, height, nullptr, fonts_epoch_};
+        media.print = true;
+        const auto ch = [this](const web::ComputedStyle& s) { return web::chWidth(measurer_, s); };
+        return std::make_unique<web::StyledDocument>(*page_->doc, media, sheetLoader(missing), ch, &page_->forms);
+    }
+    // Where each page starts, and where the last ends: a page's length on, or earlier
+    // where a line of text (or a picture shorter than a page) would be cut by it.
+    static std::vector<float> printBreaks(const web::PageLayout& laid, float page_px, float bottom) {
+        std::vector<float> at{0};
+        while (at.back() + page_px < bottom - 1 && at.size() < 2000) {
+            const float top = at.back();
+            float cut = top + page_px;
+            for (const web::PaintOp& op : laid.ops) {
+                const bool text = op.kind == web::PaintKind::Text;
+                const bool picture = op.kind == web::PaintKind::Image || op.kind == web::PaintKind::Svg;
+                if (!text && !picture) continue;
+                if (op.y < cut && op.y + op.h > cut && op.y > top + page_px * 0.25f && op.h < page_px * (text ? 0.5f : 1.0f))
+                    cut = op.y;
+            }
+            at.push_back(cut);
+        }
+        at.push_back(std::max(bottom, at.back() + 1));
+        if (at.size() > 2 && at[at.size() - 1] - at[at.size() - 2] < 1) at.erase(at.end() - 2);
+        return at;
+    }
+    // A page's part of the laid-out page: what starts in [top, end), inside what clips it.
+    void printPage(fbx::xkit::PdfWriter& pdf, const web::PageLayout& laid, const web::StyledDocument* styles, float top, float end, float scale) {
+        const auto X = [&](float x) { return kPrintMargin + x * scale; };
+        const auto Y = [&](float y) { return kPrintMargin + (y - top) * scale; };
+        struct Box { float x0, y0, x1, y1; };
+        std::vector<Box> clips;
+        // Mostly inside what clips it (text hidden for screen readers, in a 1-pixel box, isn't).
+        const auto shown = [&](const web::PaintOp& op) {
+            if (clips.empty()) return true;
+            const Box& c = clips.back();
+            const float w = std::max(0.0f, std::min(c.x1, op.x + op.w) - std::max(c.x0, op.x));
+            const float h = std::max(0.0f, std::min(c.y1, op.y + op.h) - std::max(c.y0, op.y));
+            return w * h >= 0.5f * std::max(0.01f, op.w * op.h);
+        };
+        const auto colour = [](web::Color c) {
+            fbx::xkit::PdfColor out{c.r / 255.0f, c.g / 255.0f, c.b / 255.0f};
+            return out;
+        };
+        for (const web::PaintOp& op : laid.ops) {
+            if (op.kind == web::PaintKind::ClipBegin) {
+                Box b{op.x, op.y, op.x + op.w, op.y + op.h};
+                if (!clips.empty()) {
+                    const Box& c = clips.back();
+                    b = {std::max(b.x0, c.x0), std::max(b.y0, c.y0), std::min(b.x1, c.x1), std::min(b.y1, c.y1)};
+                }
+                clips.push_back(b);
+                continue;
+            }
+            if (op.kind == web::PaintKind::ClipEnd) {
+                if (!clips.empty()) clips.pop_back();
+                continue;
+            }
+            if (op.y < top || op.y >= end || !shown(op)) continue;
+            switch (op.kind) {
+                case web::PaintKind::Text: {
+                    if (op.text.empty()) break;
+                    web::Color c = op.gradient && !op.gradient->stops.empty() ? op.gradient->stops.front().color : op.color;
+                    if (c.a < 40 && !op.gradient) break;
+                    // Light text, its background not printed: dark, to be read on paper.
+                    if (0.2126f * c.r + 0.7152f * c.g + 0.0722f * c.b > 200) c = web::Color{0, 0, 0, 255};
+                    const float baseline = op.y + measurer_.ascent(op.font);
+                    std::vector<std::pair<web::PaintOp, float>> pieces;
+                    if (op.font.letter_spacing == 0) pieces.emplace_back(op, 0.0f);
+                    else pieces = spacedPieces(op);
+                    for (const auto& [piece, at] : pieces) {
+                        float x = op.x + at;
+                        for (const web::FontRun& run : web::fontRuns(piece.text, piece.font)) {
+                            const std::string part = piece.text.substr(run.begin, run.end - run.begin);
+                            const auto weight = static_cast<fbx::xrender::FontWeight>(std::clamp((piece.font.weight + 50) / 100 * 100, 100, 900));
+                            auto* face = fbx::xrender::FontManager::getFace(run.family, weight,
+                                                                           piece.font.italic ? fbx::xrender::FontStyle::Italic : fbx::xrender::FontStyle::Normal);
+                            if (!face) face = fbx::xrender::FontManager::getFace("", weight, fbx::xrender::FontStyle::Normal);
+                            if (face) pdf.text(X(x), Y(baseline), piece.font.size * scale, part, face, colour(c));
+                            x += measurer_.width(part, piece.font);
+                        }
+                    }
+                    break;
+                }
+                case web::PaintKind::Image: {
+                    // A picture of the page's own (<img>, <canvas>, <video>'s); not a background.
+                    if (!op.node || op.text == web::kFrameSource || op.w <= 0 || op.h <= 0) break;
+                    const LoadedImage* loaded = op.text == web::kCanvasSource ? canvasImage(op.node) : images_.find(op.text);
+                    if (!loaded) break;
+                    web::Raster r;
+                    if (loaded->svg) {
+                        const auto [pw, ph] = rasterSize(op.w * 2, op.h * 2);
+                        r = loaded->svg->render(pw, ph, &svgTexts());
+                    } else {
+                        r = web::Raster{loaded->width, loaded->height, loaded->shownPixels()};
+                        if (op.u0 > 0 || op.v0 > 0 || op.u1 < 1 || op.v1 < 1) r = croppedTo(std::move(r), op);
+                    }
+                    if (!r.empty() && r.rgba.size() >= static_cast<size_t>(r.width) * r.height * 4)
+                        pdf.picture(X(op.x), Y(op.y), op.w * scale, op.h * scale, r.rgba.data(), r.width, r.height);
+                    break;
+                }
+                case web::PaintKind::Svg: {
+                    if (!op.node || op.w <= 0 || op.h <= 0) break;
+                    const auto [pw, ph] = rasterSize(op.w * 2, op.h * 2);
+                    const web::Raster r = svgRaster(op, pw, ph, styles);
+                    if (!r.empty() && r.rgba.size() >= static_cast<size_t>(r.width) * r.height * 4)
+                        pdf.picture(X(op.x), Y(op.y), op.w * scale, op.h * scale, r.rgba.data(), r.width, r.height);
+                    break;
+                }
+                case web::PaintKind::Rect: {
+                    // Lines (rules, borders, underlines) are printed; backgrounds aren't.
+                    const web::Color c = op.color;
+                    const bool line = std::min(op.w, op.h) <= 3 && std::max(op.w, op.h) >= 6;
+                    if (line && c.a > 100 && 0.2126f * c.r + 0.7152f * c.g + 0.0722f * c.b < 235)
+                        pdf.rect(X(op.x), Y(op.y), op.w * scale, std::max(op.h * scale, 0.5f), colour(c));
+                    break;
+                }
+                default: break;
+            }
+        }
+    }
 
     // The run nearest the point (its line first, then along it), and the character
     // boundary nearest it in that run. `within`: only a run the point is on.
@@ -3590,8 +3797,12 @@ private:
         }
         if (uses) h ^= change_gen_ * 0x9E3779B97F4A7C15ull;
         const std::string key = std::string("s:") + ptr + ":" + keyNum(pw) + "x" + keyNum(ph) + ":" + colorKey(op.color) + ":" + std::to_string(h);
+        if (const CachedRaster* r = cached(key, [&, pw = pw, ph = ph] { return svgRaster(op, pw, ph, styles_.get()); }))
+            drawRaster(dl, *r, x, y, op.w, op.h, op.opacity);
+    }
+    // An inline <svg> drawn at this size, styled by these styles (the page's, or a print's).
+    web::Raster svgRaster(const web::PaintOp& op, uint32_t pw, uint32_t ph, const web::StyledDocument* styles) {
         const web::Node* node = op.node;
-        const web::StyledDocument* styles = styles_.get();
         const web::Color color = op.color;
         const web::SvgUseResolver external = [this](const std::string& href) -> const web::Node* {
             const size_t hash_at = href.find('#');
@@ -3621,10 +3832,7 @@ private:
             return std::make_shared<web::Raster>(web::Raster{img->width, img->height, img->pixels});
         };
         const web::SvgTextResolver& texts = svgTexts();
-        if (const CachedRaster* r = cached(key, [&, pw = pw, ph = ph] {
-                return web::renderSvg(*node, pw, ph, styles, color, nullptr, &external, &pictures, &texts);
-            }))
-            drawRaster(dl, *r, x, y, op.w, op.h, op.opacity);
+        return web::renderSvg(*node, pw, ph, styles, color, nullptr, &external, &pictures, &texts);
     }
 
     // A <canvas>'s pixels as its scripts left them: a new image (a new texture) each
@@ -4812,6 +5020,31 @@ public:
     std::function<void()> on_downloads;   // main(): the list and its button shown anew
     [[nodiscard]] const std::vector<fbx::xkit::DownloadInfo>& downloads() const { return downloads_; }
     [[nodiscard]] bool downloadsOpen() const { return downloads_open_; }
+    // Ctrl+P: the desktop's print window for the page, once its print-only style sheets
+    // are here (a few seconds at most). The PDF's made when Print is pressed, for the
+    // paper chosen.
+    void print() {
+        if (!node_->page() || print_waiting_) return;
+        print_waiting_ = true;
+        print_asked_ = std::chrono::steady_clock::now();
+        checkPrint();
+    }
+    void checkPrint() {
+        if (!print_waiting_) return;
+        if (node_->printSheetsComing() > 0 && std::chrono::steady_clock::now() - print_asked_ < std::chrono::seconds(3)) {
+            XApplication::wakeIn(150);
+            return;
+        }
+        print_waiting_ = false;
+        const std::string url = currentUrl();
+        const std::string title = node_->title().empty() ? url : node_->title();
+        fbx::xkit::Print::document(title, {}, [this, title, url](const fbx::xkit::Print::Job& job, std::string& error) {
+            return node_->printPdf(job.paper, job.range, title, url, error);
+        });
+    }
+    bool print_waiting_ = false;
+    std::chrono::steady_clock::time_point print_asked_{};
+
     void showDownloads(bool open) {
         downloads_open_ = open;
         if (open && library_ != Library::Closed) showLibrary(Library::Closed);
@@ -5411,6 +5644,7 @@ public:
         refreshIfDue();
         zoomForSite();
         watchDownloads();
+        checkPrint();
         if (holdForTyping()) return;   // (the page's work after a pause in the keys)
         if (!held_.empty())
             for (auto& work : std::exchange(held_, {})) work();
@@ -7664,6 +7898,7 @@ private:
         items.push_back({"Reload", [browser] { XApplication::post([browser] { browser->reload(); }); }});
         items.push_back(MenuItem::sep());
         items.push_back({"Find on page", [browser] { if (browser->on_find) browser->on_find(); }});
+        items.push_back({"Print…", [browser] { XApplication::post([browser] { browser->print(); }); }});
         items.push_back({"Open in Chromium", [browser] { openInChromium(browser->currentUrl()); }});
         Menu::showAt(wx, wy, std::move(items));
     }
@@ -8501,6 +8736,10 @@ int webViewMain(int argc, char** argv) {
         // match and Shift+Enter the one before, as F3 and Shift+F3 are anywhere; Esc closes it.
         if (key.value_a_ == kF && (key.modifiers_ & kCtrl)) {
             open_find();
+            return true;
+        }
+        if (fbx::xkit::Print::isShortcut(static_cast<int>(key.type_), key.value_a_, key.value_b_, static_cast<int>(key.modifiers_))) {
+            browser.print();
             return true;
         }
         const auto focused = XApplication::getFocusedElement();

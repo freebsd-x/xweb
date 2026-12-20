@@ -1435,8 +1435,10 @@ bool mediaMatchesAt(const std::vector<Token>& query, const MediaContext& context
             if (word == "not") negate = true;
             else if (word == "or") finish();
             else if (word == "only" || word == "and") {}
-            else if (word == "screen" || word == "all") {}
-            else ok = false;   // print, speech, and the unknown
+            else if (word == "all") {}
+            else if (word == "screen") { if (context.print) ok = false; }
+            else if (word == "print") { if (!context.print) ok = false; }
+            else ok = false;   // speech, and the unknown
         } else if (t.type == TokenType::LeftParen) {
             const size_t open = s.pos();
             s.skipComponent();

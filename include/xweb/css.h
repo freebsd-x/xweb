@@ -150,6 +150,7 @@ struct MediaContext {
     // Which web fonts have come (one more at each arrival): styles measured from a font
     // (ch) are worked out again when it's changed, the rest kept.
     uint32_t fonts = 0;
+    bool print = false;   // laid out to be printed: @media print, not screen
 };
 
 // One @media prelude, or a <link media=...>'s value once tokenized.
