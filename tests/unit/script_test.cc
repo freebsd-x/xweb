@@ -2870,10 +2870,14 @@ TEST(Script, TextTracks) {
 // buffer left detached; a Map that holds itself); the worker's scope is no window; what
 // it throws is the Worker's "error"; terminate() ends one that never stops.
 TEST(Script, Workers) {
-    auto doc = parseHtml(R"(<body><script>
+    auto doc = parseHtml(R"(<body><div id="probe"></div><script>
         const out = [];
         const src = `
-          const seen = [typeof window, typeof document, typeof importScripts, self instanceof WorkerGlobalScope, typeof postMessage, name];
+          const seen = [typeof window, typeof document, typeof importScripts, self instanceof WorkerGlobalScope, typeof postMessage, name,
+                        typeof probe, typeof Window, typeof self.addEventListener];
+          // A worker has no document: its requests are made all the same.
+          const x = new XMLHttpRequest(); x.open('GET', 'https://example.org/data.json');
+          seen.push(new Request('https://example.org/r?a=1').url, Response.redirect('https://example.org/b').headers.get('location'));
           onmessage = (e) => {
             if (typeof e.data !== 'object') return;
             const { bytes, map } = e.data;
@@ -2913,7 +2917,7 @@ TEST(Script, Workers) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         script->tick();
     }
-    EXPECT_EQ(console, "log:got sent 0; undefined,undefined,function,true,function,calc; 256/4; true; true; 1; true; error true\n");
+    EXPECT_EQ(console, "log:got sent 0; undefined,undefined,function,true,function,calc,undefined,undefined,function,https://example.org/r?a=1,https://example.org/b; 256/4; true; true; 1; true; error true\n");
     script.reset();   // (the looping worker ended with terminate(); the other ends here)
 }
 

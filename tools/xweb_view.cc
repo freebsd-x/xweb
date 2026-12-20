@@ -4620,6 +4620,7 @@ private:
         std::string url;                 // what was asked for (src, or where a link took it)
         std::shared_ptr<Page> page;      // once it's here
         float w = 0, h = 0;              // its area, as last laid out
+        bool drawn = false;              // (w, h are its: loaded undrawn, its scripts were told 300x150)
         float x = 0, y = 0;              // (on the page)
         std::vector<web::ElementBox> boxes;   // its page's, in the frame's own coordinates
         std::vector<web::LinkArea> links;
@@ -4633,6 +4634,39 @@ private:
     }
     std::map<const web::Node*, Frame> frames_;
 
+    // A frame is asked for once it's drawn (spliceInto); one that isn't (hidden, out of the
+    // page's area, display:none) is loaded all the same, as every browser does: the page's
+    // scripts talk to it (reCAPTCHA's picture challenge is a frame hidden till it's needed;
+    // its checkbox waited for it for ever). Not loading="lazy" ones: those wait to be seen.
+    // Its scripts are given 300x150 (an <iframe>'s own size) till it's drawn.
+    void loadUndrawnFrames() {
+        if (!on_frame_) return;
+        std::vector<std::pair<std::shared_ptr<Page>, int>> owners{{page_, 0}};
+        for (const auto& [iframe, f] : frames_)
+            if (f.page && f.page->doc && !f.page->live_in) owners.emplace_back(f.page, 1);
+        for (const auto& [owner, depth] : owners) {
+            if (!owner || !owner->doc || depth >= 3) continue;
+            std::vector<const web::Node*> todo{owner->doc->root()};
+            for (size_t seen = 0; !todo.empty() && seen < 200000; ++seen) {
+                const web::Node* n = todo.back();
+                todo.pop_back();
+                todo.insert(todo.end(), n->children.rbegin(), n->children.rend());
+                if (!n->isHtml("iframe") || frames_.count(n)) continue;
+                const std::string* src = n->attr("src");
+                const std::string* loading = n->attr("loading");
+                if (!src || src->empty() || n->attr("srcdoc") || (loading && *loading == "lazy")) continue;
+                const std::string url = web::resolveUrl(owner->base, *src);
+                if (!(url.starts_with("http://") || url.starts_with("https://") || (url.starts_with("file:") && owner->url.starts_with("file:"))))
+                    continue;
+                if (frames_.size() >= 32) return;
+                Frame& f = frames_[n];
+                f.src = url;   // (as spliceInto keys it: drawn later, it's the same one)
+                f.url = url;
+                on_frame_(owner, n, url);
+            }
+        }
+    }
+
     // Each <iframe>'s area: its page laid out at that size and drawn there, clipped to it
     // (a frame's own scripts don't run: static frames show, a logo banner, a widget's
     // markup). A frame not asked for yet is asked for.
@@ -4642,6 +4676,7 @@ private:
         if (!page_ || !page_->doc) return;
         static const bool off = std::getenv("XWEB_NO_FRAMES") != nullptr;   // for telling what a frame did
         if (off) return;
+        loadUndrawnFrames();
         bool any = false;
         for (const web::PaintOp& op : layout_.ops)
             if (op.kind == web::PaintKind::Image && op.text == web::kFrameSource) { any = true; break; }
@@ -4696,9 +4731,12 @@ private:
             }
             }
             Frame& f = frames_[op.node];
-            const bool resized = f.page && f.page->script && !f.page->live_in && f.w > 0 && (std::abs(f.w - op.w) > 0.5f || std::abs(f.h - op.h) > 0.5f);
+            // (Its first drawing, if it was loaded undrawn: its scripts were told 300x150.)
+            const float was_w = f.drawn ? f.w : 300, was_h = f.drawn ? f.h : 150;
+            const bool resized = f.page && f.page->script && !f.page->live_in && (std::abs(was_w - op.w) > 0.5f || std::abs(was_h - op.h) > 0.5f);
             f.w = op.w;
             f.h = op.h;
+            f.drawn = true;
             if (resized) {
                 // (Not from inside a layout: its handlers may change the page.)
                 std::weak_ptr<Page> weak = f.page;

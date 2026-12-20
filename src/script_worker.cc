@@ -95,6 +95,10 @@ constexpr const char* kWorkerScope = R"JS(
   }
   for (const [k, v] of [['WorkerGlobalScope', WorkerGlobalScope], ['DedicatedWorkerGlobalScope', DedicatedWorkerGlobalScope]])
     Object.defineProperty(global, k, { value: v, writable: true, configurable: true, enumerable: false });
+  // Its global is a worker scope, not a window: not the window's lookup of elements by
+  // their id either (that has no document here: a name not defined threw).
+  try { Object.setPrototypeOf(global, DedicatedWorkerGlobalScope.prototype); } catch (e) {}
+  try { delete global.Window; } catch (e) {}
   define('name', name);
   define('postMessage', function postMessage(message, transfer) {
     const list = Array.isArray(transfer) ? transfer : (transfer && transfer.transfer) || [];

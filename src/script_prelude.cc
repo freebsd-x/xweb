@@ -11,6 +11,9 @@ extern const char* const kScriptPrelude;
 const char* const kScriptPrelude = R"JS(
 (function (global) {
   'use strict';
+  // What a relative URL is from: the document's base, or in a worker (no document) its
+  // own address.
+  const baseURL = () => (typeof document === 'object' && document ? document.baseURI : location.href);
   const special = { 'http:': '80', 'https:': '443', 'ws:': '80', 'wss:': '443', 'ftp:': '21', 'file:': '' };
   const state = Symbol('url');
   const params = Symbol('params');
@@ -642,7 +645,7 @@ const char* const kScriptPrelude = R"JS(
     constructor(input, init = {}) {
       super();
       const from = input instanceof Request ? input : null;
-      this._url = from ? from.url : new URL(String(input), document.baseURI).href;
+      this._url = from ? from.url : new URL(String(input), baseURL()).href;
       this._method = String(init.method || (from && from.method) || 'GET').toUpperCase();
       this._headers = new Headers(init.headers || (from && from.headers) || undefined);
       this._signal = init.signal || (from && from.signal) || null;
@@ -680,7 +683,7 @@ const char* const kScriptPrelude = R"JS(
     clone() { if (this._used) throw new TypeError('the body has already been read'); const r = new Response(null, this); r[bodyData] = this[bodyData]; r._url = this.url; r._type = this.type; r._redirected = this.redirected; return r; }
     static json(data, init = {}) { const h = new Headers(init.headers); if (!h.has('content-type')) h.set('content-type', 'application/json'); return new Response(JSON.stringify(data), { ...init, headers: h }); }
     static error() { const r = new Response(null, { status: 200 }); r._status = 0; r._type = 'error'; return r; }
-    static redirect(url, status = 302) { return new Response(null, { status, headers: { location: new URL(url, document.baseURI).href } }); }
+    static redirect(url, status = 302) { return new Response(null, { status, headers: { location: new URL(url, baseURL()).href } }); }
     get [Symbol.toStringTag]() { return 'Response'; }
   }
   function abortError(signal) { return signal.reason !== undefined ? signal.reason : domException('The operation was aborted.', 'AbortError'); }
@@ -743,7 +746,7 @@ const char* const kScriptPrelude = R"JS(
     }
     #state(n) { this.#readyState = n; this.#fire('readystatechange'); }
     open(method, url, async = true) {
-      this.#method = String(method).toUpperCase(); this.#url = new URL(String(url), document.baseURI).href;
+      this.#method = String(method).toUpperCase(); this.#url = new URL(String(url), baseURL()).href;
       this.#headers = new Headers(); this.#aborted = false; this.#response = null; this.#status = 0;
       this.#sync = async === false;
       this.#state(1);
@@ -1852,7 +1855,7 @@ const char* const kScriptPrelude = R"JS(
       constructor(url, protocols) {
         super();
         let u;
-        try { u = new URL(String(url), document.baseURI); } catch (e) { throw new DOMException('The URL is invalid.', 'SyntaxError'); }
+        try { u = new URL(String(url), baseURL()); } catch (e) { throw new DOMException('The URL is invalid.', 'SyntaxError'); }
         if (u.protocol === 'http:') u.protocol = 'ws:';
         else if (u.protocol === 'https:') u.protocol = 'wss:';
         if (u.protocol !== 'ws:' && u.protocol !== 'wss:' || u.hash) throw new DOMException('The URL\'s scheme must be ws or wss.', 'SyntaxError');
@@ -1883,7 +1886,7 @@ const char* const kScriptPrelude = R"JS(
     class EventSource extends EventTarget {
       constructor(url, init = {}) {
         super();
-        Object.defineProperties(this, { url: { value: new URL(String(url), document.baseURI).href }, withCredentials: { value: !!init.withCredentials } });
+        Object.defineProperties(this, { url: { value: new URL(String(url), baseURL()).href }, withCredentials: { value: !!init.withCredentials } });
         this._state = 0;
         this.onopen = this.onmessage = this.onerror = null;
         setTimeout(() => { if (this._state !== 2) { this._state = 2; this.dispatchEvent(new Event('error')); } }, 0);
@@ -2273,7 +2276,7 @@ const char* const kScriptPrelude = R"JS(
     const ever = global.__xwebEverNamed;
     delete global.__xwebEverNamed;
     const named = (k) => {
-      if (typeof k !== 'string' || k === '' || !ever(k) || !document.getElementById) return undefined;
+      if (typeof k !== 'string' || k === '' || !ever(k) || typeof document === 'undefined' || !document.getElementById) return undefined;
       const byId = document.getElementById(k);
       if (byId) return byId;
       if (!/^[A-Za-z][\w-]*$/.test(k)) return undefined;
