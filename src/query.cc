@@ -29,13 +29,16 @@ std::string lower(std::string s) {
     return s;
 }
 
+// Whether `word` is one of the space-separated words of `list` (a class attribute's). Found
+// as a substring and its ends checked, not word by word: that went through the whole of
+// each element's class, a character at a time (chosun.com's querySelector for a class it
+// hasn't, 1.5 ms over its 4000 elements, a dozen times a second).
 bool hasWord(const std::string& list, const std::string& word) {
-    size_t i = 0;
-    while (i < list.size()) {
-        while (i < list.size() && std::isspace(static_cast<unsigned char>(list[i]))) ++i;
-        const size_t b = i;
-        while (i < list.size() && !std::isspace(static_cast<unsigned char>(list[i]))) ++i;
-        if (i > b && list.compare(b, i - b, word) == 0 && i - b == word.size()) return true;
+    const auto space = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\v' || c == '\f' || c == '\r'; };
+    if (word.empty() || std::any_of(word.begin(), word.end(), space)) return false;
+    for (size_t at = list.find(word); at != std::string::npos; at = list.find(word, at + 1)) {
+        const size_t end = at + word.size();
+        if ((at == 0 || space(list[at - 1])) && (end == list.size() || space(list[end]))) return true;
     }
     return false;
 }

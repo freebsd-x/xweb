@@ -8,6 +8,7 @@
 #include "xweb/html_parser.h"
 #include "xweb/forms.h"
 #include "xweb/style.h"
+#include "xweb/query.h"
 
 using namespace fbx::xweb;
 
@@ -2475,4 +2476,35 @@ TEST(Values, RelativeColoursAndGradientColourSpaces) {
     EXPECT_EQ(g.stops[0].color, (Color{250, 250, 250, 0}));
     EXPECT_FLOAT_EQ(g.angle, 180);
     EXPECT_FLOAT_EQ(s.of("i").background_layers->images.at(0).gradient->center_x.px, 10);
+}
+
+// querySelector's class and ~= matching: a whole word of the list, wherever it is, with any
+// whitespace around it; not part of a longer one; never an empty word or one with a space.
+TEST(Query, ClassWordsWhole) {
+    auto doc = parseHtml("<!doctype html><body>"
+                         "<p id=a class='x'></p><p id=b class='  wall  x\tbig '></p><p id=c class='membership-wall'></p>"
+                         "<p id=d class='wallpaper wall-x'></p><p id=e class=\"one\ntwo\fthree\"></p><p id=f class=''></p>"
+                         "<p id=g data-k='a b'></p></body>");
+    const auto ids = [&](const char* sel) {
+        const auto parsed = parseSelectors(sel);
+        EXPECT_TRUE(parsed.has_value()) << sel;
+        std::string out;
+        if (!parsed) return out;
+        for (const Node* n : querySelectorAll(doc->root(), *parsed))
+            if (const std::string* id = n->attr("id")) out += *id;
+        return out;
+    };
+    EXPECT_EQ(ids(".x"), "ab");
+    EXPECT_EQ(ids(".wall"), "b");
+    EXPECT_EQ(ids(".big"), "b");
+    EXPECT_EQ(ids(".membership-wall"), "c");
+    EXPECT_EQ(ids(".wall-x"), "d");
+    EXPECT_EQ(ids(".two"), "e");
+    EXPECT_EQ(ids(".three"), "e");
+    EXPECT_EQ(ids(".one.two"), "e");
+    EXPECT_EQ(ids(".nothing"), "");
+    EXPECT_EQ(ids("[class~=wall]"), "b");
+    EXPECT_EQ(ids("[data-k~='a b']"), "");   // (a word with a space in it: never one of them)
+    EXPECT_EQ(ids("[data-k~=b]"), "g");
+    EXPECT_EQ(ids("[class~='']"), "");
 }
