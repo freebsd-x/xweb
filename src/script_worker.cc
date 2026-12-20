@@ -383,6 +383,17 @@ void PageScript::receiveMessage(std::shared_ptr<const CrossMessage> message, con
     s.drainMicrotasks();
 }
 
+void PageScript::receiveSiblingMessage(std::shared_ptr<const CrossMessage> message, const std::string& origin, const std::string& from_name) {
+    Impl& s = *impl_;
+    if (!message) return;
+    Impl::PortHub::get().claim(*message, s.inbox);
+    s.task([&] {
+        s.callGlobal(u"__xwebFrameMessage", {wireTo(s.rt, message->items), Value::string(js::utf16(origin)), Value::null(),
+                                             idsTo(s.rt, message->ports), Value::string(js::utf16(from_name))});
+    });
+    s.drainMicrotasks();
+}
+
 // The page's side: new Worker() starts one; its messages go to its inbox. And a frame's
 // window's postMessage, either way.
 void PageScript::Impl::installWorkers() {
@@ -452,6 +463,25 @@ void PageScript::Impl::installWorkers() {
         m->items = std::move(*w);
         PortHub::get().release(idsFrom(rt, arg(a, 3)), self->inbox, *m);
         post(std::move(m), js::utf8(rt.toStringValue(arg(a, 1))));
+        return Value::undefined();
+    });
+    // __xwebSiblingNames(): the names of the other frames of this frame's page.
+    method(rt.global(), u"__xwebSiblingNames", 0, [self](Runtime& rt, const Value&, Args) {
+        std::vector<Value> out;
+        if (self->host.sibling_names)
+            for (const std::string& n : self->host.sibling_names()) out.push_back(Value::string(js::utf16(n)));
+        return Value::object(rt.newArray(std::move(out)));
+    });
+    // __xwebSiblingPost(name, wire, targetOrigin, ports): to the other frame of this
+    // frame's page by that name.
+    method(rt.global(), u"__xwebSiblingPost", 4, [self](Runtime& rt, const Value&, Args a) {
+        if (!self->host.post_to_sibling) return Value::undefined();
+        std::optional<Wire> w = wireFrom(rt, arg(a, 1));
+        if (!w) rt.throwError("TypeError", "a message that couldn't be sent");
+        auto m = std::make_shared<CrossMessage>();
+        m->items = std::move(*w);
+        PortHub::get().release(idsFrom(rt, arg(a, 3)), self->inbox, *m);
+        self->host.post_to_sibling(js::utf8(rt.toStringValue(arg(a, 0))), std::move(m), js::utf8(rt.toStringValue(arg(a, 2))));
         return Value::undefined();
     });
     // __xwebWorkerStart(id, url, source, name)

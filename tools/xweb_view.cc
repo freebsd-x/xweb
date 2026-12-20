@@ -1224,7 +1224,9 @@ public:
     // Its area's size, as last laid out (0: not yet).
     [[nodiscard]] std::pair<float, float> frameSize(const web::Node* iframe) const {
         const auto it = frames_.find(iframe);
-        return it == frames_.end() ? std::pair<float, float>{0, 0} : std::pair<float, float>{it->second.w, it->second.h};
+        if (it == frames_.end()) return {0, 0};
+        const Frame& f = it->second;
+        return f.w > 0 ? std::pair<float, float>{f.w, f.h} : std::pair<float, float>{f.undrawn_w, f.undrawn_h};
     }
 
     void show(std::shared_ptr<Page> page) {
@@ -3437,11 +3439,13 @@ private:
     void spliceAgain() {
         if (unpainted_) return finishPainting();
         frames_dirty_ = false;
-        if (!own_ops_) return;
+        ++splices_;
+        if (!own_ops_) return layOutUndrawnFrames();   // (none drawn: hidden ones may be there)
         layout_.ops = *own_ops_;
         layout_.images_wanted.resize(own_images_);
         size_t frames_drawn = 0;
         layout_.ops = spliceInto(std::move(layout_.ops), page_, 0, 0, 0, frames_drawn);
+        layOutUndrawnFrames();
         ++layout_gen_;
         ++perf_.frames_only;
         std::vector<std::string> wanted;
@@ -4620,7 +4624,9 @@ private:
         std::string url;                 // what was asked for (src, or where a link took it)
         std::shared_ptr<Page> page;      // once it's here
         float w = 0, h = 0;              // its area, as last laid out
-        bool drawn = false;              // (w, h are its: loaded undrawn, its scripts were told 300x150)
+        bool drawn = false;              // (w, h are its: loaded undrawn, its scripts were told undrawn_w x h)
+        float undrawn_w = 300, undrawn_h = 150;   // laid out at, while it isn't drawn (an <iframe>'s own size)
+        uint64_t drawn_in = 0;           // the splice it was last drawn in
         float x = 0, y = 0;              // (on the page)
         std::vector<web::ElementBox> boxes;   // its page's, in the frame's own coordinates
         std::vector<web::LinkArea> links;
@@ -4633,6 +4639,7 @@ private:
         return nullptr;
     }
     std::map<const web::Node*, Frame> frames_;
+    uint64_t splices_ = 0;   // (spliceFrames, counted)
 
     // A frame is asked for once it's drawn (spliceInto); one that isn't (hidden, out of the
     // page's area, display:none) is loaded all the same, as every browser does: the page's
@@ -4660,10 +4667,64 @@ private:
                     continue;
                 if (frames_.size() >= 32) return;
                 Frame& f = frames_[n];
+                const auto size = [n](const char* a, float d) {
+                    const std::string* v = n->attr(a);
+                    const float x = v ? std::strtof(v->c_str(), nullptr) : 0;
+                    return x >= 1 && x <= 4096 ? x : d;
+                };
+                f.undrawn_w = size("width", 300);
+                f.undrawn_h = size("height", 150);
                 f.src = url;   // (as spliceInto keys it: drawn later, it's the same one)
                 f.url = url;
                 on_frame_(owner, n, url);
             }
+        }
+    }
+
+    // A frame's page laid out at w x h (as it was, if nothing it's laid out from has changed).
+    web::PageLayout layOutFrame(Frame& f, const std::shared_ptr<Page>& child_page, float w, float h, uint64_t live_changes) {
+        Page& child = *child_page;
+        std::vector<std::string> missing_sheets;
+        const auto loader = [&child, &missing_sheets](const std::string& href) {
+            std::string url = web::resolveUrl(child.base, href);
+            const auto it = child.sheets.find(url);
+            if (it != child.sheets.end()) return it->second;
+            // (A live one's come as they're put in it; another's were fetched with it.)
+            if (child.live_in && child.sheets_requested.insert(url).second) missing_sheets.push_back(std::move(url));
+            return std::string{};
+        };
+        // (Unchanged since it was laid out, and nothing it's laid out from either: as it was.)
+        const Frame::LaidFor laid_for{&child, child.changes + (child.live_in ? live_changes : 0), fonts_epoch_, w, h, child.sheets.size(),
+                                      page_ ? page_->images.size() : 0, page_ ? page_->failed_images.size() : 0};
+        static const bool keep_frames = std::getenv("XWEB_NO_FRAME_KEEP") == nullptr;
+        web::PageLayout inner;
+        if (keep_frames && f.laid && f.laid_for == laid_for && f.styles) {
+            inner = *f.laid;
+        } else {
+            auto styles = std::make_shared<web::StyledDocument>(*child.doc, web::css::MediaContext{w, h}, loader,
+                                                                [this](const web::ComputedStyle& st) { return web::chWidth(measurer_, st); }, &child.forms,
+                                                                f.styles && f.laid_for.page == &child ? f.styles.get() : nullptr);
+            inner = web::layoutPage(*child.doc, *styles, measurer_, &images_, w, h, &child.forms);
+            f.styles = styles;
+            f.laid = inner;
+            f.laid_for = laid_for;
+            if (!missing_sheets.empty() && on_sheets_) on_sheets_(child_page, std::move(missing_sheets));
+        }
+        return inner;
+    }
+    // Frames on the page not drawn this time (hidden, out of its area): laid out all the
+    // same, at their size, for their scripts to measure (as every browser does: reCAPTCHA
+    // sized its challenge's words from the hidden frame's, NaN here, so 0px).
+    void layOutUndrawnFrames() {
+        for (auto& [iframe, f] : frames_) {
+            if (f.drawn_in == splices_ || !f.page || !f.page->doc || f.page->live_in) continue;
+            const float w = f.w > 0 ? f.w : f.undrawn_w, h = f.w > 0 ? f.h : f.undrawn_h;
+            web::PageLayout inner = layOutFrame(f, f.page, w, h, 0);
+            f.texts.clear();
+            for (const web::PaintOp& k : inner.ops)
+                if (k.kind == web::PaintKind::Text && k.node && f.texts.size() < 20000) f.texts.emplace_back(k.node, web::ElementRect{k.x, k.y, k.w, k.h});
+            f.boxes = std::move(inner.boxes);
+            f.links = std::move(inner.links);
         }
     }
 
@@ -4676,11 +4737,15 @@ private:
         if (!page_ || !page_->doc) return;
         static const bool off = std::getenv("XWEB_NO_FRAMES") != nullptr;   // for telling what a frame did
         if (off) return;
+        ++splices_;
         loadUndrawnFrames();
         bool any = false;
         for (const web::PaintOp& op : layout_.ops)
             if (op.kind == web::PaintKind::Image && op.text == web::kFrameSource) { any = true; break; }
-        if (!any) return;
+        if (!any) {
+            layOutUndrawnFrames();
+            return;
+        }
         static const bool resplice = std::getenv("XWEB_NO_FRAME_SPLICE") == nullptr;
         if (resplice) {
             own_ops_ = layout_.ops;
@@ -4688,6 +4753,7 @@ private:
         }
         size_t frames_drawn = 0;
         layout_.ops = spliceInto(std::move(layout_.ops), page_, 0, 0, 0, frames_drawn);
+        layOutUndrawnFrames();
     }
     // Ops with each frame's page's put in where its <iframe> is (`owner`: whose ops they
     // are; dx, dy: where its frame is on the page; depth: frames it's in).
@@ -4732,11 +4798,12 @@ private:
             }
             Frame& f = frames_[op.node];
             // (Its first drawing, if it was loaded undrawn: its scripts were told 300x150.)
-            const float was_w = f.drawn ? f.w : 300, was_h = f.drawn ? f.h : 150;
+            const float was_w = f.drawn || f.w > 0 ? f.w : f.undrawn_w, was_h = f.drawn || f.w > 0 ? f.h : f.undrawn_h;
             const bool resized = f.page && f.page->script && !f.page->live_in && (std::abs(was_w - op.w) > 0.5f || std::abs(was_h - op.h) > 0.5f);
             f.w = op.w;
             f.h = op.h;
             f.drawn = true;
+            f.drawn_in = splices_;
             if (resized) {
                 // (Not from inside a layout: its handlers may change the page.)
                 std::weak_ptr<Page> weak = f.page;
@@ -4750,32 +4817,7 @@ private:
             if (!f.page || !f.page->doc || ++frames_drawn > 16) continue;
             std::shared_ptr<Page> child_page = f.page;
             Page& child = *child_page;
-            std::vector<std::string> missing_sheets;
-            const auto loader = [&child, &missing_sheets](const std::string& href) {
-                std::string url = web::resolveUrl(child.base, href);
-                const auto it = child.sheets.find(url);
-                if (it != child.sheets.end()) return it->second;
-                // (A live one's come as they're put in it; another's were fetched with it.)
-                if (child.live_in && child.sheets_requested.insert(url).second) missing_sheets.push_back(std::move(url));
-                return std::string{};
-            };
-            // (Unchanged since it was laid out, and nothing it's laid out from either: as it was.)
-            const Frame::LaidFor laid_for{&child, child.changes + (child.live_in ? live_changes : 0), fonts_epoch_, op.w, op.h, child.sheets.size(),
-                                          page_ ? page_->images.size() : 0, page_ ? page_->failed_images.size() : 0};
-            static const bool keep_frames = std::getenv("XWEB_NO_FRAME_KEEP") == nullptr;
-            web::PageLayout inner;
-            if (keep_frames && f.laid && f.laid_for == laid_for && f.styles) {
-                inner = *f.laid;
-            } else {
-                auto styles = std::make_shared<web::StyledDocument>(*child.doc, web::css::MediaContext{op.w, op.h}, loader,
-                                                                    [this](const web::ComputedStyle& st) { return web::chWidth(measurer_, st); }, &child.forms,
-                                                                    f.styles && f.laid_for.page == &child ? f.styles.get() : nullptr);
-                inner = web::layoutPage(*child.doc, *styles, measurer_, &images_, op.w, op.h, &child.forms);
-                f.styles = styles;
-                f.laid = inner;
-                f.laid_for = laid_for;
-                if (!missing_sheets.empty() && on_sheets_) on_sheets_(child_page, std::move(missing_sheets));
-            }
+            web::PageLayout inner = layOutFrame(f, child_page, op.w, op.h, live_changes);
             f.texts.clear();
             for (const web::PaintOp& k : inner.ops)
                 if (k.kind == web::PaintKind::Text && k.node && f.texts.size() < 20000) f.texts.emplace_back(k.node, web::ElementRect{k.x, k.y, k.w, k.h});
@@ -6715,6 +6757,46 @@ private:
                     if (!iframe || !top || !top->script || !originAllows(target, top->url)) return;
                     top->script->receiveMessage(m, from, iframe);
                     if (dirtied(top)) node_->invalidate(true);
+                });
+            };
+            // Its page's other frames by their names (<iframe name>), and a message to one:
+            // delivered if the target origin allows, its source that frame's name.
+            const auto framesNamed = [this](const std::weak_ptr<Page>& weak, const std::string* only) {
+                std::vector<const web::Node*> out;
+                std::shared_ptr<Page> child = weak.lock();
+                std::shared_ptr<Page> parent = child ? node_->parentOf(child.get()) : nullptr;
+                const web::Node* own = child ? node_->frameOf(child.get()) : nullptr;
+                if (!parent || !parent->doc) return out;
+                std::vector<const web::Node*> todo{parent->doc->root()};
+                for (size_t seen = 0; !todo.empty() && seen < 200000 && out.size() < 64; ++seen) {
+                    const web::Node* n = todo.back();
+                    todo.pop_back();
+                    todo.insert(todo.end(), n->children.rbegin(), n->children.rend());
+                    if (!n->isHtml("iframe") || n == own) continue;
+                    const std::string* name = n->attr("name");
+                    if (name && !name->empty() && (!only || *name == *only)) out.push_back(n);
+                }
+                return out;
+            };
+            host.sibling_names = [framesNamed, weak = std::weak_ptr<Page>(page)] {
+                std::vector<std::string> names;
+                for (const web::Node* n : framesNamed(weak, nullptr)) names.push_back(*n->attr("name"));
+                return names;
+            };
+            host.post_to_sibling = [this, framesNamed, weak = std::weak_ptr<Page>(page), from = webOrigin(page->url)](
+                                       const std::string& name, std::shared_ptr<const web::CrossMessage> m, const std::string& target) {
+                XApplication::post([this, framesNamed, weak, name, m, from, target] {
+                    const std::vector<const web::Node*> found = framesNamed(weak, &name);
+                    std::shared_ptr<Page> child = weak.lock();
+                    const web::Node* own = child ? node_->frameOf(child.get()) : nullptr;
+                    std::shared_ptr<Page> sib = found.empty() ? nullptr : node_->framePage(found.front());
+                    const std::string* own_name = own ? own->attr("name") : nullptr;
+                    if (std::getenv("XWEB_DEBUG_FRAMES"))
+                        std::fprintf(stderr, "[frame] %s -> frame %s (for %s)%s\n", child ? child->url.substr(0, 80).c_str() : "(gone)", name.c_str(), target.c_str(),
+                                     sib && sib->script && originAllows(target, sib->url) ? "" : ", not delivered");
+                    if (!sib || !sib->script || sib->live_in || !originAllows(target, sib->url)) return;
+                    sib->script->receiveSiblingMessage(m, from, own_name ? *own_name : std::string{});
+                    if (dirtied(sib)) node_->frameChanged();
                 });
             };
             // Not the page's: where things are on it, its scrolling, its links. (Its media

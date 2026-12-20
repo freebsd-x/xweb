@@ -2156,6 +2156,9 @@ const char* const kScriptPrelude = R"JS(
   // An <iframe>'s window, as a cross-origin one looks from outside: we don't run what's
   // inside, so messages to it go nowhere, but scripts that post to it carry on.
   const framePost = global.__xwebFramePost, parentPost = global.__xwebParentPost, frameScope = global.__xwebFrameScope;
+  const siblingNames = global.__xwebSiblingNames, siblingPost = global.__xwebSiblingPost;
+  delete global.__xwebSiblingNames;
+  delete global.__xwebSiblingPost;
   delete global.__xwebFrameScope;
   delete global.__xwebFramePost;
   delete global.__xwebParentPost;
@@ -5789,6 +5792,39 @@ const char* const kScriptPrelude = R"JS(
     parentWindow = outer(false);
     // (In a frame itself framed: the page at the top is another window.)
     topWindow = location.ancestorOrigins && location.ancestorOrigins.length > 1 ? outer(true) : parentWindow;
+    // The page's other frames, by their names (parent.frames[name]): windows messages go
+    // to, as one of another origin looks (reCAPTCHA's challenge frame talks to its checkbox's).
+    const siblings = new Map();
+    const sibling = (n) => {
+      let w = siblings.get(n);
+      if (w) return w;
+      w = {
+        postMessage(data, targetOrigin, transfer) {
+          let target = targetOrigin && typeof targetOrigin === 'object' ? targetOrigin.targetOrigin : targetOrigin;
+          target = target === undefined ? '/' : String(target);
+          const ports = portsOf(transfer || targetOrigin);
+          if (typeof siblingPost === 'function') siblingPost(n, wire.encode(data, ports), target === '/' ? location.origin : target, ports.map(sendPort));
+        },
+        focus() {}, blur() {}, close() {},
+        get closed() { return false; }, get length() { return 0; }, get opener() { return null; },
+        get parent() { return parentWindow; }, get top() { return topWindow; },
+        get location() { throw domException("Blocked a frame from accessing a cross-origin frame.", 'SecurityError'); },
+        get document() { throw domException("Blocked a frame from accessing a cross-origin frame.", 'SecurityError'); },
+      };
+      for (const k of ['self', 'window', 'frames']) Object.defineProperty(w, k, { get() { return w; }, configurable: true });
+      if (siblings.size < 64) siblings.set(n, w);
+      return w;
+    };
+    global.__xwebSibling = sibling;
+    const names = () => (typeof siblingNames === 'function' ? siblingNames() : []);
+    const named = (t, k) => typeof k === 'string' && k !== '' && !Reflect.has(t, k) && names().includes(k);
+    const withFrames = (w) => new Proxy(w, {
+      get(t, k, r) { return named(t, k) ? sibling(k) : Reflect.get(t, k, r); },
+      has(t, k) { return Reflect.has(t, k) || named(t, k); },
+    });
+    const wasTop = topWindow === parentWindow;
+    parentWindow = withFrames(parentWindow);
+    if (wasTop) topWindow = parentWindow;
     for (const w of new Set([parentWindow, topWindow])) {
       for (const k of ['self', 'window', 'frames']) Object.defineProperty(w, k, { get() { return w; }, configurable: true });
       Object.defineProperty(w, 'parent', { get() { return topWindow; }, configurable: true });   // (frames go 3 deep at most: near enough)
@@ -5799,12 +5835,14 @@ const char* const kScriptPrelude = R"JS(
     Object.defineProperty(global, 'frameElement', { value: null, writable: true, configurable: true, enumerable: true });
   }
   // A message from the page this one's framed in, or from a frame of this one: a task.
-  Object.defineProperty(global, '__xwebFrameMessage', { value: (items, origin, iframe, ids = []) => {
+  const siblingOf = global.__xwebSibling;
+  delete global.__xwebSibling;
+  Object.defineProperty(global, '__xwebFrameMessage', { value: (items, origin, iframe, ids = [], fromSibling) => {
     const ports = ids.map(takePort);
     let data;
     try { data = wire.decode(items, ports); } catch (e) { return; }
     queueTask(() => {
-      const source = iframe ? iframe.contentWindow : parentWindow;
+      const source = typeof fromSibling === 'string' && siblingOf ? siblingOf(fromSibling) : iframe ? iframe.contentWindow : parentWindow;
       global.dispatchEvent(new MessageEvent('message', { data, origin, source, lastEventId: '', ports }));
     });
   }, configurable: true });
