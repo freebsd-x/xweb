@@ -6,8 +6,7 @@
 
 #include <algorithm>
 #include <optional>
-#include <unordered_map>
-#include <unordered_set>
+#include <span>
 #include <cstdio>
 #include <cstdlib>
 #include <cstddef>
@@ -204,8 +203,15 @@ public:
     Compiler(const std::vector<uint32_t>& ops, const std::vector<uint32_t>& starts, const std::vector<uint64_t>& consts, const Helpers& helpers,
              const Layout& layout, const Place* places, const std::vector<uint32_t>& avoid, const std::vector<Inline>& inlines, const Caches& caches)
         : ops_(ops), starts_(starts), consts_(consts), helpers_(helpers), layout_(layout), places_(places), caches_(caches),
-          avoid_(avoid.begin(), avoid.end()), a_(own_) {
-        for (const Inline& in : inlines) inlines_[in.pc] = &in;
+          a_(own_) {
+        // (By instruction: arrays, not hash tables, which cost more than the rest of a
+        // compile of a big function, and some are compiled several times.)
+        avoid_.assign(ops.size() + 1, 0);
+        for (const uint32_t pc : avoid) if (pc < avoid_.size()) avoid_[pc] = 1;
+        if (!inlines.empty()) {
+            inlines_.assign(ops.size() + 1, nullptr);
+            for (const Inline& in : inlines) if (in.pc < inlines_.size()) inlines_[in.pc] = &in;
+        }
     }
     // A callee's, done in place (inlineCall): into the caller's code.
     // Its registers (rbx) are followed by its closure and its `this` (an object).
@@ -278,6 +284,8 @@ public:
 
         size_t fast = 0;
         std::vector<uint32_t> fast_at;
+        succ_from_.assign(ops_.size() + 1, 0);
+        succ_to_.assign(ops_.size() + 1, 0);
         for (size_t i = 0; i < starts_.size(); ++i) {
             const uint32_t pc = starts_[i];
             at[pc] = static_cast<int32_t>(a_.pos());
@@ -285,15 +293,16 @@ public:
             exits_here_.clear();
             releases_here_.clear();
             const size_t jumps_before = jumps_.size();
-            if (!avoid_.count(pc) && op(pc)) {
+            if (!avoided(pc) && op(pc)) {
                 fast_at.push_back(pc);
                 is_fast[pc] = 1;
                 // Where it goes on: where it jumps, and the next instruction unless it
                 // only jumps.
-                std::vector<uint32_t>& next = succ_[pc];
-                for (size_t j = jumps_before; j < jumps_.size(); ++j) next.push_back(jumps_[j].second);
+                succ_from_[pc] = static_cast<uint32_t>(succ_.size());
+                for (size_t j = jumps_before; j < jumps_.size(); ++j) succ_.push_back(jumps_[j].second);
                 const Opc k = static_cast<Opc>(ops_[pc]);
-                if (k != OpJump && k != OpJumpIfTrue && k != OpJumpIfFalse && i + 1 < starts_.size()) next.push_back(starts_[i + 1]);
+                if (k != OpJump && k != OpJumpIfTrue && k != OpJumpIfFalse && i + 1 < starts_.size()) succ_.push_back(starts_[i + 1]);
+                succ_to_[pc] = static_cast<uint32_t>(succ_.size());
                 ++fast;
                 // Its guards' way out (the interpreter runs it), and its register let go of.
                 if (!exits_here_.empty() || !releases_here_.empty()) {
@@ -335,7 +344,7 @@ public:
             std::vector<size_t> index(ops_.size() + 1, 0);   // an instruction's place in starts_
             for (size_t i = 0; i < starts_.size(); ++i) index[starts_[i]] = i;
             for (uint32_t pc : fast_at)
-                for (uint32_t t : succ_[pc]) {
+                for (const uint32_t t : succ(pc)) {
                     if (t > pc) continue;   // a back edge: the loop t..pc
                     bool all = true;
                     for (size_t k = index[t]; k <= index[pc] && all; ++k) all = fast[starts_[k]] != 0;
@@ -343,15 +352,14 @@ public:
                     for (size_t k = index[t]; k <= index[pc]; ++k) entry[starts_[k]] = at[starts_[k]];
                 }
             // Straight on: the least that follow (forward only), from the end back.
-            std::unordered_map<uint32_t, uint32_t> run;
+            std::vector<uint32_t> run(ops_.size() + 1, 0);   // (0: not fast, as an end)
             for (size_t i = fast_at.size(); i-- > 0;) {
                 const uint32_t pc = fast_at[i];
                 uint32_t least = kRun;
-                for (uint32_t t : succ_[pc]) {
-                    const auto it = t > pc ? run.find(t) : run.end();   // (a back edge: as an end)
-                    least = std::min(least, it == run.end() ? 0u : it->second);
-                }
-                if (succ_[pc].empty()) least = 0;
+                const std::span<const uint32_t> next = succ(pc);
+                for (const uint32_t t : next)
+                    least = std::min(least, t > pc && t < run.size() ? run[t] : 0u);   // (a back edge: as an end)
+                if (next.empty()) least = 0;
                 run[pc] = std::min<uint32_t>(least + 1, kRun);
                 if (run[pc] >= kRun) entry[pc] = at[pc];
             }
@@ -378,8 +386,9 @@ private:
     const Layout& layout_;
     const Place* places_;
     Caches caches_;
-    std::unordered_set<uint32_t> avoid_;
-    std::unordered_map<uint32_t, const Inline*> inlines_;
+    std::vector<uint8_t> avoid_;               // by instruction: not to be compiled (empty: none)
+    std::vector<const Inline*> inlines_;       // by instruction: a call done in place (empty: none)
+    bool avoided(uint32_t pc) const { return pc < avoid_.size() && avoid_[pc]; }
     Asm own_;
     Asm& a_;
     const Inline* in_place_ = nullptr;   // done in place in a caller (inlineCall): what it can't do, the call does
@@ -388,7 +397,12 @@ private:
     std::vector<size_t> exits_here_;
     std::vector<std::pair<size_t, uint32_t>> releases_here_;
     std::vector<std::pair<size_t, uint32_t>> jumps_;
-    std::unordered_map<uint32_t, std::vector<uint32_t>> succ_;
+    // Where each compiled instruction goes on: succ_[succ_from_[pc] .. succ_to_[pc]).
+    std::vector<uint32_t> succ_, succ_from_, succ_to_;
+    std::span<const uint32_t> succ(uint32_t pc) const {
+        if (pc >= succ_from_.size()) return {};
+        return std::span<const uint32_t>(succ_).subspan(succ_from_[pc], succ_to_[pc] - succ_from_[pc]);
+    }
     static constexpr uint32_t kRun = 16;
 
     static int32_t reg(uint32_t i) { return static_cast<int32_t>(i * 8); }
@@ -877,10 +891,10 @@ private:
             case OpStoreCap: return callOut(helpers_.store_cap, pc);
             case OpInitCap: return callOut(helpers_.init_cap, pc);
             case OpCall: {
-                const auto it = inlines_.find(pc);
-                if (it != inlines_.end() && layout_.calls && helpers_.call) {
+                const Inline* in = pc < inlines_.size() ? inlines_[pc] : nullptr;
+                if (in && layout_.calls && helpers_.call) {
                     const size_t mark = a_.pos();
-                    if (inlineCall(o, pc, *it->second)) return true;
+                    if (inlineCall(o, pc, *in)) return true;
                     a_.b.resize(mark);   // (it couldn't be: called)
                     exits_here_.clear();
                     releases_here_.clear();

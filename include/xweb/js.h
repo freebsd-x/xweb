@@ -324,6 +324,9 @@ public:
     // its own keys).
     Shape* with(const PropertyKey& key, size_t hash);
     [[nodiscard]] const Shape* parent() const noexcept { return parent_; }
+    // Whether any of its keys is a symbol (the collector marks those; when none is, it
+    // needn't list the keys at all).
+    [[nodiscard]] bool symbolKeys() const noexcept { return symbol_keys_; }
     static constexpr uint32_t kMaxKeys = 64;
     static constexpr uint32_t kMaxFirstKeys = 8192;
     static constexpr uint32_t kMaxSecondKeys = 2048;
@@ -333,6 +336,7 @@ private:
     Shape* parent_ = nullptr;
     PropertyKey key_;     // the last added
     uint32_t count_ = 0;
+    bool symbol_keys_ = false;
     // Its keys in order, and an index of them when there are many: made when first asked.
     mutable std::vector<const PropertyKey*> keys_;
     mutable std::vector<uint32_t> idx_;
@@ -868,6 +872,9 @@ public:
     // interpreter's heap buffers (TempRoots) and the embedder's (host_roots).
     void collectGarbage();
     [[nodiscard]] size_t heapSize() const noexcept { return cells_.size(); }
+    // The heap's size after the last collection, whatever ran it (mid-script or between
+    // tasks): what the embedder's own collections measure growth from.
+    [[nodiscard]] size_t liveAfterGc() const noexcept { return live_after_gc_; }
     // Called by the interpreter where a collection may run mid-script (a loop's next
     // round, a call's start): it does once the heap has grown enough, unless C++ that
     // holds values where the collector can't see them is on the stack (NoGc).
@@ -983,6 +990,7 @@ private:
     std::vector<Cell*> cells_;
     size_t cells_sorted_ = 0;   // so many of cells_, from the start, by address
     size_t allocations_ = 0;
+    size_t live_after_gc_ = 0;
     size_t gc_next_ = 500'000;   // the heap size at which a safe point collects
     size_t external_since_gc_ = 0;
     void collectMidScript();

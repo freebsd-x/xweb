@@ -2683,17 +2683,20 @@ std::optional<double> PageScript::rest(double quiet_ms) {
     // A collection holds the page up (some 50 ms for a news page's), so only while nobody's
     // using it, and once it has loaded.
     constexpr double kQuiet = 2000, kAfterLoad = 3000, kOften = 5000, kSeldom = 120'000;
+    // Not until the heap has grown by half what was live (100,000 cells at least): a
+    // collection costs by what's live, not by what it frees (YouTube's, 600,000 live,
+    // took 230 ms each 5 s to free a fifth, while its video played).
     constexpr size_t kGrowth = 100'000;
     static const bool never = std::getenv("XWEB_NO_REST") != nullptr;   // (for comparing)
     Impl& s = *impl_;
-    if (never || s.parsing || s.load_waits || s.rt.heapSize() < s.live_after_gc + kGrowth) return std::nullopt;
+    const size_t live = s.rt.liveAfterGc();
+    if (never || s.parsing || s.load_waits || s.rt.heapSize() < live + std::max(kGrowth, live / 2)) return std::nullopt;
     const double now = s.now();
     if (s.rest_at < 0) s.rest_at = now + kAfterLoad;
     if (const double wait = std::max(s.rest_at - now, kQuiet - quiet_ms); wait > 0) return wait;
     const size_t before = s.rt.heapSize();
     s.rt.collectGarbage();
-    s.live_after_gc = s.rt.heapSize();
-    s.rest_every = before - s.live_after_gc < before / 8 ? std::min(s.rest_every * 2, kSeldom) : kOften;
+    s.rest_every = before - s.rt.liveAfterGc() < before / 8 ? std::min(s.rest_every * 2, kSeldom) : kOften;
     s.rest_at = s.now() + s.rest_every;
     return std::nullopt;
 }

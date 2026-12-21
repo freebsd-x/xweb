@@ -660,7 +660,6 @@ struct PageScript::Impl {
     int next_socket = 1;
     std::shared_ptr<bool> alive = std::make_shared<bool>(true);
     int next_timer = 1;
-    size_t live_after_gc = 0;
     double rest_at = -1;        // when rest() may collect next (-1: not asked yet)
     double rest_every = 5000;   // and how long after that again: longer while it frees little
 
@@ -733,9 +732,10 @@ struct PageScript::Impl {
 
     void collect() {
         // (A page's start makes 250,000 before it's first shown, and most are kept: no time for it.)
-        if (rt.heapSize() < live_after_gc * 2 + 500'000) return;
+        // (From the last collection's, mid-script ones too: measured from an older one, it
+        // collected again when there was next to nothing to free, 150 ms on YouTube.)
+        if (rt.heapSize() < rt.liveAfterGc() * 2 + 500'000) return;
         rt.collectGarbage();   // the page's own values come from host_roots
-        live_after_gc = rt.heapSize();
     }
 
     // ── Wrappers ──

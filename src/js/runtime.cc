@@ -214,6 +214,7 @@ Shape* Shape::with(const PropertyKey& key, size_t hash) {
     s->key_ = key;
     (void)Object::keyHash(s->key_);
     s->count_ = count_ + 1;
+    s->symbol_keys_ = symbol_keys_ || key.symbol != nullptr;
     next_.emplace_back(hash, std::move(s));
     // Many ways on: found by hash, not one by one.
     if (next_.size() > 16 && next_idx_.size() < next_.size() * 2) {
@@ -1522,12 +1523,23 @@ void Runtime::collect(bool mid_script) {
         } else if (c->cell_kind == Cell::Kind::Object) {
             auto* o = static_cast<Object*>(c);
             markCell(o->prototype);
-            o->forEachOwn([&](const PropertyKey& k, const Property& p) {
-                if (k.symbol) markCell(k.symbol);
-                markValue(p.value);
-                markCell(p.getter);
-                markCell(p.setter);
-            });
+            if (const Shape* sh = o->shape(); sh && !sh->symbolKeys()) {
+                // (Its values alone: listing a shape's keys makes it build its index, which
+                // most never otherwise need.)
+                for (size_t i = 0, n = o->shapedCount(); i < n; ++i) {
+                    const Property& p = o->slot(i);
+                    markValue(p.value);
+                    markCell(p.getter);
+                    markCell(p.setter);
+                }
+            } else {
+                o->forEachOwn([&](const PropertyKey& k, const Property& p) {
+                    if (k.symbol) markCell(k.symbol);
+                    markValue(p.value);
+                    markCell(p.getter);
+                    markCell(p.setter);
+                });
+            }
             for (const Value& v : o->elements) markValue(v);
             markCell(o->bound_target);
             if (o->bound) {
@@ -1609,6 +1621,7 @@ void Runtime::collect(bool mid_script) {
     // The scopes calls keep off the heap aren't swept, so their marks are cleared here.
     for (Env* e : owned_stack) e->marked = false;
     allocations_ = cells_.size();
+    live_after_gc_ = cells_.size();
     gc_next_ = std::max(cells_.size() * 2, cells_.size() + gc_min_growth);
     external_since_gc_ = 0;
 }
