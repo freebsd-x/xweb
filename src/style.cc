@@ -3921,18 +3921,31 @@ private:
                         }
                         continue;
                     }
-                    // Or in a class or a tag: likewise (youtube.com's 22 :has()s asked of
-                    // each ancestor of what changed walked its page 1200 times a restyle, 18 ms).
-                    if (const uint32_t end = endOf(a); end && has_ends_.count(end)) {
-                        indexEnds();
-                        if (const auto at = places_.find(el); at != places_.end()) {
-                            const auto& all = by_end_[end];
-                            const auto [from, to] = at->second;
-                            for (auto it = std::upper_bound(all.begin(), all.end(), from, [](uint32_t p, const auto& e) { return p < e.first; });
-                                 it != all.end() && it->first < to && !hit && fuel_-- > 0; ++it)
-                                hit = matchComplex(it->second, a);
-                            continue;
+                    // `:has(> .x)`: its children only.
+                    if (a.parts.size() == 2 && a.parts[1].combinator == Combinator::Child) {
+                        for (const Node* c : el->children) {
+                            if (hit || fuel_-- <= 0) break;
+                            hit = c->isElement() && matchComplex(c, a);
                         }
+                        continue;
+                    }
+                    // Ending in a class or a tag: only where there's one with it (youtube.com's
+                    // 22 :has()s asked of each ancestor of what changed walked its page 1200
+                    // times a restyle, 18 ms).
+                    if (const uint32_t end = endOf(a); end && has_ends_.count(end)) {
+                        const uint64_t bit = endBit(end);
+                        std::vector<const Node*> into{el};
+                        while (!into.empty() && !hit && fuel_-- > 0) {
+                            const Node* n = into.back();
+                            into.pop_back();
+                            if (!(under(n).ends & bit)) continue;
+                            for (const Node* c : n->children) {
+                                if (hit || !c->isElement()) continue;
+                                hit = matchComplex(c, a);
+                                into.push_back(c);
+                            }
+                        }
+                        continue;
                     }
                 }
                 std::vector<const Node*> todo;
@@ -7712,14 +7725,66 @@ private:
     }
 
     // Everything under a node a :has() could look at (descendants, and through the
-    // parent, later siblings and theirs).
-    uint64_t subtreePrint(const Node* n) {
-        if (const auto it = subtree_prints_.find(n); it != subtree_prints_.end()) return it->second;
-        uint64_t h = 0x5EED;
-        for (const Node* c : n->children)
-            if (c->isElement()) h = mix(mix(h, ownPrint(c)), subtreePrint(c));
-        subtree_prints_[n] = h;
-        return h;
+    // parent, later siblings and theirs); and which of what :has()s look for (endBit) is there.
+    struct Under {
+        uint64_t print = 0x5EED, ends = 0;
+    };
+    // By node. Kept from one restyle to the next (Again), but for what's around and in what
+    // changed (forget): youtube.com's 4000 elements gone through each time were 10 of a
+    // restyle's 13 ms.
+    using UnderMap = std::unordered_map<const Node*, Under>;
+    std::shared_ptr<UnderMap> under_ = std::make_shared<UnderMap>();
+    Under under(const Node* n) {
+        if (const auto it = under_->find(n); it != under_->end()) return it->second;
+        Under u;
+        for (const Node* c : n->children) {
+            if (!c->isElement()) continue;
+            const Under in = under(c);
+            u.print = mix(mix(u.print, ownPrint(c)), in.print);
+            u.ends |= in.ends | endsOf(c);
+        }
+        (*under_)[n] = u;
+        return u;
+    }
+    uint64_t subtreePrint(const Node* n) { return under(n).print; }
+    // Of `n`, changed: what's in it too (`all`: a child put in may have been changed while
+    // out of the page, which nobody's told of), and in each it's in.
+    void forget(const Node* n, bool all) {
+        for (const Node* p = n->parent; p; p = p->parent) under_->erase(p);
+        if (!all) return;
+        std::vector<const Node*> todo{n};
+        while (!todo.empty()) {
+            const Node* e = todo.back();
+            todo.pop_back();
+            under_->erase(e);
+            if (e->shadow_root) todo.push_back(e->shadow_root);
+            todo.insert(todo.end(), e->children.begin(), e->children.end());
+        }
+    }
+    // One of 64 for each of has_ends_ (more share them: then it's only looked for in vain).
+    std::unordered_map<uint32_t, uint64_t> end_bits_;
+    uint64_t endBit(uint32_t end) {
+        if (end_bits_.empty()) {
+            std::vector<uint32_t> all(has_ends_.begin(), has_ends_.end());
+            std::sort(all.begin(), all.end());
+            for (size_t i = 0; i < all.size(); ++i) end_bits_[all[i]] = 1ull << (i % 64);
+        }
+        const auto it = end_bits_.find(end);
+        return it == end_bits_.end() ? 0 : it->second;
+    }
+    uint64_t endsOf(const Node* el) {
+        if (has_ends_.empty()) return 0;
+        uint64_t ends = endBit(featureHash('t', lower(el->name)));
+        if (const std::string* cls = el->attr("class")) {
+            const std::string_view list = *cls;
+            for (size_t i = 0; i < list.size();) {
+                while (i < list.size() && isWsChar(list[i])) ++i;
+                const size_t b = i;
+                while (i < list.size() && !isWsChar(list[i])) ++i;
+                if (i > b) ends |= endBit(featureHash('c', list.substr(b, i - b)));
+            }
+        }
+        return ends;
     }
 
     // What a :has() asked of this element could see; of a host, its shadow tree too.
@@ -7912,7 +7977,6 @@ private:
     // The per-element maps below, from one pool let go at once: freeing them node by node
     // was a quarter of a restyle of 11st.co.kr's 8800 elements.
     std::pmr::monotonic_buffer_resource pool_{size_t{1} << 20};
-    std::pmr::unordered_map<const Node*, uint64_t> subtree_prints_{&pool_};
     const StyledDocument* previous_ = nullptr;
     std::pmr::unordered_map<const Node*, uint64_t> own_prints_{&pool_}, trait_prints_{&pool_}, preceding_prints_{&pool_},
         following_exact_{&pool_}, following_any_{&pool_};
@@ -8015,49 +8079,6 @@ private:
                 if (x.kind == kind) return featureHash(kind == SimpleKind::Class ? 'c' : 't', kind == SimpleKind::Class ? x.name : lower(x.name));
         return 0;
     }
-    // The document's elements with what :has()s look for (has_ends_), in tree order, each with
-    // its place; and where each element's own place is, and the end of what's in it. (Not
-    // shadow trees': those are walked. Made once a run, as the IDs' are.)
-    void indexEnds() {
-        if (ends_indexed_) return;
-        ends_indexed_ = true;
-        uint32_t place = 0;
-        std::vector<std::pair<const Node*, bool>> todo{{doc_.root(), false}};
-        std::vector<uint32_t> found;
-        while (!todo.empty()) {
-            const auto [n, done] = todo.back();
-            if (done) {
-                todo.pop_back();
-                places_[n].second = place + 1;
-                continue;
-            }
-            todo.back().second = true;
-            ++place;
-            places_[n].first = place;
-            if (n->isElement()) {
-                found.clear();
-                const auto look = [&](uint32_t feature) {
-                    if (has_ends_.count(feature) && std::find(found.begin(), found.end(), feature) == found.end()) found.push_back(feature);
-                };
-                look(featureHash('t', lower(n->name)));
-                if (const std::string* cls = n->attr("class")) {
-                    const std::string_view list = *cls;
-                    for (size_t i = 0; i < list.size();) {
-                        while (i < list.size() && isWsChar(list[i])) ++i;
-                        const size_t b = i;
-                        while (i < list.size() && !isWsChar(list[i])) ++i;
-                        if (i > b) look(featureHash('c', list.substr(b, i - b)));
-                    }
-                }
-                for (const uint32_t f : found) by_end_[f].emplace_back(place, n);
-            }
-            for (auto it = n->children.rbegin(); it != n->children.rend(); ++it)
-                if ((*it)->isElement()) todo.emplace_back(*it, false);
-        }
-    }
-    bool ends_indexed_ = false;
-    std::pmr::unordered_map<const Node*, std::pair<uint32_t, uint32_t>> places_{&pool_};
-    std::unordered_map<uint32_t, std::vector<std::pair<uint32_t, const Node*>>> by_end_;
     std::unordered_map<std::string, std::vector<const Node*>> by_id_;
 };
 
@@ -8219,6 +8240,13 @@ std::unique_ptr<StyledDocument> StyledDocument::withStyleAttributes(const std::v
         return nullptr;
     }
     StyleResolver resolver(doc, *out, loader, previous, StyleResolver::Again{});
+    if (previous.under_) {
+        resolver.under_ = std::static_pointer_cast<StyleResolver::UnderMap>(previous.under_);
+        for (const Node* n : changed) resolver.forget(n, false);
+        for (const Node* n : attributes) resolver.forget(n, true);
+        // (Those of what's gone from the page.)
+        if (resolver.under_->size() > 2 * out->styles_.size() + 5000) resolver.under_->clear();
+    }
     const auto t0 = std::chrono::steady_clock::now();
     if (!resolver.restyle(changed, attributes)) {
         if (dbg) std::fprintf(stderr, "[restyle] not in part: %s\n", resolver.why_not_);
@@ -8227,6 +8255,7 @@ std::unique_ptr<StyledDocument> StyledDocument::withStyleAttributes(const std::v
     if (dbg)
         std::fprintf(stderr, "[restyle] in part: %zu + %zu changed, %zu styled, %zu kept, %zu skipped, %.1f ms\n", changed.size(), attributes.size(), resolver.dbg_visited_,
                      resolver.dbg_kept_, resolver.dbg_skipped_, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    out->under_ = resolver.under_;
     out->checkReuse(doc, loader);
     return out;
 }

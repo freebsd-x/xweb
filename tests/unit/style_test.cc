@@ -2424,7 +2424,39 @@ TEST(Restyle, AnchorlessHasInPartAtRandom) {
     EXPECT_GT(parts, tried * 3 / 4);
 }
 
-// What a rule's :has() finds (by the elements' places, for a class or a tag) is what
+// What's in each element is kept from one restyle to the next: of one taken out, changed
+// while out of the page (which nobody's told of) and put back, it isn't.
+TEST(Restyle, ChangedWhileOutOfThePage) {
+    auto doc = parseHtml(R"(<!doctype html><style>
+        .list :has(.icon) { color: rgb(4, 5, 6) }
+        .list:has(.open) { font-size: 25px }
+      </style>
+      <div id=box class=list><section id=slot><b id=b><i id=i><u id=u>y</u></i></b></section><em id=other>n</em></div>)");
+    auto styles = std::make_unique<StyledDocument>(*doc, css::MediaContext{800, 600});
+    Node* const box = elementById(*doc, "box");
+    Node* const slot = elementById(*doc, "slot");
+    Node* const b = elementById(*doc, "b");
+    Node* const u = elementById(*doc, "u");
+    const auto restyle = [&](const std::vector<const Node*>& told, const char* step) {
+        auto made = StyledDocument::withStyleAttributes({}, told, *doc, css::MediaContext{800, 600}, StyledDocument::SheetLoader{},
+                                                        StyledDocument::ChMeasure{}, nullptr, *styles);
+        ASSERT_TRUE(made) << step;
+        styles = std::move(made);
+        expectSameAsFresh(*doc, *styles, step);
+    };
+    restyle({u}, "nothing yet");
+    for (const char* cls : {"icon", "open", "", "icon"}) {
+        slot->remove(b);
+        restyle({slot}, "taken out");
+        setAttribute(u, "class", cls);   // (not told)
+        slot->insertBefore(b, nullptr);
+        restyle({slot}, "put back");
+        EXPECT_EQ(styles->styleOf(slot)->color, (std::string_view(cls) == "icon" ? Color{4, 5, 6, 255} : Color{0, 0, 0, 255})) << cls;
+        EXPECT_EQ(styles->styleOf(box)->font_size, std::string_view(cls) == "open" ? 25 : 16) << cls;
+    }
+}
+
+// What a rule's :has() finds (by what's kept of each element, for a class or a tag) is what
 // querySelector's does, which walks what's in each.
 TEST(Restyle, HasFindsWhatQueriesDo) {
     uint32_t seed = std::getenv("FUZZ_SEED") ? static_cast<uint32_t>(std::atoi(std::getenv("FUZZ_SEED"))) : 41;

@@ -615,6 +615,7 @@ private:
     std::unordered_map<const Node*, uint64_t> has_prints_;
     uint64_t index_id_ = 0;   // its rules' lineage (StyleResolver::Cached)
     std::shared_ptr<const void> index_kept_;
+    std::shared_ptr<void> under_;   // what's in each element, for the next restyle in part (StyleResolver::under)
     bool reusable_ = false;
     bool uses_has_ = true;   // (till known not to)
     bool uses_counters_ = false;   // a counter-reset, -set, -increment or counter() somewhere
