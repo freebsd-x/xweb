@@ -1949,6 +1949,83 @@ TEST(Keep, MovedEmptyBoxesPaintedAlone) {
     EXPECT_EQ(patched, 12);   // (every step: none laid out or painted whole)
 }
 
+// A line of a rolling list, text and all, slid up and faded in (daum.net's trend list,
+// each of its frames painting the whole page): painted again alone, with what's in it, as
+// laying it all out would paint it. One holding a positioned box (painted apart from it)
+// is painted whole, rightly too.
+TEST(Keep, MovedBoxesWithContentsPaintedAlone) {
+    std::string steps;
+    for (int k = 0; k <= 10; ++k)
+        steps += ".link[data-k='" + std::to_string(k) + "']{transform:translateY(" + std::to_string(30 - k * 3) + "px);opacity:" + std::to_string(0.05 + k / 11.0) + "}";
+    auto doc = parseHtml("<!doctype html><style>ol{margin:0;padding:0;list-style:none} .link{display:flex;align-items:center;height:32px}"
+                         " .num{width:20px} #holder{transform:translate(2px,2px);position:relative} #pinned{position:absolute;left:4px;top:4px;width:10px;height:10px;background:red}"
+                         + steps + "</style><body><p>Above</p><ol><li><a class=link id=l1 data-k=0 href=#><span class=num>1</span><span class=tit>Trend one</span></a></li>"
+                         "<li><a class=link href=#><span class=num>2</span><span class=tit>Trend two</span></a></li></ol>"
+                         "<div id=holder>held <i>text</i><span id=pinned></span></div><p>Below</p></body>");
+    const auto byId = [&](const char* id) {
+        std::vector<Node*> todo{doc->root()};
+        while (!todo.empty()) {
+            Node* n = todo.back();
+            todo.pop_back();
+            if (const std::string* v = n->attr("id"); v && *v == id) return n;
+            for (Node* k : n->children) todo.push_back(k);
+        }
+        return static_cast<Node*>(nullptr);
+    };
+    Node* link = byId("l1");
+    Node* holder = byId("holder");
+    ASSERT_TRUE(link && holder);
+    const auto set = [](Node* n, const char* name, const std::string& v) {
+        for (Attribute& a : n->attrs)
+            if (a.name == name) {
+                a.value = v;
+                return;
+            }
+        n->attrs.push_back({name, v});
+    };
+    LayoutState state;
+    FixedText text;
+    auto styles = std::make_unique<StyledDocument>(*doc, css::MediaContext{400, 300}, StyledDocument::SheetLoader{}, StyledDocument::ChMeasure{}, nullptr, nullptr);
+    std::optional<PageLayout> last = layoutPage(*doc, *styles, text, nullptr, 400, 300, nullptr, &state);
+    int patched = 0, link_only = 0;
+    for (int step = 1; step <= 10; ++step) {
+        set(link, "data-k", std::to_string(step));
+        const bool also_holder = step % 3 == 0;   // (its positioned box: the page painted whole)
+        if (also_holder) set(holder, "style", "transform:translate(" + std::to_string(2 + step) + "px,2px)");
+        else ++link_only;
+        auto next = std::make_unique<StyledDocument>(*doc, css::MediaContext{400, 300}, StyledDocument::SheetLoader{}, StyledDocument::ChMeasure{}, nullptr, styles.get());
+        PageLayout previous = *last;
+        std::optional<PageLayout> a = repaintPage(*doc, *next, text, nullptr, 400, 300, nullptr, state, &previous, false, nullptr);
+        ASSERT_TRUE(a) << step;
+        if (previous.ops.empty()) ++patched;   // (the last page, given back)
+        styles = std::move(next);
+        const PageLayout b = layoutPage(*doc, *styles, text, nullptr, 400, 300);
+        ASSERT_EQ(a->ops.size(), b.ops.size()) << step;
+        for (size_t i = 0; i < b.ops.size(); ++i) {
+            const PaintOp &p = a->ops[i], &q = b.ops[i];
+            ASSERT_EQ(static_cast<int>(p.kind), static_cast<int>(q.kind)) << step << " op " << i;
+            ASSERT_EQ(p.text, q.text) << step << " op " << i;
+            ASSERT_NEAR(p.x, q.x, 0.01) << step << " op " << i;
+            ASSERT_NEAR(p.y, q.y, 0.01) << step << " op " << i;
+            ASSERT_NEAR(p.w, q.w, 0.01) << step << " op " << i;
+            ASSERT_TRUE(p.color == q.color) << step << " op " << i;
+            ASSERT_NEAR(p.opacity, q.opacity, 1e-4) << step << " op " << i;
+            for (float Matrix::* f : {&Matrix::a, &Matrix::b, &Matrix::c, &Matrix::d, &Matrix::e, &Matrix::f})
+                ASSERT_NEAR(p.transform.*f, q.transform.*f, 1e-3) << step << " op " << i;
+        }
+        ASSERT_EQ(a->boxes.size(), b.boxes.size()) << step;
+        for (size_t i = 0; i < b.boxes.size(); ++i) {
+            ASSERT_EQ(a->boxes[i].node, b.boxes[i].node) << step;
+            ASSERT_NEAR(a->boxes[i].x, b.boxes[i].x, 0.01) << step << " box " << i;
+            ASSERT_NEAR(a->boxes[i].y, b.boxes[i].y, 0.01) << step << " box " << i;
+            ASSERT_NEAR(a->boxes[i].w, b.boxes[i].w, 0.01) << step << " box " << i;
+        }
+        last = std::move(a);
+    }
+    EXPECT_GE(patched, link_only - 1);   // (each step only the line moved: it alone painted)
+    EXPECT_GT(patched, 0);
+}
+
 // Nothing laid out yet, or a style change a box can't take: nothing painted again.
 TEST(Keep, RepaintOnlyWhatItCan) {
     auto doc = parseHtml("<!doctype html><body><div id=a style='transform:translateX(5px)'>x</div></body>");

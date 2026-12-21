@@ -119,6 +119,13 @@ struct Box {
     mutable Matrix tf_outer;
     mutable bool tf_inside = false;
     mutable int tf_pin = -1;
+    // What paint() was last given to paint it with, when it had no transform to begin
+    // (`slid`; inside tf_outer if tf_inside, with pin tf_pin): one that only slides
+    // (translate) or fades is painted again alone with it, with what's in it, where the
+    // page has just those ops (see patchMoved).
+    mutable float slid_px = 0, slid_py = 0, slid_opacity = 1, slid_parent_w = -1;
+    mutable float slid_cb[4] = {0, 0, 0, 0};   // (its containing block: x, y, w, h)
+    mutable bool slid = false;
     Box* up = nullptr;   // the box it's in, as last kept (LayoutState)
 
     struct Fragment {
@@ -6149,6 +6156,20 @@ private:
         if (b.kind == BoxKind::Replaced) paintReplaced(b, x, y, opacity * s.opacity);
         else paintContents(b, x, y, cb, opacity);
         if (transformed) endTransform();
+        b.slid = !transformed;
+        if (!transformed) {
+            b.slid_px = parent_x;
+            b.slid_py = parent_y;
+            b.slid_cb[0] = cb.x;
+            b.slid_cb[1] = cb.y;
+            b.slid_cb[2] = cb.w;
+            b.slid_cb[3] = cb.h;
+            b.slid_opacity = opacity;
+            b.slid_parent_w = parent_w;
+            b.tf_inside = !transforms_.empty();
+            if (b.tf_inside) b.tf_outer = transforms_.back();
+            b.tf_pin = pin_stack_.empty() ? -1 : pin_stack_.back();
+        }
     }
 
     // A clip-path's basic shape, of the border box at (x, y), as polygons in page coordinates
@@ -6701,6 +6722,28 @@ uint64_t Layouter::printOf(const Node* el) {
     return result;
 }
 
+// Whether a box laid out with its style now (laysOutAs) only turns, grows, slides or fades
+// otherwise: patchMoved paints it again alone. Turned or scaled before and after (inside
+// its transform, where it was: not slid as well); or neither, painted by paint(), and as
+// much a stacking context as it was (or what's painted where would differ).
+static bool movesAlone(const Box& b, const ComputedStyle& now) {
+    const ComputedStyle& was = *b.style;
+    if (!b.decorated || b.kind == BoxKind::Replaced || now.display == Display::ListItem) return false;
+    bool same_shift = true;
+    for (int i = 0; i < 2; ++i) same_shift = same_shift && was.transform_shift[i] == now.transform_shift[i] && was.translate_shift[i] == now.translate_shift[i];
+    if (was.linearlyTransformed() && now.linearlyTransformed()) return same_shift && movesOnlyOtherwise(was, now);
+    if (was.linearlyTransformed() || now.linearlyTransformed() || !b.slid) return false;
+    if (was.makes_stacking_context != now.makes_stacking_context || (was.opacity < 1) != (now.opacity < 1)) return false;
+    if (same_shift) return movesOnlyOtherwise(was, now);
+    ComputedStyle t = now;
+    for (int i = 0; i < 2; ++i) {
+        t.transform_shift[i] = was.transform_shift[i];
+        t.translate_shift[i] = was.translate_shift[i];
+    }
+    t.transform_list = was.transform_list;   // (as written: what's painted is the shift)
+    return movesOnlyOtherwise(was, t);
+}
+
 std::optional<PageLayout> Layouter::repaint(const Document& doc, PageLayout* previous, const std::vector<StyleChange>* only_changed) {
     static const bool dbg = std::getenv("XWEB_DEBUG_LAYOUT") != nullptr;
     const auto no = [](const char* why) -> std::optional<PageLayout> {
@@ -6731,9 +6774,9 @@ std::optional<PageLayout> Layouter::repaint(const Document& doc, PageLayout* pre
     // Those whose own decoration alone is painted otherwise (all of them, or `patchable` is
     // false): just they are painted again, into the previous page.
     std::vector<const Box*> redecorated;
-    // Those with nothing in them (but their own decoration) that only turn, grow or fade
-    // otherwise: they alone are painted again, inside their transform (a spinner, a pulsing
-    // dot: the whole page was, for each of their frames).
+    // Those that only turn, grow or fade otherwise: they alone are painted again, inside
+    // their transform, with what's in them if that paints as it did (patchMoved; a spinner,
+    // a pulsing dot, a sliding line of text: the whole page was, for each of their frames).
     std::vector<const Box*> moved;
     bool patchable = previous && previous->state_painted != 0 && previous->state_painted == st.painted;
     std::vector<Box*> others;
@@ -6760,8 +6803,7 @@ std::optional<PageLayout> Layouter::repaint(const Document& doc, PageLayout* pre
         if (!laysOutAs(*b->style, *s)) return no(el->name.c_str());
         if (patchable && !paintsAs(*b->style, *s)) {
             if (b->decorated && decoratesOnlyOtherwise(*b->style, *s)) redecorated.push_back(b);
-            else if (b->decorated && b->kids.empty() && b->fragments.empty() && b->kind != BoxKind::Replaced && s->display != Display::ListItem &&
-                     b->style->linearlyTransformed() && s->linearlyTransformed() && movesOnlyOtherwise(*b->style, *s))
+            else if (movesAlone(*b, *s))
                 moved.push_back(b);
             else {
                 patchable = false;
@@ -6908,77 +6950,159 @@ bool Layouter::patchDecorations(PageLayout& page, const std::vector<const Box*>&
 // can't be: its transform wasn't begun just once, or what it paints wants an image.
 bool Layouter::patchMoved(PageLayout& page, const std::vector<const Box*>& boxes) {
     if (boxes.empty()) return true;
+    static const bool dbg = std::getenv("XWEB_DEBUG_LAYOUT") != nullptr;
+    const auto no = [](const char* why) {
+        if (dbg) std::fprintf(stderr, "[layout] moved boxes painted with the page (%s)\n", why);
+        return false;
+    };
     static const bool off = std::getenv("XWEB_NO_MOVED") != nullptr;   // (all painted again, as before)
-    if (off) return false;
+    if (off) return no("XWEB_NO_MOVED");
     struct Run {
         size_t from = 0, to = 0;   // [from, to]: TransformBegin to its TransformEnd
         std::vector<PaintOp> ops;
         const Box* box = nullptr;
-        std::optional<ElementBox> place;
+        std::vector<ElementBox> places;   // it and what's in it
+        size_t places_at = 0;   // (slid: where they are in the page, in order)
+        bool slid = false;
     };
     std::vector<Run> runs;
     for (const Box* b : boxes) {
         Run r;
         r.box = b;
-        size_t found = 0;
-        for (size_t i = 0; i < page.ops.size(); ++i)
-            if (page.ops[i].kind == PaintKind::TransformBegin && page.ops[i].transform_of == b) {
-                ++found;
-                r.from = i;
+        // Turned or scaled: from its TransformBegin to its end. Only slid or faded: the ops
+        // paint() last painted it with (they're checked below to be what it paints now).
+        const bool slid = r.slid = !b->style->linearlyTransformed();
+        if (slid) {
+            if (!b->slid) return no("not painted by itself");
+        } else {
+            size_t found = 0;
+            for (size_t i = 0; i < page.ops.size(); ++i)
+                if (page.ops[i].kind == PaintKind::TransformBegin && page.ops[i].transform_of == b) {
+                    ++found;
+                    r.from = i;
+                }
+            if (found != 1) return no("its transform not found once");
+            int depth = 0;
+            r.to = r.from;
+            for (size_t i = r.from; i < page.ops.size(); ++i) {
+                if (page.ops[i].kind == PaintKind::TransformBegin) ++depth;
+                else if (page.ops[i].kind == PaintKind::TransformEnd && --depth == 0) {
+                    r.to = i;
+                    break;
+                }
             }
-        if (found != 1) return false;
-        int depth = 0;
-        r.to = r.from;
-        for (size_t i = r.from; i < page.ops.size(); ++i) {
-            if (page.ops[i].kind == PaintKind::TransformBegin) ++depth;
-            else if (page.ops[i].kind == PaintKind::TransformEnd && --depth == 0) {
-                r.to = i;
-                break;
-            }
+            if (depth != 0) return no("its transform not ended");
         }
-        if (depth != 0) return false;
         PageLayout fresh;
         out_ = &fresh;
         skip_background_ = nullptr;
+        closed_at_ = ~size_t{0};
         transforms_.clear();
         transform_clips_.clear();
         clip_stack_.clear();
         pin_stack_.clear();
         if (b->tf_inside) transforms_.push_back(b->tf_outer);
         if (b->tf_pin >= 0) pin_stack_.push_back(b->tf_pin);
-        const float x = b->tf_x, y = b->tf_y;
-        const bool transformed = beginTransform(*b, x, y);
-        record(*b, x, y);
-        if (transformed) {
-            paintContents(*b, x, y, Rect{0, 0, vw_, vh_}, b->contents_opacity_in);
-            endTransform();
+        bool transformed = false;
+        const size_t positioned = positioned_.size(), below = below_content_.size(), floats = pending_floats_.size();
+        if (slid) {
+            paint(*b, b->slid_px, b->slid_py, Rect{b->slid_cb[0], b->slid_cb[1], b->slid_cb[2], b->slid_cb[3]}, b->slid_opacity, b->slid_parent_w);
+            transformed = b->slid;   // (painted with no transform still)
+            b->slid = true;
+        } else {
+            const float x = b->tf_x, y = b->tf_y;
+            transformed = beginTransform(*b, x, y);
+            record(*b, x, y);
+            if (transformed) {
+                paintContents(*b, x, y, Rect{0, 0, vw_, vh_}, b->contents_opacity_in);
+                endTransform();
+            }
         }
         out_ = nullptr;
+        closed_at_ = ~size_t{0};
         transforms_.clear();
         transform_clips_.clear();
         pin_stack_.clear();
-        if (!transformed || !fresh.images_wanted.empty() || !b->decorated || fresh.boxes.size() > 1) return false;
-        if (!fresh.boxes.empty()) r.place = fresh.boxes.front();
+        // Something in it painted elsewhere (positioned, below its content, a float put off):
+        // the page, which has that where it was.
+        const bool left_over = positioned_.size() != positioned || below_content_.size() != below || pending_floats_.size() != floats;
+        positioned_.resize(std::min(positioned_.size(), positioned));
+        below_content_.resize(std::min(below_content_.size(), below));
+        pending_floats_.resize(std::min(pending_floats_.size(), floats));
+        if (left_over) return no("something in it painted elsewhere");
+        if (!transformed || !fresh.images_wanted.empty() || !b->decorated) return no("not painted alone");
+        // Only slid or faded: where the page has just these ops, and these places (the one
+        // place: what it's painted with is its own, the elements and their text).
+        if (slid) {
+            const auto sameOps = [&](size_t at) {
+                for (size_t i = 0; i < fresh.ops.size(); ++i) {
+                    const PaintOp &a = fresh.ops[i], &was = page.ops[at + i];
+                    if (a.kind != was.kind || a.node != was.node || a.transform_of != was.transform_of || a.text != was.text) return false;
+                }
+                return true;
+            };
+            const auto sameBoxes = [&](size_t at) {
+                for (size_t i = 0; i < fresh.boxes.size(); ++i)
+                    if (fresh.boxes[i].node != page.boxes[at + i].node) return false;
+                return true;
+            };
+            const auto onePlace = [](size_t count, size_t total, const auto& same) -> std::optional<size_t> {
+                std::optional<size_t> found;
+                if (count == 0 || count > total) return found;
+                for (size_t at = 0; at + count <= total; ++at)
+                    if (same(at)) {
+                        if (found) return std::nullopt;
+                        found = at;
+                    }
+                return found;
+            };
+            const std::optional<size_t> ops_at = onePlace(fresh.ops.size(), page.ops.size(), sameOps);
+            if (!ops_at) return no("its ops not found once");
+            r.from = *ops_at;
+            r.to = *ops_at + fresh.ops.size() - 1;
+            if (!fresh.boxes.empty()) {
+                const std::optional<size_t> boxes_at = onePlace(fresh.boxes.size(), page.boxes.size(), sameBoxes);
+                if (!boxes_at) return no("its places not found once");
+                r.places_at = *boxes_at;
+            }
+        }
+        // What's in it, painted again with it (daum.net's rolling trend list slides and fades
+        // each line in, text and all: the whole page was painted again for each of its
+        // frames): only if that's the same ops as before, where and how faint aside. Anything
+        // else (a positioned box in it painted elsewhere, a picture come) paints the page.
+        const bool holds = slid || !b->kids.empty() || !b->fragments.empty();
+        if (!holds && fresh.boxes.size() > 1) return no("more than it painted");
+        if (holds && fresh.ops.size() != r.to - r.from + 1) return no("what it paints now is otherwise");
+        for (size_t i = 0; holds && i < fresh.ops.size(); ++i) {
+            const PaintOp &a = fresh.ops[i], &was = page.ops[r.from + i];
+            if (a.kind != was.kind || a.text != was.text || a.node != was.node || a.transform_of != was.transform_of) return no("what it paints now is otherwise");
+        }
+        r.places = std::move(fresh.boxes);
         r.ops = std::move(fresh.ops);
         runs.push_back(std::move(r));
     }
     std::sort(runs.begin(), runs.end(), [](const Run& a, const Run& b) { return a.from > b.from; });
     for (size_t i = 1; i < runs.size(); ++i)
-        if (runs[i].to >= runs[i - 1].from) return false;   // (one inside another: can't be)
+        if (runs[i].to >= runs[i - 1].from) return no("one inside another");   // (one inside another: can't be)
     // Their places: each the one recorded for that box, as it was laid out.
     std::vector<std::pair<size_t, ElementBox>> places;
     for (const Run& r : runs) {
-        if (!r.place) continue;
-        size_t at = page.boxes.size(), n = 0;
-        for (size_t i = 0; i < page.boxes.size(); ++i) {
-            const ElementBox& e = page.boxes[i];
-            if (e.node == r.place->node && e.lw >= 0 && e.lx == r.place->lx && e.ly == r.place->ly && e.lw == r.place->lw && e.lh == r.place->lh) {
-                at = i;
-                ++n;
-            }
+        if (r.slid) {
+            for (size_t i = 0; i < r.places.size(); ++i) places.emplace_back(r.places_at + i, r.places[i]);
+            continue;
         }
-        if (n != 1) return false;
-        places.emplace_back(at, *r.place);
+        for (const ElementBox& place : r.places) {
+            size_t at = page.boxes.size(), n = 0;
+            for (size_t i = 0; i < page.boxes.size(); ++i) {
+                const ElementBox& e = page.boxes[i];
+                if (e.node == place.node && e.lw >= 0 && e.lx == place.lx && e.ly == place.ly && e.lw == place.lw && e.lh == place.lh) {
+                    at = i;
+                    ++n;
+                }
+            }
+            if (n != 1) return no("its place not found once");
+            places.emplace_back(at, place);
+        }
     }
     for (Run& r : runs) {
         page.ops.erase(page.ops.begin() + static_cast<ptrdiff_t>(r.from), page.ops.begin() + static_cast<ptrdiff_t>(r.to + 1));
@@ -7032,9 +7156,7 @@ bool Layouter::repaintChanged(PageLayout& page, const std::vector<StyleChange>& 
         const ComputedStyle* s = kind == 1 ? styles_.styleOf(c.node) : kind == 2 ? styles_.beforeOf(c.node) : styles_.afterOf(c.node);
         if (!s) return false;
         if (s == b->style) continue;
-        if (!(b->decorated && b->kids.empty() && b->fragments.empty() && b->kind != BoxKind::Replaced && s->display != Display::ListItem &&
-              b->style->linearlyTransformed() && s->linearlyTransformed() && laysOutAs(*b->style, *s) && movesOnlyOtherwise(*b->style, *s)))
-            return false;
+        if (!(laysOutAs(*b->style, *s) && movesAlone(*b, *s))) return false;
         if (std::any_of(moved.begin(), moved.end(), [&](const Was& w) { return w.box == b; })) continue;
         moved.push_back({b, b->style, s});
     }
