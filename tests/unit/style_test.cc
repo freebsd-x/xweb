@@ -1709,7 +1709,6 @@ TEST(Restyle, AttributesOnly) {
             }
             // (TEST_FULL_RESTYLE=1: all of it styled again with the last styles, not just those.)
             auto next = std::getenv("TEST_FULL_RESTYLE") ? nullptr : StyledDocument::withStyleAttributes({}, changed, *doc, css::MediaContext{800, 600}, {}, {}, nullptr, *styles);
-            if (loose_has && !changed.empty()) ASSERT_EQ(next, nullptr) << round;
             const bool partial = next != nullptr;
             if (next) ++parts;
             else next = std::make_unique<StyledDocument>(*doc, css::MediaContext{800, 600}, StyledDocument::SheetLoader{}, StyledDocument::ChMeasure{}, nullptr, styles.get());
@@ -2296,6 +2295,181 @@ TEST(Restyle, SiblingsPutInAndTakenOut) {
         }
     }
     EXPECT_GT(parts, 0u);
+}
+
+// A :has() told only by what it looks for (`.x :has(> .icon)`): a change under what it's
+// asked of styles again that, and nothing beside it that matches as it did (youtube.com's
+// had its whole page styled again a dozen times a second).
+TEST(Restyle, AnAnchorlessHasInPart) {
+    auto doc = parseHtml(R"(<!doctype html><style>
+        .list :has(> .icon) { color: rgb(4, 5, 6) }
+        :has(> .open) .note { font-size: 25px }
+        .big { font-size: 30px }
+      </style>
+      <div id=page><section id=side><p id=para>x</p><u class=icon>i</u></section>
+      <div id=box class=list><b id=b><i id=i>y</i></b><em class=note id=note>n</em></div></div>)");
+    auto styles = std::make_unique<StyledDocument>(*doc, css::MediaContext{800, 600});
+    const auto change = [&](const char* id, const char* classes, const char* step) {
+        Node* n = elementById(*doc, id);
+        setAttribute(n, "class", classes);
+        auto made = StyledDocument::withStyleAttributes({}, {n}, *doc, css::MediaContext{800, 600}, StyledDocument::SheetLoader{},
+                                                        StyledDocument::ChMeasure{}, nullptr, *styles);
+        ASSERT_TRUE(made) << step;
+        styles = std::move(made);
+        expectSameAsFresh(*doc, *styles, step);
+    };
+    const ComputedStyle* para = styles->styleOf(elementById(*doc, "para"));
+    change("i", "big", "one no :has() looks for");
+    change("i", "icon", "one it does");
+    EXPECT_EQ(styles->styleOf(elementById(*doc, "b"))->color, (Color{4, 5, 6, 255}));
+    EXPECT_EQ(styles->styleOf(elementById(*doc, "para")), para);   // kept
+    change("i", "", "and no more");
+    EXPECT_EQ(styles->styleOf(elementById(*doc, "b"))->color, (Color{0, 0, 0, 255}));
+    change("b", "open", "for another element");
+    EXPECT_EQ(styles->styleOf(elementById(*doc, "note"))->font_size, 25);
+    change("b", "", "nor for it");
+    EXPECT_EQ(styles->styleOf(elementById(*doc, "note"))->font_size, 16);
+}
+
+// The same with rules, elements and changes at random: as styling it all gives.
+TEST(Restyle, AnchorlessHasInPartAtRandom) {
+    uint32_t seed = std::getenv("FUZZ_SEED") ? static_cast<uint32_t>(std::atoi(std::getenv("FUZZ_SEED"))) : 23;
+    const int rounds = std::getenv("FUZZ_ROUNDS") ? std::atoi(std::getenv("FUZZ_ROUNDS")) : 40;
+    const auto rnd = [&seed](uint32_t n) {
+        seed = seed * 1664525 + 1013904223;
+        return (seed >> 8) % n;
+    };
+    static const char* const kClasses[] = {"a", "b", "c", "d"};
+    static const char* const kTags[] = {"div", "p", "span", "b"};
+    static const char* const kJoins[] = {" ", ">", "+", "~"};
+    const auto cls = [&] { return "." + std::string(kClasses[rnd(4)]); };
+    const auto has = [&] {
+        std::string arg = std::string(rnd(3) ? "" : kJoins[1 + rnd(3)]) + cls();
+        if (rnd(3) == 0) arg += kJoins[rnd(4)] + cls();
+        if (rnd(4) == 0) arg += ":not(" + cls() + ")";
+        return ":has(" + arg + ")";
+    };
+    size_t parts = 0, tried = 0;
+    for (int r = 0; r < rounds; ++r) {
+        std::string css;
+        for (int i = 0; i < 4; ++i) {
+            std::string sel;
+            switch (rnd(7)) {
+                case 0: sel = has(); break;
+                case 1: sel = cls() + " " + has(); break;
+                case 2: sel = has() + kJoins[rnd(4)] + cls(); break;
+                case 3: sel = cls() + kJoins[rnd(4)] + ":not(" + has() + ")"; break;
+                case 4: sel = ":is(" + has() + "," + cls() + ") " + kTags[rnd(4)]; break;
+                case 5: sel = has() + " " + has(); break;
+                default: sel = cls() + has(); break;
+            }
+            css += sel + (rnd(5) == 0 ? "{display:none}" : rnd(2) ? "{color:rgb(" + std::to_string(rnd(200)) + ",0,0)}" : "{font-size:" + std::to_string(rnd(40) + 5) + "px}");
+        }
+        auto doc = parseHtml("<!doctype html><style>" + css + "</style><body id=body></body>");
+        const auto put = [&](Node* parent) {
+            Node* e = doc->make(NodeType::Element);
+            e->name = kTags[rnd(4)];
+            e->ns = Namespace::Html;
+            if (rnd(2)) e->attrs.push_back({"class", kClasses[rnd(4)]});
+            parent->insertBefore(e, parent->children.empty() || rnd(2) ? nullptr : parent->children[rnd(static_cast<uint32_t>(parent->children.size()))]);
+            return e;
+        };
+        Node* const body = elementById(*doc, "body");
+        std::vector<Node*> all{body};
+        for (int i = 0; i < 25; ++i) all.push_back(put(all[rnd(static_cast<uint32_t>(all.size()))]));
+        auto styles = std::make_unique<StyledDocument>(*doc, css::MediaContext{800, 600});
+        for (int k = 0; k < 25; ++k) {
+            std::vector<const Node*> attributes;
+            for (uint32_t c = 1 + rnd(3); c; --c) {
+                Node* const n = all[rnd(static_cast<uint32_t>(all.size()))];
+                Node* const to = all[rnd(static_cast<uint32_t>(all.size()))];
+                bool under = n == body;   // (`to` in n: can't go there)
+                for (const Node* p = to; p; p = p->parent) under = under || p == n;
+                switch (rnd(5)) {
+                    case 0:
+                        if (all.size() < 60) all.push_back(put(n));
+                        attributes.push_back(n);
+                        break;
+                    case 1: case 2:   // moved, or taken out (and maybe put back later)
+                        if (under) break;
+                        if (Node* from = n->parent) {
+                            from->remove(n);
+                            attributes.push_back(from);
+                            attributes.push_back(n);
+                        }
+                        if (rnd(3)) {
+                            to->insertBefore(n, to->children.empty() || rnd(2) ? nullptr : to->children[0]);
+                            attributes.push_back(to);
+                        }
+                        break;
+                    default:
+                        setAttribute(n, "class", rnd(4) ? kClasses[rnd(4)] : "");
+                        attributes.push_back(n);
+                        break;
+                }
+            }
+            ++tried;
+            auto made = StyledDocument::withStyleAttributes({}, attributes, *doc, css::MediaContext{800, 600}, StyledDocument::SheetLoader{},
+                                                            StyledDocument::ChMeasure{}, nullptr, *styles);
+            if (made) ++parts;
+            else made = std::make_unique<StyledDocument>(*doc, css::MediaContext{800, 600}, StyledDocument::SheetLoader{}, StyledDocument::ChMeasure{}, nullptr, styles.get());
+            styles = std::move(made);
+            expectSameAsFresh(*doc, *styles, css.c_str());
+            if (::testing::Test::HasFailure()) {
+                std::fprintf(stderr, "round %d step %d\n", r, k);
+                return;
+            }
+        }
+    }
+    EXPECT_GT(parts, tried * 3 / 4);
+}
+
+// What a rule's :has() finds (by the elements' places, for a class or a tag) is what
+// querySelector's does, which walks what's in each.
+TEST(Restyle, HasFindsWhatQueriesDo) {
+    uint32_t seed = std::getenv("FUZZ_SEED") ? static_cast<uint32_t>(std::atoi(std::getenv("FUZZ_SEED"))) : 41;
+    const int rounds = std::getenv("FUZZ_ROUNDS") ? std::atoi(std::getenv("FUZZ_ROUNDS")) : 150;
+    const auto rnd = [&seed](uint32_t n) {
+        seed = seed * 1664525 + 1013904223;
+        return (seed >> 8) % n;
+    };
+    static const char* const kEnds[] = {".a", ".b", "p", "b.a", ".a.b", ":not(.a)", "[class]", "span", ".b:first-child", "svg", "#n7"};
+    static const char* const kStarts[] = {"", "div", ".a ", ".b>", "p~"};
+    static const char* const kLeads[] = {"", "", ">", "+", "~"};
+    static const char* const kJoins[] = {" ", ">", "+", "~"};
+    static const char* const kTags[] = {"div", "p", "span", "b", "svg"};
+    static const char* const kClasses[] = {"a", "b", "a b", "a a", " b  c ", ""};
+    size_t hits = 0;
+    for (int r = 0; r < rounds; ++r) {
+        std::string sel = kStarts[rnd(5)];
+        sel += std::string(rnd(4) ? ":has(" : ":not(:has(") + kLeads[rnd(5)] + kEnds[rnd(11)];
+        const bool negated = sel.find(":not(:has(") != std::string::npos;
+        if (rnd(3) == 0) sel += kJoins[rnd(4)] + std::string(kEnds[rnd(11)]);
+        if (rnd(4) == 0) sel += "," + std::string(kEnds[rnd(11)]);
+        sel += negated ? "))" : ")";
+        auto doc = parseHtml("<!doctype html><style>*{color:rgb(1,1,1)}:root " + sel + "{color:rgb(9,9,9)!important}</style><body id=body></body>");
+        std::vector<Node*> all{elementById(*doc, "body")};
+        for (int i = 0; i < 40; ++i) {
+            Node* e = doc->make(NodeType::Element);
+            e->name = kTags[rnd(5)];
+            e->ns = e->name == "svg" ? Namespace::Svg : Namespace::Html;
+            e->attrs.push_back({"id", "n" + std::to_string(i)});
+            if (rnd(3)) e->attrs.push_back({"class", kClasses[rnd(6)]});
+            all[rnd(static_cast<uint32_t>(all.size()))]->insertBefore(e, nullptr);
+            all.push_back(e);
+        }
+        const StyledDocument styles(*doc, css::MediaContext{800, 600});
+        const auto parsed = parseSelectors(":root " + sel);
+        ASSERT_TRUE(parsed) << sel;
+        for (const Node* n : all) {
+            const ComputedStyle* st = styles.styleOf(n);
+            ASSERT_NE(st, nullptr) << sel;
+            const bool found = matchesSelectors(n, *parsed);
+            hits += found;
+            ASSERT_EQ(st->color == (Color{9, 9, 9, 255}), found) << sel << " #" << *n->attr("id") << " round " << r;
+        }
+    }
+    EXPECT_GT(hits, 0u);
 }
 
 // Style attributes changed at random, styled again with only those: as styling it all gives.

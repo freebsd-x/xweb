@@ -2510,6 +2510,10 @@ struct Notes {
     std::unordered_set<uint32_t> has_host_anchors_;   // tags of hosts a :host:has() is asked of
     bool has_context_ = false;   // a :has() asked for another element, of any element
     std::unordered_set<uint32_t> has_context_anchors_;   // of these (as has_anchors_)
+    // Of those, the ones asked for the siblings after it (`a:has(.b) + c`): of any element, or these.
+    bool has_aside_ = false;
+    std::unordered_set<uint32_t> has_aside_anchors_;
+    std::unordered_set<uint32_t> has_ends_;   // a class or tag of each :has() argument's last compound (see endOf)
     // The compounds with those (in the rules' sheets, kept by the index or sheets_).
     std::vector<const CompoundSelector*> has_context_compounds_;
     std::unordered_set<uint32_t> has_anchors_;
@@ -2547,6 +2551,9 @@ struct Notes {
         all(has_host_anchors_, o.has_host_anchors_);
         has_context_ |= o.has_context_;
         all(has_context_anchors_, o.has_context_anchors_);
+        has_aside_ |= o.has_aside_;
+        all(has_aside_anchors_, o.has_aside_anchors_);
+        all(has_ends_, o.has_ends_);
         has_context_compounds_.insert(has_context_compounds_.end(), o.has_context_compounds_.begin(), o.has_context_compounds_.end());
         all(has_anchors_, o.has_anchors_);
     }
@@ -2958,13 +2965,18 @@ public:
                     }
         std::unordered_set<const Node*> all(changed.begin(), changed.end());
         if (!attributes.empty()) {
-            // A :has() whose anchors are told by their own tag, ID, class or attribute: those
-            // up from (or before) what changed are styled again with all that's in them. Any
-            // other :has() might match otherwise now anywhere.
+            // A :has() whose anchors are told by their own tag, ID, class or attribute, or by
+            // what it looks for being under them (now, or when they were last styled: those
+            // have a print kept): those up from (or before) what changed are styled again,
+            // and what's in them if they match otherwise. (youtube.com's `.x :has(>
+            // .yt-icon-shape)` had the whole page styled again a dozen times a second.)
+            // Any other :has() might match otherwise now anywhere.
             std::vector<const Node*> roots(attributes.begin(), attributes.end());
             if (uses_has_) {
-                if (has_any_anchor_ || !has_args_.empty() || !has_host_anchors_.empty()) {
-                    why_not_ = has_any_anchor_ ? ":has() with no anchor" : !has_args_.empty() ? ":has() told by what it looks for" : ":host:has()";
+                const bool by_args = !has_args_.empty();
+                if (has_any_anchor_ || !has_host_anchors_.empty() ||
+                    (by_args && (!previous_ || has_context_compounds_.size() > kMaxContextCompounds))) {
+                    why_not_ = has_any_anchor_ ? ":has() with no anchor" : !has_host_anchors_.empty() ? ":host:has()" : ":has() told by what it looks for";
                     return false;
                 }
                 std::unordered_set<const Node*> looked;
@@ -2972,7 +2984,8 @@ public:
                     for (const Node* x = n; x && x->isElement(); x = x->parent) {
                         if (!looked.insert(x).second) break;
                         const auto anchor = [&](const Node* e) {
-                            return e->isElement() && (anchorIn(e, has_anchors_) || anchorIn(e, has_context_anchors_));
+                            return e->isElement() && (anchorIn(e, has_anchors_) || anchorIn(e, has_context_anchors_) ||
+                                                      (by_args && (previous_->has_prints_.count(e) || argAnchor(e))));
                         };
                         if (anchor(x)) roots.push_back(x);
                         if (x->parent)
@@ -3907,6 +3920,19 @@ private:
                             }
                         }
                         continue;
+                    }
+                    // Or in a class or a tag: likewise (youtube.com's 22 :has()s asked of
+                    // each ancestor of what changed walked its page 1200 times a restyle, 18 ms).
+                    if (const uint32_t end = endOf(a); end && has_ends_.count(end)) {
+                        indexEnds();
+                        if (const auto at = places_.find(el); at != places_.end()) {
+                            const auto& all = by_end_[end];
+                            const auto [from, to] = at->second;
+                            for (auto it = std::upper_bound(all.begin(), all.end(), from, [](uint32_t p, const auto& e) { return p < e.first; });
+                                 it != all.end() && it->first < to && !hit && fuel_-- > 0; ++it)
+                                hit = matchComplex(it->second, a);
+                            continue;
+                        }
                     }
                 }
                 std::vector<const Node*> todo;
@@ -7154,7 +7180,7 @@ private:
         if (const auto it = preceding_prints_.find(el); it != preceding_prints_.end()) return it->second;
         const Node* parent = el->parent;
         if (!parent) return 0;
-        const bool sequence = sib_left_any_ || !sib_left_anchors_.empty() || (uses_has_ && (has_context_ || !has_context_anchors_.empty()));
+        const bool sequence = sib_left_any_ || !sib_left_anchors_.empty() || (uses_has_ && (has_aside_ || !has_aside_anchors_.empty()));
         const bool counts = precede_exact_any_ || !precede_exact_anchors_.empty();
         const bool types = precede_first_ || counts;
         std::unordered_map<std::string_view, uint32_t> of_type;
@@ -7172,8 +7198,9 @@ private:
             if (types) ++of_type[c->name];
             if (!sequence) continue;
             // One a :has() is asked of for those after it (`a:has(~ .b) + c`, `a:has(.b) ~ c`):
-            // all that :has() could see, too.
-            const bool context = uses_has_ && contextAnchor(c);
+            // all that :has() could see, too. (Not one asked for what's in it, `a:has(.b) c`:
+            // with those, a change anywhere in youtube.com's player restyled all after it.)
+            const bool context = uses_has_ && ((has_aside_ && (has_any_anchor_ || argAnchor(c))) || anchorIn(c, has_aside_anchors_));
             if (sib_left_any_ || context || anchorIn(c, sib_left_anchors_)) {
                 // (And where it is: `p:nth-child(2n) + .c`, `:last-child ~ .c`.)
                 h = mix(p, traitsPrint(c));
@@ -7433,7 +7460,8 @@ private:
     // compound has nothing to tell it by has those (cnn.com's `.header__right:not(:has(…))`
     // turned keeping styles off for the page, and each of its scripts' questions restyled
     // all 3400 elements).
-    void noteHasAnchors(const ComplexSelector& sel, bool subject = true, const std::vector<uint64_t>* outer = nullptr) {
+    // `aside`: what this selector must match can be asked of for a sibling after it.
+    void noteHasAnchors(const ComplexSelector& sel, bool subject = true, const std::vector<uint64_t>* outer = nullptr, bool aside = false) {
         for (size_t i = 0; i < sel.parts.size(); ++i) {
             const CompoundSelector& c = sel.parts[i];
             const bool is_subject = subject && i + 1 == sel.parts.size();
@@ -7450,6 +7478,7 @@ private:
                 break;
             }
             const bool last = i + 1 == sel.parts.size();
+            const bool for_later = last ? aside : sel.parts[i + 1].combinator == Combinator::NextSibling || sel.parts[i + 1].combinator == Combinator::SubsequentSibling;
             if (own.empty() && last && outer && !outer->empty()) own = *outer;
             // In a shadow tree's sheet, a :host compound is that host: its tag tells it
             // (microsoft.com's `:host:has([hide-controls])` turned keeping styles off for
@@ -7465,6 +7494,8 @@ private:
             for (const SimpleSelector& x : c.simple) {
                 if (x.kind == SimpleKind::PseudoClass && x.name == "has") {
                     uses_has_ = true;
+                    for (const ComplexSelector& a : x.args)
+                        if (const uint32_t end = endOf(a)) has_ends_.insert(end);
                     for (const ComplexSelector& a : x.args)
                         if (a.parts.size() >= 2 && (a.parts[1].combinator == Combinator::NextSibling || a.parts[1].combinator == Combinator::SubsequentSibling))
                             has_looks_aside_ = true;
@@ -7484,6 +7515,7 @@ private:
                         bool noted = false;
                         if (!own.empty()) {
                             anchors.insert(own.front());
+                            if (context && for_later) has_aside_anchors_.insert(own.front());
                             noted = true;
                         }
                         // With nothing to tell it by, by what it looks for (`:has(.x)` is
@@ -7491,6 +7523,7 @@ private:
                         if (!noted) {
                             for (const ComplexSelector& a : x.args) noteHasArgument(a);
                             if (context) has_context_ = true;
+                            if (context && for_later) has_aside_ = true;
                         }
                     }
                 }
@@ -7502,7 +7535,7 @@ private:
                 const bool same_element = same && x.name != "has";
                 // (A :has() in :host()'s argument never matches.)
                 if (x.kind == SimpleKind::PseudoClass && (x.name == "host" || x.name == "host-context")) continue;
-                for (const ComplexSelector& a : x.args) noteHasAnchors(a, is_subject && same, same_element ? &own : nullptr);
+                for (const ComplexSelector& a : x.args) noteHasAnchors(a, is_subject && same, same_element ? &own : nullptr, for_later || !same_element);
             }
         }
     }
@@ -7974,6 +8007,57 @@ private:
         return it == by_id_.end() ? none : it->second;
     }
     bool ids_indexed_ = false;
+    // A class, or else a tag, an argument's last compound asks for; 0 for neither.
+    static uint32_t endOf(const ComplexSelector& a) {
+        if (a.parts.empty()) return 0;
+        for (const SimpleKind kind : {SimpleKind::Class, SimpleKind::Type})
+            for (const SimpleSelector& x : a.parts.back().simple)
+                if (x.kind == kind) return featureHash(kind == SimpleKind::Class ? 'c' : 't', kind == SimpleKind::Class ? x.name : lower(x.name));
+        return 0;
+    }
+    // The document's elements with what :has()s look for (has_ends_), in tree order, each with
+    // its place; and where each element's own place is, and the end of what's in it. (Not
+    // shadow trees': those are walked. Made once a run, as the IDs' are.)
+    void indexEnds() {
+        if (ends_indexed_) return;
+        ends_indexed_ = true;
+        uint32_t place = 0;
+        std::vector<std::pair<const Node*, bool>> todo{{doc_.root(), false}};
+        std::vector<uint32_t> found;
+        while (!todo.empty()) {
+            const auto [n, done] = todo.back();
+            if (done) {
+                todo.pop_back();
+                places_[n].second = place + 1;
+                continue;
+            }
+            todo.back().second = true;
+            ++place;
+            places_[n].first = place;
+            if (n->isElement()) {
+                found.clear();
+                const auto look = [&](uint32_t feature) {
+                    if (has_ends_.count(feature) && std::find(found.begin(), found.end(), feature) == found.end()) found.push_back(feature);
+                };
+                look(featureHash('t', lower(n->name)));
+                if (const std::string* cls = n->attr("class")) {
+                    const std::string_view list = *cls;
+                    for (size_t i = 0; i < list.size();) {
+                        while (i < list.size() && isWsChar(list[i])) ++i;
+                        const size_t b = i;
+                        while (i < list.size() && !isWsChar(list[i])) ++i;
+                        if (i > b) look(featureHash('c', list.substr(b, i - b)));
+                    }
+                }
+                for (const uint32_t f : found) by_end_[f].emplace_back(place, n);
+            }
+            for (auto it = n->children.rbegin(); it != n->children.rend(); ++it)
+                if ((*it)->isElement()) todo.emplace_back(*it, false);
+        }
+    }
+    bool ends_indexed_ = false;
+    std::pmr::unordered_map<const Node*, std::pair<uint32_t, uint32_t>> places_{&pool_};
+    std::unordered_map<uint32_t, std::vector<std::pair<uint32_t, const Node*>>> by_end_;
     std::unordered_map<std::string, std::vector<const Node*>> by_id_;
 };
 
