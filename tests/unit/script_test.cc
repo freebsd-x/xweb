@@ -2903,6 +2903,96 @@ TEST(Script, WebCrypto) {
               "22; secret; OperationError; InvalidAccessError; DataError; InvalidAccessError; NotSupportedError\n");
 }
 
+// crypto.subtle ECDH (chzzk.naver.com's live player asks for its stream through a P-256
+// ECDH and AES-GCM "tunnel"): a shared secret as `openssl pkeyutl -derive` has it, keys in
+// and out (jwk, spki, raw), both sides deriving one AES-GCM key, and the errors.
+TEST(Script, WebCryptoEcdh) {
+    auto doc = parseHtml(R"(<body><script>
+        const hex = (b) => [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join('');
+        const bytes = (h) => new Uint8Array(h.match(/../g).map(x => parseInt(x, 16)));
+        const te = new TextEncoder();
+        const s = crypto.subtle;
+        (async () => {
+          const out = [];
+          const a = await s.importKey('jwk', { kty: 'EC', crv: 'P-256', x: 'B2wFuAO5rY0Y4mBKjsxAx1wJ45JOYJcqsfQ8ZV7WFLA', y: 'm1G949j1LGJ2sPGVHKXJFnnLGMVcNSD5C5P0cnzVgqc', d: 'm9OjD0zASLqjbMyiN08nC_adcI9QB7Lc5QLtUNQavnA' }, { name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+          const b = await s.importKey('spki', bytes('3059301306072a8648ce3d020106082a8648ce3d03010703420004de343d57f1f44bf12b097c38040b9d7b78f9f71a49aadf4b9ade3ace406f16d94c33a0b617ba171559fff46033151390e8ba06745800198a5104c5cc48bbd2de'), { name: 'ECDH', namedCurve: 'P-256' }, true, []);
+          out.push(a.type + ' ' + b.type + ' ' + b.algorithm.name + ' ' + b.algorithm.namedCurve + ' ' + b.usages.length);
+          out.push(hex(await s.deriveBits({ name: 'ECDH', public: b }, a, 256)));
+          out.push(hex(await s.deriveBits({ name: 'ECDH', public: b }, a, 12)));
+          out.push(hex(await s.exportKey('spki', b)) === '3059301306072a8648ce3d020106082a8648ce3d03010703420004de343d57f1f44bf12b097c38040b9d7b78f9f71a49aadf4b9ade3ace406f16d94c33a0b617ba171559fff46033151390e8ba06745800198a5104c5cc48bbd2de');
+          out.push(hex(await s.exportKey('raw', b)) === '3059301306072a8648ce3d020106082a8648ce3d03010703420004de343d57f1f44bf12b097c38040b9d7b78f9f71a49aadf4b9ade3ace406f16d94c33a0b617ba171559fff46033151390e8ba06745800198a5104c5cc48bbd2de'.slice(52));
+          out.push((await s.exportKey('jwk', a)).d === 'm9OjD0zASLqjbMyiN08nC_adcI9QB7Lc5QLtUNQavnA');
+          const p = await s.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveKey']);
+          const q = await s.generateKey({ name: 'ecdh', namedCurve: 'P-384' }, false, ['deriveKey', 'deriveBits']);
+          const q2 = await s.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveKey']);
+          out.push((await s.exportKey('raw', p.publicKey)).byteLength + ' ' + (await s.exportKey('raw', q.publicKey)).byteLength);
+          const k1 = await s.deriveKey({ name: 'ECDH', public: q2.publicKey }, p.privateKey, { name: 'AES-GCM', length: 256 }, false, ['encrypt']);
+          const k2 = await s.deriveKey({ name: 'ECDH', public: p.publicKey }, q2.privateKey, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
+          const iv = new Uint8Array(12);
+          const sealed = await s.encrypt({ name: 'AES-GCM', iv }, k1, te.encode('both sides'));
+          out.push(new TextDecoder().decode(await s.decrypt({ name: 'AES-GCM', iv }, k2, sealed)) + ' ' + k1.algorithm.length);
+          const tries = [
+            () => s.importKey('raw', new Uint8Array(65), { name: 'ECDH', namedCurve: 'P-256' }, true, []),
+            () => s.importKey('raw', bytes('3059301306072a8648ce3d020106082a8648ce3d03010703420004de343d57f1f44bf12b097c38040b9d7b78f9f71a49aadf4b9ade3ace406f16d94c33a0b617ba171559fff46033151390e8ba06745800198a5104c5cc48bbd2de'.slice(52)), { name: 'ECDH', namedCurve: 'P-999' }, true, []),
+            () => s.deriveBits({ name: 'ECDH', public: b }, b, 256),
+            () => s.deriveBits({ name: 'ECDH', public: q.publicKey }, p.privateKey, 256),
+            () => s.deriveBits({ name: 'ECDH', public: b }, a, 512),
+            () => s.exportKey('raw', p.privateKey),
+            () => s.importKey('spki', bytes('3059301306072a8648ce3d020106082a8648ce3d03010703420004de343d57f1f44bf12b097c38040b9d7b78f9f71a49aadf4b9ade3ace406f16d94c33a0b617ba171559fff46033151390e8ba06745800198a5104c5cc48bbd2de'), { name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveKey']),
+          ];
+          for (const t of tries) { try { await t(); out.push('ok'); } catch (e) { out.push(e.name); } }
+          console.log('got ' + out.join('; '));
+        })();
+        </script>)");
+    std::string console;
+    PageScript::Host host;
+    host.url = "https://example.org/page.html";
+    host.base = host.url;
+    host.console = [&console](std::string_view, const std::string& text) { console += text + "\n"; };
+    PageScript script(*doc, host);
+    script.run([](const std::string&) { return std::nullopt; });
+    for (int i = 0; i < 400 && console.find("got") == std::string::npos; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        script.tick();
+    }
+    EXPECT_EQ(console,
+              "got private public ECDH P-256 0; "
+              "862ac2d0d3d4dc52c36e5903eaed391f87794946b52f8a406e5e820c1f1b8649; "
+              "8620; "
+              "true; true; true; "
+              "65 97; "
+              "both sides 256; "
+              "DataError; NotSupportedError; InvalidAccessError; InvalidAccessError; OperationError; InvalidAccessError; SyntaxError\n");
+}
+
+// navigator.mediaSession: handlers kept, the checks pages hit (chzzk.naver.com's live player
+// stopped at setActionHandler without it).
+TEST(Script, MediaSession) {
+    auto doc = parseHtml(R"(<body><script>
+        const s = navigator.mediaSession, out = [];
+        out.push(s instanceof MediaSession, s.playbackState, s.metadata);
+        s.setActionHandler('seekto', () => {});
+        s.setActionHandler('play', null);
+        try { s.setActionHandler('dance', () => {}); } catch (e) { out.push(e.name); }
+        s.metadata = new MediaMetadata({ title: 'Live', artist: 'chzzk', artwork: [{ src: '/a.png', sizes: '96x96' }] });
+        out.push(s.metadata.title + '/' + s.metadata.artist + '/' + s.metadata.artwork[0].src);
+        s.playbackState = 'playing'; s.playbackState = 'dancing';
+        out.push(s.playbackState);
+        s.setPositionState({ duration: 10, position: 5 });
+        try { s.setPositionState({ duration: 10, position: 11 }); } catch (e) { out.push(e.name); }
+        try { s.metadata = {}; } catch (e) { out.push(e.name); }
+        console.log(out.join(' '));
+        </script>)");
+    std::string console;
+    PageScript::Host host;
+    host.url = "https://example.org/page.html";
+    host.base = host.url;
+    host.console = [&console](std::string_view, const std::string& text) { console += text + "\n"; };
+    PageScript script(*doc, host);
+    script.run([](const std::string&) { return std::nullopt; });
+    EXPECT_EQ(console, "true none  TypeError Live/chzzk/https://example.org/a.png playing TypeError TypeError\n");
+}
+
 // Text tracks: a player's metadata cues (JW Player's hls.js provider makes them with
 // new (VTTCue || TextTrackCue)), kept in order, found by id; the list says what's added.
 TEST(Script, TextTracks) {

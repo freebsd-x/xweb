@@ -1017,6 +1017,8 @@ void PageScript::Impl::installDom() {
     // arithmetic (the prelude has the rest): an ArrayBuffer, or null when it can't be done.
     //   ('digest', hash, _, data) | ('encrypt'|'decrypt', AES-*, key, data, iv, additional, tagBits)
     //   | ('hmac', hash, key, data)
+    //   | ('ec-generate'|'ec-point'|'ec-from-spki'|'ec-to-spki'|'ec-public', curve, _, data)
+    //   | ('ecdh', curve, private scalar, peer's point)
     method(rt.global(), u"__xwebSubtle", 7, [](Runtime& rt, const Value&, Args a) {
         const std::string op = js::utf8(rt.toStringValue(arg(a, 0)));
         const std::string name = js::utf8(rt.toStringValue(arg(a, 1)));
@@ -1031,7 +1033,12 @@ void PageScript::Impl::installDom() {
         else if (op == "encrypt" || op == "decrypt") {
             const double bits = arg(a, 6).isUndefined() ? 128 : rt.toNumber(arg(a, 6));
             out = web_crypto::aes(op == "encrypt", name, key, iv, data, additional, bits > 0 && bits <= 128 ? static_cast<unsigned>(bits) : 0);
-        }
+        } else if (op == "ec-generate") out = web_crypto::ecGenerate(name);
+        else if (op == "ec-point") out = web_crypto::ecPoint(name, data);
+        else if (op == "ec-from-spki") out = web_crypto::ecFromSpki(name, data);
+        else if (op == "ec-to-spki") out = web_crypto::ecToSpki(name, data);
+        else if (op == "ec-public") out = web_crypto::ecPublicOf(name, data);
+        else if (op == "ecdh") out = web_crypto::ecdh(name, key, data);
         if (!out) return Value::null();
         return Value::object(rt.newArrayBuffer(*out));
     });

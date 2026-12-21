@@ -2145,6 +2145,65 @@ const char* const kScriptPrelude = R"JS(
     Object.defineProperty(navigator, 'serviceWorker', { value: sw, configurable: true, enumerable: true });
   }
 
+  // navigator.mediaSession and MediaMetadata (Media Session): what a page says it's playing,
+  // and its handlers for play, pause, seeking. Kept, not yet shown anywhere (the desktop's
+  // media keys don't reach pages). chzzk.naver.com's live player sets handlers as it starts,
+  // and stopped there without them.
+  if (typeof navigator === 'object' && global.document && !('mediaSession' in navigator)) {
+    const actions = ['play', 'pause', 'seekbackward', 'seekforward', 'previoustrack', 'nexttrack', 'skipad', 'stop', 'seekto',
+                     'togglemicrophone', 'togglecamera', 'hangup', 'previousslide', 'nextslide', 'enterpictureinpicture', 'voiceactivity'];
+    const states = ['none', 'paused', 'playing'];
+    const meta = new WeakMap();
+    class MediaMetadata {
+      constructor(init = {}) {
+        if (init === null || (typeof init !== 'object' && init !== undefined)) throw new TypeError("Failed to construct 'MediaMetadata': The provided value is not of type 'MediaMetadataInit'.");
+        init = init || {};
+        meta.set(this, { title: String(init.title ?? ''), artist: String(init.artist ?? ''), album: String(init.album ?? ''),
+                         artwork: Object.freeze([...(init.artwork || [])].map((a) => Object.freeze({ src: new URL(String(a.src), document.baseURI).href,
+                                                                                                       sizes: String(a.sizes ?? ''), type: String(a.type ?? '') }))) });
+      }
+      get title() { return meta.get(this).title; } set title(v) { meta.get(this).title = String(v); }
+      get artist() { return meta.get(this).artist; } set artist(v) { meta.get(this).artist = String(v); }
+      get album() { return meta.get(this).album; } set album(v) { meta.get(this).album = String(v); }
+      get artwork() { return meta.get(this).artwork; }
+      set artwork(v) { meta.get(this).artwork = Object.freeze([...v].map((a) => Object.freeze({ src: new URL(String(a.src), document.baseURI).href, sizes: String(a.sizes ?? ''), type: String(a.type ?? '') }))); }
+      get [Symbol.toStringTag]() { return 'MediaMetadata'; }
+    }
+    let metadata = null, playbackState = 'none';
+    const handlers = new Map();
+    class MediaSession {
+      constructor() { throw new TypeError('Illegal constructor'); }
+      get metadata() { return metadata; }
+      set metadata(v) {
+        if (v !== null && !(v instanceof MediaMetadata)) throw new TypeError("Failed to set the 'metadata' property on 'MediaSession': The provided value is not of type 'MediaMetadata'.");
+        metadata = v;
+      }
+      get playbackState() { return playbackState; }
+      set playbackState(v) { if (states.includes(String(v))) playbackState = String(v); }
+      setActionHandler(action, handler) {
+        action = String(action);
+        if (!actions.includes(action)) throw new TypeError("Failed to execute 'setActionHandler' on 'MediaSession': The provided value '" + action + "' is not a valid enum value of type MediaSessionAction.");
+        if (handler === null || handler === undefined) handlers.delete(action);
+        else if (typeof handler !== 'function') throw new TypeError("Failed to execute 'setActionHandler' on 'MediaSession': The callback provided as parameter 2 is not a function.");
+        else handlers.set(action, handler);
+      }
+      setPositionState(state) {
+        if (state === undefined || state === null) return;
+        const duration = Number(state.duration), position = state.position === undefined ? 0 : Number(state.position), rate = state.playbackRate === undefined ? 1 : Number(state.playbackRate);
+        if (!(duration >= 0)) throw new TypeError("Failed to execute 'setPositionState' on 'MediaSession': The provided duration cannot be negative.");
+        if (!(position >= 0) || position > duration) throw new TypeError("Failed to execute 'setPositionState' on 'MediaSession': The provided position cannot be negative or greater than duration.");
+        if (rate === 0 || Number.isNaN(rate)) throw new TypeError("Failed to execute 'setPositionState' on 'MediaSession': The provided playbackRate cannot be equal to 0.");
+      }
+      setMicrophoneActive() { return Promise.resolve(); }
+      setCameraActive() { return Promise.resolve(); }
+      get [Symbol.toStringTag]() { return 'MediaSession'; }
+    }
+    const session = Object.create(MediaSession.prototype);
+    Object.defineProperty(navigator, 'mediaSession', { get() { return session; }, configurable: true, enumerable: true });
+    for (const [name, value] of [['MediaSession', MediaSession], ['MediaMetadata', MediaMetadata]])
+      Object.defineProperty(global, name, { value, writable: true, configurable: true, enumerable: false });
+  }
+
   // .text: a script's, a link's and a title's text (Bing runs its type="text/rms" blocks
   // from it).
   for (const name of ['HTMLScriptElement', 'HTMLAnchorElement', 'HTMLTitleElement'])
@@ -5666,7 +5725,8 @@ const char* const kScriptPrelude = R"JS(
 
   // crypto.subtle (Web Cryptography), what pages use of it: digest (SHA-1/256/384/512);
   // AES-CBC, AES-CTR, AES-GCM and HMAC keys (raw, generated or imported); encrypt,
-  // decrypt, sign, verify; exportKey raw. The arithmetic is native (__xwebSubtle).
+  // decrypt, sign, verify; exportKey raw; ECDH on P-256/384/521 (raw, spki and jwk keys;
+  // deriveBits, deriveKey). The arithmetic is native (__xwebSubtle).
   // A message between a page and its workers, as it goes from one script engine to
   // another: a flat list of primitives and ArrayBuffers (the engines copy those), which
   // decode() makes into the value again. Structured clone's types, cycles kept.
@@ -5917,7 +5977,7 @@ const char* const kScriptPrelude = R"JS(
   if (typeof crypto === 'object' && crypto && !crypto.subtle && typeof __xwebSubtle === 'function') {
     const native = __xwebSubtle;
     const slots = new WeakMap();
-    const canonical = { 'aes-cbc': 'AES-CBC', 'aes-ctr': 'AES-CTR', 'aes-gcm': 'AES-GCM', 'hmac': 'HMAC',
+    const canonical = { 'aes-cbc': 'AES-CBC', 'aes-ctr': 'AES-CTR', 'aes-gcm': 'AES-GCM', 'hmac': 'HMAC', 'ecdh': 'ECDH',
                         'sha-1': 'SHA-1', 'sha-256': 'SHA-256', 'sha-384': 'SHA-384', 'sha-512': 'SHA-512' };
     const fail = (name, message) => { throw domException(message, name); };
     const algorithm = (a) => {
@@ -5948,7 +6008,82 @@ const char* const kScriptPrelude = R"JS(
       return k;
     };
     const allowed = { 'AES-CBC': ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey'], 'AES-CTR': ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey'],
-                      'AES-GCM': ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey'], 'HMAC': ['sign', 'verify'] };
+                      'AES-GCM': ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey'], 'HMAC': ['sign', 'verify'], 'ECDH': ['deriveKey', 'deriveBits'] };
+    // ECDH keys: a public one is its point (04 || x || y); a private one its scalar, and
+    // its point (for jwk). Neither is a secret key's raw bytes.
+    const curves = { 'P-256': 32, 'P-384': 48, 'P-521': 66 };
+    const curveOf = (a) => {
+      if (a.namedCurve === undefined) throw new TypeError("EcKeyImportParams: the 'namedCurve' member is required");
+      const c = String(a.namedCurve);
+      if (!curves[c]) fail('NotSupportedError', 'Unrecognized namedCurve');
+      return c;
+    };
+    const makeEcKey = (curve, type, point, scalar, extractable, usages) => {
+      const k = Object.create(CryptoKey.prototype);
+      slots.set(k, { type, extractable: !!extractable, algorithm: Object.freeze({ name: 'ECDH', namedCurve: curve }), usages: Object.freeze([...usages]),
+                     curve, point, scalar });
+      return k;
+    };
+    const b64url = (bytes) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    const unb64url = (s, what) => {
+      if (typeof s !== 'string') fail('DataError', 'The JWK member "' + what + '" is missing');
+      let b;
+      try { b = atob(s.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((s.length + 3) % 4)); } catch (e) { fail('DataError', 'The JWK member "' + what + '" is not base64url'); }
+      return Uint8Array.from(b, (c) => c.charCodeAt(0));
+    };
+    const nativeBytes = (op, curve, key, data) => { const out = native(op, curve, key, data); return out === null ? null : new Uint8Array(out); };
+    // ECDH usages: a public key has none; a private one deriveKey/deriveBits.
+    const ecUsages = (type, usages) => {
+      usages = [...usages];
+      if (type === 'public') { if (usages.length) fail('SyntaxError', 'Cannot create a key using the specified key usages.'); return usages; }
+      return checkUsages('ECDH', usages);
+    };
+    const importEc = (format, keyData, a, extractable, usages) => {
+      const curve = curveOf(a), size = curves[curve];
+      let type = 'public', point = null, scalar = null;
+      if (format === 'raw') point = nativeBytes('ec-point', curve, null, bytesOf(keyData, 'importKey'));
+      else if (format === 'spki') point = nativeBytes('ec-from-spki', curve, null, bytesOf(keyData, 'importKey'));
+      else if (format === 'jwk') {
+        if (!keyData || typeof keyData !== 'object' || keyData.kty !== 'EC') fail('DataError', 'The JWK "kty" member was not "EC"');
+        if (keyData.crv !== curve) fail('DataError', 'The JWK "crv" member does not match the namedCurve');
+        const x = unb64url(keyData.x, 'x'), y = unb64url(keyData.y, 'y');
+        if (x.length !== size || y.length !== size) fail('DataError', 'The JWK "x" or "y" member is the wrong length');
+        const uncompressed = new Uint8Array(1 + 2 * size); uncompressed[0] = 4; uncompressed.set(x, 1); uncompressed.set(y, 1 + size);
+        point = nativeBytes('ec-point', curve, null, uncompressed);
+        if (keyData.d !== undefined) {
+          type = 'private';
+          scalar = unb64url(keyData.d, 'd');
+          const own = scalar.length === size ? nativeBytes('ec-public', curve, null, scalar) : null;
+          if (!own || !point || own.length !== point.length || own.some((b, i) => b !== point[i])) fail('DataError', 'The JWK "d" member does not match its public key');
+        }
+      } else fail('NotSupportedError', 'The key format is not supported');
+      if (!point) fail('DataError', 'The key is not a point of the curve');
+      const u = ecUsages(type, usages);
+      return () => makeEcKey(curve, type, point, scalar, type === 'public' ? true : extractable, u);
+    };
+    // The shared secret's first `length` bits (all of it when null).
+    const ecSecret = (a, s, length) => {
+      const peer = a.public && slots.get(a.public);
+      if (!peer) throw new TypeError("EcdhKeyDeriveParams: the 'public' member is not a CryptoKey");
+      if (peer.type !== 'public') fail('InvalidAccessError', 'The public key is not public');
+      if (peer.algorithm.name !== 'ECDH') fail('InvalidAccessError', 'The public key is not an ECDH key');
+      if (peer.curve !== s.curve) fail('InvalidAccessError', 'The public key is on another curve');
+      return () => {
+        const secret = nativeBytes('ecdh', s.curve, s.scalar, peer.point);
+        if (!secret) fail('OperationError', 'The operation failed for an operation-specific reason');
+        if (length === null || length === undefined) return secret;
+        if (length > secret.length * 8) fail('OperationError', 'The length is longer than the shared secret');
+        const out = secret.slice(0, Math.ceil(length / 8));
+        if (length % 8) out[out.length - 1] &= 0xff << (8 - length % 8);
+        return out;
+      };
+    };
+    const privateEcKey = (key, usage) => {
+      const s = key && slots.get(key);
+      if (!s) throw new TypeError("parameter 2 is not of type 'CryptoKey'.");
+      if (s.algorithm.name !== 'ECDH' || s.type !== 'private' || !s.usages.includes(usage)) fail('InvalidAccessError', 'The requested operation is not valid for the provided key');
+      return s;
+    };
     const checkUsages = (name, usages) => {
       usages = [...usages];
       for (const u of usages) if (!allowed[name] || !allowed[name].includes(u)) fail('SyntaxError', "Cannot create a key using the specified key usages.");
@@ -5996,6 +6131,7 @@ const char* const kScriptPrelude = R"JS(
         return run(() => {
           const a = algorithm(alg);
           if (a.name.startsWith('SHA-')) fail('NotSupportedError', 'Unrecognized algorithm name');
+          if (a.name === 'ECDH') return importEc(format, keyData, a, extractable, usages);
           let raw;
           if (format === 'raw') raw = bytesOf(keyData, 'importKey');
           else if (format === 'jwk') {
@@ -6014,6 +6150,15 @@ const char* const kScriptPrelude = R"JS(
         return run(() => {
           const a = algorithm(alg);
           if (a.name.startsWith('SHA-')) fail('NotSupportedError', 'Unrecognized algorithm name');
+          if (a.name === 'ECDH') {
+            const curve = curveOf(a), u = ecUsages('private', usages);
+            return () => {
+              const both = nativeBytes('ec-generate', curve, null, new Uint8Array(0));
+              if (!both) fail('OperationError', 'The key could not be made');
+              const scalar = both.slice(0, curves[curve]), point = both.slice(curves[curve]);
+              return { publicKey: makeEcKey(curve, 'public', point, null, true, []), privateKey: makeEcKey(curve, 'private', point, scalar, extractable, u) };
+            };
+          }
           const full = a.name === 'HMAC' ? Object.assign({}, a, { hash: hashOf(a) }) : a;
           const bits = a.name === 'HMAC' ? (a.length || { 'SHA-1': 512, 'SHA-256': 512, 'SHA-384': 1024, 'SHA-512': 1024 }[full.hash]) : a.length;
           if (a.name !== 'HMAC' && ![128, 192, 256].includes(bits)) fail('OperationError', 'AES key length must be 128, 192 or 256 bits');
@@ -6026,6 +6171,20 @@ const char* const kScriptPrelude = R"JS(
           const s = key && slots.get(key);
           if (!s) throw new TypeError("parameter 2 is not of type 'CryptoKey'.");
           if (!s.extractable) fail('InvalidAccessError', 'key is not extractable');
+          if (s.algorithm.name === 'ECDH') {
+            if (format === 'jwk') {
+              const size = curves[s.curve];
+              const jwk = { kty: 'EC', crv: s.curve, x: b64url(s.point.slice(1, 1 + size)), y: b64url(s.point.slice(1 + size)), ext: true, key_ops: [...s.usages] };
+              if (s.type === 'private') jwk.d = b64url(s.scalar);
+              return () => jwk;
+            }
+            if (format === 'raw' || format === 'spki') {
+              if (s.type !== 'public') fail('InvalidAccessError', 'Only a public key can be exported as ' + format);
+              if (format === 'raw') return () => s.point.slice().buffer;
+              return () => { const der = nativeBytes('ec-to-spki', s.curve, null, s.point); if (!der) fail('OperationError', 'The key could not be exported'); return der.buffer; };
+            }
+            fail('NotSupportedError', 'The key format is not supported');
+          }
           if (format === 'raw') return () => s.raw.slice().buffer;
           if (format === 'jwk') {
             const k = btoa(String.fromCharCode(...s.raw)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -6037,6 +6196,29 @@ const char* const kScriptPrelude = R"JS(
       },
       encrypt: aes('encrypt'),
       decrypt: aes('decrypt'),
+      deriveBits(alg, key, length) {
+        return run(() => {
+          const a = algorithm(alg);
+          if (a.name !== 'ECDH') fail('NotSupportedError', 'Unrecognized algorithm name');
+          const secret = ecSecret(a, privateEcKey(key, 'deriveBits'), length === undefined ? null : length);
+          return () => secret().buffer;
+        });
+      },
+      deriveKey(alg, key, derivedKeyType, extractable, usages) {
+        return run(() => {
+          const a = algorithm(alg);
+          if (a.name !== 'ECDH') fail('NotSupportedError', 'Unrecognized algorithm name');
+          const s = privateEcKey(key, 'deriveKey');
+          const d = algorithm(derivedKeyType);
+          if (d.name.startsWith('SHA-') || d.name === 'ECDH') fail('NotSupportedError', 'The derived key type is not supported');
+          const full = d.name === 'HMAC' ? Object.assign({}, d, { hash: hashOf(d) }) : d;
+          const bits = d.name === 'HMAC' ? (d.length || { 'SHA-1': 512, 'SHA-256': 512, 'SHA-384': 1024, 'SHA-512': 1024 }[full.hash]) : d.length;
+          if (d.name !== 'HMAC' && ![128, 192, 256].includes(bits)) fail('OperationError', 'AES key length must be 128, 192 or 256 bits');
+          const u = checkUsages(d.name, usages);
+          const secret = ecSecret(a, s, bits);
+          return () => makeKey(full, secret(), extractable, u);
+        });
+      },
       sign(alg, key, data) {
         return run(() => { const a = algorithm(alg), d = bytesOf(data, 'sign'); const s = keyFor(key, a.name, 'sign');
           return () => native('hmac', s.hash, s.raw, d); });
