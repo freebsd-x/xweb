@@ -428,9 +428,8 @@ void PageScript::Impl::installDom() {
     const auto htmlConstruct = [self](Runtime& rt, const Value&, Args) -> Value {
         Object* nt = rt.construct_target;
         if (!nt) rt.throwError("TypeError", "Illegal constructor: use document.createElement");
-        const CustomDefinition* def = nullptr;
-        for (auto& [name, d] : self->custom_definitions)
-            if (d.ctor == nt) def = &d;
+        const auto by = self->definition_by_ctor.find(nt);
+        const CustomDefinition* def = by == self->definition_by_ctor.end() ? nullptr : by->second;
         if (!def) rt.throwError("TypeError", "Illegal constructor: this class isn't a defined custom element");
         const Value pv = rt.get(Value::object(nt), u"prototype");
         Object* proto = pv.isObject() ? pv.asObject() : self->proto_html_element;
@@ -1104,8 +1103,8 @@ void PageScript::Impl::installDom() {
         if (!rt.isConstructor(ctor)) rt.throwError("TypeError", "customElements.define needs a class");
         if (!validCustomName(name)) domError(rt, "SyntaxError", "'" + name + "' isn't a valid custom element name");
         if (self->custom_definitions.count(name)) domError(rt, "NotSupportedError", "'" + name + "' is already defined");
-        for (auto& [n, d] : self->custom_definitions)
-            if (d.ctor == ctor.asObject()) domError(rt, "NotSupportedError", "this class is already defined as '" + n + "'");
+        if (const auto by = self->definition_by_ctor.find(ctor.asObject()); by != self->definition_by_ctor.end())
+            domError(rt, "NotSupportedError", "this class is already defined as '" + by->second->name + "'");
         CustomDefinition def;
         def.name = name;
         def.local_name = name;
@@ -1132,6 +1131,7 @@ void PageScript::Impl::installDom() {
         }
         self->custom_definitions[name] = def;
         const CustomDefinition& kept = self->custom_definitions[name];
+        self->definition_by_ctor[kept.ctor] = &kept;
         // Upgrade what's already in the document, in tree order.
         std::vector<Node*> els;
         shadowIncluding(self->doc.root(), els);
@@ -1149,9 +1149,9 @@ void PageScript::Impl::installDom() {
         return it == self->custom_definitions.end() ? Value::undefined() : Value::object(it->second.ctor);
     });
     method(registry, u"getName", 1, [self](Runtime&, const Value&, Args a) {
-        for (auto& [n, d] : self->custom_definitions)
-            if (arg(a, 0).isObject() && d.ctor == arg(a, 0).asObject()) return str(n);
-        return Value::null();
+        if (!arg(a, 0).isObject()) return Value::null();
+        const auto by = self->definition_by_ctor.find(arg(a, 0).asObject());
+        return by == self->definition_by_ctor.end() ? Value::null() : str(by->second->name);
     });
     method(registry, u"whenDefined", 1, [self](Runtime& rt, const Value&, Args a) {
         const std::string name = js::utf8(rt.toStringValue(arg(a, 0)));

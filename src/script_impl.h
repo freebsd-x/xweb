@@ -1519,7 +1519,11 @@ struct PageScript::Impl {
         Value connected, disconnected, adopted, attribute_changed;
         std::vector<std::string> observed;
     };
-    std::map<std::string, CustomDefinition> custom_definitions;
+    // By name, and by constructor (an element's construction finds its definition by the
+    // class being constructed: scanning all of them each time cost YouTube, with hundreds
+    // defined). Never removed, and an unordered_map's elements stay put.
+    std::unordered_map<std::string, CustomDefinition> custom_definitions;
+    std::unordered_map<const Object*, const CustomDefinition*> definition_by_ctor;
     std::map<std::string, Object*> when_defined;   // pending customElements.whenDefined promises
     // Elements being upgraded, innermost last, with their definition's constructor: each
     // definition has its own construction stack (one element's constructor may make others).

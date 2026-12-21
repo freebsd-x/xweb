@@ -1436,6 +1436,23 @@ TEST(Script, FramesLocationMovesOnlyTheFrame) {
                          "https://example.org/dir/third.html#x null true /chat\n") << p.console;
 }
 
+// A custom element's definition found by its class: getName, one class under two names,
+// and constructing it with new.
+TEST(Script, CustomElementsByClass) {
+    Page p(R"(<body><script>
+        class A extends HTMLElement {}
+        class B extends HTMLElement {}
+        customElements.define('x-a', A);
+        customElements.define('x-b', B);
+        let again = 'none';
+        try { customElements.define('x-c', A); } catch (e) { again = e.name; }
+        const made = new B();
+        console.log(customElements.getName(A), customElements.getName(B), customElements.getName(class C {}), again,
+                    made.tagName, made instanceof B, customElements.get('x-b') === B, customElements.get('x-c'));
+        </script>)");
+    EXPECT_EQ(p.console, "log:x-a x-b null NotSupportedError X-B true true undefined\n") << p.console;
+}
+
 // The window's location lives through collections: only native accessors hold it, and
 // it went at the first collection once document.location became one (its parts read
 // from freed memory).
