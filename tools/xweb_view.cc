@@ -5817,6 +5817,7 @@ public:
 
     void onFrame() {
         refreshIfDue();
+        followTitle();
         zoomForSite();
         watchDownloads();
         checkPrint();
@@ -6095,6 +6096,40 @@ private:
 
     // (`over_typing`: even over what's being typed in the field, as Esc does. Otherwise
     // that's kept, as Chromium keeps an edit: a page going on by itself mustn't take it.)
+    // The title a page's script sets (a single-page site's next page): the window's, once
+    // it's changed. (Read from the head's <title>, a few children in.)
+    void followTitle() {
+        if (!node_ || !node_->page()) return;
+        std::string now = node_->title();
+        if (now.empty() || now == shown_title_) return;
+        shown_title_ = now;
+        XApplication::setTitle(now);
+    }
+
+    // The page's address changed without loading (history.pushState/replaceState): a new
+    // entry for Back (push) or this one's address. Only within its own origin, as browsers
+    // allow it: a page can't make the field show another site.
+    void sameDocument(const std::string& url, bool push) {
+        if (index_ >= history_.size() || url.size() > 8192) return;
+        const std::string& at = history_[index_].url;
+        if (url == at) return;
+        if (webOrigin(url) != webOrigin(at) || webOrigin(url) == "null") {
+            std::fprintf(stderr, "[nav] an address of another origin dropped: %s\n", url.substr(0, 120).c_str());
+            return;
+        }
+        if (push) {
+            history_[index_].scroll = node_->scrollY();
+            history_.resize(index_ + 1);
+            history_.push_back({url, 0});
+            ++index_;
+        } else {
+            history_[index_].url = url;
+        }
+        showAddress(url);
+        if (on_library) on_library();   // (Back's state, the tab's address)
+        if (keepable(url)) fbx::xkit::saveTabState(state(history_, index_, bounces_));
+    }
+
     void showAddress(const std::string& url, bool over_typing = false) {
         const bool typing = !over_typing && holdForTyping();
         address_shown_ = url == kNewTab ? std::string{} : url;
@@ -6318,6 +6353,13 @@ private:
             XApplication::post([this, url, mine] {
                 if (generation_.load() == mine) navigate(url, Mode::New);
                 else std::fprintf(stderr, "[nav] a page's own going to %s dropped: another was gone to\n", url.substr(0, 120).c_str());
+            });
+        };
+        // Its address changed without loading (history.pushState): the field, the title and
+        // Back follow. (A frame's is its own; it's set to nothing below for those.)
+        host.address_changed = [this, mine = generation_.load()](const std::string& url, bool push) {
+            XApplication::post([this, url, push, mine] {
+                if (generation_.load() == mine) sameDocument(url, push);
             });
         };
         // A page's window.open: a tab, but only just after a click (pop-ups not asked for
@@ -6931,6 +6973,7 @@ private:
             // are its own: played as the page's are.)
             host.console = [](std::string_view level, const std::string& text) { std::cerr << "[frame " << level << "] " << text << "\n"; };
             host.navigate = nullptr;
+            host.address_changed = nullptr;
             // Where things are and their styles: as the frame was last laid out (what its
             // script has changed since is laid out with the page's next layout).
             // (what its script has changed since laid out first).
@@ -7540,6 +7583,7 @@ private:
     std::shared_ptr<TextInputWidget> address_;
     std::vector<Entry> history_;
     size_t index_ = 0;
+    std::string shown_title_;   // (followTitle's last)
     std::vector<std::pair<std::string, float>> site_zooms_;   // each site's zoom, the latest first
     bool zooms_loaded_ = false;
     float default_zoom_ = 1.0f;

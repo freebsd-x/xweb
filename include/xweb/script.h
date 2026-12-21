@@ -52,6 +52,10 @@ public:
         FormState* forms = nullptr;
         std::function<void(std::string_view level, const std::string& text)> console;
         std::function<void(const std::string& url)> navigate;
+        // history.pushState (push) or replaceState with an address: the page's own address
+        // changed without loading (a single-page site's: YouTube's next video). The browser's
+        // address field, its title and Back follow it.
+        std::function<void(const std::string& url, bool push)> address_changed;
         // window.open(url): a new tab with it, if the browser lets this one (just after a
         // click, as a browser blocks windows not asked for). Unset: none.
         std::function<void(const std::string& url)> open_window;

@@ -1710,7 +1710,18 @@ void PageScript::Impl::installWindow() {
             } else {
                 state = Value::null();
             }
-            if (!arg(a, 2).isNullish()) self->host.url = resolveUrl(self->host.url, js::utf8(rt.toStringValue(arg(a, 2))));
+            if (!arg(a, 2).isNullish()) {
+                // Only within the page's own origin, as browsers allow it (a page can't take
+                // on another site's address): a SecurityError, and nothing changes.
+                const std::string to = resolveUrl(self->host.url, js::utf8(rt.toStringValue(arg(a, 2))));
+                const Url from = parseUrl(self->host.url), next = parseUrl(to);
+                const auto lower = [](std::string v) { for (char& c : v) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a'); return v; };
+                if (next.scheme != from.scheme || lower(next.authority) != lower(from.authority))
+                    rt.throwError("Error", "SecurityError: history." + std::string(add ? "pushState" : "replaceState") +
+                                               " to another origin");
+                self->host.url = to;
+                if (self->host.address_changed) self->host.address_changed(self->host.url, add);
+            }
             if (add) ++self->history_length;
             history->slots[0] = state;
             return Value::undefined();
