@@ -42,6 +42,17 @@ TEST(Js, Arithmetic) {
     EXPECT_EQ(run("1e-7"), "1e-7");
 }
 
+// A descriptor's fields read in the standard's order, inherited ones as well; a getter's
+// answer is what's used.
+TEST(Js, DescriptorFieldsInOrder) {
+    EXPECT_EQ(run("const seen = []; const d = {}; for (const k of ['set', 'get', 'writable', 'value', 'configurable', 'enumerable'])"
+                  " Object.defineProperty(d, k, { get() { seen.push(k); return k === 'value' ? 7 : k === 'get' || k === 'set' ? undefined : true; }, configurable: true });"
+                  " delete d.get; delete d.set; const o = {}; Object.defineProperty(o, 'x', d);"
+                  " const g = Object.create({ value: 3, enumerable: true }); Object.defineProperty(o, 'y', g);"
+                  " [seen.join(), o.x, Object.keys(o).join(), o.y].join(' ')"),
+              "enumerable,configurable,value,writable 7 x,y 3");
+}
+
 TEST(Js, Equality) {
     EXPECT_EQ(run("null == undefined"), "true");
     EXPECT_EQ(run("null === undefined"), "false");

@@ -114,33 +114,51 @@ Value callback(Runtime& rt, const Value& fn) {
     return fn;
 }
 
-// A property descriptor object, read.
+// A property descriptor object, read (ToPropertyDescriptor: its fields in the standard's
+// order). Each name looked for once up an ordinary chain, as has() then get() would find
+// it: Object.defineProperty is in every class field a bundler writes (daum.net: 90,000).
 Property toDescriptor(Runtime& rt, const Value& d, uint8_t& present) {
     if (!d.isObject()) rt.throwError("TypeError", "a property descriptor must be an object");
     Property p{Value::undefined(), nullptr, nullptr, 0};
     present = 0;
     Object* o = d.asObject();
-    const auto flag = [&](const char16_t* name, uint8_t bit) {
-        if (rt.has(o, name)) {
-            present |= bit;
-            if (rt.toBoolean(rt.get(d, name))) p.flags |= bit;
+    // (Per thread: a name's string is counted without locks. Their hashes are kept.)
+    thread_local const PropertyKey kEnumerableKey(u"enumerable"), kConfigurableKey(u"configurable"), kValueKey(u"value"),
+        kWritableKey(u"writable"), kGetKey(u"get"), kSetKey(u"set");
+    const auto lookup = [&](const PropertyKey& key, Value& out) {
+        for (Object* cur = o; cur; cur = cur->prototype) {
+            if (cur->cls != ObjectClass::Ordinary || !cur->elements.empty()) {
+                if (!rt.has(cur, key)) return false;
+                out = rt.get(cur, key, d);
+                return true;
+            }
+            if (const Property* found = cur->own(key)) {
+                if (!(found->flags & kAccessor)) out = found->value;
+                else out = found->getter ? rt.call(Value::object(found->getter), d, {}) : Value::undefined();
+                return true;
+            }
         }
+        return false;
     };
-    flag(u"enumerable", kEnumerable);
-    flag(u"configurable", kConfigurable);
-    flag(u"writable", kWritable);
-    if (rt.has(o, u"value")) {
+    Value v;
+    const auto flag = [&](const PropertyKey& key, uint8_t bit) {
+        if (!lookup(key, v)) return;
+        present |= bit;
+        if (rt.toBoolean(v)) p.flags |= bit;
+    };
+    flag(kEnumerableKey, kEnumerable);
+    flag(kConfigurableKey, kConfigurable);
+    if (lookup(kValueKey, v)) {
         present |= 16;
-        p.value = rt.get(d, u"value");
+        p.value = v;
     }
+    flag(kWritableKey, kWritable);
     for (int k = 0; k < 2; ++k) {
-        const char16_t* name = k == 0 ? u"get" : u"set";
-        if (!rt.has(o, name)) continue;
-        const Value f = rt.get(d, name);
-        if (!f.isUndefined() && !rt.isCallable(f)) rt.throwError("TypeError", "a getter or setter must be a function");
+        if (!lookup(k == 0 ? kGetKey : kSetKey, v)) continue;
+        if (!v.isUndefined() && !rt.isCallable(v)) rt.throwError("TypeError", "a getter or setter must be a function");
         p.flags |= kAccessor;
         present |= 32;
-        (k == 0 ? p.getter : p.setter) = f.isObject() ? f.asObject() : nullptr;
+        (k == 0 ? p.getter : p.setter) = v.isObject() ? v.asObject() : nullptr;
     }
     if ((p.flags & kAccessor) && (present & (16 | kWritable))) rt.throwError("TypeError", "a descriptor can't have both accessors and a value");
     return p;
