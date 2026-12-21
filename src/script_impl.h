@@ -287,6 +287,7 @@ struct PageScript::Impl {
         for (Object* p : pending_fetches) roots.push_back(Value::object(p));
         for (auto& [id, s] : sockets) roots.push_back(s.on_event);
         roots.push_back(blob_lookup);
+        if (location_object) roots.push_back(Value::object(location_object));
         for (Object* p : {proto_target, proto_node, proto_element, proto_document, proto_nodelist, proto_text, proto_event, proto_rect, proto_style, proto_classlist, proto_attrmap, proto_attr,
                           proto_html_element, proto_svg_element, proto_unknown, proto_fragment, proto_shadow_root})
             if (p) roots.push_back(Value::object(p));
@@ -303,6 +304,9 @@ struct PageScript::Impl {
     Host host;
     std::chrono::steady_clock::time_point start;
     std::unordered_map<const Node*, Object*> wrappers;
+    // The window's location: only native accessors hold it (window.location and the
+    // page's document.location), which the collector can't see, so it's rooted here.
+    Object* location_object = nullptr;
     // An element's style and classList: the same object each time it's asked for, as in a
     // browser (el.style === el.style). A framework that keeps one in its reactive state and
     // got a new one each time saw a change each time, and rendered for ever (lguplus.com).

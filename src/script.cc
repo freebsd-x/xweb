@@ -1641,6 +1641,7 @@ void PageScript::Impl::installWindow() {
 
     // location
     Object* loc = rt.newObject();
+    location_object = loc;   // (rooted: nothing the collector sees holds it)
     const auto part = [self](std::function<std::string(const Url&)> f) {
         return [self, f](Runtime&, const Value&, Args) { return str(f(parseUrl(self->host.url))); };
     };

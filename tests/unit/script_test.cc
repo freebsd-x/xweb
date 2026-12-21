@@ -1436,6 +1436,24 @@ TEST(Script, FramesLocationMovesOnlyTheFrame) {
                          "https://example.org/dir/third.html#x null true /chat\n") << p.console;
 }
 
+// The window's location lives through collections: only native accessors hold it, and
+// it went at the first collection once document.location became one (its parts read
+// from freed memory).
+TEST(Script, LocationOutlivesCollections) {
+    struct Stress {
+        Stress() { setenv("XWEB_GC_STRESS", "2000", 1); }
+        ~Stress() { unsetenv("XWEB_GC_STRESS"); }
+    } stress;
+    Page p(R"(<body><script>
+        let junk = [];
+        for (let i = 0; i < 30000; ++i) junk.push({ i, s: 'x' + i });
+        junk = null;
+        for (let i = 0; i < 30000; ++i) ({ i, s: 'y' + i });
+        console.log(location.hostname, location.pathname, document.location.href, document.location === location);
+        </script>)");
+    EXPECT_EQ(p.console, "log:example.org /dir/page.html https://example.org/dir/page.html true\n") << p.console;
+}
+
 // The page's own document.location still goes somewhere.
 TEST(Script, DocumentLocationMovesThePage) {
     Page p(R"(<body><script>document.location = 'next.html';</script>)");
