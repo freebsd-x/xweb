@@ -6685,7 +6685,12 @@ uint64_t Layouter::printOf(const Node* el) {
             }
             if (n->isHtml("img")) {
                 // (content: url(...) on it is its picture instead: voidlinux.org's logo.)
+                // (Given a width and a height in px, it's that size whatever its picture: its
+                // coming lays out nothing again, as it's painted from what's here then.
+                // daum.net's fixed-size thumbnails, coming one by one, had the page laid out each.)
+                const auto fixed = [](const Length& l) { return !l.is_auto && !l.hasPercent(); };
                 if (st && !st->content_image.empty()) picture(st->content_image);
+                else if (st && fixed(st->width) && fixed(st->height)) {}
                 else if (const auto src = imageSourceOf(n, {vw_, vh_})) picture(*src);
             } else if (n->ns == Namespace::Html) {
                 for (const char* name : {"src", "poster", "data"})

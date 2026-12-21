@@ -2055,6 +2055,50 @@ TEST(Keep, RepaintOnlyWhatItCan) {
 
 // A link's attributes may move in memory when a script sets another: its kept text's link is
 // its element's still, with the address it has now (it was the old text's place: a crash).
+// An <img> given a width and a height in px is that size whatever its picture: its picture
+// coming lays out nothing again, and is painted all the same (daum.net's thumbnails, coming
+// one by one, had the whole page laid out each). One without a size is laid out by it.
+TEST(Keep, FixedSizeImgsPictureComingLaysOutNothing) {
+    struct Sizes : ImageSizes {
+        bool come = false;
+        std::optional<std::pair<float, float>> imageSize(const std::string& src) override {
+            if (come && (src == "a.png" || src == "b.png")) return std::pair<float, float>{80, 60};
+            return std::nullopt;
+        }
+        bool imageLoading(const std::string&) override { return !come; }
+    };
+    const auto run = [](const char* img) {
+        auto doc = parseHtml(std::string("<!doctype html><body style='margin:0'><div><p>text before</p>") + img + "<p id=after>after</p></div>");
+        const StyledDocument styles(*doc, css::MediaContext{400, 300});
+        FixedText text;
+        Sizes sizes;
+        LayoutState state;
+        (void)layoutPage(*doc, styles, text, &sizes, 400, 300, nullptr, &state);
+        (void)layoutPage(*doc, styles, text, &sizes, 400, 300, nullptr, &state);
+        const size_t unchanged = state.made;   // (what a layout with nothing changed makes)
+        sizes.come = true;
+        const PageLayout second = layoutPage(*doc, styles, text, &sizes, 400, 300, nullptr, &state);
+        const size_t made = state.made - unchanged;
+        const PageLayout fresh = layoutPage(*doc, styles, text, &sizes, 400, 300);
+        bool painted = false;
+        for (const PaintOp& op : second.ops)
+            if (op.kind == PaintKind::Image && op.text == "a.png") painted = op.w > 0 && op.h > 0;
+        float after = -1, after_fresh = -1;
+        for (const auto& b : second.boxes)
+            if (const std::string* id = b.node->attr("id"); id && *id == "after") after = b.y;
+        for (const auto& b : fresh.boxes)
+            if (const std::string* id = b.node->attr("id"); id && *id == "after") after_fresh = b.y;
+        EXPECT_EQ(after, after_fresh) << img;
+        EXPECT_EQ(second.ops.size(), fresh.ops.size()) << img;
+        return std::pair<size_t, bool>{made, painted};
+    };
+    EXPECT_EQ(run("<img src=a.png style='width:40px;height:30px'>"), (std::pair<size_t, bool>{0, true}));
+    EXPECT_EQ(run("<img src=a.png width=40 height=30>"), (std::pair<size_t, bool>{0, true}));
+    // (Its height from the picture: laid out again.)
+    EXPECT_GT(run("<img src=a.png style='width:40px'>").first, 0u);
+    EXPECT_GT(run("<img src=b.png>").first, 0u);
+}
+
 TEST(Keep, LinksWhoseAttributesMoved) {
     auto doc = parseHtml("<!doctype html><body><p>see <a href='https://example.org/a-long-enough-address'>this one</a></p></body>");
     FixedText text;
