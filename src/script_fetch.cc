@@ -282,4 +282,70 @@ Value PageScript::Impl::browserFetch(Args a) {
     return answer();
 }
 
+// __xwebSocketOpen(url, protocols, onEvent) → the socket's id, or 0 if none can open here
+// (the prelude then fails it, as a browser does a connection it can't make). The prelude
+// has checked the address and protocols. onEvent gets ('open', protocol, extensions),
+// ('message', binary, data: a string, or an ArrayBuffer) and, last, ('close', code,
+// reason, clean).
+Value PageScript::Impl::browserSocketOpen(Args a) {
+    if (!host.web_socket || !rt.isCallable(arg(a, 2)) || sockets.size() >= 200) return Value::number(0);
+    const std::string url = js::utf8(rt.toStringValue(arg(a, 0)));
+    const std::string protocols = js::utf8(rt.toStringValue(arg(a, 1)));
+    const int id = next_socket++;
+    std::weak_ptr<bool> alive = this->alive;
+    Impl* self = this;
+    std::shared_ptr<Host::Socket> link = host.web_socket(url, originOf(host.url), protocols, [self, alive, id](Host::SocketEvent e) {
+        if (!alive.expired()) self->socketEvent(id, std::move(e));
+    });
+    if (!link) return Value::number(0);
+    sockets[id] = {std::move(link), arg(a, 2)};
+    return Value::number(id);
+}
+
+// __xwebSocketSend(id, data): a string goes as text, an ArrayBuffer or a view as bytes.
+Value PageScript::Impl::browserSocketSend(Args a) {
+    const auto it = sockets.find(static_cast<int>(rt.toNumber(arg(a, 0))));
+    if (it == sockets.end()) return Value::boolean(false);
+    if (arg(a, 1).isString()) {
+        it->second.link->send(false, js::utf8(arg(a, 1).asString()));
+        return Value::boolean(true);
+    }
+    std::string bytes;
+    if (!rt.bufferBytes(arg(a, 1), bytes)) return Value::boolean(false);
+    it->second.link->send(true, std::move(bytes));
+    return Value::boolean(true);
+}
+
+// __xwebSocketClose(id, code, reason): code 0 for none. Its 'close' event comes later.
+Value PageScript::Impl::browserSocketClose(Args a) {
+    const auto it = sockets.find(static_cast<int>(rt.toNumber(arg(a, 0))));
+    if (it == sockets.end()) return Value::undefined();
+    const double code = rt.toNumber(arg(a, 1));
+    it->second.link->close(code >= 1000 && code <= 4999 ? static_cast<uint16_t>(code) : 0, js::utf8(rt.toStringValue(arg(a, 2))));
+    return Value::undefined();
+}
+
+void PageScript::Impl::socketEvent(int id, Host::SocketEvent e) {
+    const auto it = sockets.find(id);
+    if (it == sockets.end()) return;
+    const Value fn = it->second.on_event;   // (rooted while its entry is there: until after the call)
+    rt.setStepBudget(kTaskBudget);
+    task([&] {
+        if (e.kind == Host::SocketEvent::Open) {
+            const Value args[3] = {str("open"), str(e.data), str(e.extensions)};
+            rt.call(fn, Value::undefined(), std::span<const Value>(args, 3));
+        } else if (e.kind == Host::SocketEvent::Message) {
+            const Value data = e.binary ? Value::object(rt.newArrayBuffer(e.data)) : str(e.data);
+            const Value args[3] = {str("message"), Value::boolean(e.binary), data};
+            rt.call(fn, Value::undefined(), std::span<const Value>(args, 3));
+        } else {
+            const Value args[4] = {str("close"), Value::number(e.code), str(e.data), Value::boolean(e.clean)};
+            rt.call(fn, Value::undefined(), std::span<const Value>(args, 4));
+        }
+    });
+    if (e.kind == Host::SocketEvent::Close) sockets.erase(id);
+    drainMicrotasks();
+    dirty.set = true;   // (what its handlers changed, they've said)
+}
+
 }  // namespace fbx::xweb

@@ -3593,3 +3593,85 @@ number("x") => NaN
 /descendant::li[2] => LI
 )XP") << p.console;
 }
+
+// WebSocket over the browser's host.web_socket: the address and protocols checked and
+// handed on, messages both ways (text, and bytes as binaryType says), the page's close and
+// the server's answer, and a connection that fails (an error, then the close).
+TEST(Script, WebSocket) {
+    auto doc = parseHtml(R"(<body><script>
+        const out = [];
+        try { new WebSocket('ftp://example.org/'); } catch (e) { out.push(e.name); }
+        try { new WebSocket('ws://plain.test/'); } catch (e) { out.push(e.name); }
+        try { new WebSocket('wss://a.test/', ['chat', 'chat']); } catch (e) { out.push(e.name); }
+        try { new WebSocket('wss://a.test/', 'bad protocol'); } catch (e) { out.push(e.name); }
+        const s = new WebSocket('/live?x=1', ['chat', 'v2']);
+        out.push(s.url, s.readyState, s.protocol === '');
+        try { s.send('early'); } catch (e) { out.push(e.name); }
+        try { s.close(1001); } catch (e) { out.push(e.name); }
+        s.binaryType = 'arraybuffer';
+        s.onopen = () => { out.push('open:' + s.protocol + ':' + s.readyState); s.send('hi'); s.send(new Uint8Array([1, 2, 3])); };
+        s.onmessage = (e) => {
+          out.push('msg:' + (typeof e.data === 'string' ? e.data : new Uint8Array(e.data).join(',')) + ':' + e.origin);
+          if (typeof e.data !== 'string') { s.close(1000, 'bye'); out.push(s.readyState); s.send('late'); out.push(s.bufferedAmount); }
+        };
+        s.addEventListener('close', (e) => out.push('close:' + e.code + ':' + e.reason + ':' + e.wasClean + ':' + s.readyState));
+        const f = new WebSocket('wss://down.test/');
+        f.onerror = () => out.push('error');
+        f.onclose = (e) => { out.push('fclose:' + e.code + ':' + e.wasClean); console.log(out.join(' ')); };
+        console.log(out.join(' '));
+        </script>)");
+    struct Fake : PageScript::Host::Socket {
+        std::vector<std::string>* log;
+        void send(bool binary, std::string data) override {
+            std::string shown;
+            for (unsigned char c : data) shown += binary ? std::to_string(c) + "," : std::string(1, static_cast<char>(c));
+            log->push_back(std::string(binary ? "B:" : "T:") + shown);
+        }
+        void close(uint16_t code, std::string reason) override { log->push_back("C:" + std::to_string(code) + ":" + reason); }
+    };
+    std::string console;
+    std::vector<std::string> asked, sent;
+    std::vector<std::function<void(PageScript::Host::SocketEvent)>> events;
+    PageScript::Host host;
+    host.url = "https://example.org/page.html";
+    host.base = host.url;
+    host.console = [&console](std::string_view, const std::string& text) { console += text + "\n"; };
+    host.web_socket = [&](const std::string& url, const std::string& origin, const std::string& protocols,
+                          std::function<void(PageScript::Host::SocketEvent)> event) -> std::shared_ptr<PageScript::Host::Socket> {
+        asked.push_back(url + " " + origin + " [" + protocols + "]");
+        events.push_back(std::move(event));
+        auto f = std::make_shared<Fake>();
+        f->log = &sent;
+        return f;
+    };
+    PageScript script(*doc, host);
+    script.run([](const std::string&) { return std::nullopt; });
+    EXPECT_EQ(console, "SyntaxError SecurityError SyntaxError SyntaxError wss://example.org/live?x=1 0 true InvalidStateError InvalidAccessError\n");
+    ASSERT_EQ(asked.size(), 2u);
+    EXPECT_EQ(asked[0], "wss://example.org/live?x=1 https://example.org [chat,v2]");
+    EXPECT_EQ(asked[1], "wss://down.test/ https://example.org []");
+    console.clear();
+    using E = PageScript::Host::SocketEvent;
+    E open;
+    open.kind = E::Open;
+    open.data = "v2";
+    events[0](open);
+    E text;
+    text.kind = E::Message;
+    text.data = "hello";
+    events[0](text);
+    E bytes;
+    bytes.kind = E::Message;
+    bytes.binary = true;
+    bytes.data = std::string("\x04\x05", 2);
+    events[0](bytes);
+    E closed;
+    closed.code = 1000;
+    closed.data = "bye";
+    closed.clean = true;
+    events[0](closed);
+    events[1](E{});   // (1006, not clean)
+    EXPECT_EQ(sent, (std::vector<std::string>{"T:hi", "B:1,2,3,", "C:1000:bye"}));
+    EXPECT_EQ(console, "SyntaxError SecurityError SyntaxError SyntaxError wss://example.org/live?x=1 0 true InvalidStateError InvalidAccessError "
+                       "open:v2:1 msg:hello:wss://example.org msg:4,5:wss://example.org 2 4 close:1000:bye:true:3 error fclose:1006:false\n");
+}

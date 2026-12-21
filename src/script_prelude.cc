@@ -1841,9 +1841,16 @@ const char* const kScriptPrelude = R"JS(
     Object.defineProperty(global, 'Notification', { value: Notification, writable: true, configurable: true });
   }
 
-  // WebSocket and EventSource: there, but their connections fail (no sockets for pages yet),
-  // as a browser's do when the server can't be reached: an error, then the close. Without
-  // them at all aljazeera.com's GraphQL client threw at startup and the page stayed "Loading".
+  // WebSocket, carried by the browser (__xwebSocketOpen and the rest: it connects, through
+  // xfetch); where none can open (a worker's, a viewer without them), its connection fails
+  // as a browser's does when the server can't be reached: an error, then the close.
+  // EventSource: there, but its connections fail. Without them at all aljazeera.com's
+  // GraphQL client threw at startup and the page stayed "Loading".
+  const socketNative = typeof global.__xwebSocketOpen === 'function'
+    ? { open: global.__xwebSocketOpen, send: global.__xwebSocketSend, close: global.__xwebSocketClose } : null;
+  delete global.__xwebSocketOpen;
+  delete global.__xwebSocketSend;
+  delete global.__xwebSocketClose;
   if (typeof global.WebSocket !== 'function' && typeof EventTarget === 'function') {
     class CloseEvent extends Event {
       constructor(type, init = {}) {
@@ -1851,6 +1858,8 @@ const char* const kScriptPrelude = R"JS(
         Object.defineProperties(this, { code: { value: init.code || 0 }, reason: { value: String(init.reason || '') }, wasClean: { value: !!init.wasClean } });
       }
     }
+    const utf8Length = (s) => new TextEncoder().encode(s).length;
+    const tokenChars = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
     class WebSocket extends EventTarget {
       constructor(url, protocols) {
         super();
@@ -1859,24 +1868,73 @@ const char* const kScriptPrelude = R"JS(
         if (u.protocol === 'http:') u.protocol = 'ws:';
         else if (u.protocol === 'https:') u.protocol = 'wss:';
         if (u.protocol !== 'ws:' && u.protocol !== 'wss:' || u.hash) throw new DOMException('The URL\'s scheme must be ws or wss.', 'SyntaxError');
-        Object.defineProperties(this, { url: { value: u.href }, protocol: { value: '' }, extensions: { value: '' } });
+        if (u.protocol === 'ws:' && typeof location === 'object' && location && location.protocol === 'https:')
+          throw new DOMException('An insecure WebSocket connection may not be initiated from a page loaded over HTTPS.', 'SecurityError');
+        const list = protocols === undefined ? [] : typeof protocols === 'string' ? [protocols] : Array.from(protocols, String);
+        for (let i = 0; i < list.length; i++)
+          if (!tokenChars.test(list[i]) || list.indexOf(list[i]) !== i) throw new DOMException('The subprotocol \'' + list[i] + '\' is invalid.', 'SyntaxError');
+        Object.defineProperty(this, 'url', { value: u.href });
         this._state = 0;
-        this.binaryType = 'blob';
+        this._protocol = this._extensions = '';
+        this._binaryType = 'blob';
+        this._buffered = 0;
+        this._failing = false;
         this.onopen = this.onmessage = this.onerror = this.onclose = null;
-        setTimeout(() => {
-          if (this._state === 3) return;
-          this._state = 3;
-          this.dispatchEvent(new Event('error'));
-          this.dispatchEvent(new CloseEvent('close', { code: 1006, reason: '', wasClean: false }));
-        }, 0);
+        this._id = socketNative ? socketNative.open(u.href, list.join(','), (kind, a, b, c) => this._event(kind, a, b, c)) : 0;
+        if (!this._id) setTimeout(() => this._event('close', 1006, '', false), 0);
       }
       get readyState() { return this._state; }
-      get bufferedAmount() { return 0; }
-      send() { if (this._state === 0) throw new DOMException('Still in CONNECTING state.', 'InvalidStateError'); }
+      get bufferedAmount() { return this._buffered; }
+      get protocol() { return this._protocol; }
+      get extensions() { return this._extensions; }
+      get binaryType() { return this._binaryType; }
+      set binaryType(v) { if (v === 'blob' || v === 'arraybuffer') this._binaryType = v; }
+      _event(kind, a, b, c) {
+        if (this._state === 3) return;
+        if (kind === 'open') {
+          if (this._state !== 0) return;
+          this._state = 1;
+          this._protocol = String(a || '');
+          this._extensions = String(b || '');
+          this.dispatchEvent(new Event('open'));
+        } else if (kind === 'message') {
+          if (this._state !== 1) return;
+          const data = !a ? b : this._binaryType === 'arraybuffer' ? b : new Blob([b]);
+          this.dispatchEvent(new MessageEvent('message', { data, origin: new URL(this.url).origin }));
+        } else if (kind === 'close') {
+          const clean = !!c && !this._failing;
+          this._state = 3;
+          this._id = 0;
+          if (!clean) this.dispatchEvent(new Event('error'));
+          this.dispatchEvent(new CloseEvent('close', { code: clean ? a : 1006, reason: clean ? b : '', wasClean: clean }));
+        }
+      }
+      send(data) {
+        if (this._state === 0) throw new DOMException('Still in CONNECTING state.', 'InvalidStateError');
+        let out;
+        if (typeof data === 'string') out = data;
+        else if (data instanceof ArrayBuffer) out = data;
+        else if (ArrayBuffer.isView(data)) out = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
+        else if (data instanceof Blob) out = toBytes(data).slice().buffer;
+        else out = String(data);
+        if (this._state !== 1) {   // closing or closed: counted, not sent
+          this._buffered += typeof out === 'string' ? utf8Length(out) : out.byteLength;
+          return;
+        }
+        socketNative.send(this._id, out);
+      }
       close(code, reason) {
+        if (code !== undefined) {
+          code = Math.min(65535, Math.max(0, Math.round(Number(code) || 0)));   // ([Clamp] unsigned short)
+          if (code !== 1000 && (code < 3000 || code > 4999)) throw new DOMException('The close code must be 1000 or from 3000 to 4999.', 'InvalidAccessError');
+        }
+        reason = reason === undefined ? '' : String(reason);
+        if (utf8Length(reason) > 123) throw new DOMException('The close reason must not be more than 123 bytes.', 'SyntaxError');
         if (this._state >= 2) return;
-        this._state = 3;
-        setTimeout(() => this.dispatchEvent(new CloseEvent('close', { code: 1006, reason: '', wasClean: false })), 0);
+        // Closed before it opened: its connection fails (an error, and code 1006).
+        if (this._state === 0) this._failing = true;
+        this._state = 2;
+        if (this._id) socketNative.close(this._id, code === undefined ? 0 : code, reason);
       }
     }
     for (const [k, v] of [['CONNECTING', 0], ['OPEN', 1], ['CLOSING', 2], ['CLOSED', 3]]) {

@@ -1790,6 +1790,10 @@ void PageScript::Impl::installWindow() {
     // The browser's side of fetch() and XMLHttpRequest (script_fetch.cc), which the
     // prelude builds them on.
     method(g, u"__xwebFetch", 6, [self](Runtime&, const Value&, Args a) { return self->browserFetch(a); });
+    // WebSockets the browser carries (script_fetch.cc): the prelude's WebSocket is built on them.
+    method(g, u"__xwebSocketOpen", 3, [self](Runtime&, const Value&, Args a) { return self->browserSocketOpen(a); });
+    method(g, u"__xwebSocketSend", 2, [self](Runtime&, const Value&, Args a) { return self->browserSocketSend(a); });
+    method(g, u"__xwebSocketClose", 3, [self](Runtime&, const Value&, Args a) { return self->browserSocketClose(a); });
     method(g, u"queueMicrotask", 1, [self](Runtime& rt, const Value&, Args a) {
         if (!rt.isCallable(arg(a, 0))) rt.throwError("TypeError", "queueMicrotask needs a function");
         rt.enqueueMicrotask(arg(a, 0));

@@ -54,6 +54,7 @@
 #include <vector>
 
 #include "shared/ime_text.h"
+#include "shared/web_socket_stream.h"
 #include "xrender/font_manager.h"
 #include FT_SIZES_H
 #include "xweb/picture.h"
@@ -6717,6 +6718,133 @@ private:
                     if (dirtied(p)) node_->invalidate(true);
                 });
             }).detach();
+        };
+        // WebSockets: xfetch connects and speaks the protocol (fbx::xkit::openWebSocketBlocking),
+        // and the messages come and go on a stream of this page's own (shared/web_socket_stream.h):
+        // a thread reads it, its events posted here; another writes what the page sends, so a
+        // page sending a lot doesn't hold up this thread.
+        host.web_socket = [this, weak](const std::string& url, const std::string& origin, const std::string& protocols,
+                                       std::function<void(web::PageScript::Host::SocketEvent)> event) -> std::shared_ptr<web::PageScript::Host::Socket> {
+            using Event = web::PageScript::Host::SocketEvent;
+            namespace ws = fbx::shared::web_socket;
+            struct State {
+                std::mutex mu;
+                std::condition_variable cv;
+                fbx::xserver::UniqueFd stream;
+                std::deque<std::string> outbox;   // frames, as written
+                size_t queued = 0;                // their bytes
+                bool opened = false;              // the server's said yes
+                bool done = false;                // the page dropped it, or it ended
+                void end() {
+                    std::lock_guard<std::mutex> lk(mu);
+                    done = true;
+                    if (stream) ::shutdown(stream.get(), SHUT_RDWR);
+                    cv.notify_all();
+                }
+            };
+            struct Link : web::PageScript::Host::Socket {
+                std::shared_ptr<State> st;
+                ~Link() override { st->end(); }   // the page went: so does the connection
+                void queue(std::string frame) {
+                    std::lock_guard<std::mutex> lk(st->mu);
+                    if (st->done || !st->opened) return;
+                    if (st->queued + frame.size() > 64u << 20) {   // it's not being read: give up on it
+                        st->done = true;
+                        if (st->stream) ::shutdown(st->stream.get(), SHUT_RDWR);
+                    } else {
+                        st->queued += frame.size();
+                        st->outbox.push_back(std::move(frame));
+                    }
+                    st->cv.notify_all();
+                }
+                void send(bool binary, std::string data) override {
+                    if (data.size() <= ws::kMaxMessage) queue(ws::frame(binary ? 'B' : 'T', data));
+                }
+                void close(uint16_t code, std::string reason) override {
+                    bool opened;
+                    {
+                        std::lock_guard<std::mutex> lk(st->mu);
+                        opened = st->opened;
+                    }
+                    if (opened) queue(ws::frame('C', ws::closePayload(code, reason)));
+                    else st->end();   // still connecting: given up on (its close comes as a failure)
+                }
+            };
+            auto st = std::make_shared<State>();
+            auto link = std::make_shared<Link>();
+            link->st = st;
+            const bool debug = std::getenv("XWEB_DEBUG_SOCKETS") != nullptr;
+            const auto deliver = [this, weak, event](Event e) {
+                XApplication::post([this, weak, event, e = std::move(e)]() mutable {
+                    std::shared_ptr<Page> p = weak.lock();
+                    if (!p || !p->script) return;
+                    event(std::move(e));
+                    if (dirtied(p)) node_->invalidate(true);
+                });
+            };
+            std::thread([st, url, origin, protocols, deliver, debug] {
+                fbx::xkit::WebSocketResult r = fbx::xkit::openWebSocketBlocking(url, origin, protocols, true);
+                {
+                    std::lock_guard<std::mutex> lk(st->mu);
+                    if (r.ok() && !st->done) st->stream = std::move(r.stream);
+                }
+                Event ended;   // (1006, not clean, unless the server said otherwise)
+                if (!st->stream) {
+                    if (debug) std::fprintf(stderr, "[socket] %s: couldn't be opened (status %d)\n", url.c_str(), static_cast<int>(r.status));
+                    deliver(ended);
+                    return;
+                }
+                const int fd = st->stream.get();
+                std::thread([st, fd] {
+                    std::unique_lock<std::mutex> lk(st->mu);
+                    while (true) {
+                        st->cv.wait(lk, [&] { return st->done || !st->outbox.empty(); });
+                        if (st->outbox.empty()) return;   // (done)
+                        std::string frame = std::move(st->outbox.front());
+                        st->outbox.pop_front();
+                        lk.unlock();
+                        const bool written = ws::writeAll(fd, frame);
+                        lk.lock();
+                        st->queued -= frame.size();
+                        if (!written) return;
+                    }
+                }).detach();
+                ws::Reader reader;
+                while (auto m = ws::readMessage(fd, reader)) {
+                    if (m->kind == 'O') {
+                        const size_t eol = m->payload.find('\n');
+                        Event e;
+                        e.kind = Event::Open;
+                        e.data = m->payload.substr(0, eol);
+                        if (eol != std::string::npos) e.extensions = m->payload.substr(eol + 1);
+                        {
+                            std::lock_guard<std::mutex> lk(st->mu);
+                            st->opened = true;
+                        }
+                        if (debug) std::fprintf(stderr, "[socket] %s: open (protocol '%s')\n", url.c_str(), e.data.c_str());
+                        deliver(std::move(e));
+                    } else if (m->kind == 'T' || m->kind == 'B') {
+                        Event e;
+                        e.kind = Event::Message;
+                        e.binary = m->kind == 'B';
+                        e.data = std::move(m->payload);
+                        if (debug) std::fprintf(stderr, "[socket] %s: message, %zu bytes%s%s\n", url.c_str(), e.data.size(), e.binary ? "" : ": ", e.binary ? "" : e.data.substr(0, 300).c_str());
+                        deliver(std::move(e));
+                    } else if (m->kind == 'C' && m->payload.size() >= 3) {
+                        ended.clean = m->payload[0] == '\1';
+                        ended.code = ws::closeCode(std::string_view(m->payload).substr(1));
+                        ended.data = m->payload.substr(3);
+                        break;
+                    } else if (m->kind == 'E') {
+                        if (debug) std::fprintf(stderr, "[socket] %s: failed: %s\n", url.c_str(), m->payload.c_str());
+                        break;
+                    }
+                }
+                if (debug) std::fprintf(stderr, "[socket] %s: closed (%u%s)\n", url.c_str(), ended.code, ended.clean ? ", clean" : "");
+                st->end();
+                deliver(std::move(ended));
+            }).detach();
+            return link;
         };
         // postMessage: a page's to its frames, a frame's to its page; each where its
         // target origin allows, as a task of the other's.

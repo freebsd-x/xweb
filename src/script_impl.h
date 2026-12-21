@@ -285,6 +285,7 @@ struct PageScript::Impl {
         for (auto& [id, fn] : frames) roots.push_back(fn);
         for (auto& [id, fn] : running_frames) roots.push_back(fn);
         for (Object* p : pending_fetches) roots.push_back(Value::object(p));
+        for (auto& [id, s] : sockets) roots.push_back(s.on_event);
         roots.push_back(blob_lookup);
         for (Object* p : {proto_target, proto_node, proto_element, proto_document, proto_nodelist, proto_text, proto_event, proto_rect, proto_style, proto_classlist, proto_attrmap, proto_attr,
                           proto_html_element, proto_svg_element, proto_unknown, proto_fragment, proto_shadow_root})
@@ -650,6 +651,13 @@ struct PageScript::Impl {
     // frames): a rooted place, as a collection may run inside any of them.
     std::vector<std::pair<int, Value>> running_frames;
     std::vector<Object*> pending_fetches;   // fetch promises waiting on the browser
+    // The page's open WebSockets (script_fetch.cc), by the ids their scripts know them by.
+    struct OpenSocket {
+        std::shared_ptr<Host::Socket> link;
+        Value on_event;   // the prelude's, for that one: (kind, ...) as browserSocketOpen says
+    };
+    std::map<int, OpenSocket> sockets;
+    int next_socket = 1;
     std::shared_ptr<bool> alive = std::make_shared<bool>(true);
     int next_timer = 1;
     size_t live_after_gc = 0;
@@ -1551,6 +1559,10 @@ struct PageScript::Impl {
                        Node* prev, Node* next, const std::string* attr_name, const std::string* old_value);
 
     Value browserFetch(Args a);   // script_fetch.cc
+    Value browserSocketOpen(Args a);    // (the same, for WebSockets)
+    Value browserSocketSend(Args a);
+    Value browserSocketClose(Args a);
+    void socketEvent(int id, Host::SocketEvent e);
 
     // 2D canvases (script_canvas.cc): each <canvas> a script drew on, its pixels and clip.
     struct CanvasSurface {

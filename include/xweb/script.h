@@ -162,6 +162,26 @@ public:
         // set, sent with requests): with `set` null, what a script at `url` may read; else
         // sets one. Nothing: not available, and the page's scripts keep theirs to themselves.
         std::function<std::optional<std::string>(const std::string& url, const std::string* set)> cookie;
+        // A page's WebSocket (ws: or wss:), carried by the browser: the handshake sends
+        // `origin` (and the address's site's cookies, as the browser allows), offering
+        // `protocols` (comma-separated). What becomes of it comes to `event` on this thread,
+        // in order, the last always a Close. Null: it couldn't be started (an error, then
+        // the close, for the page). Unset: none can open here.
+        struct SocketEvent {
+            enum Kind { Open, Message, Close } kind = Close;
+            bool binary = false;      // Message: bytes, not text
+            std::string data;         // Open: the protocol the server chose; Message: it; Close: the reason
+            std::string extensions;   // Open
+            uint16_t code = 1006;     // Close
+            bool clean = false;       // Close: it closed as the protocol has it (else: it failed, an error first)
+        };
+        struct Socket {
+            virtual ~Socket() = default;   // dropped: the connection goes (as a page leaving closes its own)
+            virtual void send(bool binary, std::string data) = 0;
+            virtual void close(uint16_t code, std::string reason) = 0;   // code 0: none given
+        };
+        std::function<std::shared_ptr<Socket>(const std::string& url, const std::string& origin, const std::string& protocols,
+                                              std::function<void(SocketEvent)> event)> web_socket;
         // <video> and <audio>: what a page's script asks of one ("play", "pause", "seek"
         // to `value` seconds, "loop" and "rate" set to `value`, "load" again), and how it
         // is. Without them, media can't play (play() is refused).
