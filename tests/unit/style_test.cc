@@ -55,6 +55,30 @@ TEST(Cascade, SpecificityThenOrder) {
     EXPECT_EQ(s.of("e").color, kBlue);
 }
 
+// A sheet whose text changes is read again, and one whose text is the same isn't, for a
+// <style> (kept by the element and its text), and for a linked sheet (by its address).
+TEST(Cascade, ChangedSheetTextIsReadAgain) {
+    std::string linked = "#b { color: red }";
+    const StyledDocument::SheetLoader loader = [&](const std::string&) { return linked; };
+    auto s = style("<link rel=stylesheet href=x.css><style id=sheet>#a { color: red }</style><div id=a></div><div id=b></div>", loader);
+    EXPECT_EQ(s.of("a").color, kRed);
+    EXPECT_EQ(s.of("b").color, kRed);
+    const Node* sheet = s.byId("sheet");
+    ASSERT_TRUE(sheet && sheet->children.size() == 1);
+    Node* text = sheet->children[0];
+    ASSERT_EQ(text->type, NodeType::Text);
+    ASSERT_EQ(text->data, "#a { color: red }");
+    text->data = "#a { color: blue }";
+    linked = "#b { color: blue }";
+    s.styles = std::make_unique<StyledDocument>(*s.doc, css::MediaContext{800, 600}, loader);
+    EXPECT_EQ(s.of("a").color, kBlue);
+    EXPECT_EQ(s.of("b").color, kBlue);
+    // And back (the same element, its text as it first was).
+    text->data = "#a { color: red }";
+    s.styles = std::make_unique<StyledDocument>(*s.doc, css::MediaContext{800, 600}, loader);
+    EXPECT_EQ(s.of("a").color, kRed);
+}
+
 // Cascade layers: what's in no layer beats any layer whatever its specificity, later
 // layers (in the order first named) beat earlier ones; !important the other way round.
 // hmall.com's reset in @layer base (html.x a{font-size:14px}) beat its own .tab rules.

@@ -2183,6 +2183,37 @@ std::shared_ptr<const css::Stylesheet> parsedSheet(std::string_view text, const 
     return shared;
 }
 
+// The sheet a <style> (who) or a linked sheet (by its url) last came to, if its text is
+// still the same: compared, not hashed. Each styling gathers every sheet again, and
+// copying and hashing the whole text of each (YouTube's are hundreds of KB) to find it in
+// parsedSheet's cache was 3% of a load.
+std::shared_ptr<const css::Stylesheet> sheetOf(const void* who, std::string_view text, const std::string& url) {
+    struct Last {
+        std::string text;
+        std::shared_ptr<const css::Stylesheet> parsed;
+    };
+    constexpr size_t kBudget = 48u << 20;
+    static std::mutex mutex;
+    static std::map<std::pair<const void*, std::string>, Last> last;
+    static size_t bytes = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (const auto it = last.find({who, url}); it != last.end() && it->second.text == text) return it->second.parsed;
+    }
+    std::shared_ptr<const css::Stylesheet> parsed = parsedSheet(text, url);
+    std::lock_guard<std::mutex> lock(mutex);
+    Last& l = last[{who, url}];
+    if (bytes + text.size() > kBudget) {
+        last.clear();
+        bytes = 0;
+        last[{who, url}] = {std::string(text), parsed};
+    } else {
+        bytes = bytes - std::min(bytes, l.text.size()) + text.size();
+        l = {std::string(text), parsed};
+    }
+    return parsed;
+}
+
 // ── @font-face ────────────────────────────────────────────────────────────────
 
 // (Fonts split by unicode-range come as hundreds of faces each: Pretendard's 9 weights of
@@ -3460,9 +3491,12 @@ private:
         addParsed(std::move(parsed), origin, 0, url);
     }
 
-    // `url` is where the sheet came from: its @imports are relative to that.
-    void addSheet(std::string_view text, Origin origin, int depth, const std::string& url = {}) {
-        addParsed(parsedSheet(text, url), origin, depth, url);
+    // `url` is where the sheet came from: its @imports are relative to that. `who`: the
+    // <style> it's the text of (null: a linked sheet's, known by its url).
+    void addSheet(std::string_view text, Origin origin, int depth, const std::string& url = {}, const void* who = nullptr) {
+        // (The browser's own, with neither: by where their text is, which stays put.)
+        if (!who && url.empty()) who = text.data();
+        addParsed(depth == 0 ? sheetOf(who, text, url) : parsedSheet(text, url), origin, depth, url);
     }
     void addParsed(std::shared_ptr<const css::Stylesheet> parsed, Origin origin, int depth, const std::string& url) {
         const css::Stylesheet& sheet = *parsed;
@@ -3640,7 +3674,9 @@ private:
             if (n->isHtml("style") || (n->ns == Namespace::Svg && n->name == "style")) {
                 const std::string* media = n->attr("media");
                 if (!media || css::mediaMatches(*mediaTokens(*media), out_.media_)) {
-                    addSheet(n->textContent(), Origin::Author, 0);
+                    // (Its one text node's, as it is, when it has one: not copied.)
+                    if (n->children.size() == 1 && n->children[0]->type == NodeType::Text) addSheet(n->children[0]->data, Origin::Author, 0, {}, n);
+                    else addSheet(n->textContent(), Origin::Author, 0, {}, n);
                     // Rules a script put in its sheet (CSS-in-JS libraries do it this way).
                     for (const auto& css : n->adopted_css) addSheet(css, Origin::Author);
                 }
