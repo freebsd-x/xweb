@@ -3,6 +3,7 @@
 // comes here, as polygons in canvas pixels, onto a Canvas kept for each <canvas>.
 
 #include <cstring>
+#include <zlib.h>
 
 #include "script_impl.h"
 #include "xweb/css.h"
@@ -134,23 +135,10 @@ bool paintOf(Runtime& rt, const Value& style, const Value& matrix, float alpha, 
     return true;
 }
 
-// A PNG of these pixels, its image data in stored (uncompressed) deflate blocks.
+// A PNG of these pixels, each row filtered as it packs smallest and the whole deflated, as
+// browsers make them: a canvas's data URL is a few KB, not its 4 bytes a pixel (daum.net
+// hashes one in script: 240 KB of it took 0.6 s).
 std::string encodePng(const Raster& r) {
-    static uint32_t crc_table[256];
-    static bool made = false;
-    if (!made) {
-        for (uint32_t n = 0; n < 256; ++n) {
-            uint32_t c = n;
-            for (int k = 0; k < 8; ++k) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
-            crc_table[n] = c;
-        }
-        made = true;
-    }
-    const auto crc = [&](const std::string& data) {
-        uint32_t c = 0xFFFFFFFFu;
-        for (const char ch : data) c = crc_table[(c ^ static_cast<uint8_t>(ch)) & 0xFF] ^ (c >> 8);
-        return c ^ 0xFFFFFFFFu;
-    };
     const auto be32 = [](std::string& s, uint32_t v) {
         for (int i = 3; i >= 0; --i) s += static_cast<char>((v >> (i * 8)) & 0xFF);
     };
@@ -159,38 +147,51 @@ std::string encodePng(const Raster& r) {
         be32(out, static_cast<uint32_t>(data.size()));
         const std::string body = std::string(type, 4) + data;
         out += body;
-        be32(out, crc(body));
+        be32(out, static_cast<uint32_t>(crc32(0, reinterpret_cast<const Bytef*>(body.data()), static_cast<uInt>(body.size()))));
     };
     std::string ihdr;
     be32(ihdr, r.width);
     be32(ihdr, r.height);
-    ihdr += std::string("\x08\x06\x00\x00\x00", 5);   // 8 bits, RGBA, deflate, no filter, no interlace
+    ihdr += std::string("\x08\x06\x00\x00\x00", 5);   // 8 bits, RGBA, deflate, adaptive filters, no interlace
     chunk("IHDR", ihdr);
+    const size_t stride = static_cast<size_t>(r.width) * 4;
     std::string raw;
-    raw.reserve(static_cast<size_t>(r.height) * (r.width * 4 + 1));
+    raw.reserve(static_cast<size_t>(r.height) * (stride + 1));
+    std::vector<uint8_t> rows[5];
+    for (auto& row : rows) row.resize(stride);
+    const std::vector<uint8_t> zeros(stride, 0);
     for (uint32_t y = 0; y < r.height; ++y) {
-        raw += '\0';
-        raw.append(reinterpret_cast<const char*>(&r.rgba[static_cast<size_t>(y) * r.width * 4]), static_cast<size_t>(r.width) * 4);
+        const uint8_t* now = &r.rgba[y * stride];
+        const uint8_t* up = y ? &r.rgba[(y - 1) * stride] : zeros.data();
+        // None, Sub, Up, Average, Paeth; the one whose bytes (as signed) sum least.
+        size_t best = 0;
+        uint64_t least = UINT64_MAX;
+        for (int f = 0; f < 5; ++f) {
+            uint64_t sum = 0;
+            for (size_t i = 0; i < stride; ++i) {
+                const int a = i >= 4 ? now[i - 4] : 0, b = up[i], c = i >= 4 ? up[i - 4] : 0;
+                int predict = 0;
+                if (f == 1) predict = a;
+                else if (f == 2) predict = b;
+                else if (f == 3) predict = (a + b) / 2;
+                else if (f == 4) {
+                    const int p = a + b - c, pa = std::abs(p - a), pb = std::abs(p - b), pc = std::abs(p - c);
+                    predict = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+                }
+                const uint8_t v = static_cast<uint8_t>(now[i] - predict);
+                rows[f][i] = v;
+                sum += v < 128 ? v : 256 - v;
+            }
+            if (sum < least) least = sum, best = static_cast<size_t>(f);
+        }
+        raw += static_cast<char>(best);
+        raw.append(reinterpret_cast<const char*>(rows[best].data()), stride);
     }
-    std::string z = "\x78\x01";   // zlib, no compression
-    for (size_t at = 0; at < raw.size() || at == 0;) {
-        const size_t len = std::min<size_t>(65535, raw.size() - at);
-        const bool last = at + len >= raw.size();
-        z += static_cast<char>(last ? 1 : 0);
-        z += static_cast<char>(len & 0xFF);
-        z += static_cast<char>(len >> 8);
-        z += static_cast<char>(~len & 0xFF);
-        z += static_cast<char>((~len >> 8) & 0xFF);
-        z.append(raw, at, len);
-        at += len;
-        if (last) break;
-    }
-    uint32_t a = 1, b = 0;
-    for (const char ch : raw) {
-        a = (a + static_cast<uint8_t>(ch)) % 65521;
-        b = (b + a) % 65521;
-    }
-    be32(z, (b << 16) | a);
+    uLongf size = compressBound(static_cast<uLong>(raw.size()));
+    std::string z(size, '\0');
+    if (compress2(reinterpret_cast<Bytef*>(z.data()), &size, reinterpret_cast<const Bytef*>(raw.data()), static_cast<uLong>(raw.size()), 6) != Z_OK)
+        return {};
+    z.resize(size);
     chunk("IDAT", z);
     chunk("IEND", "");
     return out;

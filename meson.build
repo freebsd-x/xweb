@@ -53,7 +53,7 @@ libxweb = static_library('xweb',
   dependencies : [egl_dep.partial_dependency(compile_args : true), glesv2_dep.partial_dependency(compile_args : true)],
 )
 
-xweb_dep = declare_dependency(link_with : libxweb, include_directories : xweb_inc, dependencies : [libcrypto_dep])
+xweb_dep = declare_dependency(link_with : libxweb, include_directories : xweb_inc, dependencies : [libcrypto_dep, dependency('zlib')])
 
 # Runs scripts on our JavaScript engine.
 xjs = executable('xjs', 'tools/xjs.cc', dependencies : [xweb_dep])

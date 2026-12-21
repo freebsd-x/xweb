@@ -1,5 +1,6 @@
 // A page's scripts against its tree: the DOM, events, timers and forms, as pages use them.
 
+#include <zlib.h>
 #include <gtest/gtest.h>
 
 #include <string>
@@ -1241,6 +1242,79 @@ TEST(Script, Canvas2dDrawsPixels) {
                     c.getContext('2d') === x, c.getContext('webgl'), x.measureText('ab').width > 0, c.width, c.height);
         </script>)");
     EXPECT_EQ(p.console, "log:255,0,0,255 0,0,255,255 0,0,0,0 1,2,3,255 data:image/png;base64, true false true null true 20 10\n") << p.console;
+}
+
+// Its PNG is deflated (a few KB, not 4 bytes a pixel) and reads back as the same pixels,
+// whichever filter each row took.
+TEST(Script, CanvasPngDeflatedReadsBack) {
+    Page p(R"(<body><canvas id=c width=300 height=150></canvas><script>
+        const c = document.getElementById('c'), x = c.getContext('2d');
+        x.fillStyle = '#f60'; x.fillRect(125, 1, 62, 20);
+        const g = x.createLinearGradient(0, 0, 300, 150); g.addColorStop(0, 'black'); g.addColorStop(1, 'rgba(0,128,255,0.5)');
+        x.fillStyle = g; x.fillRect(0, 40, 300, 60);
+        x.font = '17px Arial'; x.fillStyle = 'red'; x.fillText('kakao-web-player', 10, 120);
+        const img = x.createImageData(40, 20);
+        for (let i = 0; i < img.data.length; ++i) img.data[i] = (i * 7919 + (i >> 5) * 31) & 255;
+        x.putImageData(img, 250, 120);
+        const d = x.getImageData(0, 0, 300, 150).data;
+        let sum = 0; for (let i = 0; i < d.length; ++i) sum = (sum * 31 + d[i]) >>> 0;
+        console.log(sum, c.toDataURL());
+        </script>)");
+    const std::string& log = p.console;
+    const size_t at = log.find("data:image/png;base64,");
+    ASSERT_NE(at, std::string::npos) << log.substr(0, 200);
+    const uint32_t want = static_cast<uint32_t>(std::stoul(log.substr(4, at - 5)));
+    std::string b64 = log.substr(at + 22);
+    while (!b64.empty() && (b64.back() == '\n' || b64.back() == '=')) b64.pop_back();
+    EXPECT_LT(b64.size(), 40000u);   // (stored, it was 240 KB)
+    std::string png;
+    uint32_t acc = 0;
+    int bits = 0;
+    for (char ch : b64) {
+        const char* const table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        acc = (acc << 6) | static_cast<uint32_t>(std::strchr(table, ch) - table);
+        if ((bits += 6) >= 8) png += static_cast<char>((acc >> (bits -= 8)) & 0xFF);
+    }
+    ASSERT_EQ(png.substr(0, 8), std::string("\x89PNG\r\n\x1a\n", 8));
+    const auto be32 = [&](size_t i) { return (uint32_t(uint8_t(png[i])) << 24) | (uint32_t(uint8_t(png[i + 1])) << 16) | (uint32_t(uint8_t(png[i + 2])) << 8) | uint8_t(png[i + 3]); };
+    std::string idat;
+    uint32_t w = 0, h = 0;
+    for (size_t i = 8; i + 12 <= png.size();) {
+        const uint32_t len = be32(i);
+        const std::string type = png.substr(i + 4, 4), data = png.substr(i + 8, len);
+        const std::string body = png.substr(i + 4, len + 4);
+        EXPECT_EQ(be32(i + 8 + len), crc32(0, reinterpret_cast<const Bytef*>(body.data()), static_cast<uInt>(body.size()))) << type;
+        if (type == "IHDR") w = be32(i + 8), h = be32(i + 12);
+        if (type == "IDAT") idat += data;
+        i += 12 + len;
+    }
+    ASSERT_EQ(w, 300u);
+    ASSERT_EQ(h, 150u);
+    const size_t stride = w * 4;
+    std::vector<uint8_t> raw(h * (stride + 1));
+    uLongf got = raw.size();
+    ASSERT_EQ(uncompress(raw.data(), &got, reinterpret_cast<const Bytef*>(idat.data()), static_cast<uLong>(idat.size())), Z_OK);
+    ASSERT_EQ(got, raw.size());
+    std::vector<uint8_t> px(h * stride);
+    bool filters[5] = {};
+    for (uint32_t y = 0; y < h; ++y) {
+        const uint8_t f = raw[y * (stride + 1)];
+        ASSERT_LT(f, 5);
+        filters[f] = true;
+        for (size_t i = 0; i < stride; ++i) {
+            const int a = i >= 4 ? px[y * stride + i - 4] : 0, b = y ? px[(y - 1) * stride + i] : 0, c = i >= 4 && y ? px[(y - 1) * stride + i - 4] : 0;
+            int pr = f == 1 ? a : f == 2 ? b : f == 3 ? (a + b) / 2 : 0;
+            if (f == 4) {
+                const int q = a + b - c, pa = std::abs(q - a), pb = std::abs(q - b), pc = std::abs(q - c);
+                pr = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+            }
+            px[y * stride + i] = static_cast<uint8_t>(raw[y * (stride + 1) + 1 + i] + pr);
+        }
+    }
+    uint32_t sum = 0;
+    for (uint8_t v : px) sum = sum * 31 + v;
+    EXPECT_EQ(sum, want);
+    EXPECT_GE(filters[0] + filters[1] + filters[2] + filters[3] + filters[4], 2);
 }
 
 TEST(Script, WebGLDrawsAndChecks) {
