@@ -2725,7 +2725,15 @@ public:
             for (size_t i = front; i + back < b.size(); ++i)
                 for (const css::KeyframesRule& k : b[i].sheet->keyframes) frames.insert(k.name);
             if (!frames.empty()) {
-                if (hosts) told = false;   // (a shadow tree's rules may name them too)
+                // A shadow tree's rules may name them too: its host told apart, and with it
+                // (in their keys) all in its tree and all slotted in (daum.net's web
+                // components had each of its scripts' spinners restyle all 1800 elements).
+                if (hosts) {
+                    std::unordered_set<uint32_t> tags;
+                    for (const Node* host : hosts_)
+                        if (tags.insert(featureHash('t', lower(host->name))).second && tags.size() > kMaxSalts) told = false;
+                    subjects.insert(subjects.end(), tags.begin(), tags.end());
+                }
                 for (const SheetUse& use : b)
                     for (const css::Rule& rule : use.sheet->rules)
                         if (told && animatesBy(rule, frames)) told = subjectsOf(rule, subjects);

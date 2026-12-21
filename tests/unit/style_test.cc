@@ -1817,6 +1817,37 @@ TEST(Restyle, BesideShadowTrees) {
     EXPECT_GT(light_steps, 50u);
 }
 
+// Keyframes put in on a page with shadow trees: what's in those trees (and slotted into
+// them), whose rules may name them, is styled again; the rest of the page is kept
+// (daum.net's web components had each script's spinner restyle all 1800 elements).
+TEST(Restyle, KeyframesWithShadowTreesKeepTheRest) {
+    auto doc = parseHtml(R"(<!doctype html><style id=s>p{color:red}</style><div id=d><p id=q>y</p></div>
+      <x-card id=host><template shadowrootmode=open><style>i{animation:spin 1s} ::slotted(u){animation:spin 1s}</style><i>x</i><slot></slot></template><u id=lu>1</u></x-card>)");
+    attachDeclarativeShadowRoots(*doc);
+    Node* const sheet = elementById(*doc, "s");
+    const Node* host = elementById(*doc, "host");
+    ASSERT_TRUE(host && host->shadow_root);
+    const Node* inner = nullptr;
+    for (const Node* c : host->shadow_root->children)
+        if (c->isHtml("i")) inner = c;
+    ASSERT_TRUE(inner);
+    auto styles = std::make_unique<StyledDocument>(*doc, css::MediaContext{800, 600});
+    EXPECT_FALSE(styles->styleOf(inner)->animations);
+    const ComputedStyle* q = styles->styleOf(elementById(*doc, "q"));
+    sheet->adopted_css.push_back(std::make_shared<const std::string>("@keyframes spin{to{opacity:0}}"));
+    styles = std::make_unique<StyledDocument>(*doc, css::MediaContext{800, 600}, StyledDocument::SheetLoader{}, StyledDocument::ChMeasure{}, nullptr, styles.get());
+    expectSameAsFresh(*doc, *styles, "keyframes with shadow trees");
+    const StyledDocument fresh(*doc, css::MediaContext{800, 600});
+    ASSERT_TRUE(fresh.styleOf(inner)->animations);
+    ASSERT_TRUE(styles->styleOf(inner)->animations);
+    EXPECT_TRUE(styles->styleOf(elementById(*doc, "lu"))->animations);
+    EXPECT_EQ(styles->styleOf(elementById(*doc, "q")), q);   // kept, the very one
+    sheet->adopted_css.pop_back();
+    styles = std::make_unique<StyledDocument>(*doc, css::MediaContext{800, 600}, StyledDocument::SheetLoader{}, StyledDocument::ChMeasure{}, nullptr, styles.get());
+    EXPECT_FALSE(styles->styleOf(inner)->animations);
+    EXPECT_FALSE(styles->styleOf(elementById(*doc, "lu"))->animations);
+}
+
 // A data- attribute no selector asks about changes no style: everything's kept (one on
 // <html> restyled all of github.com). One a selector asks about isn't ignored.
 TEST(Restyle, UnaskedDataAttributesKeepStyles) {
