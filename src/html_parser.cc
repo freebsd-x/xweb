@@ -382,7 +382,10 @@ private:
         n->name = std::move(name);
         n->attrs = std::move(attrs);
         n->ns = ns;
-        if (ns == Namespace::Html && n->name == "template") n->template_content = doc_->make(NodeType::Fragment);
+        if (ns == Namespace::Html && n->name == "template") {
+            n->template_content = doc_->make(NodeType::Fragment);
+            n->template_content->template_contents = true;
+        }
         return n;
     }
 

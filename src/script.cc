@@ -231,7 +231,12 @@ void PageScript::Impl::installNode() {
         }
         return arg(a, 1);
     });
-    method(p, u"cloneNode", 1, [self](Runtime& rt, const Value& t, Args a) { return self->wrap(self->clone(self->thisNode(t), rt.toBoolean(arg(a, 0)))); });
+    method(p, u"cloneNode", 1, [self](Runtime& rt, const Value& t, Args a) {
+        const Node* n = self->thisNode(t);
+        Node* made = self->clone(n, rt.toBoolean(arg(a, 0)));
+        if (!self->inert(n)) self->upgradeMade(made);   // (a <template>'s contents' copy is as inert)
+        return self->wrap(made);
+    });
     // The same kind, name, attributes (in any order), text, and children, all the way down.
     method(p, u"isEqualNode", 1, [self](Runtime&, const Value& t, Args a) {
         const Node* x = self->thisNode(t);
@@ -643,6 +648,8 @@ void PageScript::Impl::installElement() {
             before = (it + 1) == parent->children.end() ? nullptr : *(it + 1);
         }
         for (Node* m : made) self->insert(parent, m, before);
+        if (!self->inert(parent))
+            for (Node* m : made) self->upgradeMade(m);
         return Value::undefined();
     });
     method(p, u"matches", 1, [self](Runtime& rt, const Value& t, Args a) {

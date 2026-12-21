@@ -207,6 +207,21 @@ void PageScript::Impl::upgrade(Node* el, const CustomDefinition& def) {
     if (inDocument(el)) callReaction(el, def.connected, {});
 }
 
+// Elements made for the page but not in it (cloned into it, or parsed for it: importNode,
+// innerHTML on what isn't in the page yet): those with a definition upgraded now, before
+// the call that made them returns, as browsers do. A script sets their properties next
+// (YouTube's templates, stamped with importNode: its title's text and its avatar's
+// picture were set before the upgrade, as plain properties hiding the setters, and
+// never shown).
+void PageScript::Impl::upgradeMade(Node* root) {
+    if (custom_definitions.empty() || !root) return;
+    std::vector<Node*> els;
+    shadowIncluding(root, els);
+    for (Node* el : els)
+        if (el->custom_state != 2 && el->custom_state != 3)
+            if (const CustomDefinition* d = definitionFor(el)) upgrade(el, *d);
+}
+
 // A slot whose assigned nodes changed hears slotchange (bubbling, not composed) at the
 // next microtask: a host's children coming or going or changing their slot attribute, a
 // slot coming, going or renamed. Web components show or hide parts by it (microsoft.com's
@@ -613,6 +628,7 @@ void PageScript::Impl::installDom() {
         Node* el = self->thisElement(t);
         if (!el->template_content) {
             el->template_content = self->doc.make(NodeType::Fragment);
+            el->template_content->template_contents = true;
             const std::vector<Node*> kids = el->children;
             for (Node* k : kids) el->template_content->append(k);
         }
@@ -958,7 +974,9 @@ void PageScript::Impl::installDom() {
     method(proto_document, u"importNode", 1, [self](Runtime& rt, const Value&, Args a) {
         Node* n = self->node(arg(a, 0));
         if (!n || n->type == NodeType::Document) domError(rt, "NotSupportedError", "that node can't be imported");
-        return self->wrap(self->clone(n, rt.toBoolean(arg(a, 1))));
+        Node* made = self->clone(n, rt.toBoolean(arg(a, 1)));
+        self->upgradeMade(made);
+        return self->wrap(made);
     });
     method(proto_document, u"adoptNode", 1, [self](Runtime& rt, const Value&, Args a) {
         Node* n = self->node(arg(a, 0));

@@ -39,6 +39,7 @@ public:
     Node* parent = nullptr;
     std::vector<Node*> children;
     Node* template_content = nullptr;   // <template>'s children live here
+    bool template_contents = false;     // that fragment: what's in it isn't the page's (inert: no custom elements upgraded)
     // Shadow DOM: a host's shadow root (a Fragment), and a shadow root's host.
     Node* shadow_root = nullptr;
     Node* shadow_host = nullptr;

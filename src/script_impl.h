@@ -877,6 +877,20 @@ struct PageScript::Impl {
         afterRemove(parent, child, prev, next, was_connected);
     }
 
+    // Whether what's in `n`'s tree isn't the page's: a <template>'s contents, or another
+    // document's (DOMParser's). Custom elements aren't upgraded there.
+    bool inert(const Node* n) const {
+        for (int hops = 0; hops < 10'000; ++hops) {
+            while (n->parent) n = n->parent;
+            if (n->type == NodeType::Fragment && n->shadow_host) {
+                n = n->shadow_host;
+                continue;
+            }
+            return n->template_contents || (n->type == NodeType::Document && n != doc.root());
+        }
+        return true;
+    }
+
     Node* clone(const Node* src, bool deep, int depth = 0) {
         Node* n = doc.make(src->type);
         n->ns = src->ns;
@@ -890,6 +904,7 @@ struct PageScript::Impl {
             // polyfills check exactly this).
             if (src->template_content) {
                 n->template_content = doc.make(NodeType::Fragment);
+                n->template_content->template_contents = true;
                 for (const Node* c : src->template_content->children) n->template_content->append(clone(c, true, depth + 1));
             }
         }
@@ -924,10 +939,21 @@ struct PageScript::Impl {
 
     void setInnerHtml(Node* n, const std::string& html) {
         auto frag = parseFragmentIn(html, n);
+        // (A <template> made by a script has its contents fragment from now: they're inert.)
+        if (n->isHtml("template") && !n->template_content) {
+            n->template_content = doc.make(NodeType::Fragment);
+            n->template_content->template_contents = true;
+            const std::vector<Node*> kids = n->children;
+            for (Node* k : kids) n->template_content->append(k);
+        }
         Node* target = n->template_content ? n->template_content : n;
         while (!target->children.empty()) detach(target->children.back());
         if (const Node* holder = frag->documentElement())
             for (const Node* c : holder->children) insert(target, clone(c, true), nullptr);
+        if (!inert(target)) {
+            const std::vector<Node*> made = target->children;
+            for (Node* m : made) upgradeMade(m);
+        }
         if (inDocument(n)) dirty.set = true;   // (as setText)
     }
 
@@ -1554,6 +1580,7 @@ struct PageScript::Impl {
     void afterCharacterData(Node* n, const std::string& old);
     const CustomDefinition* definitionFor(const Node* el) const;
     void upgrade(Node* el, const CustomDefinition& def);
+    void upgradeMade(Node* root);
     void callReaction(Node* el, const Value& callback, std::vector<Value> args);
     void queueMutation(const char16_t* type, Node* target, const std::vector<Node*>& added, const std::vector<Node*>& removed,
                        Node* prev, Node* next, const std::string* attr_name, const std::string* old_value);

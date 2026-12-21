@@ -602,6 +602,40 @@ TEST(Script, CustomElementsShadowRootsAndObservers) {
     EXPECT_EQ(p.console.find("error"), std::string::npos) << p.console;
 }
 
+// Custom elements made for the page but not in it are upgraded before the call that made
+// them returns, as Chromium does: importNode, cloneNode of the page's, innerHTML (shadow
+// roots' too) and insertAdjacentHTML on what isn't in the page, createContextualFragment.
+// Not a <template>'s contents, nor its copy, nor another document's. (YouTube stamps its
+// templates with importNode and sets their properties next: set before the upgrade, they
+// hid the setters, and its title and avatar never showed.)
+TEST(Script, CustomElementsMadeOutsideThePageUpgraded) {
+    Page p(R"(<body><template id=t><div><x-a></x-a></div></template><div id=host></div><x-a id=in></x-a>
+        <script>
+          class XA extends HTMLElement { set text(v) { this._t = v; this.textContent = 'T:' + v; } get text() { return this._t; } }
+          customElements.define('x-a', XA);
+          const r = [];
+          const is = (n) => n instanceof XA;
+          const t = document.getElementById('t');
+          r.push(is(t.content.cloneNode(true).querySelector('x-a')));
+          const imported = document.importNode(t.content, true).querySelector('x-a');
+          r.push(is(imported));
+          imported.text = 'zoo';
+          r.push(Object.prototype.hasOwnProperty.call(imported, 'text'), imported.textContent);
+          const d = document.createElement('div'); d.innerHTML = '<x-a></x-a>'; r.push(is(d.firstChild));
+          const sr = document.createElement('div').attachShadow({mode: 'open'}); sr.innerHTML = '<x-a></x-a>'; r.push(is(sr.firstChild));
+          r.push(is(document.getElementById('in').cloneNode(false)));
+          const tc = document.createElement('template'); tc.innerHTML = '<x-a></x-a>'; r.push(is(tc.content.firstChild));
+          r.push(is(document.importNode(tc.content, true).firstChild));
+          r.push(is(document.createRange().createContextualFragment('<x-a></x-a>').firstChild));
+          const ins = document.createElement('div'); ins.insertAdjacentHTML('beforeend', '<x-a></x-a>'); r.push(is(ins.firstChild));
+          r.push(is(new DOMParser().parseFromString('<x-a></x-a>', 'text/html').body.firstChild));
+          console.log('made', r.join(' '));
+        </script>)");
+    p.script->tick();
+    EXPECT_NE(p.console.find("log:made false true false T:zoo true true true false true true true false\n"), std::string::npos) << p.console;
+    EXPECT_EQ(p.console.find("error"), std::string::npos) << p.console;
+}
+
 TEST(Script, Popovers) {
     // notion.com's language menu: <div popover> hidden until shown, by showPopover() or a
     // popovertarget button; :popover-open while it is; Escape puts an auto one away.

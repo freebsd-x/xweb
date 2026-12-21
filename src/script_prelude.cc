@@ -2968,8 +2968,8 @@ const char* const kScriptPrelude = R"JS(
       }
       const t = document.createElement('template');
       t.innerHTML = String(html);
-      while (t.content.firstChild) f.appendChild(t.content.firstChild);
-      return f;
+      // (Imported: the document's, its custom elements upgraded, as a browser's are.)
+      return document.importNode(t.content, true);
     }
     // Its text's boxes, a line's worth each (part of one text node: that part of its
     // boxes, by how far into it the offsets are), and the elements wholly in it; their union.
