@@ -1693,7 +1693,15 @@ void PageScript::Impl::installWindow() {
         if (self->host.navigate) self->host.navigate(resolveUrl(self->host.base, js::utf8(rt.toStringValue(arg(a, 0)))));
         return Value::undefined();
     });
-    rt.put(proto_document, u"location", Value::object(loc));
+    // Only the page's own document has this location; one a script made (DOMParser,
+    // createHTMLDocument) has none, so going somewhere through it can't move the page.
+    accessor(proto_document, u"location", [self, loc](Runtime&, const Value& t, Args) {
+        return self->node(t) == self->doc.root() ? Value::object(loc) : Value::null();
+    }, [self](Runtime& rt, const Value& t, Args a) {
+        if (self->node(t) == self->doc.root() && self->host.navigate)
+            self->host.navigate(resolveUrl(self->host.base, js::utf8(rt.toStringValue(arg(a, 0)))));
+        return Value::undefined();
+    });
 
     // history: the address changes without loading (single-page sites); back is a no-op.
     // Its state (slots[0]) is a copy of what was pushed, as browsers keep it: a page that

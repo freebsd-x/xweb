@@ -1417,6 +1417,31 @@ TEST(Script, BlankFramesDocumentsAreShown) {
     EXPECT_EQ(p.console, "log:<p>two</p>\n");
 }
 
+// Going somewhere through a frame's location loads it in the frame, not the page
+// (YouTube's live chat replaced its frame's, and the whole tab went to the chat).
+TEST(Script, FramesLocationMovesOnlyTheFrame) {
+    Page p(R"(<body><iframe id=a></iframe><iframe id=b></iframe><iframe id=c></iframe><script>
+        const a = document.getElementById('a'), b = document.getElementById('b'), c = document.getElementById('c');
+        const before = a.contentDocument.location.href;
+        a.contentDocument.location.replace('/chat?v=1');
+        b.contentWindow.location.href = 'other.html';
+        c.contentWindow.location = 'third.html#x';
+        const parsed = new DOMParser().parseFromString('<p>', 'text/html');
+        console.log(before, a.getAttribute('src'), b.getAttribute('src'), c.getAttribute('src'),
+                    parsed.location, document.location === location, a.contentWindow.location.pathname);
+        </script>)");
+    p.deliver();
+    EXPECT_EQ(p.navigated, "");
+    EXPECT_EQ(p.console, "log:about:blank https://example.org/chat?v=1 https://example.org/dir/other.html "
+                         "https://example.org/dir/third.html#x null true /chat\n") << p.console;
+}
+
+// The page's own document.location still goes somewhere.
+TEST(Script, DocumentLocationMovesThePage) {
+    Page p(R"(<body><script>document.location = 'next.html';</script>)");
+    EXPECT_EQ(p.navigated, "https://example.org/dir/next.html");
+}
+
 TEST(Script, BlankFramesRunTheirScripts) {
     Page p(R"(<body><iframe id=a></iframe><iframe id=c src="https://x.example/"></iframe><script>
         var outer = 'page', shadow = 'global';

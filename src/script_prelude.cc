@@ -2318,7 +2318,7 @@ const char* const kScriptPrelude = R"JS(
             get closed() { return !frame.isConnected; },
             get parent() { return global; }, get top() { return global; }, get opener() { return null; },
             get frames() { return w; }, get self() { return w; }, get window() { return w; }, get globalThis() { return w; }, length: 0,
-            get location() { return frameLocation(frame); }, set location(v) {},
+            get location() { return frameLocation(frame); }, set location(v) { frameLocation(frame).assign(v); },
             get document() { return frameDocument(frame); },
             get innerWidth() { return frame.clientWidth; }, get innerHeight() { return frame.clientHeight; },
             get frameElement() { return frame; },
@@ -2338,7 +2338,9 @@ const char* const kScriptPrelude = R"JS(
     // into one), reaching this page's as a same-origin frame's do.
     const docs = new WeakMap(), locations = new WeakMap(), opened = new WeakSet();
     // Its location: the frame's src, or about:blank (the page's own URL once its document
-    // has been written, as document.open() makes it). Going elsewhere isn't done.
+    // has been written, as document.open() makes it). Going somewhere through it loads
+    // that in the frame, never in this page (YouTube's live chat replaced its frame's
+    // location, and the whole tab went to the chat).
     const frameLocation = (frame) => {
       let l = locations.get(frame);
       if (!l) {
@@ -2346,9 +2348,26 @@ const char* const kScriptPrelude = R"JS(
           if (blank(frame)) return opened.has(frame) ? location : new URL('about:blank');
           try { return new URL(frame.src, location.href); } catch { return new URL('about:blank'); }
         };
-        l = { assign() {}, replace() {}, reload() {}, toString() { return this.href; } };
+        const go = (url) => {
+          let to;
+          try { to = new URL(String(url), at().href === 'about:blank' ? location.href : at().href); } catch { throw domException('Invalid URL', 'SyntaxError'); }
+          if (to.protocol === 'javascript:') return;
+          docs.delete(frame); opened.delete(frame);
+          frame.setAttribute('src', to.href);
+        };
+        l = { assign(u) { go(u); }, replace(u) { go(u); }, reload() { if (!blank(frame)) go(at().href); }, toString() { return this.href; } };
         for (const k of ['href', 'protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash', 'origin'])
-          Object.defineProperty(l, k, { get() { return String(at()[k]); }, set() {}, enumerable: true, configurable: true });
+          Object.defineProperty(l, k, {
+            get() { return String(at()[k]); },
+            set(v) {
+              if (k === 'origin') return;
+              if (k === 'href') return go(v);
+              const u = new URL(at().href === 'about:blank' ? location.href : at().href);
+              u[k] = String(v);
+              go(u.href);
+            },
+            enumerable: true, configurable: true,
+          });
         locations.set(frame, l);
       }
       return l;
@@ -2376,6 +2395,9 @@ const char* const kScriptPrelude = R"JS(
           writeln(...parts) { this.write(...parts, '\n'); },
         };
         for (const k of Object.keys(methods)) Object.defineProperty(d, k, { value: methods[k], writable: true, configurable: true });
+        // Its location is the frame's, not this page's (which every document would have
+        // from Document.prototype).
+        Object.defineProperty(d, 'location', { get() { return frameLocation(frame); }, set(v) { frameLocation(frame).assign(v); }, configurable: true });
         if (blank(frame) && typeof frameScope === 'function') {
           const w = frame.contentWindow;
           frameScope(d, w, frame, heard.get(frame));
