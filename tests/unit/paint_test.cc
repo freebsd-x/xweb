@@ -495,6 +495,38 @@ TEST(Svg, Filters) {
     EXPECT_EQ(at(r, 100, 20).g, 255); // not done: drawn as it is
 }
 
+// The shadow Figma writes (alpha made hard, offset, blurred, cut from under the shape, its
+// colour by a matrix, blended under it), as comic.naver.com's round buttons have.
+TEST(Svg, ColorMatrixAndBlendFilters) {
+    const Raster r = svgOf("<svg width='160' height='40'><defs>"
+                           "<filter id='f' color-interpolation-filters='sRGB'><feFlood flood-opacity='0' result='bg'/>"
+                           "<feColorMatrix in='SourceAlpha' values='0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 127 0' result='hard'/>"
+                           "<feOffset dy='4'/><feGaussianBlur stdDeviation='1'/><feComposite in2='hard' operator='out'/>"
+                           "<feColorMatrix values='0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0.2 0'/><feBlend in2='bg' result='sh'/>"
+                           "<feBlend in='SourceGraphic' in2='sh' result='shape'/></filter>"
+                           "<filter id='half' color-interpolation-filters='sRGB'><feColorMatrix values='.5 0 0 0 0 0 1 0 0 0 0 0 1 0 0 0 0 0 1 0'/></filter>"
+                           "<filter id='lin'><feColorMatrix values='.5 0 0 0 0 0 1 0 0 0 0 0 1 0 0 0 0 0 1 0'/></filter>"
+                           "<filter id='grey' color-interpolation-filters='sRGB'><feColorMatrix type='saturate' values='0'/></filter>"
+                           "<filter id='drop'><feDropShadow dx='6' dy='0' stdDeviation='0' flood-color='#00f'/></filter></defs>"
+                           "<rect x='5' y='5' width='20' height='20' fill='#fff' filter='url(#f)'/>"
+                           "<rect x='35' y='5' width='20' height='20' fill='#f00' filter='url(#half)'/>"
+                           "<rect x='65' y='5' width='20' height='20' fill='#f00' filter='url(#lin)'/>"
+                           "<rect x='95' y='5' width='20' height='20' fill='#f00' filter='url(#grey)'/>"
+                           "<rect x='125' y='5' width='20' height='20' fill='#f00' filter='url(#drop)'/></svg>", 160, 40);
+    EXPECT_EQ(at(r, 15, 15).r, 255);          // the shape
+    EXPECT_EQ(at(r, 15, 15).a, 255);
+    EXPECT_NEAR(at(r, 15, 26).a, 51, 3);      // its shadow under it: black, a fifth
+    EXPECT_EQ(at(r, 15, 26).r, 0);
+    EXPECT_EQ(at(r, 15, 2).a, 0);             // none above
+    EXPECT_NEAR(at(r, 45, 15).r, 128, 1);     // halved as written,
+    EXPECT_NEAR(at(r, 75, 15).r, 188, 1);     // or in linear light, as they are unless told
+    EXPECT_NEAR(at(r, 105, 15).r, 54, 1);     // as light as red is
+    EXPECT_NEAR(at(r, 105, 15).b, 54, 1);
+    EXPECT_EQ(at(r, 135, 15).r, 255);
+    EXPECT_EQ(at(r, 148, 15).b, 255);         // a drop shadow, to its right
+    EXPECT_EQ(at(r, 148, 15).r, 0);
+}
+
 TEST(Svg, NaturalSize) {
     auto a = SvgImage::parse("<?xml version='1.0'?><svg width='40' height='20'></svg>");
     ASSERT_TRUE(a);

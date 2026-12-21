@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <functional>
 
 // Drawing what layout can't hand the compositor as rectangles and text: SVG, CSS
@@ -120,6 +121,8 @@ public:
     void offset(int dx, int dy);
     void alphaOnly();
     void flood(Color color, float opacity);
+    // Each colour (not premultiplied; `linear`: in linear light) through a 4x5 matrix, row by row.
+    void colorMatrix(const std::array<float, 20>& m, bool linear);
     void keepWhere(const Canvas& by, bool inside);
 
     void setClip(float x, float y, float w, float h);

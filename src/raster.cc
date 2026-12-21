@@ -795,6 +795,26 @@ void Canvas::flood(Color color, float opacity) {
     }
 }
 
+void Canvas::colorMatrix(const std::array<float, 20>& m, bool linear) {
+    const auto to_linear = [](float c) { return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f); };
+    const auto from_linear = [](float c) { return c <= 0.0031308f ? c * 12.92f : 1.055f * std::pow(c, 1 / 2.4f) - 0.055f; };
+    for (size_t i = 0; i < px_.size(); i += 4) {
+        const float a = px_[i + 3];
+        float in[4] = {0, 0, 0, a}, out[4];
+        for (int c = 0; c < 3 && a > 0; ++c) {
+            in[c] = std::clamp(px_[i + c] / a, 0.0f, 1.0f);
+            if (linear) in[c] = to_linear(in[c]);
+        }
+        for (int r = 0; r < 4; ++r) {
+            out[r] = m[r * 5 + 4];
+            for (int c = 0; c < 4; ++c) out[r] += m[r * 5 + c] * in[c];
+            out[r] = std::clamp(out[r], 0.0f, 1.0f);
+        }
+        for (int c = 0; c < 3; ++c) px_[i + c] = (linear ? from_linear(out[c]) : out[c]) * out[3];
+        px_[i + 3] = out[3];
+    }
+}
+
 void Canvas::keepWhere(const Canvas& by, bool inside) {
     if (by.width_ != width_ || by.height_ != height_) return;
     for (size_t i = 0; i < px_.size(); i += 4) {

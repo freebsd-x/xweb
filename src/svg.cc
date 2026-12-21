@@ -4,6 +4,7 @@
 // itself it inherits from whatever it's drawn inside, which for a <use> is the <use>.
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <cstdio>
@@ -613,8 +614,9 @@ private:
 
     // A filter="url(#id)": what it makes of the element drawn alone (`source`), in its user
     // space `m`; null when it has a primitive or unit we don't do (then it's drawn as it is).
-    // Gaussian blur, offset, flood, composite (over, in, out, atop), merge: drop shadows and
-    // glows (freebsd.org's beastie's blurred shadow and highlight).
+    // Gaussian blur, offset, flood, composite (over, in, out, atop), merge, colour matrix,
+    // blend, drop shadow: shadows and glows (freebsd.org's beastie's blurred shadow and
+    // highlight; the shadows Figma writes, comic.naver.com's round buttons').
     std::optional<Canvas> filtered(const Node* f, const Canvas& source, const Matrix& m) const {
         if (const std::string* u = f->attr("primitiveUnits"); u && *u == "objectBoundingBox") return std::nullopt;
         const float scale_x = std::hypot(m.a, m.b), scale_y = std::hypot(m.c, m.d);
@@ -684,6 +686,34 @@ private:
                 } else {
                     return std::nullopt;   // xor, arithmetic
                 }
+            } else if (p->name == "feColorMatrix") {
+                out = input(p, "in");
+                const auto matrix = colorMatrixOf(p);
+                if (!out || !matrix) return std::nullopt;
+                const std::string* space = p->attr("color-interpolation-filters");
+                if (!space) space = f->attr("color-interpolation-filters");
+                out->colorMatrix(*matrix, !space || *space != "sRGB");
+            } else if (p->name == "feBlend") {
+                auto top = input(p, "in");
+                out = input(p, "in2");
+                if (!top || !out) return std::nullopt;
+                const std::string* mode = p->attr("mode");
+                out->composite(*top, 1, nullptr, mode ? blendModeNamed(*mode).value_or(BlendMode::Normal) : BlendMode::Normal);
+            } else if (p->name == "feDropShadow") {
+                const auto in = input(p, "in");
+                if (!in) return std::nullopt;
+                float sx = 2, sy = 2;
+                if (const std::string* sd = p->attr("stdDeviation")) numbers(sd, sx, sy);
+                const float dx = lengthAttr(p, "dx", 0).value_or(2), dy = lengthAttr(p, "dy", 0).value_or(2);
+                Canvas shape = *in;
+                shape.gaussianBlur(sx * scale_x, sy * scale_y);
+                shape.offset(static_cast<int>(std::lround(m.a * dx + m.c * dy)), static_cast<int>(std::lround(m.b * dx + m.d * dy)));
+                out = Canvas(source.width(), source.height());
+                Color c{0, 0, 0, 255};
+                if (const std::string* fc = p->attr("flood-color")) (void)parseColor(css::tokenize(*fc), Color{0, 0, 0, 255}, c);
+                out->flood(c, lengthAttr(p, "flood-opacity", 1).value_or(1));
+                out->keepWhere(shape, true);
+                out->composite(*in, 1);
             } else if (p->name == "feMerge") {
                 out = Canvas(source.width(), source.height());
                 for (const Node* k : p->children) {
@@ -700,6 +730,46 @@ private:
         }
         if (!last) return std::nullopt;
         return last;
+    }
+
+    // An feColorMatrix's 4x5 matrix; null for a type we don't know.
+    static std::optional<std::array<float, 20>> colorMatrixOf(const Node* p) {
+        std::vector<float> v;
+        if (const std::string* values = p->attr("values")) {
+            const char* at = values->c_str();
+            while (v.size() <= 20) {
+                while (*at == ' ' || *at == ',' || *at == '\n' || *at == '\t' || *at == '\r') ++at;
+                char* end = nullptr;
+                const float x = std::strtof(at, &end);
+                if (end == at) break;
+                v.push_back(std::isfinite(x) ? x : 0);
+                at = end;
+            }
+        }
+        const std::string* t = p->attr("type");
+        const std::string type = t ? *t : "matrix";
+        std::array<float, 20> m{1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0};
+        if (type == "matrix") {
+            if (v.size() == 20) std::copy(v.begin(), v.end(), m.begin());
+            return m;
+        }
+        if (type == "luminanceToAlpha") return std::array<float, 20>{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.2125f, 0.7154f, 0.0721f, 0, 0};
+        // The two between the colour's luminance and itself: k for that, s across.
+        static constexpr float kLum[3] = {0.213f, 0.715f, 0.072f};
+        if (type == "saturate") {
+            const float s = v.empty() ? 1 : v[0];
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 3; ++c) m[r * 5 + c] = kLum[c] * (1 - s) + (r == c ? s : 0);
+            return m;
+        }
+        if (type == "hueRotate") {
+            const float a = (v.empty() ? 0 : v[0]) * 3.14159265f / 180, cs = std::cos(a), sn = std::sin(a);
+            static constexpr float kSin[9] = {-0.213f, -0.715f, 0.928f, 0.143f, 0.140f, -0.283f, -0.787f, 0.715f, 0.072f};
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 3; ++c) m[r * 5 + c] = kLum[c] + cs * ((r == c ? 1 : 0) - kLum[c]) + sn * kSin[r * 3 + c];
+            return m;
+        }
+        return std::nullopt;
     }
 
     const Node* filterOf(const Node* n) const {
