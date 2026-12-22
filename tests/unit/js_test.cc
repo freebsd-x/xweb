@@ -1667,3 +1667,23 @@ TEST(Js, LookupsPastFunctionsNotMadeYet) {
                   " [calls, statics, names, Object.getOwnPropertyNames(function h(a) {}).sort().join()].join(' ')"),
               "1275 100 gee1gee1object,gee1gee1object,gee1gee1object,gee1gee1object,gee1gee1object, arguments,caller,length,name,prototype");
 }
+
+// A place that meets objects of many shapes remembers several finds, and that a key is
+// nowhere; each still right when a prototype gets the key, or an accessor, or an object
+// of the same shape has another chain.
+TEST(Js, PlacesRememberSeveralShapes) {
+    EXPECT_EQ(run("function read(o) { return o.x; } function tag(o) { return o.missing; }"
+                  " class A { get x() { return 'getter'; } } class B extends A {}"
+                  " const kinds = [{ x: 1 }, { y: 0, x: 2 }, { z: 0, y: 0, x: 3 }, Object.create({ x: 4 }), new B(), { w: 0, x: 6 }];"
+                  " let seen = ''; for (let r = 0; r < 3000; ++r) for (const k of kinds) { const v = read(k); if (r === 2999) seen += v + ','; }"
+                  " let absent = 0; const plain = {}, bare = Object.create(null);"
+                  " for (let r = 0; r < 3000; ++r) { if (tag(plain) === undefined) ++absent; if (tag(bare) === undefined) ++absent; }"
+                  " Object.prototype.missing = 'now'; const after = [tag(plain), tag(bare)]; delete Object.prototype.missing;"
+                  " const P = {}; const kid = Object.create(P); for (let r = 0; r < 3000; ++r) tag(kid);"
+                  " P.missing = 'on P'; const onP = tag(kid);"
+                  " Object.defineProperty(P, 'missing', { get() { return 'got'; } }); const got = tag(kid);"
+                  " function name(o) { return o.toString === Object.prototype.toString; }"
+                  " let named = 0; for (let r = 0; r < 3000; ++r) { if (name({})) ++named; if (name(Object.create(null)) === false) ++named; }"
+                  " [seen, absent, after.join(), tag(plain), onP, got, named].join(' ')"),
+              "1,2,3,4,getter,6, 6000 now,  on P got 6000");
+}

@@ -103,6 +103,27 @@ struct VmCode {
         const Shape* chain[3] = {};
     };
     std::vector<PropCache> get_cache, set_cache;
+    // A get's other finds, past the one in get_cache (which the machine code checks
+    // itself), for a place that meets objects of several shapes: each the shapes from the
+    // receiver up to where the key was, or to the chain's end when it's nowhere (then
+    // it's undefined). Made at a place's first other shape; never moved.
+    struct MoreGets {
+        static constexpr uint32_t kWays = 4, kDepth = 16;
+        struct Way {
+            const Shape* chain[kDepth] = {};
+            uint8_t n = 0;          // shapes in chain (0: none kept)
+            bool absent = false;    // found nowhere
+            bool lazy = false;      // as PropCache's
+            uint32_t slot = 0;      // where, in chain[n - 1]'s object
+        };
+        Way ways[kWays];
+        uint32_t next = 0;          // the next to fill, round and round
+        // How often a find was tried here, and failed (no shape on the way: a proxy's, a
+        // window's): where most do, finding is mostly given up (one in 256 still tried).
+        uint32_t tries = 0, fails = 0;
+        [[nodiscard]] bool givenUp() const noexcept { return fails >= 32 && fails * 4 > tries * 3; }
+    };
+    std::vector<std::unique_ptr<MoreGets>> more_gets;
     // As a constructor: how many properties its objects had by its end (room made for them).
     uint32_t ctor_props = 0;
     std::vector<uint32_t> stubs;     // where a finally's jumps out go on
@@ -2297,29 +2318,54 @@ bool shapeKey(const PropertyKey& k) {
     return !(c >= u'0' && c <= u'9') && c != u'-';
 }
 
-// Where key is, from o up at most two prototypes, by shapes: the cache to keep.
-bool fillGet(VmCode::PropCache& c, Object* o, const PropertyKey& key) {
+// o's key by a place's other finds: the property, or null with `absent` set when it's
+// nowhere on o's chain; null and not `absent` when none of them is o's.
+inline const Property* moreGet(const VmCode::MoreGets& m, Object* o, bool& absent) {
+    for (const VmCode::MoreGets::Way& w : m.ways) {
+        if (!w.n || o->shape() != w.chain[0]) continue;
+        Object* h = o;
+        uint32_t i = 0;
+        for (;;) {
+            if (!h || h->shape() != w.chain[i] || (w.lazy && h->ownLater())) break;
+            if (i + 1 == w.n) {
+                if (w.absent) {
+                    if (h->prototype) break;   // (a longer chain than the one seen)
+                    absent = true;
+                    return nullptr;
+                }
+                return &h->slot(w.slot);
+            }
+            h = h->prototype;
+            ++i;
+        }
+    }
+    return nullptr;
+}
+
+// Where key is from o up, or that it's nowhere, by shapes. False where shapes can't say
+// (an object without one on the way, too far up, a private name that isn't there: an
+// error).
+bool findWay(Object* o, const PropertyKey& key, VmCode::MoreGets::Way& w) {
     const size_t h = Object::keyHash(key);
-    const bool lazy = Object::isFunctionsOwn(key);
-    const Shape* shapes[3] = {};
+    w.lazy = Object::isFunctionsOwn(key);
     Object* cur = o;
-    for (uint32_t d = 0; d < 3 && cur; ++d, cur = cur->prototype) {
-        if (!cur->shape() || (lazy && cur->ownLater())) return false;
-        shapes[d] = cur->shape();
+    for (; cur && w.n < VmCode::MoreGets::kDepth; cur = cur->prototype) {
+        if (!cur->shape() || (w.lazy && cur->ownLater())) return false;
+        w.chain[w.n++] = cur->shape();
         if (const ptrdiff_t at = cur->shape()->find(key, h); at >= 0) {
-            // (A private accessor with no getter is an error, Runtime::get's to give.)
             if (const Property& p = cur->slot(static_cast<size_t>(at)); (p.flags & kAccessor) && !p.getter && isPrivateKey(key)) return false;
-            c.shape = shapes[0];
-            c.up1 = shapes[1];
-            c.up2 = shapes[2];
-            c.depth = d;
-            c.slot = static_cast<uint32_t>(at);
-            c.lazy = lazy;
+            w.slot = static_cast<uint32_t>(at);
             return true;
         }
     }
-    return false;
+    if (cur || isPrivateKey(key)) return false;
+    w.absent = true;
+    return true;
 }
+
+// A named get at node `at` of code, by its caches, filling them when they don't know o:
+// the property; or null with `absent` set (undefined); or null (the slow way's to find).
+const Property* lookupCached(VmCode& code, uint32_t at, Object* o, const PropertyKey& key, bool& absent);
 
 // The property a cache says o's key is, if it still is.
 inline Property* cachedGet(const VmCode::PropCache& c, Object* o) {
@@ -2334,6 +2380,62 @@ inline Property* cachedGet(const VmCode::PropCache& c, Object* o) {
         }
     }
     return &h->slot(c.slot);
+}
+
+// The first cache's find as one of the others.
+VmCode::MoreGets::Way wayOf(const VmCode::PropCache& c) {
+    VmCode::MoreGets::Way w;
+    const Shape* shapes[3] = {c.shape, c.up1, c.up2};
+    for (uint32_t d = 0; d <= c.depth && d < 3; ++d) w.chain[w.n++] = shapes[d];
+    w.slot = c.slot;
+    w.lazy = c.lazy;
+    return w;
+}
+
+VmCode::MoreGets& moreOf(VmCode& code, uint32_t at) {
+    if (code.more_gets.size() < code.nodes.size()) code.more_gets.resize(code.nodes.size());
+    auto& m = code.more_gets[at];
+    if (!m) m = std::make_unique<VmCode::MoreGets>();
+    return *m;
+}
+
+const Property* lookupCached(VmCode& code, uint32_t at, Object* o, const PropertyKey& key, bool& absent) {
+    if (code.get_cache.size() < code.nodes.size()) code.get_cache.resize(code.nodes.size());
+    VmCode::PropCache& c = code.get_cache[at];
+    if (const Property* p = cachedGet(c, o)) return p;
+    if (!shapeKey(key)) return nullptr;
+    VmCode::MoreGets* more = at < code.more_gets.size() ? code.more_gets[at].get() : nullptr;
+    if (more) {
+        if (const Property* p = moreGet(*more, o, absent); p || absent) return p;
+        if (more->givenUp() && (more->tries++ & 255)) return nullptr;
+    }
+    VmCode::MoreGets::Way w;
+    if (!findWay(o, key, w)) {
+        VmCode::MoreGets& m = moreOf(code, at);
+        ++m.tries;
+        ++m.fails;
+        return nullptr;
+    }
+    if (more) ++more->tries;
+    // New here. The first cache (the machine code's own) has the newest find when it can
+    // hold it (as close as two prototypes up); what it had goes in the others.
+    if (!w.absent && w.n <= 3) {
+        const VmCode::PropCache was = c;
+        c.shape = w.chain[0];
+        c.up1 = w.n > 1 ? w.chain[1] : nullptr;
+        c.up2 = w.n > 2 ? w.chain[2] : nullptr;
+        c.depth = w.n - 1;
+        c.slot = w.slot;
+        c.lazy = w.lazy;
+        if (was.shape) {
+            VmCode::MoreGets& m = moreOf(code, at);
+            m.ways[m.next++ % VmCode::MoreGets::kWays] = wayOf(was);
+        }
+        return cachedGet(c, o);
+    }
+    VmCode::MoreGets& m = moreOf(code, at);
+    m.ways[m.next++ % VmCode::MoreGets::kWays] = w;
+    return moreGet(m, o, absent);
 }
 
 // A set that would add the key to o as a cache saw it before: o and its chain the same
@@ -2625,16 +2727,21 @@ struct JitHelpers {
         if (!prop) {
             Node* m = c.code->nodes[o[3]];
             if (!m->key) m->key = std::make_unique<PropertyKey>(m->str);
-            if (!shapeKey(*m->key) || !fillGet(cache, from, *m->key)) {
-                // Not where shapes can say (not there at all: undefined; a key they don't
-                // know): by the walk up the chain, where that calls nothing.
+            bool absent = false;
+            prop = lookupCached(*c.code, o[3], from, *m->key, absent);
+            if (absent) {
+                c.r[o[1]] = Value::undefined();
+                return true;
+            }
+            if (!prop) {
+                // Not where shapes can say (a key they don't know, an object without one
+                // on the way): by the walk up the chain, where that calls nothing.
                 Value got;
                 bool found;
                 if (!plainLookup(from, *m->key, true, &got, found)) return false;
                 c.r[o[1]] = got;
                 return true;
             }
-            prop = cachedGet(cache, from);
         }
         if (!prop) return false;
         if (prop->flags & kAccessor) return callGetter(c, o, prop->getter);
@@ -3508,17 +3615,25 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                                     break;
                                 }
                             if (!m->key) m->key = std::make_unique<PropertyKey>(m->str);
-                            if (shapeKey(*m->key)) {
-                                if (code.get_cache.size() < code.nodes.size()) code.get_cache.resize(code.nodes.size());
-                                if (fillGet(code.get_cache[o[3]], obj, *m->key)) {
-                                    const Property* p = cachedGet(code.get_cache[o[3]], obj);
-                                    if (!(p->flags & kAccessor)) r[o[1]] = p->value;
-                                    else if (p->getter && p->getter == rt_.typed_array_length_getter && obj->cls == ObjectClass::TypedArray)
-                                        r[o[1]] = Value::number(static_cast<double>(typedLength(obj)));
-                                    else r[o[1]] = p->getter ? rt_.call(Value::object(p->getter), Value::object(obj), {}) : Value::undefined();
-                                    pc += 4;
-                                    break;
-                                }
+                            bool absent = false;
+                            if (const Property* p = lookupCached(code, o[3], obj, *m->key, absent)) {
+                                if (!(p->flags & kAccessor)) r[o[1]] = p->value;
+                                else if (p->getter && p->getter == rt_.typed_array_length_getter && obj->cls == ObjectClass::TypedArray)
+                                    r[o[1]] = Value::number(static_cast<double>(typedLength(obj)));
+                                else r[o[1]] = p->getter ? rt_.call(Value::object(p->getter), Value::object(obj), {}) : Value::undefined();
+                                pc += 4;
+                                break;
+                            }
+                            if (absent) {
+                                r[o[1]] = Value::undefined();
+                                pc += 4;
+                                break;
+                            }
+                            // An array's length (never a property).
+                            if (obj->cls == ObjectClass::Array && m->str == u"length") {
+                                r[o[1]] = Value::number(static_cast<double>(obj->elements.size()));
+                                pc += 4;
+                                break;
                             }
                         }
                         // A string's method (s.charCodeAt, s.indexOf): its own are only its
@@ -3534,15 +3649,22 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                                     break;
                                 }
                             if (!m->key) m->key = std::make_unique<PropertyKey>(m->str);
-                            if (shapeKey(*m->key)) {
-                                if (code.get_cache.size() < code.nodes.size()) code.get_cache.resize(code.nodes.size());
-                                if (fillGet(code.get_cache[o[3]], proto, *m->key)) {
-                                    const Property* p = cachedGet(code.get_cache[o[3]], proto);
-                                    if (!(p->flags & kAccessor)) r[o[1]] = p->value;
-                                    else r[o[1]] = p->getter ? rt_.call(Value::object(p->getter), r[o[2]], {}) : Value::undefined();
-                                    pc += 4;
-                                    break;
-                                }
+                            bool absent = false;
+                            if (const Property* p = lookupCached(code, o[3], proto, *m->key, absent)) {
+                                if (!(p->flags & kAccessor)) r[o[1]] = p->value;
+                                else r[o[1]] = p->getter ? rt_.call(Value::object(p->getter), r[o[2]], {}) : Value::undefined();
+                                pc += 4;
+                                break;
+                            }
+                            if (absent) {
+                                r[o[1]] = Value::undefined();
+                                pc += 4;
+                                break;
+                            }
+                            if (m->str == u"length") {
+                                r[o[1]] = Value::number(static_cast<double>(r[o[2]].stringLength()));
+                                pc += 4;
+                                break;
                             }
                         }
                         if (!m->key) m->key = std::make_unique<PropertyKey>(m->str);
