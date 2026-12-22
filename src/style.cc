@@ -2496,6 +2496,43 @@ struct Scope {
     uint64_t ident = 0;
 };
 
+// A container shared by its copies until one is changed (then that one has its own):
+// a restyle's resolver takes the index's notes as they are, each time, and changes none
+// of them (youtube.com's, copied whole at each restyle in part, were 15% of one).
+template <class C>
+class Cow {
+public:
+    using value_type = typename C::value_type;
+    using key_type = typename C::key_type;
+    using const_iterator = typename C::const_iterator;
+    using iterator = const_iterator;
+    Cow() = default;
+    const C& get() const { return p_ ? *p_ : none(); }
+    operator const C&() const { return get(); }
+    C& edit() {
+        if (!p_) p_ = std::make_shared<C>();
+        else if (p_.use_count() > 1) p_ = std::make_shared<C>(*p_);
+        return *p_;
+    }
+    const_iterator begin() const { return get().begin(); }
+    const_iterator end() const { return get().end(); }
+    bool empty() const { return get().empty(); }
+    size_t size() const { return get().size(); }
+    template <class K> size_t count(const K& k) const { return get().count(k); }
+    template <class K> const_iterator find(const K& k) const { return get().find(k); }
+    template <class... A> auto insert(A&&... a) { return edit().insert(std::forward<A>(a)...); }
+    template <class K> auto& operator[](const K& k) { return edit()[k]; }
+    template <class K> size_t erase(const K& k) { return p_ ? edit().erase(k) : 0; }
+    void clear() { p_.reset(); }
+
+private:
+    static const C& none() {
+        static const C nothing;
+        return nothing;
+    }
+    std::shared_ptr<C> p_;
+};
+
 // What's noted of sheets' rules as they're indexed, for the whole page.
 struct Notes {
     bool uses_has_ = false;   // a rule with :has(): what an element matches can depend on its descendants
@@ -2508,46 +2545,46 @@ struct Notes {
     // class or attribute of the compound asking it: espn.com's `.strip-group[style="display:
     // none;"] li`), or of any (style_context_any_).
     bool style_context_any_ = false;
-    std::unordered_set<uint32_t> style_context_anchors_;
+    Cow<std::unordered_set<uint32_t>> style_context_anchors_;
     // A selector that looks at an element's earlier siblings (a + b, a ~ b, :nth-child(of S)):
     // an attribute changed can change what those after it match.
     bool sibling_matters_ = false;
     // The attributes selectors ask about (lower case), and whether a rule's value reads one
     // (attr()): a data- or aria- attribute nothing asks about changes no style.
-    std::unordered_set<std::string> attr_names_;
+    Cow<std::unordered_set<std::string>> attr_names_;
     bool attr_function_ = false;
     // Elements asked about siblings after them (:last-child, ...): any, or with these.
-    std::map<std::string, const css::KeyframesRule*> keyframes_;
-    std::unordered_map<std::string, const css::PropertyRule*> properties_;   // @property's
+    Cow<std::map<std::string, const css::KeyframesRule*>> keyframes_;
+    Cow<std::unordered_map<std::string, const css::PropertyRule*>> properties_;   // @property's
     bool state_any_ = false;   // an element's :hover, :focus or :active is asked: any's, or of these
-    std::unordered_set<uint32_t> state_anchors_;
+    Cow<std::unordered_set<uint32_t>> state_anchors_;
     bool follow_any_ = false, follow_exact_any_ = false;
-    std::unordered_set<uint32_t> follow_anchors_, follow_exact_anchors_;   // (exact: :nth-last-*)
+    Cow<std::unordered_set<uint32_t>> follow_anchors_, follow_exact_anchors_;   // (exact: :nth-last-*)
     // What's asked of the siblings before an element (precedingPrint): whether it's the
     // first (of its type); how many there are (:nth-child, :nth-of-type), of any element or
     // these; and which of them a `+` or `~` can match, of any or these.
     bool precede_first_ = false, precede_exact_any_ = false, sib_left_any_ = false;
-    std::unordered_set<uint32_t> precede_exact_anchors_, sib_left_anchors_;
-    std::unordered_set<std::string> inherit_used_;   // properties a rule gives `inherit`
+    Cow<std::unordered_set<uint32_t>> precede_exact_anchors_, sib_left_anchors_;
+    Cow<std::unordered_set<std::string>> inherit_used_;   // properties a rule gives `inherit`
     // Of those, the elements it may be given to: by their subjects' anchors (as has_anchors_),
     // or any (inherit_any_, for one with none: `* { x: inherit }`).
-    std::unordered_map<std::string, std::unordered_set<uint32_t>> inherit_anchors_;
-    std::unordered_set<std::string> inherit_any_;
+    Cow<std::unordered_map<std::string, std::unordered_set<uint32_t>>> inherit_anchors_;
+    Cow<std::unordered_set<std::string>> inherit_any_;
     std::vector<const CompoundSelector*> has_args_;   // what the :has()s with no anchor look for
     bool has_args_siblings_ = false;                  // one among later siblings
     // A :has() looks at its element's later siblings (`:has(+ .x)`, `:has(~ .x)`): what
     // it sees is all under the element's parent, not only under the element.
     bool has_looks_aside_ = false;
-    std::unordered_set<uint32_t> has_host_anchors_;   // tags of hosts a :host:has() is asked of
+    Cow<std::unordered_set<uint32_t>> has_host_anchors_;   // tags of hosts a :host:has() is asked of
     bool has_context_ = false;   // a :has() asked for another element, of any element
-    std::unordered_set<uint32_t> has_context_anchors_;   // of these (as has_anchors_)
+    Cow<std::unordered_set<uint32_t>> has_context_anchors_;   // of these (as has_anchors_)
     // Of those, the ones asked for the siblings after it (`a:has(.b) + c`): of any element, or these.
     bool has_aside_ = false;
-    std::unordered_set<uint32_t> has_aside_anchors_;
-    std::unordered_set<uint32_t> has_ends_;   // a class or tag of each :has() argument's last compound (see endOf)
+    Cow<std::unordered_set<uint32_t>> has_aside_anchors_;
+    Cow<std::unordered_set<uint32_t>> has_ends_;   // a class or tag of each :has() argument's last compound (see endOf)
     // The compounds with those (in the rules' sheets, kept by the index or sheets_).
     std::vector<const CompoundSelector*> has_context_compounds_;
-    std::unordered_set<uint32_t> has_anchors_;
+    Cow<std::unordered_set<uint32_t>> has_anchors_;
 
     void add(const Notes& o) {
         const auto all = [](auto& into, const auto& from) { into.insert(from.begin(), from.end()); };
