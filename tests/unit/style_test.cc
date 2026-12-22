@@ -2222,6 +2222,55 @@ TEST(Restyle, SiblingPutInBetween) {
     EXPECT_EQ(styles->styleOf(elementById(*doc, "i"))->color.g, 200);
 }
 
+// An element put in before one with much in it, with a rule asking of any element what's
+// before it (`* + x`): what's in that one is kept (youtube.com's hidden <iframe> before the
+// page restyled all of it), but for what a rule asks for it (`.a + .b .c`, `section:first-child
+// > i`), and what it takes of a style that changed (an inherited colour).
+TEST(Restyle, PutInBeforeMuch) {
+    auto doc = parseHtml("<!doctype html><style>* + main{color:rgb(9,0,0)} .a + .b .c{color:rgb(0,9,0)} section:first-child > i{font-size:30px}"
+                         " span{margin-top:1px}</style><body id=body><b id=first></b><main id=m><div><span id=in>x</span><p><span id=deep>y</span></p></div></main>"
+                         "<div class=b id=b><span class=c id=c>z</span></div><section id=s><i id=i>i</i></section></body>");
+    auto styles = std::make_unique<StyledDocument>(*doc, css::MediaContext{800, 600});
+    const auto by = [&](const char* id) { return styles->styleOf(elementById(*doc, id)); };
+    ASSERT_EQ(by("in")->color.r, 9);
+    const auto again = [&](std::vector<const Node*> changed) {
+        auto next = StyledDocument::withStyleAttributes({}, changed, *doc, css::MediaContext{800, 600}, {}, {}, nullptr, *styles);
+        ASSERT_TRUE(next);
+        styles = std::move(next);
+        expectSameAsFresh(*doc, *styles, "put in before");
+    };
+    Node* body = elementById(*doc, "body");
+    const auto put = [&](const char* tag, Node* before, const char* cls = nullptr) {
+        Node* e = doc->make(NodeType::Element);
+        e->name = tag;
+        e->ns = Namespace::Html;
+        if (cls) e->attrs.push_back({"class", cls});
+        body->insertBefore(e, before);
+        return e;
+    };
+    // Put in before <main>: still red, and what's in it kept.
+    const ComputedStyle* deep = by("deep");
+    put("iframe", elementById(*doc, "m"));
+    again({body});
+    EXPECT_EQ(by("deep"), deep);
+    EXPECT_EQ(by("deep")->color.r, 9);
+    // <main> first now: not red, nor what takes its colour.
+    body->remove(body->children[0]);
+    body->remove(body->children[0]);
+    again({body});
+    EXPECT_EQ(by("in")->color.r, 0);
+    EXPECT_EQ(by("deep")->color.r, 0);
+    // `.a` put before `.b`: what's in it is green.
+    put("div", elementById(*doc, "b"), "a");
+    again({body});
+    EXPECT_EQ(by("c")->color.g, 9);
+    // <section> made first: its <i> is bigger.
+    for (const Node* c : std::vector<Node*>(body->children.begin(), body->children.end()))
+        if (c != elementById(*doc, "s")) body->remove(const_cast<Node*>(c));
+    again({body});
+    EXPECT_FLOAT_EQ(by("i")->font_size, 30);
+}
+
 // Elements put in, taken out and changed at random under rules looking at siblings
 // (`+`, `~`, :nth-child, :first-of-type, :has()), styled again keeping what's kept (all
 // of it walked, and only what changed): as styling it all gives.

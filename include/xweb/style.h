@@ -471,6 +471,12 @@ struct ComputedStyle {
     std::string content_image;   // content: url(...): the image a ::before or ::after shows
     bool underline = false, line_through = false;   // includes those of ancestors
     bool anonymous = false;   // made by layout for a box of its own, not the document's
+    // Which rules it was made from (styling's, for the keys of what's in it): not a part of
+    // the style, so not told apart by ==.
+    struct RulesPrint {
+        uint64_t value = 0;
+        bool operator==(const RulesPrint&) const { return true; }
+    } rules_print;
 
     [[nodiscard]] float usedLineHeight() const noexcept {
         if (line_height_factor > 0) return line_height_factor * font_size;

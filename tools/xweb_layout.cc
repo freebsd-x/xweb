@@ -136,6 +136,43 @@ int main(int argc, char** argv) {
             }
             std::fprintf(stderr, "bench: a style attribute %.2f ms (%d of %d)\n", ms(t) / (n * 20), did, n * 20);
         }
+        // XWEB_LAYOUT_BENCH_IN=tag: and styled again in part, what's in the first such element
+        // said to have changed.
+        if (const char* tag = std::getenv("XWEB_LAYOUT_BENCH_IN")) {
+            const Node* at_el = nullptr;
+            std::vector<const Node*> todo{doc->documentElement()};
+            while (!todo.empty() && !at_el) {
+                const Node* e = todo.back();
+                todo.pop_back();
+                if (e->isElement() && e->name == tag) at_el = e;
+                todo.insert(todo.end(), e->children.rbegin(), e->children.rend());
+            }
+            // XWEB_LAYOUT_BENCH_ADD=end, first or a tag: a hidden <iframe> put in it first, as
+            // a script does: at its end, before its first element, or before its first such one.
+            if (const char* where = std::getenv("XWEB_LAYOUT_BENCH_ADD"); at_el && where) {
+                Node* add = doc->make(NodeType::Element);
+                add->name = "iframe";
+                add->ns = Namespace::Html;
+                add->attrs.push_back({"style", "display: none;"});
+                Node* before = nullptr;
+                for (Node* c : at_el->children)
+                    if (c->isElement() && (std::string_view(where) == "first" || c->name == where)) {
+                        before = c;
+                        break;
+                    }
+                const_cast<Node*>(at_el)->insertBefore(add, before);
+            }
+            if (at_el) {
+                std::unique_ptr<StyledDocument> in;
+                const auto t = Clock::now();
+                int did = 0;
+                for (int i = 0; i < n; ++i) {
+                    in = StyledDocument::withStyleAttributes({}, {at_el}, *doc, {w, h}, sheet_text, ch, nullptr, styles);
+                    did += in != nullptr;
+                }
+                std::fprintf(stderr, "bench: what's in <%s> %.2f ms (%d of %d)\n", tag, ms(t) / n, did, n);
+            }
+        }
         std::fprintf(stderr, "bench: styling %.1f ms, restyling (all kept) %.1f ms, layout %.1f ms\n", fresh / n, kept / n, laid / n);
         return 0;
     }

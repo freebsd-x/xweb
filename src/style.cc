@@ -2565,6 +2565,11 @@ struct Notes {
     // these; and which of them a `+` or `~` can match, of any or these.
     bool precede_first_ = false, precede_exact_any_ = false, sib_left_any_ = false;
     Cow<std::unordered_set<uint32_t>> precede_exact_anchors_, sib_left_anchors_;
+    // Of the elements a rule asks that of, the ones it asks it of for what's in them
+    // (`.a + .b .c`, `li:first-child > a`): of any, or these. In others' children's keys
+    // their siblings are not (see elementKey).
+    bool sib_context_any_ = false;
+    Cow<std::unordered_set<uint32_t>> sib_context_anchors_;
     Cow<std::unordered_set<std::string>> inherit_used_;   // properties a rule gives `inherit`
     // Of those, the elements it may be given to: by their subjects' anchors (as has_anchors_),
     // or any (inherit_any_, for one with none: `* { x: inherit }`).
@@ -2610,6 +2615,8 @@ struct Notes {
         sib_left_any_ |= o.sib_left_any_;
         all(precede_exact_anchors_, o.precede_exact_anchors_);
         all(sib_left_anchors_, o.sib_left_anchors_);
+        sib_context_any_ |= o.sib_context_any_;
+        all(sib_context_anchors_, o.sib_context_anchors_);
         all(inherit_used_, o.inherit_used_);
         for (const auto& [name, anchors] : o.inherit_anchors_) all(inherit_anchors_[name], anchors);
         all(inherit_any_, o.inherit_any_);
@@ -3615,6 +3622,7 @@ private:
                 noteAttributes(sel);
                 noteFollowing(sel);
                 notePreceding(sel);
+                noteSiblingContext(sel);
                 noteStates(sel);
                 index(sel, rule, origin);
             }
@@ -7414,6 +7422,40 @@ private:
         }
     }
 
+    // Whether a compound asks about where its element is among its siblings, or what's
+    // before or after it (:first-child, :nth-last-of-type(2), :is(.a + .b)).
+    static bool asksPosition(const CompoundSelector& c) {
+        for (const SimpleSelector& x : c.simple) {
+            if (x.kind == SimpleKind::PseudoClass &&
+                (x.name.ends_with("-child") || x.name.ends_with("-of-type")))
+                return true;
+            for (const ComplexSelector& a : x.args)
+                for (size_t i = 0; i < a.parts.size(); ++i)
+                    if ((i > 0 && (a.parts[i].combinator == Combinator::NextSibling || a.parts[i].combinator == Combinator::SubsequentSibling)) ||
+                        asksPosition(a.parts[i]))
+                        return true;
+        }
+        return false;
+    }
+    // The compounds asking that which can be of an ancestor of what's styled (a descendant
+    // or child combinator after them): into sib_context_anchors_ (as noteFollowing), or with
+    // nothing to tell, sib_context_any_. And so in :is(), :not() and the like.
+    void noteSiblingContext(const ComplexSelector& sel) {
+        for (size_t i = 0; i < sel.parts.size(); ++i) {
+            const CompoundSelector& c = sel.parts[i];
+            for (const SimpleSelector& x : c.simple)
+                for (const ComplexSelector& a : x.args) noteSiblingContext(a);
+            bool ancestor = false;
+            for (size_t j = i + 1; j < sel.parts.size(); ++j)
+                if (sel.parts[j].combinator == Combinator::Descendant || sel.parts[j].combinator == Combinator::Child) ancestor = true;
+            if (!ancestor) continue;
+            const bool aside = i > 0 && (c.combinator == Combinator::NextSibling || c.combinator == Combinator::SubsequentSibling);
+            if (!aside && !asksPosition(c)) continue;
+            if (const uint32_t f = anchorOf(c)) sib_context_anchors_.insert(f);
+            else sib_context_any_ = true;
+        }
+    }
+
     // The compounds asking about siblings after: what an element must have to be asked
     // (into follow_anchors_, as noteHasAnchors), or, with nothing to tell, follow_any_.
     void noteFollowing(const ComplexSelector& sel) {
@@ -7442,18 +7484,26 @@ private:
     // parent's own). `children_base`: what its children's start from, but for a :has()
     // anchor (`anchored`), which adds to it (see walk).
     uint64_t elementKey(const Node* el, uint64_t parent_key, uint64_t parent_full_key, const Scope* scope, const Node* slot,
-                        uint64_t* children_base = nullptr, bool* anchored = nullptr) {
+                        uint64_t* children_base = nullptr, bool* anchored = nullptr, bool* children_rules = nullptr) {
         const std::string* style_attr = el->attr("style");
         // Its own style attribute's `inherit`s are of anything in the parent's.
         if (style_attr && style_attr->find("inherit") != std::string::npos) parent_key = parent_full_key;
         uint64_t h = mix(parent_key, ownPrint(el));
+        // Its siblings: in its own key, and in its children's only if a rule asks them of it
+        // for those (else youtube.com's script putting a hidden <iframe> before the page in
+        // its body restyled all 1700-2300 elements of it, 45-55 ms each, some 6 a load).
+        // Those others' children have the rules it matched instead (see visit).
+        uint64_t c = h;
         h = mix(h, precedingPrint(el));
         if (follow_exact_any_ || anchorIn(el, follow_exact_anchors_)) h = mix(h, followingPrint(el, true));
         else if (follow_any_ || anchorIn(el, follow_anchors_)) h = mix(h, followingPrint(el, false));
-        h = mix(h, scope->ident ? scope->ident : reinterpret_cast<uintptr_t>(scope));
-        h = salted(el, h);
-        h = mix(h, reinterpret_cast<uintptr_t>(slot));
-        if (children_base) *children_base = mix(h, style_attr ? styleAttrPrint(*style_attr, el) : 0);
+        const bool for_children = sib_context_any_ || anchorIn(el, sib_context_anchors_);
+        if (for_children) c = h;
+        if (children_rules) *children_rules = !for_children;
+        const uint64_t place = scope->ident ? scope->ident : reinterpret_cast<uintptr_t>(scope);
+        h = mix(salted(el, mix(h, place)), reinterpret_cast<uintptr_t>(slot));
+        c = mix(salted(el, mix(c, place)), reinterpret_cast<uintptr_t>(slot));
+        if (children_base) *children_base = mix(c, style_attr ? styleAttrPrint(*style_attr, el) : 0);
         if (style_attr) h = mix(h, styleAttrPrint(*style_attr));
         const bool anchor = hasAnchor(el);
         if (anchored) *anchored = anchor;
@@ -7888,8 +7938,8 @@ private:
         bool* const outer_asked = lengths_.ch_asked;
         lengths_.ch_asked = &font_asked;
         uint64_t base = 0;
-        bool anchored = false;
-        const uint64_t key = elementKey(el, parent_key, parent_full_key, scope, slot, &base, &anchored);
+        bool anchored = false, children_rules = false;
+        const uint64_t key = elementKey(el, parent_key, parent_full_key, scope, slot, &base, &anchored, &children_rules);
         out_.keys_[el] = key;
         // A :has() anchor's children: keyed by the rules it matched, not by everything under
         // it (with that, each change under one restyled all of it: 11st.co.kr's script
@@ -7941,7 +7991,10 @@ private:
         if (!kept) {
             out_.storage_->emplace_back();
             ComputedStyle& made = out_.storage_->back();
-            resolveInto(el, parent, made, scope, slot, print_matches ? &match_print : nullptr);
+            uint64_t rules_print = 0;
+            resolveInto(el, parent, made, scope, slot, &rules_print);
+            made.rules_print.value = rules_print;
+            if (print_matches) match_print = rules_print;
             if (print_matches && context_anchor) {
                 for (const CompoundSelector* c : has_context_compounds_) {
                     fuel_ = kSelectorFuel;
@@ -7952,9 +8005,11 @@ private:
             out_.styles_[el] = &made;
         }
         if (have_print) out_.has_prints_[el] = match_print;
+        const ComputedStyle& s = *out_.styles_[el];
+        // (With its siblings not in it: what was made of them, by the rules it matched.)
+        if (children_rules) base = mix(base, s.rules_print.value);
         uint64_t children_key =
             have_print ? mix(base, match_print) : anchored ? mix(base, anchorPrint(el)) : base;
-        const ComputedStyle& s = *out_.styles_[el];
         // A container's size is in the keys of all that's in it.
         if (s.container_type) {
             out_.containers_.push_back(el);
@@ -8329,9 +8384,18 @@ std::unique_ptr<StyledDocument> StyledDocument::withStyleAttributes(const std::v
         if (dbg) std::fprintf(stderr, "[restyle] not in part: %s\n", resolver.why_not_);
         return nullptr;
     }
-    if (dbg)
+    if (dbg) {
         std::fprintf(stderr, "[restyle] in part: %zu + %zu changed, %zu styled, %zu kept, %zu skipped, %.1f ms\n", changed.size(), attributes.size(), resolver.dbg_visited_,
                      resolver.dbg_kept_, resolver.dbg_skipped_, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        // (Most of it styled again: what was said to have changed, to find why.)
+        if (resolver.dbg_visited_ > 200 && resolver.dbg_kept_ * 10 < resolver.dbg_visited_)
+            for (const auto* list : {&changed, &attributes})
+                for (const Node* n : *list) {
+                    std::string attrs;
+                    for (const Attribute& a : n->attrs) attrs += " " + a.name + "=" + a.value.substr(0, 30);
+                    std::fprintf(stderr, "[restyle]   changed (%s) <%s%s>\n", list == &changed ? "style" : "other", n->name.c_str(), attrs.substr(0, 200).c_str());
+                }
+    }
     out->under_ = resolver.under_;
     out->checkReuse(doc, loader);
     return out;
