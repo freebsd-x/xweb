@@ -35,8 +35,8 @@ struct WasmObject {
 };
 
 WasmObject* wasmOf(const Value& v, WasmObject::Kind kind) {
-    if (!v.isObject() || !v.asObject()->native_state) return nullptr;
-    auto* w = static_cast<WasmObject*>(v.asObject()->native_state.get());
+    if (!v.isObject() || !v.asObject()->rareIf() || !v.asObject()->rareIf()->native_state) return nullptr;
+    auto* w = static_cast<WasmObject*>(v.asObject()->rare().native_state.get());
     return w->magic == WasmObject::kMagic && w->kind == kind ? w : nullptr;
 }
 
@@ -147,7 +147,7 @@ Object* functionObject(Runtime& rt, WasmObject& box, uint32_t func) {
         for (size_t i = 0; i < t.results.size(); ++i) out.push_back(fromWasm(rt, i < r.size() ? r[i] : 0, t.results[i], raw));
         return Value::object(rt.newArray(std::move(out)));
     });
-    f->native_state = self;
+    f->rare().native_state = self;
     f->slots.push_back(Value::object(box.holder));   // what it calls stays alive with it
     (*box.funcs)[func] = f;
     box.holder->slots.push_back(Value::object(f));
@@ -156,7 +156,7 @@ Object* functionObject(Runtime& rt, WasmObject& box, uint32_t func) {
 
 Object* newWith(Runtime& rt, Object* proto, std::shared_ptr<WasmObject> w) {
     Object* o = rt.newObject(proto);
-    o->native_state = std::move(w);
+    o->rare().native_state = std::move(w);
     return o;
 }
 
@@ -514,7 +514,7 @@ void Runtime::installWebAssembly() {
         Object* o = t.asObject();
         if (o->slots.empty() || w->buffer_size != w->memory->data->bytes.size()) {
             Object* b = rt.newArrayBuffer({});
-            b->buffer = w->memory->data;
+            b->rare().buffer = w->memory->data;
             w->buffer_size = w->memory->data->bytes.size();
             if (o->slots.empty()) o->slots.push_back(Value::object(b));
             else o->slots[0] = Value::object(b);

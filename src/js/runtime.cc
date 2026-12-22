@@ -122,6 +122,9 @@ std::u16string indexKey(uint64_t i) {
 // ── Objects ───────────────────────────────────────────────────────────────────
 
 Object::~Object() = default;
+// Three cache lines, and the allocator's 192-byte class lays them out on line boundaries:
+// a collection reads every live object's. What's rare goes in Object::Rare.
+static_assert(sizeof(void*) != 8 || sizeof(Object) <= 192, "an Object outgrew three cache lines");
 
 // The same literal's name again and again (a built-in's u"next"): kept, by where it is,
 // and looked at too, in case something else is there now.
@@ -1146,10 +1149,10 @@ Value Runtime::call(const Value& fnv, const Value& this_value, std::span<const V
     struct Down { size_t& d; ~Down() { --d; } } down{call_depth};
     CallRootsScope roots(*this, &fnv, &this_value, args);
     step();
-    if (f->bound_target) {
-        std::vector<Value> all = f->bound ? f->bound->args : std::vector<Value>{};
+    if (f->bound()) {
+        std::vector<Value> all = f->bound()->args;
         all.insert(all.end(), args.begin(), args.end());
-        return call(Value::object(f->bound_target), f->bound ? f->bound->this_value : Value::undefined(), all);
+        return call(Value::object(f->bound()->target), f->bound()->this_value, all);
     }
     if (f->cls == ObjectClass::Proxy) {
         NoGc no_gc(*this);
@@ -1191,10 +1194,10 @@ Value Runtime::construct(const Value& fnv, std::span<const Value> args, Object* 
     struct Down { size_t& d; ~Down() { --d; } } down{call_depth};
     CallRootsScope roots(*this, &fnv, nullptr, args);
     step();
-    if (f->bound_target) {
-        std::vector<Value> all = f->bound ? f->bound->args : std::vector<Value>{};
+    if (f->bound()) {
+        std::vector<Value> all = f->bound()->args;
         all.insert(all.end(), args.begin(), args.end());
-        return construct(Value::object(f->bound_target), all, new_target == f ? f->bound_target : new_target);
+        return construct(Value::object(f->bound()->target), all, new_target == f ? f->bound()->target : new_target);
     }
     if (f->cls == ObjectClass::Proxy) {
         NoGc no_gc(*this);
@@ -1327,7 +1330,7 @@ void Runtime::collect(bool mid_script) {
             for (const Cell* c : rt.cells_)
                 if (c->cell_kind == Cell::Kind::Object) {
                     const auto* o = static_cast<const Object*>(c);
-                    if (o->cls == ObjectClass::ArrayBuffer && o->buffer) live_external += o->buffer->bytes.size();
+                    if (o->cls == ObjectClass::ArrayBuffer && o->rareIf() && o->rareIf()->buffer) live_external += o->rareIf()->buffer->bytes.size();
                 }
             std::fprintf(stderr, "[gc] %zu -> %zu cells, %zu MB of new buffers, %zu MB in live ones, %.1f ms\n", before, rt.cells_.size(), external >> 20,
                          live_external >> 20, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count());
@@ -1484,13 +1487,13 @@ void Runtime::collect(bool mid_script) {
             if (const auto* o = dynamic_cast<const Object*>(from_cell)) {
                 if (o->code && o->code->closure == c) what += " closure";
                 if (o->code && o->code->home == c) what += " codehome";
-                if (o->bound_target == c) what += " bound_target";
+                if (o->bound() && o->bound()->target == c) what += " bound_target";
                 if (o->target == c) what += " target";
                 for (const auto& k : o->ownKeys())
                     if (const Property* p = o->own(k); p && (p->getter == c || p->setter == c)) what += " accessor=" + utf8(k.isSymbol() ? std::u16string(u"<sym>") : k.name.get());
                 what = " cls=" + std::to_string(static_cast<int>(o->cls)) + " host_kind=" + std::to_string(static_cast<int>(o->host_kind)) +
                        " keys=" + std::to_string(o->ownKeys().size()) + " elements=" + std::to_string(o->elements.size()) +
-                       " slots=" + std::to_string(o->slots.size()) + " entries=" + std::to_string(o->entries.size());
+                       " slots=" + std::to_string(o->slots.size()) + " entries=" + std::to_string(o->rareIf() ? o->rareIf()->entries.size() : 0);
                 for (const auto& k : o->ownKeys()) {
                     if (const Property* p = o->own(k); p && p->value.isObject() && p->value.asObject() == c) what += " key=" + utf8(k.isSymbol() ? std::u16string(u"<sym>") : k.name.get());
                 }
@@ -1498,7 +1501,8 @@ void Runtime::collect(bool mid_script) {
                     if (o->elements[i].isObject() && o->elements[i].asObject() == c) { what += " element=" + std::to_string(i); break; }
                 for (size_t i = 0; i < o->slots.size(); ++i)
                     if (o->slots[i].isObject() && o->slots[i].asObject() == c) { what += " slot=" + std::to_string(i); break; }
-                for (const auto& [k, v] : o->entries)
+                if (o->rareIf())
+                for (const auto& [k, v] : o->rareIf()->entries)
                     if ((v.isObject() && v.asObject() == c) || (k.isObject() && k.asObject() == c)) { what += " entry"; break; }
                 if (o->prototype == c) what += " proto";
                 if (const Property* n = o->own(PropertyKey(u"name")); n && n->value.isString()) what += " name=" + utf8(n->value.asString());
@@ -1541,18 +1545,20 @@ void Runtime::collect(bool mid_script) {
                 });
             }
             for (const Value& v : o->elements) markValue(v);
-            markCell(o->bound_target);
-            if (o->bound) {
-                markValue(o->bound->this_value);
-                for (const Value& v : o->bound->args) markValue(v);
+            if (o->bound()) {
+                markCell(o->bound()->target);
+                markValue(o->bound()->this_value);
+                for (const Value& v : o->bound()->args) markValue(v);
             }
             if (o->cls == ObjectClass::WeakMap || o->cls == ObjectClass::WeakSet) {
-                weak_collections.push_back(o);   // its entries live only as long as their keys
+                // Its entries live only as long as their keys (one with none has no rare part).
+                if (o->rareIf()) weak_collections.push_back(o);
             } else if (o->cls == ObjectClass::WeakRef) {
                 weak_refs.push_back(o);
             } else {
                 markValue(o->primitive);
-                for (auto& [k, v] : o->entries) { markValue(k); markValue(v); }
+                if (const Object::Rare* r = o->rareIf())
+                    for (auto& [k, v] : r->entries) { markValue(k); markValue(v); }
             }
             markCell(o->target);
             for (const Value& v : o->slots) markValue(v);
@@ -1576,7 +1582,7 @@ void Runtime::collect(bool mid_script) {
     for (bool changed = true; changed;) {
         changed = false;
         for (size_t i = 0; i < weak_collections.size(); ++i) {
-            for (const auto& [k, v] : weak_collections[i]->entries) {
+            for (const auto& [k, v] : weak_collections[i]->rareIf()->entries) {
                 if (k.isEmpty() || !reached(k) || reached(v)) continue;
                 markValue(v);
                 changed = true;
@@ -1585,12 +1591,13 @@ void Runtime::collect(bool mid_script) {
         drain();
     }
     for (Object* m : weak_collections) {
+        Object::Rare& r = *m->rareIf();
         std::vector<std::pair<Value, Value>> kept;
-        for (auto& e : m->entries)
+        for (auto& e : r.entries)
             if (!e.first.isEmpty() && reached(e.first)) kept.push_back(std::move(e));
-        m->entries = std::move(kept);
-        m->index.clear();
-        for (size_t i = 0; i < m->entries.size(); ++i) m->index.emplace(m->entries[i].first, i);
+        r.entries = std::move(kept);
+        r.index.clear();
+        for (size_t i = 0; i < r.entries.size(); ++i) r.index.emplace(r.entries[i].first, i);
     }
     for (Object* r : weak_refs)
         if (!reached(r->primitive)) r->primitive = Value::undefined();
@@ -3354,7 +3361,7 @@ Value Interpreter::binaryOpSlow(Op op, const Value& l, const Value& r) {
             if (!custom.isNullish()) return Value::boolean(rt_.toBoolean(rt_.call(custom, r, std::span<const Value>(&l, 1))));
             if (!rt_.isCallable(r)) rt_.throwError("TypeError", "the right side of instanceof isn't callable");
             Object* f = r.asObject();
-            while (f->bound_target) f = f->bound_target;
+            while (f->bound()) f = f->bound()->target;
             if (!l.isObject()) return Value::boolean(false);
             const Value proto = rt_.get(Value::object(f), u"prototype");
             if (!proto.isObject()) rt_.throwError("TypeError", "the function's prototype isn't an object");

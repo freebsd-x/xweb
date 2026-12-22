@@ -19,7 +19,7 @@ using Args = std::span<const Value>;
 Value arg(Args a, size_t i) { return i < a.size() ? a[i] : Value::undefined(); }
 
 Object* asRegExp(const Value& v) {
-    if (v.isObject() && v.asObject()->cls == ObjectClass::RegExp && v.asObject()->regexp) return v.asObject();
+    if (v.isObject() && v.asObject()->cls == ObjectClass::RegExp && v.asObject()->rare().regexp) return v.asObject();
     return nullptr;
 }
 
@@ -103,7 +103,7 @@ void initialize(Runtime& rt, Object* r, const std::u16string& pattern, const std
         if (rt.regexp_cache.size() >= 4096) rt.regexp_cache.clear();
         rt.regexp_cache.emplace(key, program);
     }
-    r->regexp = std::move(program);
+    r->rare().regexp = std::move(program);
     r->primitive = Value::string(pattern);
     setLastIndex(rt, r, 0);
 }
@@ -116,7 +116,7 @@ Object* allocRegExp(Runtime& rt, Object* proto) {
 
 // RegExpBuiltinExec: one match from lastIndex (or the start), as the array exec gives.
 Value builtinExec(Runtime& rt, Object* r, const JSString& str, bool match_only = false) {
-    const std::shared_ptr<const regex::Program> program = r->regexp;   // held: a callback can't free it mid-match
+    const std::shared_ptr<const regex::Program> program = r->rare().regexp;   // held: a callback can't free it mid-match
     const regex::Flags& f = regex::flagsOf(*program);
     const Property* own_last = r->own(kLastIndex());
     double last = toLength(rt, own_last && !(own_last->flags & kAccessor) && own_last->value.isNumber() ? own_last->value : rt.get(Value::object(r), kLastIndex()));
@@ -310,7 +310,7 @@ void Runtime::installRegExp() {
         Value p, f;
         if (Object* r = asRegExp(pattern)) {
             p = r->primitive;
-            f = flags.isUndefined() ? Value::string(regex::flagsString(regex::flagsOf(*r->regexp))) : flags;
+            f = flags.isUndefined() ? Value::string(regex::flagsString(regex::flagsOf(*r->rare().regexp))) : flags;
         } else if (pattern_is_regexp) {
             p = rt.get(pattern, u"source");
             f = flags.isUndefined() ? rt.get(pattern, u"flags") : flags;
@@ -375,7 +375,7 @@ void Runtime::installRegExp() {
         const auto field = fg.field;
         getter(regexp_prototype, fg.name, [field](Runtime& rt, const Value& t, Args) -> Value {
             if (t.isObject() && t.asObject() == rt.regexp_prototype) return Value::undefined();
-            return Value::boolean(regex::flagsOf(*thisRegExp(rt, t, "flag getter")->regexp).*field);
+            return Value::boolean(regex::flagsOf(*thisRegExp(rt, t, "flag getter")->rare().regexp).*field);
         });
     }
     getter(regexp_prototype, u"flags", [](Runtime& rt, const Value& t, Args) {
@@ -415,7 +415,7 @@ void Runtime::installRegExp() {
         if (Object* src = asRegExp(arg(a, 0))) {
             if (!arg(a, 1).isUndefined()) rt.throwError("TypeError", "flags can't be given with a RegExp");
             p = src->primitive.asString();
-            f = regex::flagsString(regex::flagsOf(*src->regexp));
+            f = regex::flagsString(regex::flagsOf(*src->rare().regexp));
         } else {
             p = arg(a, 0).isUndefined() ? u"" : *rt.toString(arg(a, 0));
             f = arg(a, 1).isUndefined() ? u"" : *rt.toString(arg(a, 1));
@@ -540,7 +540,7 @@ void Runtime::installRegExp() {
         if (exec.isObject() && exec.asObject() == rt.regexp_exec && asRegExp(made)) {
             // The built-in exec, untouched: the matcher directly, leftmost match from q
             // being what the spec's sticky try at each q comes to.
-            const std::shared_ptr<const regex::Program> program = splitter->regexp;
+            const std::shared_ptr<const regex::Program> program = splitter->rare().regexp;
             std::vector<int> caps;
             if (s.empty()) {
                 if (regex::exec(rt, *program, s, 0, true, caps)) return Value::object(rt.newArray());

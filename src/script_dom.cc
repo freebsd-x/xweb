@@ -1071,7 +1071,7 @@ void PageScript::Impl::installDom() {
                 rt.throwError("TypeError", "getRandomValues needs an integer typed array");
             if (probe.size() > 65536) domError(rt, "QuotaExceededError", "getRandomValues takes at most 65536 bytes");
             Object* ta = v.asObject();
-            uint8_t* p = ta->target->buffer->bytes.data() + ta->view_offset;
+            uint8_t* p = ta->target->rare().buffer->bytes.data() + ta->rare().view_offset;
             arc4random_buf(p, probe.size());
             return v;
         });

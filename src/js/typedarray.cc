@@ -87,7 +87,7 @@ void writeNumber(uint8_t* p, uint8_t kind, double d) {
     }
 }
 
-BufferData* bufferOf(const Object* view) { return view->target && view->target->buffer ? view->target->buffer.get() : nullptr; }
+BufferData* bufferOf(const Object* view) { return view->target && view->target->rare().buffer ? view->target->rare().buffer.get() : nullptr; }
 
 bool detached(const Object* view) {
     const BufferData* b = bufferOf(view);
@@ -102,17 +102,17 @@ size_t viewBytes(const Object* v, bool& out_of_bounds) {
         out_of_bounds = true;
         return 0;
     }
-    const size_t size = v->cls == ObjectClass::DataView ? 1 : kSizes[v->view_kind];
-    if (v->view_offset > b->bytes.size()) {
+    const size_t size = v->cls == ObjectClass::DataView ? 1 : kSizes[v->rare().view_kind];
+    if (v->rare().view_offset > b->bytes.size()) {
         out_of_bounds = true;
         return 0;
     }
-    if (v->view_tracking) {
-        const size_t rest = b->bytes.size() - v->view_offset;
+    if (v->rare().view_tracking) {
+        const size_t rest = b->bytes.size() - v->rare().view_offset;
         return rest - rest % size;
     }
-    const size_t bytes = v->view_length * size;
-    if (v->view_offset + bytes > b->bytes.size()) {
+    const size_t bytes = v->rare().view_length * size;
+    if (v->rare().view_offset + bytes > b->bytes.size()) {
         out_of_bounds = true;
         return 0;
     }
@@ -152,8 +152,8 @@ size_t relative(Runtime& rt, const Value& v, size_t len, size_t if_undefined) {
 Object* newBuffer(Runtime& rt, size_t bytes, Object* proto = nullptr) {
     if (bytes > kMaxBytes) rt.throwError("RangeError", "an ArrayBuffer that large can't be made");
     Object* b = rt.allocate<Object>(proto ? proto : rt.array_buffer_prototype, ObjectClass::ArrayBuffer);
-    b->buffer = std::make_shared<BufferData>();
-    b->buffer->bytes.assign(bytes, 0);
+    b->rare().buffer = std::make_shared<BufferData>();
+    b->rare().buffer->bytes.assign(bytes, 0);
     rt.noteExternal(bytes);
     return b;
 }
@@ -162,10 +162,10 @@ Object* newTyped(Runtime& rt, uint8_t kind, Object* buffer, size_t offset, size_
     if (!proto) proto = rt.get(Value::object(rt.typed_array_constructors[kind]), u"prototype").asObject();
     Object* t = rt.allocate<Object>(proto, ObjectClass::TypedArray);
     t->target = buffer;
-    t->view_kind = kind;
-    t->view_offset = offset;
-    t->view_length = length;
-    t->view_tracking = tracking;
+    t->rare().view_kind = kind;
+    t->rare().view_offset = offset;
+    t->rare().view_length = length;
+    t->rare().view_tracking = tracking;
     return t;
 }
 
@@ -174,7 +174,7 @@ Object* newTypedOfLength(Runtime& rt, uint8_t kind, size_t length, Object* proto
     return newTyped(rt, kind, newBuffer(rt, length * kSizes[kind]), 0, length, false, proto);
 }
 
-uint8_t* elementPtr(const Object* t, size_t i) { return bufferOf(t)->bytes.data() + t->view_offset + i * kSizes[t->view_kind]; }
+uint8_t* elementPtr(const Object* t, size_t i) { return bufferOf(t)->bytes.data() + t->rare().view_offset + i * kSizes[t->rare().view_kind]; }
 
 Value readValue(const uint8_t* p, uint8_t kind) {
     if (kind == BigInt64) { int64_t v; std::memcpy(&v, p, 8); return bigValue(bigint::fromInt64(v)); }
@@ -192,8 +192,8 @@ void writeValue(uint8_t* p, uint8_t kind, const Value& v) {
     writeNumber(p, kind, v.asNumber());
 }
 
-Value getV(const Object* t, size_t i) { return readValue(elementPtr(t, i), t->view_kind); }
-void setV(Object* t, size_t i, const Value& v) { writeValue(elementPtr(t, i), t->view_kind, v); }
+Value getV(const Object* t, size_t i) { return readValue(elementPtr(t, i), t->rare().view_kind); }
+void setV(Object* t, size_t i, const Value& v) { writeValue(elementPtr(t, i), t->rare().view_kind, v); }
 
 Value speciesConstructor(Runtime& rt, Object* o, Object* fallback) {
     const Value c = rt.get(Value::object(o), u"constructor");
@@ -218,14 +218,14 @@ Object* typedCreate(Runtime& rt, const Value& ctor, std::vector<Value> args, siz
 }
 
 Object* speciesCreate(Runtime& rt, Object* exemplar, std::vector<Value> args, size_t min_length = 0) {
-    const Value c = speciesConstructor(rt, exemplar, rt.typed_array_constructors[exemplar->view_kind]);
+    const Value c = speciesConstructor(rt, exemplar, rt.typed_array_constructors[exemplar->rare().view_kind]);
     return typedCreate(rt, c, std::move(args), min_length);
 }
 
 // Copies values into a fresh typed array (from a list, an array-like or another typed array).
 void fillFrom(Runtime& rt, Object* t, const std::vector<Value>& values) {
     for (size_t i = 0; i < values.size(); ++i) {
-        const Value d = toElement(rt, t->view_kind, values[i]);
+        const Value d = toElement(rt, t->rare().view_kind, values[i]);
         if (i < typedLength(t)) setV(t, i, d);
     }
 }
@@ -317,15 +317,15 @@ std::pair<const uint8_t*, size_t> bytesOf(Runtime& rt, const Value& v) {
     if (v.isUndefined()) return {nullptr, 0};
     if (v.isObject()) {
         Object* o = v.asObject();
-        if (o->cls == ObjectClass::ArrayBuffer && o->buffer) {
-            if (o->buffer->detached) return {nullptr, 0};
-            return {o->buffer->bytes.data(), o->buffer->bytes.size()};
+        if (o->cls == ObjectClass::ArrayBuffer && o->rare().buffer) {
+            if (o->rare().buffer->detached) return {nullptr, 0};
+            return {o->rare().buffer->bytes.data(), o->rare().buffer->bytes.size()};
         }
         if (o->cls == ObjectClass::TypedArray || o->cls == ObjectClass::DataView) {
             bool oob;
             const size_t n = viewBytes(o, oob);
             if (oob) return {nullptr, 0};
-            return {bufferOf(o)->bytes.data() + o->view_offset, n};
+            return {bufferOf(o)->bytes.data() + o->rare().view_offset, n};
         }
     }
     rt.throwError("TypeError", "not an ArrayBuffer or a view of one");
@@ -353,7 +353,7 @@ bool typedKey(const PropertyKey& key, double& index) {
 size_t typedLength(const Object* ta) {
     bool oob;
     const size_t bytes = viewBytes(ta, oob);
-    return oob ? 0 : bytes / kSizes[ta->view_kind];
+    return oob ? 0 : bytes / kSizes[ta->rare().view_kind];
 }
 
 bool typedValidIndex(const Object* ta, double index) {
@@ -367,35 +367,35 @@ Value typedGet(const Object* ta, double index) {
 }
 
 bool typedGetFast(const Object* ta, double index, Value& out) {
-    if (!(index >= 0) || isBigKind(ta->view_kind)) return false;
+    if (!(index >= 0) || isBigKind(ta->rare().view_kind)) return false;
     const auto i = static_cast<size_t>(index);
     if (static_cast<double>(i) != index) return false;
     const BufferData* b = bufferOf(ta);
     if (!b || b->detached || i >= typedLength(ta)) return false;
-    out = Value::number(readNumber(b->bytes.data() + ta->view_offset + i * kSizes[ta->view_kind], ta->view_kind));
+    out = Value::number(readNumber(b->bytes.data() + ta->rare().view_offset + i * kSizes[ta->rare().view_kind], ta->rare().view_kind));
     return true;
 }
 
 bool typedSetFast(Object* ta, double index, const Value& v) {
-    if (!v.isNumber() || !(index >= 0) || isBigKind(ta->view_kind)) return false;
+    if (!v.isNumber() || !(index >= 0) || isBigKind(ta->rare().view_kind)) return false;
     const auto i = static_cast<size_t>(index);
     if (static_cast<double>(i) != index) return false;
     BufferData* b = bufferOf(ta);
     if (!b || b->detached || i >= typedLength(ta)) return false;
-    writeNumber(b->bytes.data() + ta->view_offset + i * kSizes[ta->view_kind], ta->view_kind, v.asNumber());
+    writeNumber(b->bytes.data() + ta->rare().view_offset + i * kSizes[ta->rare().view_kind], ta->rare().view_kind, v.asNumber());
     return true;
 }
 
 bool typedSet(Runtime& rt, Object* ta, double index, const Value& v) {
-    const Value d = toElement(rt, ta->view_kind, v);   // even for an index that isn't there
+    const Value d = toElement(rt, ta->rare().view_kind, v);   // even for an index that isn't there
     if (!typedValidIndex(ta, index)) return false;
     setV(ta, static_cast<size_t>(index), d);
     return true;
 }
 
 bool Runtime::detachArrayBuffer(const Value& v) {
-    if (!v.isObject() || v.asObject()->cls != ObjectClass::ArrayBuffer || !v.asObject()->buffer) return false;
-    BufferData& b = *v.asObject()->buffer;
+    if (!v.isObject() || v.asObject()->cls != ObjectClass::ArrayBuffer || !v.asObject()->rare().buffer) return false;
+    BufferData& b = *v.asObject()->rare().buffer;
     b.bytes = {};
     b.detached = true;
     return true;
@@ -403,7 +403,7 @@ bool Runtime::detachArrayBuffer(const Value& v) {
 
 Object* Runtime::newArrayBuffer(std::string_view bytes) {
     Object* b = newBuffer(*this, bytes.size());
-    if (!bytes.empty()) std::memcpy(b->buffer->bytes.data(), bytes.data(), bytes.size());
+    if (!bytes.empty()) std::memcpy(b->rare().buffer->bytes.data(), bytes.data(), bytes.size());
     return b;
 }
 
@@ -420,8 +420,8 @@ bool Runtime::bufferSpan(const Value& source, std::span<uint8_t>& out) {
     out = {};
     if (!source.isObject()) return false;
     Object* o = source.asObject();
-    if (o->cls == ObjectClass::ArrayBuffer && o->buffer) {
-        if (!o->buffer->detached) out = {o->buffer->bytes.data(), o->buffer->bytes.size()};
+    if (o->cls == ObjectClass::ArrayBuffer && o->rare().buffer) {
+        if (!o->rare().buffer->detached) out = {o->rare().buffer->bytes.data(), o->rare().buffer->bytes.size()};
         return true;
     }
     if (o->cls != ObjectClass::TypedArray && o->cls != ObjectClass::DataView) return false;
@@ -429,7 +429,7 @@ bool Runtime::bufferSpan(const Value& source, std::span<uint8_t>& out) {
     const size_t n = viewBytes(o, oob);
     BufferData* b = bufferOf(o);
     if (oob || !b) return false;
-    out = {b->bytes.data() + o->view_offset, n};
+    out = {b->bytes.data() + o->rare().view_offset, n};
     return true;
 }
 
@@ -463,8 +463,8 @@ void Runtime::installTypedArrays() {
         }
         const Value p = rt.get(Value::object(nt), u"prototype");
         Object* b = newBuffer(rt, len, p.isObject() ? p.asObject() : rt.array_buffer_prototype);
-        b->buffer->resizable = resizable;
-        b->buffer->max_length = max;
+        b->rare().buffer->resizable = resizable;
+        b->rare().buffer->max_length = max;
         return Value::object(b);
     }, true);
     put(ab, u"prototype", Value::object(array_buffer_prototype), 0);
@@ -477,70 +477,70 @@ void Runtime::installTypedArrays() {
         return Value::boolean(v.isObject() && (v.asObject()->cls == ObjectClass::TypedArray || v.asObject()->cls == ObjectClass::DataView));
     });
     const auto thisBuffer = [](Runtime& rt, const Value& t, const char* what) {
-        if (!t.isObject() || t.asObject()->cls != ObjectClass::ArrayBuffer || !t.asObject()->buffer)
+        if (!t.isObject() || t.asObject()->cls != ObjectClass::ArrayBuffer || !t.asObject()->rare().buffer)
             rt.throwError("TypeError", std::string("ArrayBuffer.prototype.") + what + " called on something that isn't an ArrayBuffer");
         return t.asObject();
     };
     getter(array_buffer_prototype, u"byteLength", u"byteLength", [thisBuffer](Runtime& rt, const Value& t, Args) {
         Object* b = thisBuffer(rt, t, "byteLength");
-        return Value::number(b->buffer->detached ? 0 : static_cast<double>(b->buffer->bytes.size()));
+        return Value::number(b->rare().buffer->detached ? 0 : static_cast<double>(b->rare().buffer->bytes.size()));
     });
     getter(array_buffer_prototype, u"maxByteLength", u"maxByteLength", [thisBuffer](Runtime& rt, const Value& t, Args) {
         Object* b = thisBuffer(rt, t, "maxByteLength");
-        if (b->buffer->detached) return Value::number(0);
-        return Value::number(static_cast<double>(b->buffer->resizable ? b->buffer->max_length : b->buffer->bytes.size()));
+        if (b->rare().buffer->detached) return Value::number(0);
+        return Value::number(static_cast<double>(b->rare().buffer->resizable ? b->rare().buffer->max_length : b->rare().buffer->bytes.size()));
     });
     getter(array_buffer_prototype, u"resizable", u"resizable", [thisBuffer](Runtime& rt, const Value& t, Args) {
-        return Value::boolean(thisBuffer(rt, t, "resizable")->buffer->resizable);
+        return Value::boolean(thisBuffer(rt, t, "resizable")->rare().buffer->resizable);
     });
     getter(array_buffer_prototype, u"detached", u"detached", [thisBuffer](Runtime& rt, const Value& t, Args) {
-        return Value::boolean(thisBuffer(rt, t, "detached")->buffer->detached);
+        return Value::boolean(thisBuffer(rt, t, "detached")->rare().buffer->detached);
     });
     method(array_buffer_prototype, u"slice", 2, [thisBuffer](Runtime& rt, const Value& t, Args a) {
         Object* b = thisBuffer(rt, t, "slice");
-        if (b->buffer->detached) rt.throwError("TypeError", "the ArrayBuffer is detached");
-        const size_t len = b->buffer->bytes.size();
+        if (b->rare().buffer->detached) rt.throwError("TypeError", "the ArrayBuffer is detached");
+        const size_t len = b->rare().buffer->bytes.size();
         const size_t first = relative(rt, arg(a, 0), len, 0);
         const size_t last = relative(rt, arg(a, 1), len, len);
         const size_t n = last > first ? last - first : 0;
         const Value c = speciesConstructor(rt, b, rt.get(Value::object(rt.global()), u"ArrayBuffer").asObject());
         const Value nv = Value::number(static_cast<double>(n));
         const Value made = rt.construct(c, std::span<const Value>(&nv, 1));
-        if (!made.isObject() || made.asObject()->cls != ObjectClass::ArrayBuffer || made.asObject()->buffer->detached)
+        if (!made.isObject() || made.asObject()->cls != ObjectClass::ArrayBuffer || made.asObject()->rare().buffer->detached)
             rt.throwError("TypeError", "the species constructor didn't make an ArrayBuffer");
         Object* out = made.asObject();
         if (out == b) rt.throwError("TypeError", "the species constructor gave back the same buffer");
-        if (out->buffer->bytes.size() < n) rt.throwError("TypeError", "the new ArrayBuffer is too small");
-        if (b->buffer->detached) rt.throwError("TypeError", "the ArrayBuffer was detached");
-        const size_t now_len = b->buffer->bytes.size();
+        if (out->rare().buffer->bytes.size() < n) rt.throwError("TypeError", "the new ArrayBuffer is too small");
+        if (b->rare().buffer->detached) rt.throwError("TypeError", "the ArrayBuffer was detached");
+        const size_t now_len = b->rare().buffer->bytes.size();
         const size_t copy = first < now_len ? std::min(n, now_len - first) : 0;
-        if (copy) std::memcpy(out->buffer->bytes.data(), b->buffer->bytes.data() + first, copy);
+        if (copy) std::memcpy(out->rare().buffer->bytes.data(), b->rare().buffer->bytes.data() + first, copy);
         return made;
     });
     method(array_buffer_prototype, u"resize", 1, [thisBuffer](Runtime& rt, const Value& t, Args a) {
         Object* b = thisBuffer(rt, t, "resize");
-        if (!b->buffer->resizable) rt.throwError("TypeError", "the ArrayBuffer isn't resizable");
+        if (!b->rare().buffer->resizable) rt.throwError("TypeError", "the ArrayBuffer isn't resizable");
         const size_t n = toIndex(rt, arg(a, 0));
-        if (b->buffer->detached) rt.throwError("TypeError", "the ArrayBuffer is detached");
-        if (n > b->buffer->max_length) rt.throwError("RangeError", "over the ArrayBuffer's maximum length");
-        b->buffer->bytes.resize(n, 0);
+        if (b->rare().buffer->detached) rt.throwError("TypeError", "the ArrayBuffer is detached");
+        if (n > b->rare().buffer->max_length) rt.throwError("RangeError", "over the ArrayBuffer's maximum length");
+        b->rare().buffer->bytes.resize(n, 0);
         return Value::undefined();
     });
     const auto transfer = [thisBuffer](bool fixed) {
         return [thisBuffer, fixed](Runtime& rt, const Value& t, Args a) {
             Object* b = thisBuffer(rt, t, "transfer");
-            const size_t n = arg(a, 0).isUndefined() ? (b->buffer->detached ? 0 : b->buffer->bytes.size()) : toIndex(rt, arg(a, 0));
-            if (b->buffer->detached) rt.throwError("TypeError", "the ArrayBuffer is detached");
+            const size_t n = arg(a, 0).isUndefined() ? (b->rare().buffer->detached ? 0 : b->rare().buffer->bytes.size()) : toIndex(rt, arg(a, 0));
+            if (b->rare().buffer->detached) rt.throwError("TypeError", "the ArrayBuffer is detached");
             Object* out = newBuffer(rt, 0);
-            out->buffer->bytes = std::move(b->buffer->bytes);
-            out->buffer->bytes.resize(n, 0);
-            if (!fixed && b->buffer->resizable) {
-                out->buffer->resizable = true;
-                out->buffer->max_length = b->buffer->max_length;
-                if (n > out->buffer->max_length) rt.throwError("RangeError", "over the ArrayBuffer's maximum length");
+            out->rare().buffer->bytes = std::move(b->rare().buffer->bytes);
+            out->rare().buffer->bytes.resize(n, 0);
+            if (!fixed && b->rare().buffer->resizable) {
+                out->rare().buffer->resizable = true;
+                out->rare().buffer->max_length = b->rare().buffer->max_length;
+                if (n > out->rare().buffer->max_length) rt.throwError("RangeError", "over the ArrayBuffer's maximum length");
             }
-            b->buffer->bytes = {};
-            b->buffer->detached = true;
+            b->rare().buffer->bytes = {};
+            b->rare().buffer->detached = true;
             return Value::object(out);
         };
     };
@@ -566,7 +566,7 @@ void Runtime::installTypedArrays() {
         Object* o = thisTyped(rt, t, "byteOffset");
         bool oob;
         viewBytes(o, oob);
-        return Value::number(oob ? 0 : static_cast<double>(o->view_offset));
+        return Value::number(oob ? 0 : static_cast<double>(o->rare().view_offset));
     });
     getter(P, u"length", u"length", [](Runtime& rt, const Value& t, Args) { return Value::number(static_cast<double>(typedLength(thisTyped(rt, t, "length")))); });
     {
@@ -575,7 +575,7 @@ void Runtime::installTypedArrays() {
     }
     getter(P, PropertyKey(sym_to_string_tag), u"[Symbol.toStringTag]", [](Runtime&, const Value& t, Args) {
         if (!t.isObject() || t.asObject()->cls != ObjectClass::TypedArray) return Value::undefined();
-        return Value::string(kNames[t.asObject()->view_kind]);
+        return Value::string(kNames[t.asObject()->rare().view_kind]);
     });
 
     // The methods that share Array's generic code exactly.
@@ -613,7 +613,7 @@ void Runtime::installTypedArrays() {
     method(P, u"fill", 1, [](Runtime& rt, const Value& t, Args a) {
         Object* o = validTyped(rt, t, "fill");
         const size_t len = typedLength(o);
-        const Value v = toElement(rt, o->view_kind, arg(a, 0));
+        const Value v = toElement(rt, o->rare().view_kind, arg(a, 0));
         const size_t first = relative(rt, arg(a, 1), len, 0);
         const size_t last = relative(rt, arg(a, 2), len, len);
         validTyped(rt, t, "fill");
@@ -635,13 +635,13 @@ void Runtime::installTypedArrays() {
             if (detached(s)) rt.throwError("TypeError", "the source's buffer is detached");
             const size_t n = typedLength(s);
             if (off + static_cast<double>(n) > static_cast<double>(len)) rt.throwError("RangeError", "the source doesn't fit");
-            if (isBigKind(s->view_kind) != isBigKind(o->view_kind)) rt.throwError("TypeError", "BigInt and number typed arrays don't mix");
+            if (isBigKind(s->rare().view_kind) != isBigKind(o->rare().view_kind)) rt.throwError("TypeError", "BigInt and number typed arrays don't mix");
             // The same type: its bytes, as they are (memmove: they may share a buffer).
-            if (s->view_kind == o->view_kind) {
+            if (s->rare().view_kind == o->rare().view_kind) {
                 if (n) {
-                    const size_t size = kSizes[o->view_kind];
-                    std::memmove(bufferOf(o)->bytes.data() + o->view_offset + static_cast<size_t>(off) * size,
-                                 bufferOf(s)->bytes.data() + s->view_offset, n * size);
+                    const size_t size = kSizes[o->rare().view_kind];
+                    std::memmove(bufferOf(o)->bytes.data() + o->rare().view_offset + static_cast<size_t>(off) * size,
+                                 bufferOf(s)->bytes.data() + s->rare().view_offset, n * size);
                 }
                 return Value::undefined();
             }
@@ -662,9 +662,9 @@ void Runtime::installTypedArrays() {
         Object* o = thisTyped(rt, t, "subarray");
         const size_t len = typedLength(o);
         const size_t first = relative(rt, arg(a, 0), len, 0);
-        const bool to_end = o->view_tracking && arg(a, 1).isUndefined();
+        const bool to_end = o->rare().view_tracking && arg(a, 1).isUndefined();
         const size_t last = relative(rt, arg(a, 1), len, len);
-        std::vector<Value> args{Value::object(o->target), Value::number(static_cast<double>(o->view_offset + first * kSizes[o->view_kind]))};
+        std::vector<Value> args{Value::object(o->target), Value::number(static_cast<double>(o->rare().view_offset + first * kSizes[o->rare().view_kind]))};
         if (!to_end) args.push_back(Value::number(static_cast<double>(last > first ? last - first : 0)));
         return Value::object(speciesCreate(rt, o, std::move(args)));
     });
@@ -679,12 +679,12 @@ void Runtime::installTypedArrays() {
             validTyped(rt, t, "slice");
             const size_t now = typedLength(o);
             const size_t count = first < now ? std::min(n, now - first) : 0;
-            if (out->view_kind == o->view_kind) {   // the same type: its bytes (as the spec has it)
+            if (out->rare().view_kind == o->rare().view_kind) {   // the same type: its bytes (as the spec has it)
                 bool oob = false;
-                if (count && viewBytes(out, oob) >= count * kSizes[o->view_kind] && !oob) {
-                    const size_t size = kSizes[o->view_kind];
-                    uint8_t* to = bufferOf(out)->bytes.data() + out->view_offset;
-                    const uint8_t* from = bufferOf(o)->bytes.data() + o->view_offset + first * size;
+                if (count && viewBytes(out, oob) >= count * kSizes[o->rare().view_kind] && !oob) {
+                    const size_t size = kSizes[o->rare().view_kind];
+                    uint8_t* to = bufferOf(out)->bytes.data() + out->rare().view_offset;
+                    const uint8_t* from = bufferOf(o)->bytes.data() + o->rare().view_offset + first * size;
                     // (One buffer: byte by byte from the start, as the spec copies, overlap and all.)
                     if (bufferOf(out) == bufferOf(o))
                         for (size_t i = 0; i < count * size; ++i) to[i] = from[i];
@@ -744,7 +744,7 @@ void Runtime::installTypedArrays() {
             const size_t now = typedLength(o);
             if (to + count > now) count = to < now ? now - to : 0;
             if (from + count > now) count = from < now ? now - from : 0;
-            const size_t size = kSizes[o->view_kind];
+            const size_t size = kSizes[o->rare().view_kind];
             if (count) std::memmove(elementPtr(o, to), elementPtr(o, from), count * size);
         }
         return t;
@@ -754,7 +754,7 @@ void Runtime::installTypedArrays() {
         std::vector<Value> v(len);
         for (size_t i = 0; i < len; ++i) v[i] = getV(o, i);
         if (cmp.isUndefined()) {
-            if (isBigKind(o->view_kind))
+            if (isBigKind(o->rare().view_kind))
                 std::stable_sort(v.begin(), v.end(), [](const Value& x, const Value& y) {
                     return bigint::compare(bigint::decode(x.bigintDigits()), bigint::decode(y.bigintDigits())) < 0;
                 });
@@ -780,7 +780,7 @@ void Runtime::installTypedArrays() {
     method(P, u"toSorted", 1, [sortValues](Runtime& rt, const Value& t, Args a) {
         if (!arg(a, 0).isUndefined() && !rt.isCallable(arg(a, 0))) rt.throwError("TypeError", "toSorted's comparator must be a function");
         Object* o = validTyped(rt, t, "toSorted");
-        Object* out = newTypedOfLength(rt, o->view_kind, typedLength(o));
+        Object* out = newTypedOfLength(rt, o->rare().view_kind, typedLength(o));
         const std::vector<Value> v = sortValues(rt, o, arg(a, 0));
         for (size_t i = 0; i < v.size(); ++i) setV(out, i, v[i]);
         return Value::object(out);
@@ -788,7 +788,7 @@ void Runtime::installTypedArrays() {
     method(P, u"toReversed", 0, [](Runtime& rt, const Value& t, Args) {
         Object* o = validTyped(rt, t, "toReversed");
         const size_t len = typedLength(o);
-        Object* out = newTypedOfLength(rt, o->view_kind, len);
+        Object* out = newTypedOfLength(rt, o->rare().view_kind, len);
         for (size_t i = 0; i < len; ++i) setV(out, i, getV(o, len - 1 - i));
         return Value::object(out);
     });
@@ -797,9 +797,9 @@ void Runtime::installTypedArrays() {
         const size_t len = typedLength(o);
         const double rel = rt.toIntegerOrInfinity(arg(a, 0));
         const double index = rel >= 0 ? rel : static_cast<double>(len) + rel;
-        const Value v = toElement(rt, o->view_kind, arg(a, 1));
+        const Value v = toElement(rt, o->rare().view_kind, arg(a, 1));
         if (!typedValidIndex(o, index)) rt.throwError("RangeError", "an index out of range");
-        Object* out = newTypedOfLength(rt, o->view_kind, len);
+        Object* out = newTypedOfLength(rt, o->rare().view_kind, len);
         for (size_t i = 0; i < len; ++i) setV(out, i, i == static_cast<size_t>(index) ? v : getV(o, i));
         return Value::object(out);
     });
@@ -849,15 +849,15 @@ void Runtime::installTypedArrays() {
             const Value first = arg(a, 0);
             if (!first.isObject()) return Value::object(newTypedOfLength(rt, kind, toIndex(rt, first), p));
             Object* src = first.asObject();
-            if (src->cls == ObjectClass::ArrayBuffer && src->buffer) {
+            if (src->cls == ObjectClass::ArrayBuffer && src->rare().buffer) {
                 const size_t offset = toIndex(rt, arg(a, 1));
                 if (offset % size) rt.throwError("RangeError", "the offset must be a multiple of the element size");
                 size_t length = 0;
                 const bool has_length = !arg(a, 2).isUndefined();
                 if (has_length) length = toIndex(rt, arg(a, 2));
-                if (src->buffer->detached) rt.throwError("TypeError", "the ArrayBuffer is detached");
-                const size_t buf_len = src->buffer->bytes.size();
-                if (!has_length && src->buffer->resizable) {
+                if (src->rare().buffer->detached) rt.throwError("TypeError", "the ArrayBuffer is detached");
+                const size_t buf_len = src->rare().buffer->bytes.size();
+                if (!has_length && src->rare().buffer->resizable) {
                     if (offset > buf_len) rt.throwError("RangeError", "the offset is past the buffer's end");
                     return Value::object(newTyped(rt, kind, src, offset, 0, true, p));
                 }
@@ -872,7 +872,7 @@ void Runtime::installTypedArrays() {
             }
             if (src->cls == ObjectClass::TypedArray) {
                 if (detached(src)) rt.throwError("TypeError", "the source's buffer is detached");
-                if (isBigKind(src->view_kind) != isBigKind(kind)) rt.throwError("TypeError", "BigInt and number typed arrays don't mix");
+                if (isBigKind(src->rare().view_kind) != isBigKind(kind)) rt.throwError("TypeError", "BigInt and number typed arrays don't mix");
                 const size_t n = typedLength(src);
                 Object* out = newTypedOfLength(rt, kind, n, p);
                 for (size_t i = 0; i < n; ++i) setV(out, i, getV(src, i));
@@ -907,25 +907,25 @@ void Runtime::installTypedArrays() {
         Object* nt = rt.construct_target;
         if (!nt) rt.throwError("TypeError", "DataView must be made with new");
         const Value b = arg(a, 0);
-        if (!b.isObject() || b.asObject()->cls != ObjectClass::ArrayBuffer || !b.asObject()->buffer) rt.throwError("TypeError", "DataView needs an ArrayBuffer");
+        if (!b.isObject() || b.asObject()->cls != ObjectClass::ArrayBuffer || !b.asObject()->rare().buffer) rt.throwError("TypeError", "DataView needs an ArrayBuffer");
         Object* buf = b.asObject();
         const size_t offset = toIndex(rt, arg(a, 1));
-        if (buf->buffer->detached) rt.throwError("TypeError", "the ArrayBuffer is detached");
-        const size_t len = buf->buffer->bytes.size();
+        if (buf->rare().buffer->detached) rt.throwError("TypeError", "the ArrayBuffer is detached");
+        const size_t len = buf->rare().buffer->bytes.size();
         if (offset > len) rt.throwError("RangeError", "the offset is past the buffer's end");
-        const bool tracking = arg(a, 2).isUndefined() && buf->buffer->resizable;
+        const bool tracking = arg(a, 2).isUndefined() && buf->rare().buffer->resizable;
         size_t view_len = len - offset;
         if (!arg(a, 2).isUndefined()) {
             view_len = toIndex(rt, arg(a, 2));
             if (offset + view_len > len) rt.throwError("RangeError", "the view doesn't fit in its buffer");
         }
         const Value p = rt.get(Value::object(nt), u"prototype");
-        if (buf->buffer->detached) rt.throwError("TypeError", "the ArrayBuffer is detached");
+        if (buf->rare().buffer->detached) rt.throwError("TypeError", "the ArrayBuffer is detached");
         Object* v = rt.allocate<Object>(p.isObject() ? p.asObject() : rt.data_view_prototype, ObjectClass::DataView);
         v->target = buf;
-        v->view_offset = offset;
-        v->view_length = view_len;
-        v->view_tracking = tracking;
+        v->rare().view_offset = offset;
+        v->rare().view_length = view_len;
+        v->rare().view_tracking = tracking;
         return Value::object(v);
     }, true);
     put(dv, u"prototype", Value::object(data_view_prototype), 0);
@@ -950,7 +950,7 @@ void Runtime::installTypedArrays() {
         bool oob;
         viewBytes(v, oob);
         if (oob) rt.throwError("TypeError", "the DataView's buffer is detached or too small");
-        return Value::number(static_cast<double>(v->view_offset));
+        return Value::number(static_cast<double>(v->rare().view_offset));
     });
     static const std::pair<const char16_t*, uint8_t> kViewTypes[] = {{u"Int8", Int8}, {u"Uint8", Uint8}, {u"Int16", Int16}, {u"Uint16", Uint16},
                                                                      {u"Int32", Int32}, {u"Uint32", Uint32}, {u"Float32", Float32}, {u"Float64", Float64}};
@@ -965,7 +965,7 @@ void Runtime::installTypedArrays() {
             if (oob) rt.throwError("TypeError", "the DataView's buffer is detached or too small");
             if (index + 8 > n) rt.throwError("RangeError", "an offset outside the DataView");
             uint8_t bytes[8];
-            std::memcpy(bytes, bufferOf(v)->bytes.data() + v->view_offset + index, 8);
+            std::memcpy(bytes, bufferOf(v)->bytes.data() + v->rare().view_offset + index, 8);
             if (!little) std::reverse(bytes, bytes + 8);
             return readValue(bytes, k);
         });
@@ -981,7 +981,7 @@ void Runtime::installTypedArrays() {
             uint8_t bytes[8];
             writeValue(bytes, k, b);
             if (!little) std::reverse(bytes, bytes + 8);
-            std::memcpy(bufferOf(v)->bytes.data() + v->view_offset + index, bytes, 8);
+            std::memcpy(bufferOf(v)->bytes.data() + v->rare().view_offset + index, bytes, 8);
             return Value::undefined();
         });
     }
@@ -996,7 +996,7 @@ void Runtime::installTypedArrays() {
             if (oob) rt.throwError("TypeError", "the DataView's buffer is detached or too small");
             if (index + kSizes[k] > n) rt.throwError("RangeError", "an offset outside the DataView");
             uint8_t bytes[8];
-            std::memcpy(bytes, bufferOf(v)->bytes.data() + v->view_offset + index, kSizes[k]);
+            std::memcpy(bytes, bufferOf(v)->bytes.data() + v->rare().view_offset + index, kSizes[k]);
             if (!little) std::reverse(bytes, bytes + kSizes[k]);
             return Value::number(readNumber(bytes, k));
         });
@@ -1012,7 +1012,7 @@ void Runtime::installTypedArrays() {
             uint8_t bytes[8];
             writeNumber(bytes, k, d);
             if (!little) std::reverse(bytes, bytes + kSizes[k]);
-            std::memcpy(bufferOf(v)->bytes.data() + v->view_offset + index, bytes, kSizes[k]);
+            std::memcpy(bufferOf(v)->bytes.data() + v->rare().view_offset + index, bytes, kSizes[k]);
             return Value::undefined();
         });
     }
@@ -1038,7 +1038,7 @@ void Runtime::installTypedArrays() {
     method(te_proto, u"encodeInto", 2, [](Runtime& rt, const Value&, Args a) {
         const std::u16string s = *rt.toString(arg(a, 0));
         const Value dest = arg(a, 1);
-        if (!dest.isObject() || dest.asObject()->cls != ObjectClass::TypedArray || dest.asObject()->view_kind != Uint8)
+        if (!dest.isObject() || dest.asObject()->cls != ObjectClass::TypedArray || dest.asObject()->rare().view_kind != Uint8)
             rt.throwError("TypeError", "encodeInto needs a Uint8Array");
         Object* d = dest.asObject();
         const size_t room = typedLength(d);

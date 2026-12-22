@@ -2905,7 +2905,7 @@ struct JitHelpers {
     }
     // A compiled function, as OpCall and OpNew go straight into one: its code, or null.
     static VmCode* compiled(const Object* f) {
-        if (f->cls != ObjectClass::Function || !f->code || f->native || f->bound_target) return nullptr;
+        if (f->cls != ObjectClass::Function || !f->code || f->native || f->bound()) return nullptr;
         FunctionInfo* info = f->code->info;
         return info->is_async || info->is_generator ? nullptr : vmCodeFor(info);
     }
@@ -2928,7 +2928,7 @@ struct JitHelpers {
                 r[o[1]] = c.in->callCompiled(f, *code, r[o[3]], args);
                 return true;
             }
-            if (f->cls != ObjectClass::Function || !f->native || f->bound_target || c.rt->call_depth >= Runtime::kMaxCallDepth) return false;
+            if (f->cls != ObjectClass::Function || !f->native || f->bound() || c.rt->call_depth >= Runtime::kMaxCallDepth) return false;
             Runtime& rt = *c.rt;
             ++rt.call_depth;
             struct Down {
@@ -4043,7 +4043,7 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                         // Another compiled function: straight into it.
                         if (fn.isObject()) {
                             Object* fo = fn.asObject();
-                            if (fo->cls == ObjectClass::Function && fo->code && !fo->native && !fo->bound_target && !fo->class_constructor && !vmProfiling()) {
+                            if (fo->cls == ObjectClass::Function && fo->code && !fo->native && !fo->bound() && !fo->class_constructor && !vmProfiling()) {
                                 FunctionInfo* ci = fo->code->info;
                                 if (!ci->is_async && !ci->is_generator)
                                     if (VmCode* cc = vmCodeFor(ci)) {
@@ -4060,7 +4060,7 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                         // A built-in: called straight too (the arguments are registers, on the stack).
                         if (fn.isObject()) {
                             Object* fo = fn.asObject();
-                            if (fo->cls == ObjectClass::Function && fo->native && !fo->bound_target) {
+                            if (fo->cls == ObjectClass::Function && fo->native && !fo->bound()) {
                                 if (rt_.call_depth >= Runtime::kMaxCallDepth) rt_.throwError("RangeError", "too much recursion");
                                 ++rt_.call_depth;
                                 struct Down {
@@ -4112,7 +4112,7 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                             rt_.throwError("TypeError", what + " is not a constructor");
                         }
                         // A compiled constructor: straight into it, as a call is.
-                        if (Object* fo = fn.asObject(); fo->cls == ObjectClass::Function && fo->code && !fo->native && !fo->bound_target && !vmProfiling()) {
+                        if (Object* fo = fn.asObject(); fo->cls == ObjectClass::Function && fo->code && !fo->native && !fo->bound() && !vmProfiling()) {
                             FunctionInfo* ci = fo->code->info;
                             if (!ci->is_async && !ci->is_generator)
                                 if (VmCode* cc = vmCodeFor(ci)) {

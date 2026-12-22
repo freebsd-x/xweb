@@ -1080,12 +1080,12 @@ void Runtime::installBuiltins() {
         if (!rt.isCallable(t)) rt.throwError("TypeError", "bind needs a function");
         Object* target = t.asObject();
         Object* b = rt.allocate<Object>(target->prototype, ObjectClass::Function);
-        b->bound_target = target;
-        b->bound = std::make_unique<Object::BoundData>();
-        b->bound->this_value = arg(a, 0);
-        if (a.size() > 1) b->bound->args.assign(a.begin() + 1, a.end());
+        b->rare().bound = std::make_unique<Object::BoundData>();
+        b->bound()->target = target;
+        b->bound()->this_value = arg(a, 0);
+        if (a.size() > 1) b->bound()->args.assign(a.begin() + 1, a.end());
         b->constructor = target->constructor;
-        const double len = std::max(0.0, rt.toIntegerOrInfinity(rt.get(t, u"length")) - static_cast<double>(b->bound->args.size()));
+        const double len = std::max(0.0, rt.toIntegerOrInfinity(rt.get(t, u"length")) - static_cast<double>(b->bound()->args.size()));
         rt.put(b, u"length", Value::number(len), kConfigurable);
         const Value name = rt.get(t, u"name");
         rt.put(b, u"name", Value::string(u"bound " + (name.isString() ? name.asString() : std::u16string())), kConfigurable);
@@ -1104,7 +1104,7 @@ void Runtime::installBuiltins() {
     function_prototype->define(PropertyKey(sym_has_instance), {Value::object(newFunction(u"[Symbol.hasInstance]", 1, [](Runtime& rt, const Value& t, Args a) {
         if (!rt.isCallable(t) || !arg(a, 0).isObject()) return Value::boolean(false);
         Object* f = t.asObject();
-        while (f->bound_target) f = f->bound_target;
+        while (f->bound()) f = f->bound()->target;
         const Value proto = rt.get(Value::object(f), u"prototype");
         if (!proto.isObject()) rt.throwError("TypeError", "the function's prototype isn't an object");
         for (Object* o = rt.getPrototypeOf(arg(a, 0).asObject()); o; o = rt.getPrototypeOf(o))
@@ -1568,12 +1568,12 @@ void Runtime::installBuiltins() {
         Object* target = it->target;
         if (it->iter_kind >= 4) {
             // Skip deleted entries (marked empty).
-            while (it->cursor < target->entries.size() && target->entries[it->cursor].first.isEmpty()) ++it->cursor;
-            if (it->cursor >= target->entries.size()) {
+            while (it->cursor < target->rare().entries.size() && target->rare().entries[it->cursor].first.isEmpty()) ++it->cursor;
+            if (it->cursor >= target->rare().entries.size()) {
                 it->target = nullptr;
                 return Value::object(rt.createIterResult(Value::undefined(), true));
             }
-            const auto& e = target->entries[it->cursor++];
+            const auto& e = target->rare().entries[it->cursor++];
             Value v = it->iter_kind == 4 ? e.second : it->iter_kind == 5 ? e.first : it->iter_kind == 7 ? e.first : Value::object(rt.newArray({e.first, it->iter_kind == 6 && target->cls == ObjectClass::Set ? e.first : e.second}));
             return Value::object(rt.createIterResult(v, false));
         }
@@ -2359,8 +2359,8 @@ void Runtime::installBuiltins() {
         return t.asObject();
     };
     const auto findEntry = [](Object* m, const Value& k) -> std::pair<Value, Value>* {
-        const auto it = m->index.find(k);
-        return it == m->index.end() ? nullptr : &m->entries[it->second];
+        const auto it = m->rare().index.find(k);
+        return it == m->rare().index.end() ? nullptr : &m->rare().entries[it->second];
     };
     const auto normalizeKey = [](const Value& k) { return k.isNumber() && k.asNumber() == 0 ? Value::number(0) : k; };
     for (int which = 0; which < 2; ++which) {
@@ -2372,29 +2372,29 @@ void Runtime::installBuiltins() {
             Object* m = thisCollection(rt, t, cls);
             auto* e = findEntry(m, arg(a, 0));
             if (!e) return Value::boolean(false);
-            m->index.erase(e->first);
+            m->rare().index.erase(e->first);
             e->first = Value::empty();   // a hole: iterators in progress skip it
             e->second = Value::undefined();
             return Value::boolean(true);
         });
         method(proto, u"clear", 0, [=](Runtime& rt, const Value& t, Args) {
             Object* m = thisCollection(rt, t, cls);
-            for (auto& e : m->entries) {
+            for (auto& e : m->rare().entries) {
                 e.first = Value::empty();
                 e.second = Value::undefined();
             }
-            m->index.clear();
+            m->rare().index.clear();
             return Value::undefined();
         });
         getter(proto, u"size", [=](Runtime& rt, const Value& t, Args) {
-            return Value::number(static_cast<double>(thisCollection(rt, t, cls)->index.size()));
+            return Value::number(static_cast<double>(thisCollection(rt, t, cls)->rare().index.size()));
         });
         method(proto, u"forEach", 1, [=](Runtime& rt, const Value& t, Args a) {
             Object* m = thisCollection(rt, t, cls);
             const Value fn = callback(rt, arg(a, 0));
-            for (size_t i = 0; i < m->entries.size(); ++i) {
-                if (m->entries[i].first.isEmpty()) continue;
-                const Value k = m->entries[i].first, v = cls == ObjectClass::Map ? m->entries[i].second : k;
+            for (size_t i = 0; i < m->rare().entries.size(); ++i) {
+                if (m->rare().entries[i].first.isEmpty()) continue;
+                const Value k = m->rare().entries[i].first, v = cls == ObjectClass::Map ? m->rare().entries[i].second : k;
                 const Value args[3] = {v, k, t};
                 rt.call(fn, arg(a, 1), args);
             }
@@ -2418,8 +2418,8 @@ void Runtime::installBuiltins() {
                 if (auto* e = findEntry(m, arg(a, 0))) {
                     e->second = arg(a, 1);
                 } else {
-                    m->index.emplace(normalizeKey(arg(a, 0)), m->entries.size());
-                    m->entries.emplace_back(normalizeKey(arg(a, 0)), arg(a, 1));
+                    m->rare().index.emplace(normalizeKey(arg(a, 0)), m->rare().entries.size());
+                    m->rare().entries.emplace_back(normalizeKey(arg(a, 0)), arg(a, 1));
                 }
                 return t;
             });
@@ -2431,8 +2431,8 @@ void Runtime::installBuiltins() {
             method(proto, u"add", 1, [=](Runtime& rt, const Value& t, Args a) {
                 Object* m = thisCollection(rt, t, cls);
                 if (!findEntry(m, arg(a, 0))) {
-                    m->index.emplace(normalizeKey(arg(a, 0)), m->entries.size());
-                    m->entries.emplace_back(normalizeKey(arg(a, 0)), Value::undefined());
+                    m->rare().index.emplace(normalizeKey(arg(a, 0)), m->rare().entries.size());
+                    m->rare().entries.emplace_back(normalizeKey(arg(a, 0)), Value::undefined());
                 }
                 return t;
             });
@@ -2488,39 +2488,39 @@ void Runtime::installBuiltins() {
         for (Object* proto : {wm, ws}) {
             const ObjectClass cls = proto == wm ? ObjectClass::WeakMap : ObjectClass::WeakSet;
             method(proto, u"has", 1, [=](Runtime& rt, const Value& t, Args a) {
-                return Value::boolean(thisWeak(rt, t, cls)->index.count(arg(a, 0)) != 0);
+                return Value::boolean(thisWeak(rt, t, cls)->rare().index.count(arg(a, 0)) != 0);
             });
             method(proto, u"delete", 1, [=](Runtime& rt, const Value& t, Args a) {
                 Object* m = thisWeak(rt, t, cls);
-                const auto it = m->index.find(arg(a, 0));
-                if (it == m->index.end()) return Value::boolean(false);
-                m->entries[it->second] = {Value::empty(), Value::undefined()};
-                m->index.erase(it);
+                const auto it = m->rare().index.find(arg(a, 0));
+                if (it == m->rare().index.end()) return Value::boolean(false);
+                m->rare().entries[it->second] = {Value::empty(), Value::undefined()};
+                m->rare().index.erase(it);
                 return Value::boolean(true);
             });
         }
         method(wm, u"get", 1, [=](Runtime& rt, const Value& t, Args a) {
             Object* m = thisWeak(rt, t, ObjectClass::WeakMap);
-            const auto it = m->index.find(arg(a, 0));
-            return it == m->index.end() ? Value::undefined() : m->entries[it->second].second;
+            const auto it = m->rare().index.find(arg(a, 0));
+            return it == m->rare().index.end() ? Value::undefined() : m->rare().entries[it->second].second;
         });
         method(wm, u"set", 2, [=](Runtime& rt, const Value& t, Args a) {
             Object* m = thisWeak(rt, t, ObjectClass::WeakMap);
             if (!canBeHeldWeakly(rt, arg(a, 0))) rt.throwError("TypeError", "a WeakMap key must be an object or a symbol");
-            if (const auto it = m->index.find(arg(a, 0)); it != m->index.end()) {
-                m->entries[it->second].second = arg(a, 1);
+            if (const auto it = m->rare().index.find(arg(a, 0)); it != m->rare().index.end()) {
+                m->rare().entries[it->second].second = arg(a, 1);
             } else {
-                m->index.emplace(arg(a, 0), m->entries.size());
-                m->entries.emplace_back(arg(a, 0), arg(a, 1));
+                m->rare().index.emplace(arg(a, 0), m->rare().entries.size());
+                m->rare().entries.emplace_back(arg(a, 0), arg(a, 1));
             }
             return t;
         });
         method(ws, u"add", 1, [=](Runtime& rt, const Value& t, Args a) {
             Object* m = thisWeak(rt, t, ObjectClass::WeakSet);
             if (!canBeHeldWeakly(rt, arg(a, 0))) rt.throwError("TypeError", "a WeakSet value must be an object or a symbol");
-            if (!m->index.count(arg(a, 0))) {
-                m->index.emplace(arg(a, 0), m->entries.size());
-                m->entries.emplace_back(arg(a, 0), Value::undefined());
+            if (!m->rare().index.count(arg(a, 0))) {
+                m->rare().index.emplace(arg(a, 0), m->rare().entries.size());
+                m->rare().entries.emplace_back(arg(a, 0), Value::undefined());
             }
             return t;
         });

@@ -447,25 +447,24 @@ public:
     ~Object() override;
     [[nodiscard]] size_t cellSize() const noexcept override { return sizeof(Object); }
 
-    // The one-byte ones together, first: among the rest each was padded out to eight, and
-    // the first few go in the cell's own spare bytes (an object was 352 bytes; 304).
+    // The small ones together, first, in the cell's own six spare bytes: among the rest
+    // each was padded out to eight. (The machine code reads cls, extensible and html_dda,
+    // so those are whole bytes; the rest are bits.)
     ObjectClass cls;
     bool extensible = true;
-    // A built-in that keeps nothing in its own heap buffers while it calls back into
-    // JavaScript (or roots what it keeps): a collection may run inside it.
-    bool gc_safe = false;
-    bool constructor = false;         // can be called with new
-    bool class_constructor = false;   // can only be called with new
-    bool length_readonly = false;     // an array whose length was made non-writable
-    bool derived = false;             // a class that extends another
-    uint8_t iter_kind = 0;            // an iterator's
     // [[IsHTMLDDA]] (document.all): false as a boolean, typeof "undefined", == null.
     bool html_dda = false;
+    // A built-in that keeps nothing in its own heap buffers while it calls back into
+    // JavaScript (or roots what it keeps): a collection may run inside it.
+    bool gc_safe : 1 = false;
+    bool constructor : 1 = false;         // can be called with new
+    bool class_constructor : 1 = false;   // can only be called with new
+    bool length_readonly : 1 = false;     // an array whose length was made non-writable
+    bool derived : 1 = false;             // a class that extends another
     // A promise's state (pending, fulfilled, rejected), and whether it's been handled.
-    uint8_t promise_state = 0;
-    bool promise_handled = false;
-    uint8_t view_kind = 0;            // a typed array's or DataView's (see buffer)
-    bool view_tracking = false;
+    bool promise_handled : 1 = false;
+    uint8_t promise_state : 2 = 0;
+    uint8_t iter_kind = 0;            // an iterator's
     uint8_t host_kind = 0;            // the embedder's: which kind of thing `host` is
     Object* prototype;
 
@@ -495,8 +494,8 @@ public:
         if (shape_) {
             for (size_t i = 0; i < values_.size(); ++i) f(shape_->keyAt(i), values_[i]);
         } else {
-            if (dict_)
-                for (const auto& [k, p] : dict_->props)
+            if (rare_ && rare_->dict)
+                for (const auto& [k, p] : rare_->dict->props)
                     if (p.flags != kTombstone) f(k, p);
         }
     }
@@ -523,35 +522,57 @@ public:
     // Functions.
     NativeSlot native;
     std::shared_ptr<FunctionData> code;
-    Object* bound_target = nullptr;
-    // A bound function's this and leading arguments: out of line, as few objects are one
-    // (every object carried them: an object was 512 bytes; a page keeps 250 000).
+    // A bound function's target, this and leading arguments (in its rare part, below).
     struct BoundData {
+        Object* target = nullptr;
         Value this_value;
         std::vector<Value> args;
     };
-    std::unique_ptr<BoundData> bound;
 
     // Boolean, Number, String and Symbol wrappers' value; an iterator's state.
     Value primitive;
-    std::vector<std::pair<Value, Value>> entries;   // Map and Set, in insertion order (deleted ones empty)
-    LazyMap<std::unordered_map<Value, size_t, ValueHash, ValueSameZero>> index;   // a key's place in entries
     size_t cursor = 0;
     Object* target = nullptr;   // an iterator's subject
     // (iter_kind, html_dda: with the other small ones, above.)
-    // A RegExp's compiled pattern; its source is `primitive`.
-    std::shared_ptr<const regex::Program> regexp;
     // Internal slots: a built-in closure's captured values, a promise's reactions.
     std::vector<Value> slots;
     // (A promise's state: above; its result is `primitive`.)
-    // An ArrayBuffer's bytes; a typed array's or DataView's window on its buffer (`target`):
-    // its kind, where it starts, and its length (elements, or bytes for a DataView), or
-    // all the rest of a resizable buffer when it tracks it.
-    std::shared_ptr<BufferData> buffer;
-    // A built-in's own C++ state, kept as long as the object is (a WebAssembly.Module's).
-    std::shared_ptr<void> native_state;
-    size_t view_offset = 0;
-    size_t view_length = 0;
+
+    // What only Maps, Sets, RegExps, ArrayBuffers, their views, bound functions, objects
+    // without a shape and a few built-ins have: out of line, made when first asked for.
+    // (Every object carried these: an object was 312 bytes, five cache lines, each read
+    // for every live object a collection marks; now 192, three.)
+private:
+    struct Dict;
+
+public:
+    struct Rare {
+        std::vector<std::pair<Value, Value>> entries;   // Map and Set, in insertion order (deleted ones empty)
+        LazyMap<std::unordered_map<Value, size_t, ValueHash, ValueSameZero>> index;   // a key's place in entries
+        // A RegExp's compiled pattern; its source is `primitive`.
+        std::shared_ptr<const regex::Program> regexp;
+        // An ArrayBuffer's bytes; a typed array's or DataView's window on its buffer
+        // (`target`): its kind, where it starts, and its length (elements, or bytes for a
+        // DataView), or all the rest of a resizable buffer when it tracks it.
+        std::shared_ptr<BufferData> buffer;
+        size_t view_offset = 0;
+        size_t view_length = 0;
+        uint8_t view_kind = 0;
+        bool view_tracking = false;
+        // A built-in's own C++ state, kept as long as the object is (a WebAssembly.Module's).
+        std::shared_ptr<void> native_state;
+        std::unique_ptr<BoundData> bound;   // set: it's a bound function
+        std::unique_ptr<Dict> dict;         // its own properties, without a shape (see Dict)
+    };
+    // Its rare part, made if it hasn't one yet; or null if it hasn't (nothing made).
+    Rare& rare() const {
+        if (!rare_) rare_ = std::make_unique<Rare>();
+        return *rare_;
+    }
+    [[nodiscard]] Rare* rareIf() const noexcept { return rare_.get(); }
+    // A bound function's (null: it isn't one).
+    [[nodiscard]] BoundData* bound() const noexcept { return rare_ ? rare_->bound.get() : nullptr; }
+
     // A generator's or async function's suspended body.
     std::shared_ptr<Coroutine> co;
 
@@ -560,13 +581,14 @@ public:
 
 private:
     friend struct ObjectLayout;   // where the JIT's machine code finds these (vm.cc)
+    mutable std::unique_ptr<Rare> rare_;
     // With a shape: its values, in the shape's order.
     Shape* shape_ = nullptr;
     std::vector<Property> values_;
     void ownKeysNow();   // from the shape into props_ (and no shape from then on)
     // Without one: in the order they were made. A removed one stays as a tombstone (flags
     // kTombstone) until enough have piled up to compact, so a delete is O(1).
-    // (Most objects have a shape: the rest's, out of line.)
+    // (Most objects have a shape: the rest's, out of line, in the rare part.)
     struct Dict {
         std::vector<std::pair<PropertyKey, Property>> props;
         // Positions in props (plus one; 0 is empty), by key hash with linear probing.
@@ -574,10 +596,10 @@ private:
         std::vector<uint32_t> index;
         uint32_t dead = 0;
     };
-    mutable std::unique_ptr<Dict> dict_;
     Dict& dict() const {
-        if (!dict_) dict_ = std::make_unique<Dict>();
-        return *dict_;
+        Rare& r = rare();
+        if (!r.dict) r.dict = std::make_unique<Dict>();
+        return *r.dict;
     }
     Runtime* later_ = nullptr;
     void makeOwn() const;   // those put off
