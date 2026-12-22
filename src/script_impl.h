@@ -1428,6 +1428,7 @@ struct PageScript::Impl {
 
     void runScriptCode(Node* s, std::string code, const std::string& name, Object* scope = nullptr) {
         // XWEB_DEBUG_PERF: each script that took a while, for finding a slow page's.
+        // (When it ended, by the page clock and the system one, as the timers' lines.)
         static const bool perf = std::getenv("XWEB_DEBUG_PERF") != nullptr;
         const auto started = std::chrono::steady_clock::now();
         struct Report {
@@ -1435,12 +1436,13 @@ struct PageScript::Impl {
             std::chrono::steady_clock::time_point at;
             const std::string& name;
             size_t bytes;
+            const Impl* self;
             ~Report() {
                 if (!on) return;
                 const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - at).count();
-                if (ms >= 20) std::fprintf(stderr, "[perf] script %.0f ms (%zu bytes) %s\n", ms, bytes, name.substr(0, 160).c_str());
+                if (ms >= 20) std::fprintf(stderr, "[perf] script %.0f ms (ends at %.0f, mono %.0f, %zu bytes) %s\n", ms, self->now(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(), bytes, name.substr(0, 160).c_str());
             }
-        } report_time{perf, started, name, code.size()};
+        } report_time{perf, started, name, code.size(), this};
         Node* saved = current_script;
         rt.setStepBudget(kTaskBudget);
         if (isModule(s)) {

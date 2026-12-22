@@ -2730,6 +2730,8 @@ void PageScript::tick(bool draw) {
         }
     }
     // XWEB_DEBUG_PERF: a timer or frame callback that held the page up, by its name and text.
+    // (When it ended: by the page clock, and by the system one, "mono", to line it up
+    // with an outside profiler's samples.)
     static const bool perf = std::getenv("XWEB_DEBUG_PERF") != nullptr;
     const auto timed = [&](const char* what, const Value& fn, auto&& run) {
         const double t0 = perf ? s.now() : 0;
@@ -2746,7 +2748,7 @@ void PageScript::tick(bool draw) {
             }
             for (char& c : text)
                 if (c == '\n') c = ' ';
-            std::fprintf(stderr, "[perf] %s %.0f ms: %s\n", what, ms, text.substr(0, 200).c_str());
+            std::fprintf(stderr, "[perf] %s %.0f ms (ends at %.0f, mono %.0f): %s\n", what, ms, s.now(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(), text.substr(0, 200).c_str());
         }
     };
     s.drainInbox();   // (workers' messages, and their answers)
