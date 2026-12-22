@@ -570,6 +570,7 @@ public:
         size_t view_length = 0;
         uint8_t view_kind = 0;
         bool view_tracking = false;
+        uint8_t reshaped = 0;   // deletes it kept a shape through (see Object::remove)
         // A built-in's own C++ state, kept as long as the object is (a WebAssembly.Module's).
         std::shared_ptr<void> native_state;
         std::unique_ptr<BoundData> bound;   // set: it's a bound function
@@ -616,6 +617,8 @@ private:
     void makeOwn() const;   // those put off
     static constexpr uint8_t kTombstone = 0xFF;
     static constexpr size_t kScanMax = 8;
+    static constexpr uint32_t kReshapeKeys = 256;   // (see remove)
+    static constexpr uint8_t kReshapes = 4, kPrototypeReshapes = 255;
     [[nodiscard]] ptrdiff_t find(const PropertyKey& key) const noexcept { return find(key, 0, false); }
     [[nodiscard]] ptrdiff_t find(const PropertyKey& key, size_t hash, bool hashed) const noexcept;
     void place(uint32_t pos) noexcept;

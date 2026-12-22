@@ -677,6 +677,28 @@ TEST(Js, ScopesAndPropertyStorage) {
               "20001,1");
 }
 
+// A prototype a page patches (a polyfill deleting a method and putting an accessor in its
+// place): what it has after each delete, read through instances by code whose caches knew
+// it before; past a few deletes as before; and order kept.
+TEST(Js, DeleteKeepsShape) {
+    EXPECT_EQ(run("function P() {} P.prototype.a = 1; P.prototype.b = 2; P.prototype.c = 3; P.prototype.d = 4;"
+                  "const o = new P(); function read(x) { return [x.a, x.b, x.c, x.d].join('/'); }"
+                  "const r = []; for (let i = 0; i < 300; i++) read(o); r.push(read(o));"
+                  "delete P.prototype.b; r.push(read(o));"
+                  "Object.defineProperty(P.prototype, 'b', {get() { return 'got'; }, configurable: true}); r.push(read(o));"
+                  "delete P.prototype.a; for (let i = 0; i < 300; i++) read(o); r.push(read(o));"
+                  "delete P.prototype.c; delete P.prototype.d; delete P.prototype.b; r.push(read(o));"
+                  "P.prototype.a = 'back'; r.push(read(o), Object.keys(P.prototype).join(''));"
+                  "r.join(' ')"),
+              "1/2/3/4 1//3/4 1/got/3/4 /got/3/4 /// back/// a");
+    // Own properties: values, flags and order after deletes, and as many again past the few.
+    EXPECT_EQ(run("const o = {}; for (let i = 0; i < 10; i++) o['k' + i] = i; Object.defineProperty(o, 'k5', {value: 5, writable: false, enumerable: true, configurable: true});"
+                  "function get(x, k) { return x[k]; } for (let i = 0; i < 200; i++) get(o, 'k7');"
+                  "for (const k of ['k0', 'k3', 'k9', 'k1', 'k2', 'k8']) delete o[k];"
+                  "o.k5 = 'no'; [Object.keys(o).join(), get(o, 'k7'), o.k5, 'k3' in o, Object.getOwnPropertyDescriptor(o, 'k5').writable].join(' ')"),
+              "k4,k5,k6,k7 7 5 false false");
+}
+
 // Engine safety found by test262 under a memory limit: iterators taken one value at a
 // time and closed on failure, lengths checked before a result is built, accessors on
 // array elements, and super with no prototype.

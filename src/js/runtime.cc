@@ -153,6 +153,10 @@ size_t Object::keyHash(const PropertyKey& k) noexcept {
 
 // ── Shapes ──
 
+// (Why Shape::with last said no, for XWEB_LOOKUP_STATS: see Object::ownKeysNow.)
+thread_local const char* t_shape_refused = nullptr;
+thread_local size_t t_shapes_made = 0;
+
 void Shape::Table::index() {
     size_t cap = 32;
     while (cap < keys.size() * 2) cap *= 2;
@@ -232,7 +236,11 @@ Shape* Shape::with(const PropertyKey& key, size_t hash) {
     // constructor, then its own first method (past 64 classes, String.prototype's and a
     // page's own were holding their keys themselves).
     const size_t ways = count_ == 0 ? kMaxFirstKeys : count_ == 1 ? kMaxSecondKeys : 64;
-    if (count_ >= kMaxKeys || next_.size() >= ways || made >= 500'000) return nullptr;
+    if (count_ >= kMaxKeys || next_.size() >= ways || made >= 500'000) {
+        t_shape_refused = count_ >= kMaxKeys ? "too many keys" : next_.size() >= ways ? "too many ways on" : "too many shapes made";
+        t_shapes_made = made;
+        return nullptr;
+    }
     ++made;
     auto s = std::make_unique<Shape>();
     s->parent_ = this;
@@ -262,6 +270,20 @@ Shape* Shape::with(const PropertyKey& key, size_t hash) {
 
 void Object::ownKeysNow() {
     if (!shape_) return;
+    // (XWEB_LOOKUP_STATS: a prototype losing its shape, and why: none of its gets are
+    // remembered from then on.)
+    static const bool stats = std::getenv("XWEB_LOOKUP_STATS") != nullptr;
+    if (stats) [[unlikely]] {
+        thread_local const PropertyKey k_ctor(u"constructor"), k_name(u"name");
+        if (const Property* c = shape_->find(k_ctor, keyHash(k_ctor)) >= 0 ? &values_[static_cast<size_t>(shape_->find(k_ctor, keyHash(k_ctor)))] : nullptr;
+            c && !(c->flags & kAccessor) && c->value.isObject()) {
+            std::string named;
+            if (const Property* n = c->value.asObject()->own(k_name); n && n->value.isString()) named = utf8(n->value.asString());
+            std::fprintf(stderr, "[lookups] prototype of %s lost its shape at %zu keys: %s (%zu shapes made)\n", named.c_str(), values_.size(),
+                         t_shape_refused ? t_shape_refused : "a delete", t_shapes_made);
+        }
+        t_shape_refused = nullptr;
+    }
     dict().props.clear();
     dict().props.reserve(values_.size() + 1);
     for (size_t i = 0; i < values_.size(); ++i) dict().props.emplace_back(shape_->keyAt(i), std::move(values_[i]));
@@ -400,6 +422,35 @@ Property& Object::defineNew(const PropertyKey& key, Property p) {
 bool Object::remove(const PropertyKey& key) {
     if (later_) makeOwn();
     if (find(key) < 0) return false;
+    // Its first few deletes keep it a shape: the rest of its keys, in their order, from the
+    // empty shape (as another object made with only those would have). Without that a
+    // delete left it holding its own keys for good, and no get on it or through it was
+    // remembered: youtube.com's polyfill takes one property off Node.prototype and one off
+    // Element.prototype, and from then on each element's nodeType, tagName, getAttribute
+    // and the like was looked up all the way along its prototypes, some 700,000 times a
+    // load (it takes off and puts back dozens). A prototype (one with its own constructor)
+    // as many times as it likes; another only its first few, as one used as a map would
+    // otherwise make a shape for each delete.
+    thread_local const PropertyKey k_constructor(u"constructor");
+    if (shape_ && shape_->count() <= kReshapeKeys &&
+        rare().reshaped < (shape_->find(k_constructor, keyHash(k_constructor)) >= 0 ? kPrototypeReshapes : kReshapes)) {
+        const size_t at = static_cast<size_t>(shape_->find(key, keyHash(key)));
+        const Shape* root = shape_;
+        while (root->parent()) root = root->parent();
+        Shape* s = const_cast<Shape*>(root);
+        for (size_t i = 0; s && i < shape_->count(); ++i)
+            if (i != at) {
+                const PropertyKey k = shape_->keyAt(i);
+                s = s->with(k, keyHash(k));
+            }
+        if (s) {
+            ++rare().reshaped;
+            values_.erase(values_.begin() + static_cast<ptrdiff_t>(at));
+            shape_ = s;
+            return true;
+        }
+    }
+    t_shape_refused = nullptr;   // (a delete, not a shape refused)
     ownKeysNow();   // (a shape is only ever added to)
     const ptrdiff_t at = find(key);
     if (at < 0) return false;

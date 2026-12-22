@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <mutex>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
@@ -2308,6 +2309,57 @@ Value Interpreter::callCompiled(Object* f, VmCode& code, const Value& this_value
 
 namespace {
 
+// XWEB_LOOKUP_STATS=1: where named gets and sets leave their caches for slower ways, and
+// why, counted by the reason, the object's class and the key; the most common on stderr
+// now and then ("[lookups] ..."). Only on those ways: a cache's hit counts nothing.
+[[gnu::cold, gnu::noinline]] void noteLookupSlow(const char* why, const Value* v, const Object* o, const PropertyKey* key) {
+    static std::mutex mu;
+    static auto* counts = new std::unordered_map<std::string, uint64_t>;
+    static uint64_t total = 0;
+    static const char* const kClasses[] = {"Ordinary", "Array", "Function", "Error", "Boolean", "Number", "String", "Symbol", "Arguments", "Map",
+                                           "Set", "Iterator", "RegExp", "Promise", "Generator", "AsyncGenerator", "Internal", "WeakMap", "WeakSet",
+                                           "WeakRef", "Date", "ArrayBuffer", "TypedArray", "DataView", "Proxy", "BigInt"};
+    std::string k = why;
+    k += " | ";
+    if (o) {
+        const auto c = static_cast<size_t>(o->cls);
+        k += c < std::size(kClasses) ? kClasses[c] : "?";
+        if (!o->shape()) k += " (no shape)";
+        if (o->ownLater()) k += " (own later)";
+        int depth = 0;
+        std::string why_up;
+        for (const Object* u = o->prototype; u && depth < 8; u = u->prototype) {
+            ++depth;
+            if (why_up.empty() && !u->shape()) {
+                // (Which one: by the name of its constructor, where it has one of its own.)
+                std::string named;
+                thread_local const PropertyKey k_ctor(u"constructor"), k_name(u"name");
+                if (const Property* c = u->own(k_ctor); c && !(c->flags & kAccessor) && c->value.isObject())
+                    if (const Property* n = c->value.asObject()->own(k_name); n && n->value.isString()) named = utf8(n->value.asString());
+                why_up = " (no shape at " + std::to_string(depth) + (named.empty() ? "" : " " + named) + ")";
+            }
+        }
+        k += " up " + std::to_string(depth) + why_up;
+    } else if (v) {
+        k += v->isString() ? "a string" : v->isNumber() ? "a number" : v->isBoolean() ? "a boolean" : v->isNullish() ? "null or undefined" : "a primitive";
+    } else {
+        k += "-";
+    }
+    if (key) k += " | " + (key->isSymbol() ? std::string("[a symbol]") : utf8(key->name));
+    std::lock_guard<std::mutex> lock(mu);
+    ++(*counts)[k];
+    if (++total % 100000 != 0) return;
+    std::vector<std::pair<uint64_t, const std::string*>> top;
+    for (const auto& [name, n] : *counts) top.push_back({n, &name});
+    std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::fprintf(stderr, "[lookups] after %llu slow ways (%zu kinds):\n", static_cast<unsigned long long>(total), counts->size());
+    for (size_t i = 0; i < top.size() && i < 40; ++i) std::fprintf(stderr, "[lookups] %8llu %s\n", static_cast<unsigned long long>(top[i].first), top[i].second->c_str());
+}
+inline void noteLookup(const char* why, const Object* o, const PropertyKey* key, const Value* v = nullptr) {
+    static const bool on = std::getenv("XWEB_LOOKUP_STATS") != nullptr;
+    if (on) [[unlikely]] noteLookupSlow(why, v, o, key);
+}
+
 // A key the shapes alone answer for on any object but a proxy: not an index, not "length",
 // nothing a typed array would read as a number.
 bool shapeKey(const PropertyKey& k) {
@@ -2403,20 +2455,31 @@ const Property* lookupCached(VmCode& code, uint32_t at, Object* o, const Propert
     if (code.get_cache.size() < code.nodes.size()) code.get_cache.resize(code.nodes.size());
     VmCode::PropCache& c = code.get_cache[at];
     if (const Property* p = cachedGet(c, o)) return p;
-    if (!shapeKey(key)) return nullptr;
+    if (!shapeKey(key)) {
+        noteLookup("get: not a key for shapes", o, &key);
+        return nullptr;
+    }
     VmCode::MoreGets* more = at < code.more_gets.size() ? code.more_gets[at].get() : nullptr;
     if (more) {
-        if (const Property* p = moreGet(*more, o, absent); p || absent) return p;
-        if (more->givenUp() && (more->tries++ & 255)) return nullptr;
+        if (const Property* p = moreGet(*more, o, absent); p || absent) {
+            noteLookup("get: by the other caches", nullptr, nullptr);
+            return p;
+        }
+        if (more->givenUp() && (more->tries++ & 255)) {
+            noteLookup("get: place given up", o, &key);
+            return nullptr;
+        }
     }
     VmCode::MoreGets::Way w;
     if (!findWay(o, key, w)) {
+        noteLookup("get: shapes can't say", o, &key);
         VmCode::MoreGets& m = moreOf(code, at);
         ++m.tries;
         ++m.fails;
         return nullptr;
     }
     if (more) ++more->tries;
+    noteLookup(more ? "get: new way at a place with others" : "get: new way", o, &key);
     // New here. The first cache (the machine code's own) has the newest find when it can
     // hold it (as close as two prototypes up); what it had goes in the others.
     if (!w.absent && w.n <= 3) {
@@ -2738,7 +2801,11 @@ struct JitHelpers {
                 // on the way): by the walk up the chain, where that calls nothing.
                 Value got;
                 bool found;
-                if (!plainLookup(from, *m->key, true, &got, found)) return false;
+                if (!plainLookup(from, *m->key, true, &got, found)) {
+                    noteLookup("get: machine code gave up", from, m->key.get());
+                    return false;
+                }
+                noteLookup("get: machine code walked up", from, m->key.get());
                 c.r[o[1]] = got;
                 return true;
             }
@@ -3668,6 +3735,7 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                             }
                         }
                         if (!m->key) m->key = std::make_unique<PropertyKey>(m->str);
+                        noteLookup("get: the slow way", r[o[2]].isObject() ? r[o[2]].asObject() : nullptr, m->key.get(), &r[o[2]]);
                         r[o[1]] = rt_.get(r[o[2]], *m->key);
                         pc += 4;
                         break;
@@ -3725,6 +3793,7 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                         }
                         if (!m->key) m->key = std::make_unique<PropertyKey>(m->str);
                         const Shape* before = obj ? obj->shape() : nullptr;
+                        noteLookup(obj && o[2] < code.set_cache.size() && code.set_cache[o[2]].shape ? "set: the slow way, cache on another" : "set: the slow way", obj, m->key.get(), &r[o[1]]);
                         rt_.set(r[o[1]], *m->key, r[o[3]], strict);
                         // What it found, or what it added, kept for the next time.
                         if (obj && obj->shape() && !obj->ownLater() && shapeKey(*m->key) &&
