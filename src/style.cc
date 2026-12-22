@@ -8123,6 +8123,10 @@ StyledDocument::StyledDocument(const Document& doc, css::MediaContext media, con
     : media_(media), measure_ch_(measure_ch), forms_(forms) {
     StyleResolver resolver(doc, *this, loader, previous);
     resolver.run();
+    // What's in each element, as worked out here, for the next restyle in part: without it
+    // that one worked it all out again (youtube.com, styled whole each time a script put
+    // elements in, then in part: two thirds of each restyle in part, 3-4 ms).
+    under_ = resolver.under_;
     if (previous) checkReuse(doc, loader);
 }
 
