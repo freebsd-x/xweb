@@ -94,6 +94,10 @@ struct VmCode {
         const Shape* up2 = nullptr;        // that one's prototype's
         uint32_t depth = 0;                // 0: own, 1, 2
         uint32_t slot = 0;
+        // The key is one a script function makes its own of later (length, name...): an
+        // object on the way that hasn't yet can't be answered for by its shape. (For any
+        // other key one that hasn't is as its shape says: it has nothing else.)
+        bool lazy = false;
         // A set that added the key: the receiver's shape after (shape before), its chain's.
         const Shape* added = nullptr;
         const Shape* chain[3] = {};
@@ -2296,10 +2300,11 @@ bool shapeKey(const PropertyKey& k) {
 // Where key is, from o up at most two prototypes, by shapes: the cache to keep.
 bool fillGet(VmCode::PropCache& c, Object* o, const PropertyKey& key) {
     const size_t h = Object::keyHash(key);
+    const bool lazy = Object::isFunctionsOwn(key);
     const Shape* shapes[3] = {};
     Object* cur = o;
     for (uint32_t d = 0; d < 3 && cur; ++d, cur = cur->prototype) {
-        if (!cur->shape() || cur->ownLater()) return false;
+        if (!cur->shape() || (lazy && cur->ownLater())) return false;
         shapes[d] = cur->shape();
         if (const ptrdiff_t at = cur->shape()->find(key, h); at >= 0) {
             // (A private accessor with no getter is an error, Runtime::get's to give.)
@@ -2309,6 +2314,7 @@ bool fillGet(VmCode::PropCache& c, Object* o, const PropertyKey& key) {
             c.up2 = shapes[2];
             c.depth = d;
             c.slot = static_cast<uint32_t>(at);
+            c.lazy = lazy;
             return true;
         }
     }
@@ -2317,14 +2323,14 @@ bool fillGet(VmCode::PropCache& c, Object* o, const PropertyKey& key) {
 
 // The property a cache says o's key is, if it still is.
 inline Property* cachedGet(const VmCode::PropCache& c, Object* o) {
-    if (o->shape() != c.shape || !c.shape || o->ownLater()) return nullptr;
+    if (o->shape() != c.shape || !c.shape || (c.lazy && o->ownLater())) return nullptr;
     Object* h = o;
     if (c.depth >= 1) {
         h = h->prototype;
-        if (!h || h->shape() != c.up1 || h->ownLater()) return nullptr;
+        if (!h || h->shape() != c.up1 || (c.lazy && h->ownLater())) return nullptr;
         if (c.depth == 2) {
             h = h->prototype;
-            if (!h || h->shape() != c.up2 || h->ownLater()) return nullptr;
+            if (!h || h->shape() != c.up2 || (c.lazy && h->ownLater())) return nullptr;
         }
     }
     return &h->slot(c.slot);
@@ -2420,7 +2426,8 @@ Object* newThis(Runtime& rt, VmCode& code, Object* new_target) {
 bool plainLookup(Object* o, const PropertyKey& key, bool want_value, Value* out, bool& found) {
     int depth = 0;
     for (Object* cur = o; cur; cur = cur->prototype) {
-        if (++depth > 64 || cur->cls == ObjectClass::Proxy || cur->ownLater() || cur->cls == ObjectClass::Arguments) return false;
+        // (One with its own made later has none but those: any other key isn't its own.)
+        if (++depth > 64 || cur->cls == ObjectClass::Proxy || (cur->ownLater() && Object::isFunctionsOwn(key)) || cur->cls == ObjectClass::Arguments) return false;
         if (!key.isSymbol()) {
             if (cur->cls == ObjectClass::TypedArray || cur->cls == ObjectClass::String) return false;
             if (cur->cls == ObjectClass::Array || !cur->elements.empty()) {

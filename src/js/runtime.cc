@@ -153,21 +153,41 @@ size_t Object::keyHash(const PropertyKey& k) noexcept {
 
 // ── Shapes ──
 
-void Shape::build() const {
-    if (keys_.size() == count_) return;
-    keys_.assign(count_, nullptr);
-    size_t i = count_;
-    for (const Shape* s = this; s && s->count_; s = s->parent_) keys_[--i] = &s->key_;
-    if (count_ > 8) {
-        size_t cap = 32;
-        while (cap < size_t{count_} * 2) cap *= 2;
-        idx_.assign(cap, 0);
-        for (uint32_t k = 0; k < count_; ++k) {
-            size_t j = Object::keyHash(*keys_[k]) & (cap - 1);
-            while (idx_[j]) j = (j + 1) & (cap - 1);
-            idx_[j] = k + 1;
-        }
+void Shape::Table::index() {
+    size_t cap = 32;
+    while (cap < keys.size() * 2) cap *= 2;
+    idx.assign(cap, 0);
+    for (uint32_t k = 0; k < keys.size(); ++k) {
+        size_t j = Object::keyHash(*keys[k]) & (cap - 1);
+        while (idx[j]) j = (j + 1) & (cap - 1);
+        idx[j] = k + 1;
     }
+}
+
+void Shape::build() const {
+    if (table_) return;   // (its first count_ never change: a table only grows past them)
+    // The one before it ends its table: this one's key goes on the end of it.
+    if (parent_ && parent_->table_ && parent_->table_->keys.size() == parent_->count_) {
+        table_ = parent_->table_;
+        Table& t = *table_;
+        t.keys.push_back(&key_);
+        if (t.keys.size() <= 8) return;
+        if (t.idx.size() < t.keys.size() * 2) {
+            t.index();
+        } else {
+            const size_t mask = t.idx.size() - 1;
+            size_t j = Object::keyHash(key_) & mask;
+            while (t.idx[j]) j = (j + 1) & mask;
+            t.idx[j] = count_;
+        }
+        return;
+    }
+    table_ = std::make_shared<Table>();
+    Table& t = *table_;
+    t.keys.assign(count_, nullptr);
+    size_t i = count_;
+    for (const Shape* s = this; s && s->count_; s = s->parent_) t.keys[--i] = &s->key_;
+    if (count_ > 8) t.index();
 }
 
 ptrdiff_t Shape::find(const PropertyKey& key, size_t hash) const {
@@ -180,11 +200,13 @@ ptrdiff_t Shape::find(const PropertyKey& key, size_t hash) const {
         return -1;
     }
     build();
-    const size_t mask = idx_.size() - 1;
+    const Table& t = *table_;
+    const size_t mask = t.idx.size() - 1;
     for (size_t j = hash & mask;; j = (j + 1) & mask) {
-        const uint32_t at = idx_[j];
+        const uint32_t at = t.idx[j];
         if (!at) return -1;
-        const PropertyKey& k = *keys_[at - 1];
+        if (at > count_) continue;   // a later shape's on the same line (not this one's)
+        const PropertyKey& k = *t.keys[at - 1];
         if (Object::keyHash(k) == hash && k == key) return at - 1;
     }
 }

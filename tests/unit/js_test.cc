@@ -1633,3 +1633,37 @@ TEST(Js, BodiesReadAgain) {
     EXPECT_EQ(run("function f() { " + pad + " let a; let a }").substr(0, 19), "throws: SyntaxError");
     EXPECT_EQ(run("function f(n) { " + pad + " return n ? f(n - 1) + 1 : 0 } f(2000)"), "2000");
 }
+
+// Objects with hundreds of keys keep a shape (big prototypes: their lookups remembered),
+// and shapes along one line share their key list: each finds only its own, in order,
+// however the objects made along it interleave or branch off it.
+TEST(Js, ManyKeysShareOneLine) {
+    EXPECT_EQ(run("const a = {}, b = {};"
+                  " for (let i = 0; i < 600; ++i) { a['k' + i] = i; if (i < 300) b['k' + i] = -i; }"
+                  " const c = {}; for (let i = 0; i < 20; ++i) c['k' + i] = i; c.other = 1; c.k20 = 'x';"
+                  " function get(o, k) { return o[k]; } let sum = 0;"
+                  " for (let i = 0; i < 600; ++i) sum += a['k' + i];"
+                  " const proto = {}; for (let i = 0; i < 400; ++i) proto['m' + i] = function () { return i; };"
+                  " const kid = Object.create(proto); let calls = 0; for (let r = 0; r < 3; ++r) for (let i = 0; i < 400; i += 7) calls += kid['m' + i]();"
+                  " delete a.k5;"
+                  " [sum, b.k299, b.k300, 'k400' in b, Object.keys(b).length, Object.keys(a).length, a.k5, a.k599,"
+                  "  Object.keys(c).slice(19).join(), c.k20, c.k21, get(a, 'k10'), get(b, 'k10'), get(c, 'k10'), calls].join(' ')"),
+              "179700 -299  false 300 599  599 k19,other,k20 x  10 -10 10 34713");
+}
+
+// A function whose own length, name and prototype aren't made yet: lookups of anything
+// else through it are remembered, and its own are still there when asked for, wherever
+// the lookups that came before were remembered.
+TEST(Js, LookupsPastFunctionsNotMadeYet) {
+    EXPECT_EQ(run("class P { static s() { return 2; } } class C extends P {}"
+                  " function read(o, k) { return o[k]; } function named(f) { return f.name + f.length; }"
+                  " let calls = 0, statics = 0, names = '';"
+                  " for (let i = 0; i < 50; ++i) {"
+                  "   const f = new Function('a', 'b', 'return a + b');"
+                  "   calls += f.call(null, i, 1); statics += C.s();"
+                  "   const g = function gee(x) {}; read(g, 'apply'); read(g, 'bind');"
+                  "   if (i % 10 === 0) names += named(g) + read(g, 'name') + read(g, 'length') + typeof read(g, 'prototype') + ',';"
+                  " }"
+                  " [calls, statics, names, Object.getOwnPropertyNames(function h(a) {}).sort().join()].join(' ')"),
+              "1275 100 gee1gee1object,gee1gee1object,gee1gee1object,gee1gee1object,gee1gee1object, arguments,caller,length,name,prototype");
+}

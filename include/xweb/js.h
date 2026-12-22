@@ -317,7 +317,7 @@ public:
     Shape(const Shape&) = delete;
     Shape& operator=(const Shape&) = delete;
     [[nodiscard]] uint32_t count() const noexcept { return count_; }
-    [[nodiscard]] const PropertyKey& keyAt(size_t i) const { build(); return *keys_[i]; }
+    [[nodiscard]] const PropertyKey& keyAt(size_t i) const { build(); return *table_->keys[i]; }
     // Where a key is (-1: not here). `hash`: Object::keyHash's.
     [[nodiscard]] ptrdiff_t find(const PropertyKey& key, size_t hash) const;
     // This one with `key` added; null when there'd be too many (then the object holds
@@ -327,7 +327,9 @@ public:
     // Whether any of its keys is a symbol (the collector marks those; when none is, it
     // needn't list the keys at all).
     [[nodiscard]] bool symbolKeys() const noexcept { return symbol_keys_; }
-    static constexpr uint32_t kMaxKeys = 64;
+    // (A page's big prototypes and the like have hundreds: past this many keys an object
+    // holds its own, and no lookup on it or through it is remembered.)
+    static constexpr uint32_t kMaxKeys = 1024;
     static constexpr uint32_t kMaxFirstKeys = 8192;
     static constexpr uint32_t kMaxSecondKeys = 2048;
 
@@ -338,8 +340,15 @@ private:
     uint32_t count_ = 0;
     bool symbol_keys_ = false;
     // Its keys in order, and an index of them when there are many: made when first asked.
-    mutable std::vector<const PropertyKey*> keys_;
-    mutable std::vector<uint32_t> idx_;
+    // Shared along a line of shapes, each one more key: each shape's are the first
+    // count_, and the one at the line's end adds its own to it (an object with n keys,
+    // made one by one, would otherwise leave n lists and indexes of up to n each).
+    struct Table {
+        std::vector<const PropertyKey*> keys;
+        std::vector<uint32_t> idx;   // positions in keys (plus one; 0 is empty), by hash
+        void index();
+    };
+    mutable std::shared_ptr<Table> table_;
     std::vector<std::pair<size_t, std::unique_ptr<Shape>>> next_;   // by the key's hash
     std::vector<uint32_t> next_idx_;   // next_ by hash (index + 1), once there are many
 };
@@ -513,6 +522,8 @@ public:
     [[nodiscard]] size_t shapedCount() const noexcept { return values_.size(); }
     // Some of its own not made yet (a script function's length, name...).
     [[nodiscard]] bool ownLater() const noexcept { return later_ != nullptr; }
+    // A key that's among those (it has none else of its own till they're made).
+    [[nodiscard]] static bool isFunctionsOwn(const PropertyKey& key) noexcept;
     bool remove(const PropertyKey& key);
     [[nodiscard]] std::vector<PropertyKey> ownKeys() const;   // indexes, strings, then symbols, as the spec orders them
 
@@ -603,7 +614,6 @@ private:
     }
     Runtime* later_ = nullptr;
     void makeOwn() const;   // those put off
-    [[nodiscard]] static bool isFunctionsOwn(const PropertyKey& key) noexcept;
     static constexpr uint8_t kTombstone = 0xFF;
     static constexpr size_t kScanMax = 8;
     [[nodiscard]] ptrdiff_t find(const PropertyKey& key) const noexcept { return find(key, 0, false); }
