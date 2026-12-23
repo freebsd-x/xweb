@@ -1,5 +1,6 @@
 #include "xweb/picture.h"
 #include "xweb/layout.h"
+#include "xweb/node_map.h"
 #include "xweb/forms.h"
 
 #include <algorithm>
@@ -13,6 +14,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <span>
 #include <string>
 
 namespace fbx::xweb {
@@ -55,24 +57,34 @@ struct ClipsAround {
 };
 
 struct Box {
+    // What every walk of the tree asks, together at the front: a page has ten thousand
+    // boxes, and waiting for them to come from memory is most of painting them.
     BoxKind kind = BoxKind::Block;
+    bool flex_item = false;        // or a grid item
+    bool synthetic = false;        // a pseudo-element's image: its node is the layout's own, not the page's
+    bool deferred_inline = false;   // a positioned inline's text with a z-index, painted in its layer
+    bool picture_inside = false;   // the picture inside a positioned or floated replaced element's block:
+                                   // its style is the element's, but it's in flow in that block
+    bool kept_whole = false;       // kept from the last layout with all that's in it, till it's kept for the next
+    uint32_t tree_index = 0;       // where it comes in the box tree, depth first (paint order's tie-break)
     const Node* node = nullptr;
-    std::pair<float, float> laid_out_for{-1, -1};   // absolutely positioned: the containing block it was sized for
     const ComputedStyle* style = nullptr;
     std::vector<std::unique_ptr<Box>> kids;
-    std::string text;              // Text
-    std::string alt;               // Replaced with no image
-
-    // Used values
     float x = 0, y = 0;            // border box, relative to the parent's content box
+    // Used values
     float width = 0, height = 0;   // content box
     float margin[4] = {0, 0, 0, 0};
     float padding[4] = {0, 0, 0, 0};
     float border[4] = {0, 0, 0, 0};
+    uint64_t print = 0;   // of what it was made from (see LayoutState)
+    uint32_t boxes_in = 0;         // how many boxes it is, with all in it (as last numbered)
+    uint32_t prints_in = 0;        // how many of those are elements' own (LayoutState's `boxes`), as last kept
+    std::string text;              // Text
+    std::string alt;               // Replaced with no image
+    std::pair<float, float> laid_out_for{-1, -1};   // absolutely positioned: the containing block it was sized for
     float margin_top_outer = 0, margin_bottom_outer = 0;   // after collapsing with children
     bool collapses_through = false;
     bool collapsed_border = false; // a table with border-collapse: edges are shared
-    bool flex_item = false;        // or a grid item
     float measured_width = -1, measured_height = 0;   // a grid item's natural height at that width
     float laid_width = -1, laid_height = -2;          // what it was last laid out at; -1 height is auto
     bool anonymous_table_part = false;
@@ -89,12 +101,7 @@ struct Box {
     int list_number = 0;
     const Box* deco_parent = nullptr;   // an inline: the next out
     float inline_extent = 0;       // how far its widest line reaches, closing padding included
-    bool synthetic = false;        // a pseudo-element's image: its node is the layout's own, not the page's
-    bool deferred_inline = false;   // a positioned inline's text with a z-index, painted in its layer
     float own_height = -1;          // the definite height layoutContents was given, if any
-    bool picture_inside = false;   // the picture inside a positioned or floated replaced element's block:
-                                   // its style is the element's, but it's in flow in that block
-    uint32_t tree_index = 0;       // where it comes in the box tree, depth first (paint order's tie-break)
     // An inline made a block for the block inside it, or an anonymous block: in CSS
     // neither is anyone's containing block, so percentage heights inside it are of its own
     // containing block's (a <picture> around an <img> at height: 100%: airbnb.com's cards).
@@ -115,7 +122,6 @@ struct Box {
         float out_margin[4] = {}, out_padding[4] = {}, out_border[4] = {};
         bool out_through = false;
     } laid;
-    uint64_t print = 0;   // of what it was made from (see LayoutState)
     // Its style is its element's own (1), its ::before's (2) or ::after's (3), or another
     // (0: an anonymous box's, made from its parent's): to be painted again with what it is now.
     uint8_t style_kind = 0;
@@ -480,16 +486,8 @@ public:
         root->x = root->margin[Left];
         const float root_y = root->margin_top_outer;
         record(*root, root->x, root_y);
-        {
-            uint32_t next = 0;
-            std::vector<Box*> todo{root.get()};
-            while (!todo.empty()) {
-                Box* b = todo.back();
-                todo.pop_back();
-                b->tree_index = next++;
-                for (auto it = b->kids.rbegin(); it != b->kids.rend(); ++it) todo.push_back(it->get());
-            }
-        }
+        // (Painted again: the same boxes, numbered already.)
+        if (!repainting_) numberBoxes(*root, 0);
         paintContents(*root, root->x, root_y, viewport, 1.0f);
         flushPositioned();
         placeBelowContent();
@@ -513,6 +511,17 @@ public:
     }
 
 private:
+    // Each box's tree_index, from `next` on; the next one after. (Those kept with all in
+    // them, and as many boxes before them as there were, have theirs.)
+    static uint32_t numberBoxes(Box& b, uint32_t next) {
+        if (b.kept_whole && b.boxes_in && b.tree_index == next) return next + b.boxes_in;
+        b.tree_index = next;
+        uint32_t after = next + 1;
+        for (const auto& k : b.kids) after = numberBoxes(*k, after);
+        b.boxes_in = after - next;
+        return after;
+    }
+
     bool places_only_ = false;
     using Rect = PaintRect;
 
@@ -524,6 +533,7 @@ private:
     int measuring_cells_ = 0;   // a table's cells' min-content being measured (pictures keep their % max-width out)
     void startKeeping(const Node* root_el);
     void keepFor(std::unique_ptr<Box> root);
+    uint32_t noteBoxes(std::unique_ptr<Box>* b, const Node* in, bool all);
     uint64_t printOf(const Node* el);
     bool overflowIsViewports(const Node* n) const;
     std::unique_ptr<Box> kept(const Node* el, const ComputedStyle& parent);
@@ -6319,7 +6329,7 @@ private:
     }
     ClipsOpened openClips(const std::vector<Rect>& all) {
         const size_t outside = clipsOutsideTransform(all);
-        const std::vector<Rect> clips(all.begin() + static_cast<std::ptrdiff_t>(outside), all.end());
+        const std::span<const Rect> clips = std::span(all).subspan(outside);
         auto& ops = out_->ops;
         size_t same = 0;
         if (closed_at_ == ops.size())
@@ -6339,7 +6349,7 @@ private:
         return {ops.size(), clips.size() - same, below_content_.size(), positioned_.size(), outside};
     }
     void closeClips(const std::vector<Rect>& all, const ClipsOpened& opened) {
-        const std::vector<Rect> clips(all.begin() + static_cast<std::ptrdiff_t>(std::min(opened.outside, all.size())), all.end());
+        const std::span<const Rect> clips = std::span(all).subspan(std::min(opened.outside, all.size()));
         auto& ops = out_->ops;
         size_t open = clips.size();
         // (Not where something's to go in between later.)
@@ -6358,15 +6368,14 @@ private:
         // by the same rule: an absolute ad inside a z-index:auto wrapper goes under a later
         // z-index:1 sibling of the wrapper, not over it (Ruliweb's page was covered).
         const auto later = [](const Positioned& a, const Positioned& b) {
-            const int za = a.box->style->z_index, zb = b.box->style->z_index;
-            if (za != zb) return za > zb;
-            return a.box->tree_index != b.box->tree_index ? a.box->tree_index > b.box->tree_index : a.order > b.order;
+            if (a.z != b.z) return a.z > b.z;
+            return a.tree != b.tree ? a.tree > b.tree : a.order > b.order;
         };
         std::make_heap(positioned_.begin(), positioned_.end(), later);
         size_t safety = 0;
         while (!positioned_.empty() && safety++ < 100000) {
             std::pop_heap(positioned_.begin(), positioned_.end(), later);
-            const Positioned p = std::move(positioned_.back());
+            Positioned p = std::move(positioned_.back());
             positioned_.pop_back();
             // One that's a stacking context of its own paints its positioned descendants
             // inside it, whatever their z-index: all of it at its own level (netflix.com's
@@ -6415,8 +6424,7 @@ private:
                 }
                 if (p.in_flow) {
                     const ClipsOpened opened = openClips(p.clips);
-                    const std::vector<Rect> saved = std::move(clip_stack_);
-                    clip_stack_ = p.clips;
+                    clip_stack_.swap(p.clips);   // (till it's painted: what's put on is taken off again)
                     const size_t saved_depth = cb_clip_depth_;
                     cb_clip_depth_ = clip_stack_.size();
                     // Sticky, at the top (not inside a transform, which it'd stick to instead).
@@ -6438,7 +6446,7 @@ private:
                     }
                     flushOwn();
                     if (pinned) endPin();
-                    clip_stack_ = saved;
+                    clip_stack_.swap(p.clips);
                     cb_clip_depth_ = saved_depth;
                     closeClips(p.clips, opened);
                     if (below) {
@@ -6466,8 +6474,7 @@ private:
                 // transform inside those: the clips aren't turned with it (a rotated ::after
                 // in an overflow: hidden banner, yes24.com's, showed below the banner).
                 const ClipsOpened opened = openClips(p.clips);
-                const std::vector<Rect> saved = std::move(clip_stack_);
-                clip_stack_ = p.clips;
+                clip_stack_.swap(p.clips);   // (till it's painted: what's put on is taken off again)
                 const size_t saved_depth = cb_clip_depth_;
                 cb_clip_depth_ = clip_stack_.size();
                 // Fixed: where it is on the screen however the page is scrolled.
@@ -6484,7 +6491,7 @@ private:
                 ended();
                 flushOwn();
                 if (pinned) endPin();
-                clip_stack_ = saved;
+                clip_stack_.swap(p.clips);
                 cb_clip_depth_ = saved_depth;
                 closeClips(p.clips, opened);
                 if (below) {
@@ -6548,6 +6555,9 @@ private:
         bool in_flow = false;
         float parent_w = -1;   // (in flow: the width its relative offsets' percentages are of)
         float parent_bottom = 0;   // (in flow: its parent's content box's bottom, as far as a sticky box sticks)
+        // (Its place in the order, at hand: sorting asked each one's style and box.)
+        int z = box->style->z_index;
+        uint32_t tree = box->tree_index;
     };
     // A negative z-index box's paint, to go in under its stacking context's content.
     struct BelowContent {
@@ -6572,7 +6582,7 @@ private:
     float vw_, vh_;
     std::deque<ComputedStyle> anon_styles_;
     LayoutState* state_ = nullptr;
-    std::unordered_map<const Node*, uint64_t> prints_;
+    NodeMap<uint64_t> prints_;
     std::deque<Node> synthetic_nodes_;   // pseudo-elements' pictures, for this layout only
     PageLayout* out_ = nullptr;
     const Box* skip_background_ = nullptr;
@@ -6620,7 +6630,7 @@ struct LayoutState::Impl {
     const Document* doc = nullptr;
     std::unique_ptr<Box> root;
     // Each element's box, where it's held; taken from there when it's kept.
-    std::unordered_map<const Node*, std::unique_ptr<Box>*> boxes;
+    NodeMap<std::unique_ptr<Box>*> boxes;
     bool unknown_styles = false;   // a box whose style isn't known to be any element's (repaint can't)
     std::deque<ComputedStyle> anon_styles;
     std::deque<Node> synthetic_nodes;
@@ -6656,6 +6666,15 @@ bool Layouter::overflowIsViewports(const Node* n) const {
     return rs && !rs->overflow_clip;
 }
 
+// The HTML elements laid out by more than their style: by attributes, or a picture.
+static bool madeByAttributes(std::string_view n) {
+    static constexpr std::string_view kThem[] = {"li", "ol", "ul", "td", "th", "table", "tr", "col", "colgroup", "details", "a", "option", "optgroup",
+                                                 "button", "label", "br", "hr", "img", "video", "canvas", "iframe", "embed", "object", "input",
+                                                 "textarea", "select", "progress", "meter", "svg", "source", "picture"};
+    if (n == "div" || n == "span" || n == "p") return false;   // (most of a page)
+    return std::find(std::begin(kThem), std::end(kThem), n) != std::end(kThem);
+}
+
 uint64_t Layouter::printOf(const Node* el) {
     const auto mix = [](uint64_t h, uint64_t v) {
         h = (h ^ v) * 0x9E3779B97F4A7C15ull;
@@ -6664,14 +6683,12 @@ uint64_t Layouter::printOf(const Node* el) {
     struct Walk {
         const Node* el;
         uint64_t h;
-        std::vector<const Node*> kids;
-        size_t next = 0;
+        size_t first, next, end;   // its children, in `kids`
         bool whole;   // all in it counts, shown or not (a <select>'s options, an <svg>)
     };
-    const auto own = [&](const Node* n, bool whole) {
+    const auto own = [&](const Node* n, const ComputedStyle* st, bool whole) {
         uint64_t h = mix(0x1F83, reinterpret_cast<uintptr_t>(n));
         h = mix(h, reinterpret_cast<uintptr_t>(n->attrs.data()) + n->attrs.size());
-        const ComputedStyle* st = styles_.styleOf(n);
         h = mix(h, reinterpret_cast<uintptr_t>(st));
         const ComputedStyle *before = styles_.beforeOf(n), *after = styles_.afterOf(n);
         h = mix(h, reinterpret_cast<uintptr_t>(before));
@@ -6691,10 +6708,7 @@ uint64_t Layouter::printOf(const Node* el) {
         };
         for (const ComputedStyle* p : {before, after})
             if (p && !p->content_image.empty()) picture(p->content_image);
-        static const std::unordered_set<std::string> kByAttributes = {"li", "ol", "ul", "td", "th", "table", "tr", "col", "colgroup", "details", "a", "option", "optgroup",
-                                                                      "button", "label", "br", "hr", "img", "video", "canvas", "iframe", "embed", "object", "input",
-                                                                      "textarea", "select", "progress", "meter", "svg", "source", "picture"};
-        if (whole || n->ns != Namespace::Html || kByAttributes.count(n->name)) {
+        if (whole || n->ns != Namespace::Html || madeByAttributes(n->name)) {
             for (const Attribute& a : n->attrs) {
                 h = mix(h, std::hash<std::string>{}(a.name));
                 h = mix(h, std::hash<std::string>{}(a.value));
@@ -6716,27 +6730,38 @@ uint64_t Layouter::printOf(const Node* el) {
         }
         return h;
     };
+    // (Every element of the page is asked this at each layout: its children go on one list,
+    // not one of its own each.)
     std::vector<Walk> stack;
+    std::vector<const Node*> kids, composed;
     const auto enter = [&](const Node* n, bool whole) {
         whole = whole || (n->ns == Namespace::Svg) || n->isHtml("select") || n->isHtml("textarea") || n->isHtml("object");
-        Walk w{n, own(n, whole), {}, 0, whole};
-        // (What isn't shown has no boxes, whatever's in it.)
         const ComputedStyle* st = styles_.styleOf(n);
-        if (whole || (st && st->display != Display::None)) composedChildren(n, w.kids);
-        stack.push_back(std::move(w));
+        const size_t first = kids.size();
+        // (What isn't shown has no boxes, whatever's in it.)
+        if (whole || (st && st->display != Display::None)) {
+            if (n->shadow_root || n->isHtml("slot")) {
+                composedChildren(n, composed);
+                kids.insert(kids.end(), composed.begin(), composed.end());
+            } else {
+                kids.insert(kids.end(), n->children.begin(), n->children.end());
+            }
+        }
+        stack.push_back({n, own(n, st, whole), first, first, kids.size(), whole});
     };
     enter(el, false);
     uint64_t result = 0;
     while (!stack.empty()) {
         Walk& w = stack.back();
-        if (w.next < w.kids.size()) {
-            const Node* c = w.kids[w.next++];
+        if (w.next < w.end) {
+            const Node* c = kids[w.next++];
             if (c->type == NodeType::Text) w.h = mix(mix(w.h, reinterpret_cast<uintptr_t>(c)), std::hash<std::string>{}(c->data));
             else if (c->isElement()) enter(c, w.whole);
             continue;
         }
-        result = mix(w.h, w.kids.size());
+        result = mix(w.h, w.end - w.first);
         prints_[w.el] = result;
+        kids.resize(w.first);
         stack.pop_back();
         if (!stack.empty()) stack.back().h = mix(stack.back().h, result);
     }
@@ -7061,7 +7086,7 @@ bool Layouter::patchMoved(PageLayout& page, const std::vector<const Box*>& boxes
         // Something in it painted elsewhere (positioned, below its content, a float put off):
         // the page, which has that where it was.
         const bool left_over = positioned_.size() != positioned || below_content_.size() != below || pending_floats_.size() != floats;
-        positioned_.resize(std::min(positioned_.size(), positioned));
+        if (positioned_.size() > positioned) positioned_.erase(positioned_.begin() + static_cast<std::ptrdiff_t>(positioned), positioned_.end());
         below_content_.resize(std::min(below_content_.size(), below));
         pending_floats_.resize(std::min(pending_floats_.size(), floats));
         if (left_over) return no("something in it painted elsewhere");
@@ -7249,6 +7274,8 @@ std::unique_ptr<Box> Layouter::kept(const Node* el, const ComputedStyle& parent)
     const auto it = st.boxes.find(el);
     if (it != st.boxes.end() && *it->second && (*it->second)->print == printFor(el, parent)) {
         std::unique_ptr<Box> b = std::move(*it->second);
+        st.boxes.erase(el);   // (held elsewhere now: said again by keepFor)
+        b->kept_whole = true;
         // What its parent makes of it, it makes again.
         b->quirky_no_top_margin = b->quirky_no_bottom_margin = false;
         b->laid_width = b->measured_width = -1;
@@ -7271,47 +7298,78 @@ void Layouter::keepFor(std::unique_ptr<Box> root) {
         st.alive = styles_.keepAlive();
         return;
     }
-    st.boxes.clear();
+    // What's kept whole is as it was in here too, but for where its own box is held: only
+    // the rest is gone through, and those of the last layout's not kept are taken out. (A
+    // page laid out again for one line of text did all of its ten thousand boxes.)
+    bool all = st.unknown_styles || !st.root;
+    if (!all) {
+        std::vector<std::unique_ptr<Box>*> gone{&st.root};
+        while (!gone.empty()) {
+            std::unique_ptr<Box>* const b = gone.back();
+            gone.pop_back();
+            if (!*b) continue;   // (kept)
+            if ((*b)->print && (*b)->node)
+                if (const auto it = st.boxes.find((*b)->node); it != st.boxes.end() && it->second == b) st.boxes.erase((*b)->node);
+            for (auto& k : (*b)->kids) gone.push_back(&k);
+        }
+    }
     st.unknown_styles = false;
     st.root = std::move(root);   // (the last one's go, those not kept)
     st.root->up = nullptr;
-    // (Each with the element it's in: a pseudo-element's box, and text's, have no element of
-    // their own.)
-    std::vector<std::pair<std::unique_ptr<Box>*, const Node*>> todo{{&st.root, nullptr}};
-    while (!todo.empty()) {
-        auto [b, in] = todo.back();
-        todo.pop_back();
-        for (const auto& k : (*b)->kids) k->up = b->get();
-        // (An element's own box is the outermost of those that are its.)
-        if ((*b)->print && (*b)->node) st.boxes.emplace((*b)->node, b);
-        Box& k = **b;
-        if (k.node && k.node->isElement() && !k.synthetic) in = k.node;
-        k.style_kind = 0;
-        k.style_of = nullptr;
-        if (in && k.style && !k.synthetic && !k.style->anonymous) {
-            if (k.style == styles_.styleOf(in)) k.style_kind = 1;
-            else if (k.style == styles_.beforeOf(in)) k.style_kind = 2;
-            else if (k.style == styles_.afterOf(in)) k.style_kind = 3;
-            if (k.style_kind) k.style_of = in;
-        }
-        // A document's style that isn't that element's: whose it is, further out (text in a
-        // display: contents element, whose box is its parent's); none found, it can't be painted
-        // again (its style would be the last document's, gone with it).
-        if (!k.style_kind && k.style && !k.style->anonymous && !k.synthetic) {
-            int up = 0;
-            for (const Node* p = k.node ? k.node : in; p && up < 8 && !k.style_kind; p = p->parent, ++up) {
-                if (!p->isElement()) continue;
-                if (k.style == styles_.styleOf(p)) k.style_kind = 1;
-                else if (k.style == styles_.beforeOf(p)) k.style_kind = 2;
-                else if (k.style == styles_.afterOf(p)) k.style_kind = 3;
-                if (k.style_kind) k.style_of = p;
-            }
-            if (!k.style_kind) k.style_kind = 4;
-        }
-        if (k.style_kind == 4) st.unknown_styles = true;
-        for (auto it = (*b)->kids.rbegin(); it != (*b)->kids.rend(); ++it) todo.push_back({&*it, in});
+    if (!all && noteBoxes(&st.root, nullptr, false) == st.boxes.size()) {
+        st.alive = styles_.keepAlive();
+        return;
     }
+    // (Or all afresh: the first time, or if they don't add up.)
+    st.boxes.clear();
+    noteBoxes(&st.root, nullptr, true);
     st.alive = styles_.keepAlive();
+}
+
+// What's kept of a box just laid out and those in it, for the next layout: where each
+// element's own is held, the box it's in, and whose style each has. How many elements' own
+// there are. Those kept whole have all that already, unless `all` are to be gone through.
+// `in`: the element it's in.
+uint32_t Layouter::noteBoxes(std::unique_ptr<Box>* b, const Node* in, bool all) {
+    LayoutState::Impl& st = *state_->impl;
+    Box& k = **b;
+    const bool whole = k.kept_whole;
+    k.kept_whole = false;
+    // (An element's own box is the outermost of those that are its.)
+    const bool own = k.print && k.node;
+    if (own) st.boxes.emplace(k.node, b);
+    if (whole && !all && k.prints_in) return k.prints_in;
+    // (A pseudo-element's box, and text's, have no element of their own.)
+    if (k.node && k.node->isElement() && !k.synthetic) in = k.node;
+    k.style_kind = 0;
+    k.style_of = nullptr;
+    if (in && k.style && !k.synthetic && !k.style->anonymous) {
+        if (k.style == styles_.styleOf(in)) k.style_kind = 1;
+        else if (k.style == styles_.beforeOf(in)) k.style_kind = 2;
+        else if (k.style == styles_.afterOf(in)) k.style_kind = 3;
+        if (k.style_kind) k.style_of = in;
+    }
+    // A document's style that isn't that element's: whose it is, further out (text in a
+    // display: contents element, whose box is its parent's); none found, it can't be painted
+    // again (its style would be the last document's, gone with it).
+    if (!k.style_kind && k.style && !k.style->anonymous && !k.synthetic) {
+        int up = 0;
+        for (const Node* p = k.node ? k.node : in; p && up < 8 && !k.style_kind; p = p->parent, ++up) {
+            if (!p->isElement()) continue;
+            if (k.style == styles_.styleOf(p)) k.style_kind = 1;
+            else if (k.style == styles_.beforeOf(p)) k.style_kind = 2;
+            else if (k.style == styles_.afterOf(p)) k.style_kind = 3;
+            if (k.style_kind) k.style_of = p;
+        }
+        if (!k.style_kind) k.style_kind = 4;
+    }
+    if (k.style_kind == 4) st.unknown_styles = true;
+    uint32_t n = own;
+    for (auto& kid : k.kids) {
+        kid->up = &k;
+        n += noteBoxes(&kid, in, all);
+    }
+    return k.prints_in = n;
 }
 
 // XWEB_CHECK_LAYOUT=1: each layout that kept anything compared with one that didn't.

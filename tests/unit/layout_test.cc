@@ -2080,6 +2080,71 @@ TEST(Keep, MovedBoxesInClipsPaintedAlone) {
     }
 }
 
+// Boxes kept whole aren't gone through again when the page is laid out: what's known of
+// those in them (where each is held, what it's in, its turn in painting) still stands, when
+// boxes come before them and go, and one of them alone is painted again.
+TEST(Keep, WhatsInKeptBoxesIsStillKnown) {
+    auto doc = parseHtml("<!doctype html><style>p{margin:4px} .r{position:relative;height:20px} .m{will-change:transform;width:50px}"
+                         " .a{position:absolute;left:5px;top:2px} .b{position:absolute;left:9px;top:4px}</style>"
+                         "<body><p id=first>One</p><p id=gone>Two <b>words</b></p>"
+                         "<div><div class=r><i class=a>under</i><i class=b>over</i></div><div class=m id=m><i class=a>in</i>moves</div></div>"
+                         "<div class=r><i class=b>last</i></div></body>");
+    Node *first = nullptr, *gone = nullptr, *m = nullptr;
+    std::vector<Node*> todo{doc->root()};
+    while (!todo.empty()) {
+        Node* n = todo.back();
+        todo.pop_back();
+        if (const std::string* v = n->attr("id")) (*v == "first" ? first : *v == "gone" ? gone : m) = n;
+        for (Node* k : n->children) todo.push_back(k);
+    }
+    ASSERT_TRUE(first && gone && m);
+    m->attrs.push_back({"style", "transform:translateX(0px)"});
+    LayoutState state;
+    FixedText text;
+    const auto styled = [&](const StyledDocument* was) {
+        return std::make_unique<StyledDocument>(*doc, css::MediaContext{400, 300}, StyledDocument::SheetLoader{}, StyledDocument::ChMeasure{}, nullptr, was);
+    };
+    const auto same = [&](const PageLayout& a, const PageLayout& b, int step) {
+        ASSERT_EQ(a.ops.size(), b.ops.size()) << step;
+        for (size_t i = 0; i < b.ops.size(); ++i) {
+            EXPECT_TRUE(a.ops[i].kind == b.ops[i].kind && a.ops[i].text == b.ops[i].text) << step << " op " << i << " " << a.ops[i].text << " for " << b.ops[i].text;
+            EXPECT_NEAR(a.ops[i].x, b.ops[i].x, 0.01) << step << " op " << i;
+            EXPECT_NEAR(a.ops[i].y, b.ops[i].y, 0.01) << step << " op " << i;
+        }
+        ASSERT_EQ(a.boxes.size(), b.boxes.size()) << step;
+        for (size_t i = 0; i < b.boxes.size(); ++i) {
+            EXPECT_EQ(a.boxes[i].node, b.boxes[i].node) << step << " box " << i;
+            EXPECT_NEAR(a.boxes[i].y, b.boxes[i].y, 0.01) << step << " box " << i;
+        }
+    };
+    auto styles = styled(nullptr);
+    PageLayout page = layoutPage(*doc, *styles, text, nullptr, 400, 300, nullptr, &state);
+    std::vector<Node*>& in = doc->body()->children;
+    const auto at = static_cast<size_t>(std::find(in.begin(), in.end(), gone) - in.begin());
+    ASSERT_LT(at, in.size());
+    for (int step = 1; step <= 12; ++step) {
+        // The boxes before them fewer, then as many again; or a word of the first line's.
+        if (step % 3 == 1) in.erase(in.begin() + static_cast<std::ptrdiff_t>(at));
+        else if (step % 3 == 2) in.insert(in.begin() + static_cast<std::ptrdiff_t>(at), gone);
+        else first->children[0]->data += " more";
+        styles = styled(styles.get());
+        page = layoutPage(*doc, *styles, text, nullptr, 400, 300, nullptr, &state, step % 4 == 0);
+        if (step % 4 == 0) page = layoutPage(*doc, *styles, text, nullptr, 400, 300, nullptr, &state);
+        EXPECT_GT(state.kept, 0u) << step;
+        same(page, layoutPage(*doc, *styles, text, nullptr, 400, 300), step);
+        // One deep in a kept box found, and it alone painted again.
+        m->attrs.back().value = "transform:translateX(" + std::to_string(step * 3) + "px)";
+        auto next = styled(styles.get());
+        const std::vector<StyleChange> changed{{m, 0}};
+        std::optional<PageLayout> again = repaintPage(*doc, *next, text, nullptr, 400, 300, nullptr, state, &page, false, &changed);
+        ASSERT_TRUE(again) << step;
+        EXPECT_TRUE(again->patched) << step;
+        styles = std::move(next);
+        same(*again, layoutPage(*doc, *styles, text, nullptr, 400, 300), step);
+        page = std::move(*again);
+    }
+}
+
 // Nothing laid out yet, or a style change a box can't take: nothing painted again.
 TEST(Keep, RepaintOnlyWhatItCan) {
     auto doc = parseHtml("<!doctype html><body><div id=a style='transform:translateX(5px)'>x</div></body>");

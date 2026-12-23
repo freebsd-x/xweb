@@ -298,6 +298,27 @@ struct ComputedStyle {
     bool hidden = false;   // visibility: hidden
     bool border_box = false;
     float opacity = 1;
+    // (The next few with those above, at the front: painting asks them of every box.)
+    Float float_side = Float::None;
+    int z_index = 0;
+    bool z_set = false;   // not auto: a stacking context, even of 0
+    // A transform (even one only moving it, or none at all: translate3d(0, 0, 0)), a
+    // will-change of one, or isolation: isolate: it's a stacking context, so its negative
+    // z-index descendants paint over its ancestors' backgrounds (11st.co.kr's banner
+    // images, z-index -1 in a moved carousel list, went under the page's white).
+    bool makes_stacking_context = false;
+    bool overflow_clip = false;        // overflow other than visible; we don't draw scrollbars
+    // background-clip: text: the background shows only through the text (in its box and
+    // its descendants'), not behind it.
+    bool background_clip_text = false;
+    // How far transform's translate functions, and the translate property, move it as
+    // painted; percentages are of its own border box.
+    Length transform_shift[2];
+    Length translate_shift[2];
+    // The rest of transform (rotate, scale, skew, matrix) as a 2x2 matrix a b c d, as SVG
+    // orders them; and the rotate and scale properties. About transform-origin.
+    float transform_linear[4] = {1, 0, 0, 1};
+    std::shared_ptr<const std::vector<Filter>> filter;          // in order; null for none
     // mix-blend-mode: how it's put over what's behind it. (Drawn so in SVG, where the
     // freebsd.org beastie's highlights are white-to-black gradients screened over its red,
     // and came out black; a page's boxes don't blend yet, but it makes a stacking context.)
@@ -353,9 +374,6 @@ struct ComputedStyle {
     // Not inherited, though underlines reach descendants' text
     Color background{0, 0, 0, 0};
     std::shared_ptr<const BackgroundLayers> background_layers;   // null: no images
-    // background-clip: text: the background shows only through the text (in its box and
-    // its descendants'), not behind it.
-    bool background_clip_text = false;
     std::shared_ptr<const BackgroundLayers> mask_layers;
     bool masked = false;   // shaped by a mask we can't draw
     uint8_t mask_composite = 0;   // add, subtract, intersect, exclude
@@ -390,15 +408,6 @@ struct ComputedStyle {
     Length min_width = Length::autoLength(), min_height = Length::autoLength();
     WidthKeyword min_width_keyword = WidthKeyword::None;   // min-width: fit-content and so on (min_width is auto then)
     Length max_width = Length::autoLength(), max_height = Length::autoLength();
-    int z_index = 0;
-    bool z_set = false;   // not auto: a stacking context, even of 0
-    // How far transform's translate functions, and the translate property, move it as
-    // painted; percentages are of its own border box.
-    Length transform_shift[2];
-    Length translate_shift[2];
-    // The rest of transform (rotate, scale, skew, matrix) as a 2x2 matrix a b c d, as SVG
-    // orders them; and the rotate and scale properties. About transform-origin.
-    float transform_linear[4] = {1, 0, 0, 1};
     std::shared_ptr<const std::vector<TransformFn>> transform_list;   // as written; null: none
     // What moves it: its transitions, its animations with their keyframes (null: none).
     std::shared_ptr<const TransitionList> transitions;
@@ -407,11 +416,6 @@ struct ComputedStyle {
     float rotate_deg = 0;
     float scale_prop[2] = {1, 1};
     Length transform_origin[2] = {Length::percentage(50), Length::percentage(50)};
-    // A transform (even one only moving it, or none at all: translate3d(0, 0, 0)), a
-    // will-change of one, or isolation: isolate: it's a stacking context, so its negative
-    // z-index descendants paint over its ancestors' backgrounds (11st.co.kr's banner
-    // images, z-index -1 in a moved carousel list, went under the page's white).
-    bool makes_stacking_context = false;
     [[nodiscard]] bool linearlyTransformed() const noexcept {
         return transform_linear[0] != 1 || transform_linear[1] != 0 || transform_linear[2] != 0 || transform_linear[3] != 1 ||
                rotate_deg != 0 || scale_prop[0] != 1 || scale_prop[1] != 1;
@@ -419,9 +423,7 @@ struct ComputedStyle {
     bool ua_margin_top = true, ua_margin_bottom = true;   // not set by the page
     bool appearance_none = false;   // appearance: none: a <select> without its arrow (netflix.com's language menu draws its own)
     bool native_look = true;   // a form control the page hasn't given a border, background or appearance: drawn as Chromium's
-    Float float_side = Float::None;
     Clear clear = Clear::None;
-    bool overflow_clip = false;        // overflow other than visible; we don't draw scrollbars
     bool text_overflow_ellipsis = false;
     bool pointer_events_none = false;   // pointer-events: none (inherited): clicks go through it
     // -webkit-line-clamp: so many lines, the last ending in an ellipsis; only in a
@@ -436,7 +438,6 @@ struct ComputedStyle {
     Length radius[4][2];   // corners top-left, top-right, bottom-right, bottom-left; horizontal and vertical
     BorderStyle border_style[4] = {BorderStyle::None, BorderStyle::None, BorderStyle::None, BorderStyle::None};
     std::shared_ptr<const std::vector<BoxShadow>> box_shadow;   // first on top
-    std::shared_ptr<const std::vector<Filter>> filter;          // in order; null for none
     std::shared_ptr<const std::vector<Filter>> backdrop_filter; // of what's behind the box, the same way
     VerticalAlign vertical_align = VerticalAlign::Baseline;
     bool table_fixed = false;
