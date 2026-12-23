@@ -5908,7 +5908,7 @@ const char* const kScriptPrelude = R"JS(
       };
       return take();
     };
-    return { encode, decode };
+    return { encode, decode, portsOf, sendPort, takePort };
   })();
   Object.defineProperty(global, '__xwebWire', { value: wire, configurable: true });
 
@@ -5994,7 +5994,6 @@ const char* const kScriptPrelude = R"JS(
     for (const k of ['__xwebWorkerStart', '__xwebWorkerPost', '__xwebWorkerStop']) delete global[k];
     const live = new Map(), state = new WeakMap();
     let lastId = 0;
-    const buffersCopied = (items) => items.map((x) => x instanceof ArrayBuffer ? x.slice(0) : x);
     class Worker extends EventTarget {
       constructor(url, options = {}) {
         super();
@@ -6002,7 +6001,7 @@ const char* const kScriptPrelude = R"JS(
         let href;
         try { href = new URL(String(url), typeof document === 'object' && document ? document.baseURI : location.href).href; }
         catch (e) { throw domException("Failed to construct 'Worker': The URL '" + url + "' is invalid.", 'SyntaxError'); }
-        const id = ++lastId, w = { id, started: false, ended: false, pending: [] };
+        const id = ++lastId, w = { id, ended: false };
         state.set(this, w);
         live.set(id, this);
         this.onmessage = null; this.onerror = null; this.onmessageerror = null;
@@ -6010,11 +6009,14 @@ const char* const kScriptPrelude = R"JS(
         const begin = (source) => {
           if (w.ended) return;
           start(id, href, source, name);
-          w.started = true;
-          for (const items of w.pending) post(id, items, []);
-          w.pending.length = 0;
         };
-        const failed = () => { if (!w.ended) this.dispatchEvent(new Event('error', { cancelable: true })); };
+        const failed = () => {
+          if (w.ended) return;
+          w.ended = true;
+          live.delete(id);
+          stop(id);
+          this.dispatchEvent(new Event('error', { cancelable: true }));
+        };
         if (href.startsWith('blob:')) {
           const b = blobUrls.get(href);
           if (b) begin(new TextDecoder().decode(b[bytes])); else queueTask(failed);
@@ -6026,10 +6028,9 @@ const char* const kScriptPrelude = R"JS(
         const w = state.get(this);
         if (!w) throw new TypeError('Illegal invocation');
         const list = Array.isArray(transfer) ? transfer : (transfer && transfer.transfer) || [];
-        const items = wire.encode(message);
+        const ports = portsOf(transfer), items = wire.encode(message, ports);
         if (w.ended) return;
-        if (w.started) post(w.id, items, list);
-        else { w.pending.push(buffersCopied(items)); post(0, [], list); }
+        post(w.id, items, list, ports.map(sendPort));
       }
       terminate() {
         const w = state.get(this);
@@ -6040,13 +6041,14 @@ const char* const kScriptPrelude = R"JS(
       }
       get [Symbol.toStringTag]() { return 'Worker'; }
     }
-    Object.defineProperty(global, '__xwebWorkerEvent', { value: (id, kind, payload) => {
+    Object.defineProperty(global, '__xwebWorkerEvent', { value: (id, kind, payload, ids) => {
       const w = live.get(id);
       if (!w) return;
       if (kind === 'message') {
+        const ports = ids.map(takePort);
         let data;
-        try { data = wire.decode(payload); } catch (e) { w.dispatchEvent(new MessageEvent('messageerror', {})); return; }
-        w.dispatchEvent(new MessageEvent('message', { data, origin: '', lastEventId: '', ports: [] }));
+        try { data = wire.decode(payload, ports); } catch (e) { w.dispatchEvent(new MessageEvent('messageerror', {})); return; }
+        w.dispatchEvent(new MessageEvent('message', { data, origin: '', lastEventId: '', ports }));
       } else if (kind === 'error') {
         w.dispatchEvent(new ErrorEvent('error', { message: String(payload), cancelable: true }));
       }

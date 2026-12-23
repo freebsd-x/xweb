@@ -3179,6 +3179,60 @@ TEST(Script, Workers) {
     script.reset();   // (the looping worker ended with terminate(); the other ends here)
 }
 
+// MessagePorts to and from a worker: one sent to it (what had been posted to the port goes
+// with it), one it sends back; to a worker whose script is still on its way too. A port not
+// in the transfer list can't be sent.
+TEST(Script, WorkersTakePorts) {
+    auto doc = parseHtml(R"(<body><script>
+        const out = [];
+        const add = (s) => { out.push(s); if (out.length === 7) console.log('got ' + out.sort().join('; ')); };
+        const src = `onmessage = (e) => {
+            const port = e.data.port;
+            const same = port === e.ports[0] && port instanceof MessagePort;
+            port.onmessage = (m) => port.postMessage(e.data.tag + ' heard ' + m.data + ' ' + same);
+            const c = new MessageChannel();
+            c.port1.onmessage = (m) => c.port1.postMessage(e.data.tag + ' back ' + m.data);
+            postMessage({ mine: c.port2 }, [c.port2]);
+          };`;
+        for (const [tag, url] of [['made', URL.createObjectURL(new Blob([src]))], ['fetched', '/worker.js']]) {
+          const w = new Worker(url), c = new MessageChannel();
+          c.port2.postMessage('early');
+          c.port2.onmessage = (e) => add(e.data);
+          w.postMessage({ tag, port: c.port1 }, { transfer: [c.port1] });
+          c.port2.postMessage('late');
+          w.onmessage = (e) => { const p = e.ports[0]; p.onmessage = (m) => add(m.data); e.data.mine.postMessage('hi'); };
+          if (tag === 'made') try { w.postMessage({ port: new MessageChannel().port1 }); } catch (e) { add('refused ' + e.name); }
+        }
+        </script>)");
+    std::string console;
+    PageScript::Host host;
+    host.url = "https://example.org/page.html";
+    host.base = host.url;
+    host.console = [&console](std::string_view level, const std::string& text) { console += std::string(level) + ":" + text + "\n"; };
+    std::function<void()> answer;   // (the fetched one's script, a while on)
+    host.fetch = [&](const PageScript::Host::Request&, std::function<void(PageScript::Host::Response)> done) {
+        answer = [done] {
+            PageScript::Host::Response r;
+            r.ok = true;
+            r.status = 200;
+            r.url = "https://example.org/worker.js";
+            r.body = "onmessage = (e) => { const port = e.data.port; const same = port === e.ports[0] && port instanceof MessagePort;"
+                     " port.onmessage = (m) => port.postMessage(e.data.tag + ' heard ' + m.data + ' ' + same);"
+                     " const c = new MessageChannel(); c.port1.onmessage = (m) => c.port1.postMessage(e.data.tag + ' back ' + m.data);"
+                     " postMessage({ mine: c.port2 }, [c.port2]); };";
+            done(r);
+        };
+    };
+    auto script = std::make_unique<PageScript>(*doc, host);
+    script->run([](const std::string&) { return std::nullopt; });
+    for (int i = 0; i < 4000 && console.find("got") == std::string::npos; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (i == 60 && answer) answer();
+        script->tick();
+    }
+    EXPECT_EQ(console, "log:got fetched back hi; fetched heard early true; fetched heard late true; made back hi; made heard early true; made heard late true; refused DataCloneError\n");
+}
+
 // A page and a frame in it, each its own engine: postMessage both ways (the browser's
 // part, which checks the target origin, played here). The frame's parent is its page's
 // window, not its own; a message's source is the window it came from.

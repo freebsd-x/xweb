@@ -23,6 +23,23 @@ PropertyKey indexKey(uint64_t i) {
     return PropertyKey(std::move(k));
 }
 
+// Port ends' ids, to and from a script's array of numbers.
+Value idsTo(Runtime& rt, const std::vector<uint64_t>& ids) {
+    std::vector<Value> out;
+    for (const uint64_t id : ids) out.push_back(Value::number(static_cast<double>(id)));
+    return Value::object(rt.newArray(std::move(out)));
+}
+uint64_t idFrom(const Value& v) {
+    return v.isNumber() && v.asNumber() >= 1 && v.asNumber() < 9e15 ? static_cast<uint64_t>(v.asNumber()) : 0;
+}
+std::vector<uint64_t> idsFrom(Runtime& rt, const Value& v) {
+    std::vector<uint64_t> ids;
+    if (!v.isObject()) return ids;
+    const uint64_t n = std::min<uint64_t>(rt.lengthOf(v.asObject()), 64);
+    for (uint64_t i = 0; i < n; ++i) ids.push_back(idFrom(rt.get(v, indexKey(i))));
+    return ids;
+}
+
 }  // namespace
 
 // A wire, read out of this engine (it's an array the prelude made).
@@ -102,7 +119,8 @@ constexpr const char* kWorkerScope = R"JS(
   define('name', name);
   define('postMessage', function postMessage(message, transfer) {
     const list = Array.isArray(transfer) ? transfer : (transfer && transfer.transfer) || [];
-    toParent(wire.encode(message), list);
+    const ports = wire.portsOf(transfer);
+    toParent(wire.encode(message, ports), list, ports.map(wire.sendPort));
   });
   define('close', function close() { closeNative(); });
   define('importScripts', function importScripts(...urls) {
@@ -115,10 +133,11 @@ constexpr const char* kWorkerScope = R"JS(
       (0, eval)(x.responseText);
     }
   });
-  Object.defineProperty(global, '__xwebWorkerReceive', { value: (items) => {
+  Object.defineProperty(global, '__xwebWorkerReceive', { value: (items, ids) => {
+    const ports = ids.map(wire.takePort);
     let data;
-    try { data = wire.decode(items); } catch (e) { global.dispatchEvent(new MessageEvent('messageerror', {})); return; }
-    global.dispatchEvent(new MessageEvent('message', { data, origin: '', lastEventId: '', ports: [] }));
+    try { data = wire.decode(items, ports); } catch (e) { global.dispatchEvent(new MessageEvent('messageerror', {})); return; }
+    global.dispatchEvent(new MessageEvent('message', { data, origin: '', lastEventId: '', ports }));
   }, configurable: true });
   define('onmessage', null);
   define('onmessageerror', null);
@@ -218,11 +237,17 @@ void PageScript::Impl::runWorker(std::shared_ptr<Inbox> parent, std::shared_ptr<
     s.inbox = own;
     s.parent = parent;
     s.worker_id = id;
-    s.rt.method(s.rt.global(), u"__xwebWorkerToParent", 2, [toParent, id](Runtime& rt, const Value&, Args a) {
+    s.rt.method(s.rt.global(), u"__xwebWorkerToParent", 3, [toParent, own, id](Runtime& rt, const Value&, Args a) {
         std::optional<Wire> w = wireFrom(rt, arg(a, 0));
         if (!w) rt.throwError("TypeError", "a message that couldn't be sent");
+        auto m = std::make_shared<CrossMessage>();
+        m->items = std::move(*w);
+        PortHub::get().release(idsFrom(rt, arg(a, 2)), own, *m);
         detachAll(rt, arg(a, 1));
-        toParent([id, w = std::move(*w)](Impl& p) { p.callGlobal(u"__xwebWorkerEvent", {Value::number(id), Value::string(u"message"), wireTo(p.rt, w)}); });
+        toParent([id, m](Impl& p) {
+            PortHub::get().claim(*m, p.inbox);
+            p.callGlobal(u"__xwebWorkerEvent", {Value::number(id), Value::string(u"message"), wireTo(p.rt, m->items), idsTo(p.rt, m->ports)});
+        });
         return Value::undefined();
     });
     s.rt.method(s.rt.global(), u"__xwebWorkerClose", 0, [&s](Runtime&, const Value&, Args) {
@@ -255,27 +280,6 @@ void PageScript::Impl::runWorker(std::shared_ptr<Inbox> parent, std::shared_ptr<
     own->stop = true;
     // Its own workers stop with it (the Impl's going does that), then it.
 }
-
-namespace {
-
-// Port ends' ids, to and from a script's array of numbers.
-Value idsTo(Runtime& rt, const std::vector<uint64_t>& ids) {
-    std::vector<Value> out;
-    for (const uint64_t id : ids) out.push_back(Value::number(static_cast<double>(id)));
-    return Value::object(rt.newArray(std::move(out)));
-}
-uint64_t idFrom(const Value& v) {
-    return v.isNumber() && v.asNumber() >= 1 && v.asNumber() < 9e15 ? static_cast<uint64_t>(v.asNumber()) : 0;
-}
-std::vector<uint64_t> idsFrom(Runtime& rt, const Value& v) {
-    std::vector<uint64_t> ids;
-    if (!v.isObject()) return ids;
-    const uint64_t n = std::min<uint64_t>(rt.lengthOf(v.asObject()), 64);
-    for (uint64_t i = 0; i < n; ++i) ids.push_back(idFrom(rt.get(v, indexKey(i))));
-    return ids;
-}
-
-}  // namespace
 
 PageScript::Impl::PortHub& PageScript::Impl::PortHub::get() {
     static auto* hub = new PortHub;   // (never destroyed: messages may outlive main)
@@ -394,6 +398,14 @@ void PageScript::receiveSiblingMessage(std::shared_ptr<const CrossMessage> messa
     s.drainMicrotasks();
 }
 
+// A page's message, to its worker: the ports in it the worker's from then on.
+void PageScript::Impl::toWorker(Inbox& to, std::shared_ptr<const CrossMessage> m) {
+    to.post([m = std::move(m)](Impl& s) {
+        PortHub::get().claim(*m, s.inbox);
+        s.callGlobal(u"__xwebWorkerReceive", {wireTo(s.rt, m->items), idsTo(s.rt, m->ports)});
+    });
+}
+
 // The page's side: new Worker() starts one; its messages go to its inbox. And a frame's
 // window's postMessage, either way.
 void PageScript::Impl::installWorkers() {
@@ -492,24 +504,30 @@ void PageScript::Impl::installWorkers() {
         w->inbox = std::make_shared<Inbox>();
         w->thread = std::thread(&Impl::runWorker, self->inbox, w->inbox, id, js::utf8(rt.toStringValue(arg(a, 1))),
                                 js::utf8(rt.toStringValue(arg(a, 2))), js::utf8(rt.toStringValue(arg(a, 3))));
+        if (auto early = self->worker_early.extract(id))
+            for (auto& m : early.mapped()) toWorker(*w->inbox, std::move(m));
         self->workers[id] = std::move(w);
         return Value::undefined();
     });
-    // __xwebWorkerPost(id, wire, transfer): to the worker (none: only the transfer's detached).
-    method(rt.global(), u"__xwebWorkerPost", 3, [self](Runtime& rt, const Value&, Args a) {
+    // __xwebWorkerPost(id, wire, transfer, ports): to the worker; before it's started (its
+    // script is on its way), kept for when it is.
+    method(rt.global(), u"__xwebWorkerPost", 4, [self](Runtime& rt, const Value&, Args a) {
         const int id = static_cast<int>(rt.toNumber(arg(a, 0)));
-        const auto it = self->workers.find(id);
-        if (it != self->workers.end()) {
-            std::optional<Wire> w = wireFrom(rt, arg(a, 1));
-            if (!w) rt.throwError("TypeError", "a message that couldn't be sent");
-            it->second->inbox->post([w = std::move(*w)](Impl& s) { s.callGlobal(u"__xwebWorkerReceive", {wireTo(s.rt, w)}); });
-        }
+        std::optional<Wire> w = wireFrom(rt, arg(a, 1));
+        if (!w) rt.throwError("TypeError", "a message that couldn't be sent");
+        auto m = std::make_shared<CrossMessage>();
+        m->items = std::move(*w);
+        PortHub::get().release(idsFrom(rt, arg(a, 3)), self->inbox, *m);
+        if (const auto it = self->workers.find(id); it != self->workers.end()) toWorker(*it->second->inbox, std::move(m));
+        else if (auto& early = self->worker_early[id]; early.size() < 10'000) early.push_back(std::move(m));
         detachAll(rt, arg(a, 2));
         return Value::undefined();
     });
-    // __xwebWorkerStop(id): terminate().
+    // __xwebWorkerStop(id): terminate(), or its script never came.
     method(rt.global(), u"__xwebWorkerStop", 1, [self](Runtime& rt, const Value&, Args a) {
-        self->workers.erase(static_cast<int>(rt.toNumber(arg(a, 0))));
+        const int id = static_cast<int>(rt.toNumber(arg(a, 0)));
+        self->worker_early.erase(id);
+        self->workers.erase(id);
         return Value::undefined();
     });
 }
