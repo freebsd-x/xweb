@@ -6762,7 +6762,7 @@ private:
             if (i < from_rules) {
                 const uint64_t how = (m.important ? 2u : 1u) + 4u * static_cast<unsigned>(m.origin);
                 rules = mix(mix(rules, reinterpret_cast<uintptr_t>(m.decl)), how);
-                if (children_print && seenByChildrenAtAll(m.decl->name)) for_children = mix(mix(for_children, reinterpret_cast<uintptr_t>(m.decl)), how);
+                if (children_print && seenByChildrenAtAll(*m.decl)) for_children = mix(mix(for_children, reinterpret_cast<uintptr_t>(m.decl)), how);
             }
             if (m.decl->name == "content") shareable = false;   // attr() is the element's
         }
@@ -7236,15 +7236,17 @@ private:
 
     // Everything about the element itself a selector can ask.
     uint64_t ownPrint(const Node* el) {
-        if (const auto it = own_prints_.find(el); it != own_prints_.end()) return it->second;
+        if (const ElementCache& c = cache(el); c.have & kHaveOwn) return c.own;
         const uint64_t h = mix(mix(1469598103934665603ull, reinterpret_cast<uintptr_t>(el)), traitsPrint(el));
-        own_prints_[el] = h;
+        ElementCache& c = cache(el);
+        c.own = h;
+        c.have |= kHaveOwn;
         return h;
     }
     // That, but not which element it is: what a selector sees of one (two alike are alike to
     // it but for where they are, which precedingPrint has).
     uint64_t traitsPrint(const Node* el) {
-        if (const auto it = trait_prints_.find(el); it != trait_prints_.end()) return it->second;
+        if (const ElementCache& c = cache(el); c.have & kHaveTraits) return c.traits;
         uint64_t h = 1469598103934665603ull;
         h = mixText(h, el->name);
         h = mix(h, static_cast<uint64_t>(el->ns));
@@ -7256,7 +7258,9 @@ private:
         for (const Attribute& a : el->attrs)
             if ((a.name != "style" || styleAskedInContext(el)) && attributeMatters(a.name)) h = mixText(mixText(h, a.name), a.value);
         h = mix(h, traitsPrintStates(el));
-        trait_prints_[el] = h;
+        ElementCache& c = cache(el);
+        c.traits = h;
+        c.have |= kHaveTraits;
         return h;
     }
     // traitsPrint's :empty and form state.
@@ -7294,7 +7298,7 @@ private:
     // dozen a load. All of traitsPrint for an SVG element, a shadow host or a slot.
     uint64_t childrenPrint(const Node* el) {
         if (el->ns != Namespace::Html || el->shadow_root || el->isHtml("slot") || attr_function_) return ownPrint(el);
-        if (const auto it = children_prints_.find(el); it != children_prints_.end()) return it->second;
+        if (const ElementCache& c = cache(el); c.have & kHaveChildren) return c.children;
         static const std::unordered_set<std::string_view> kHintAttributes = {
             "align", "bgcolor", "border", "cellpadding", "cellspacing", "color", "face", "size", "text", "link", "vlink",
             "alink", "valign", "nowrap", "noshade", "leftmargin", "topmargin", "marginwidth", "marginheight", "width",
@@ -7323,7 +7327,9 @@ private:
         }
         // (Its :empty, and its form state's, as traitsPrint has them: rarely changing.)
         h = mix(h, traitsPrintStates(el));
-        children_prints_[el] = h;
+        ElementCache& c = cache(el);
+        c.children = h;
+        c.have |= kHaveChildren;
         return h;
     }
 
@@ -7335,7 +7341,7 @@ private:
     // one of them, and which element each was, a script putting an <iframe> at the start of
     // daum.net's body restyled all 3000 elements after it, 40-55 ms a time.)
     uint64_t precedingPrint(const Node* el) {
-        if (const auto it = preceding_prints_.find(el); it != preceding_prints_.end()) return it->second;
+        if (const ElementCache& c = cache(el); c.have & kHavePreceding) return c.preceding;
         const Node* parent = el->parent;
         if (!parent) return 0;
         const bool sequence = sib_left_any_ || !sib_left_anchors_.empty() || (uses_has_ && (has_aside_ || !has_aside_anchors_.empty()));
@@ -7351,7 +7357,11 @@ private:
             const uint32_t typed = types ? of_type[c->name] : 0;
             if (precede_first_) p = mix(p, (count == 0 ? 1u : 0u) | (typed == 0 ? 2u : 0u));
             if (precede_exact_any_ || anchorIn(c, precede_exact_anchors_)) p = mix(mix(p, count + 0x100u), typed + 0x200u);
-            preceding_prints_[c] = p;
+            {
+                ElementCache& r = cache(c);
+                r.preceding = p;
+                r.have |= kHavePreceding;
+            }
             ++count;
             if (types) ++of_type[c->name];
             if (!sequence) continue;
@@ -7371,8 +7381,8 @@ private:
                 gap = true;
             }
         }
-        const auto it = preceding_prints_.find(el);
-        return it != preceding_prints_.end() ? it->second : 0;
+        const ElementCache& r = cache(el);
+        return r.have & kHavePreceding ? r.preceding : 0;
     }
 
     // What :nth-last-child and the like see of the siblings after one (`exact`): how many,
@@ -7610,10 +7620,16 @@ private:
         bool always = false;
         std::unordered_set<uint32_t> anchors;
     };
-    // Whether its children can see it anywhere (as seenByChildren, by any anchor).
-    bool seenByChildrenAtAll(const std::string& name) {
-        const SeenByChildren& seen = seenByChildren(name);
-        return seen.always || !seen.anchors.empty();
+    // Whether its children can see it anywhere (as seenByChildren, by any anchor). By the
+    // declaration, for each of an element's matched ones (by name, a tenth of restyling
+    // youtube.com's in part).
+    bool seenByChildrenAtAll(const Declaration& d) {
+        const auto [it, fresh] = seen_at_all_.try_emplace(&d, false);
+        if (fresh) {
+            const SeenByChildren& seen = seenByChildren(d.name);
+            it->second = seen.always || !seen.anchors.empty();
+        }
+        return it->second;
     }
     const SeenByChildren& seenByChildren(const std::string& name) {
         if (const auto it = seen_by_children_.find(name); it != seen_by_children_.end()) return it->second;
@@ -7916,7 +7932,52 @@ private:
         return (has_context_ && (has_any_anchor_ || argAnchor(el))) || anchorIn(el, has_context_anchors_);
     }
 
-    static bool anchorIn(const Node* el, const std::unordered_set<uint32_t>& anchors) {
+    // Whether el has any of `anchors` (as compoundAnchor tells them): by its features, worked
+    // out once a styling (an element kept had them worked out a dozen times, for each set
+    // asked: four tenths of keeping youtube.com's elements).
+    bool anchorIn(const Node* el, const std::unordered_set<uint32_t>& anchors) const {
+        if (anchors.empty()) return false;
+        ElementCache& c = cache(el);
+        if (!(c.have & kHaveFeatures)) {
+            c.features_from = static_cast<uint32_t>(features_.size());
+            featuresOf(el, features_);
+            c.features_count = static_cast<uint32_t>(features_.size() - c.features_from);
+            c.have |= kHaveFeatures;
+        }
+        const uint32_t* f = features_.data() + c.features_from;
+        for (uint32_t i = 0; i < c.features_count; ++i)
+            if (anchors.count(f[i])) return true;
+        return false;
+    }
+    // Its features: as anchorInSlow looks for them, into `out`.
+    static void featuresOf(const Node* el, std::vector<uint32_t>& out) {
+        out.push_back(featureHash('t', lower(el->name)));
+        const auto step = [](uint32_t h, char c) { return (h ^ static_cast<uint8_t>(c)) * 16777619u; };
+        for (const Attribute& a : el->attrs) {
+            uint32_t ha = 2166136261u ^ static_cast<uint8_t>('a'), hv = 2166136261u ^ static_cast<uint8_t>('v');
+            for (const char c : a.name) {
+                const char l = c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+                ha = step(ha, l);
+                hv = step(hv, l);
+            }
+            hv = step(hv, '=');
+            for (const char c : a.value) hv = step(hv, c);
+            out.push_back(ha ? ha : 1);
+            out.push_back(hv ? hv : 1);
+        }
+        if (const std::string* id = el->attr("id")) out.push_back(featureHash('i', *id));
+        if (const std::string* cls = el->attr("class")) {
+            const std::string_view list = *cls;
+            size_t i = 0;
+            while (i < list.size()) {
+                while (i < list.size() && isWsChar(list[i])) ++i;
+                const size_t b = i;
+                while (i < list.size() && !isWsChar(list[i])) ++i;
+                if (i > b) out.push_back(featureHash('c', list.substr(b, i - b)));
+            }
+        }
+    }
+    static bool anchorInSlow(const Node* el, const std::unordered_set<uint32_t>& anchors) {
         if (anchors.empty()) return false;
         if (anchors.count(featureHash('t', lower(el->name)))) return true;
         // (As featureHash of the lowered name, and of name=value, without making either.)
@@ -8206,7 +8267,34 @@ private:
     // was a quarter of a restyle of 11st.co.kr's 8800 elements.
     std::pmr::monotonic_buffer_resource pool_{size_t{1} << 20};
     const StyledDocument* previous_ = nullptr;
-    std::pmr::unordered_map<const Node*, uint64_t> own_prints_{&pool_}, trait_prints_{&pool_}, children_prints_{&pool_}, preceding_prints_{&pool_},
+    // What's worked out of an element in this styling, by its mark (Node::style_mark): in
+    // one array, not a map each (their lookups were a fifth of keeping an element).
+    struct ElementCache {
+        uint64_t own = 0, traits = 0, children = 0, preceding = 0;
+        uint32_t features_from = 0, features_count = 0;   // into features_ (anchorIn)
+        uint8_t have = 0;
+    };
+    static constexpr uint8_t kHaveOwn = 1, kHaveTraits = 2, kHaveChildren = 4, kHavePreceding = 8, kHaveFeatures = 16;
+    // (Its record; one made if this styling hasn't one. A reference good until the next made.)
+    ElementCache& cache(const Node* el) const {
+        if (el->style_mark != mark_) {
+            el->style_mark = mark_;
+            el->style_slot = static_cast<uint32_t>(element_cache_.size());
+            element_cache_.emplace_back();
+        }
+        return element_cache_[el->style_slot];
+    }
+    static uint32_t newMark() {
+        static std::atomic<uint32_t> next{0};
+        uint32_t m;
+        do m = ++next; while (m == 0);
+        return m;
+    }
+    const uint32_t mark_ = newMark();
+    mutable std::vector<ElementCache> element_cache_;
+    std::pmr::unordered_map<const Declaration*, bool> seen_at_all_{&pool_};   // (seenByChildrenAtAll)
+    mutable std::vector<uint32_t> features_;
+    std::pmr::unordered_map<const Node*, uint64_t>
         following_exact_{&pool_}, following_any_{&pool_};
     // The styles in the earlier documents' storage let go (keepGenerations): each copied
     // into this one's the first time it's kept, by where it was.
@@ -8694,7 +8782,7 @@ bool StyledDocument::hasAnchorAbove(const Node* n) const {
     if (notes.has_any_anchor_ || !notes.has_args_.empty() || !notes.has_host_anchors_.empty()) return true;
     // (As the restyle of what's changed finds them: up from it, and before each on the way.)
     const auto anchor = [&](const Node* e) {
-        return e->isElement() && (StyleResolver::anchorIn(e, notes.has_anchors_) || StyleResolver::anchorIn(e, notes.has_context_anchors_));
+        return e->isElement() && (StyleResolver::anchorInSlow(e, notes.has_anchors_) || StyleResolver::anchorInSlow(e, notes.has_context_anchors_));
     };
     for (const Node* x = n; x && x->isElement(); x = x->parent) {
         if (anchor(x)) return true;
