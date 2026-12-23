@@ -137,6 +137,21 @@ struct Word : std::string_view {
     }
 };
 
+// Counts by tag name of a parent's children, as they're gone through: a short list
+// looked through, not a hash table made for each parent (most have a few kinds).
+struct TypeCounts {
+    static constexpr size_t kListed = 24;   // past these kinds, a hash table
+    std::vector<std::pair<std::string_view, uint32_t>> counts;
+    std::unordered_map<std::string_view, uint32_t> more;
+    // (A reference good until the next name not seen yet.)
+    uint32_t& operator[](std::string_view name) {
+        for (auto& [n, count] : counts)
+            if (n == name) return count;
+        if (counts.size() < kListed) return counts.emplace_back(name, 0).second;
+        return more[name];
+    }
+};
+
 std::string lower(std::string_view s) {
     std::string out(s);
     std::transform(out.begin(), out.end(), out.begin(),
@@ -2154,11 +2169,16 @@ template <typename T, typename Make>
 std::shared_ptr<const T> cachedParse(std::string_view text, Make make) {
     constexpr size_t kBudget = 8u << 20;
     static std::mutex mutex;
-    static std::unordered_map<std::string, std::shared_ptr<const T>> cache;
+    // (Looked up by the text as it is, not a copy of it made for each element's.)
+    struct TextHash {
+        using is_transparent = void;
+        size_t operator()(std::string_view s) const noexcept { return std::hash<std::string_view>{}(s); }
+    };
+    static std::unordered_map<std::string, std::shared_ptr<const T>, TextHash, std::equal_to<>> cache;
     static size_t bytes = 0;
     {
         std::lock_guard<std::mutex> lock(mutex);
-        if (const auto it = cache.find(std::string(text)); it != cache.end()) return it->second;
+        if (const auto it = cache.find(text); it != cache.end()) return it->second;
     }
     auto made = std::make_shared<const T>(make(text));
     std::lock_guard<std::mutex> lock(mutex);
@@ -2529,6 +2549,68 @@ struct Scope {
     uint64_t ident = 0;
 };
 
+// A set of feature hashes (tags, classes and ids, as anchorIn has them): an open-addressed
+// table, not std::unordered_set. Asked of each element several times for its restyle key
+// (and of each sibling before it, for the sibling prints), whose division and node chasing
+// were a fifth of an element's key. Insertion order kept for going through it.
+class AnchorSet {
+public:
+    using value_type = uint32_t;
+    using key_type = uint32_t;
+    using const_iterator = std::vector<uint32_t>::const_iterator;
+    using iterator = const_iterator;
+    [[nodiscard]] bool empty() const noexcept { return values_.empty(); }
+    [[nodiscard]] size_t size() const noexcept { return values_.size(); }
+    [[nodiscard]] const_iterator begin() const noexcept { return values_.begin(); }
+    [[nodiscard]] const_iterator end() const noexcept { return values_.end(); }
+    [[nodiscard]] size_t count(uint32_t v) const noexcept { return slotOf(v) != kNone ? 1 : 0; }
+    [[nodiscard]] bool contains(uint32_t v) const noexcept { return count(v) != 0; }
+    std::pair<const_iterator, bool> insert(uint32_t v) {
+        if (const uint32_t at = slotOf(v); at != kNone) return {values_.begin() + slots_[at] - 1, false};
+        if ((values_.size() + 1) * 2 > slots_.size()) grow();
+        values_.push_back(v);
+        place(v, static_cast<uint32_t>(values_.size()));
+        return {values_.end() - 1, true};
+    }
+    template <class It>
+    void insert(It first, It last) {
+        for (; first != last; ++first) insert(static_cast<uint32_t>(*first));
+    }
+    void clear() noexcept {
+        values_.clear();
+        slots_.clear();
+    }
+    bool operator==(const AnchorSet& o) const {
+        if (size() != o.size()) return false;
+        for (const uint32_t v : values_)
+            if (!o.count(v)) return false;
+        return true;
+    }
+
+private:
+    static constexpr uint32_t kNone = ~uint32_t{0};
+    [[nodiscard]] size_t start(uint32_t v) const noexcept { return (v * 0x9E3779B1u) & (slots_.size() - 1); }
+    [[nodiscard]] uint32_t slotOf(uint32_t v) const noexcept {
+        if (slots_.empty()) return kNone;
+        for (size_t i = start(v);; i = (i + 1) & (slots_.size() - 1)) {
+            const uint32_t s = slots_[i];
+            if (s == 0) return kNone;
+            if (values_[s - 1] == v) return static_cast<uint32_t>(i);
+        }
+    }
+    void place(uint32_t v, uint32_t index_plus_one) {
+        size_t i = start(v);
+        while (slots_[i] != 0) i = (i + 1) & (slots_.size() - 1);
+        slots_[i] = index_plus_one;
+    }
+    void grow() {
+        slots_.assign(std::max<size_t>(16, slots_.size() * 2), 0);
+        for (uint32_t k = 0; k < values_.size(); ++k) place(values_[k], k + 1);
+    }
+    std::vector<uint32_t> values_;
+    std::vector<uint32_t> slots_;   // power of two; 0 empty, else an index into values_ + 1
+};
+
 // A container shared by its copies until one is changed (then that one has its own):
 // a restyle's resolver takes the index's notes as they are, each time, and changes none
 // of them (youtube.com's, copied whole at each restyle in part, were 15% of one).
@@ -2578,7 +2660,7 @@ struct Notes {
     // class or attribute of the compound asking it: espn.com's `.strip-group[style="display:
     // none;"] li`), or of any (style_context_any_).
     bool style_context_any_ = false;
-    Cow<std::unordered_set<uint32_t>> style_context_anchors_;
+    Cow<AnchorSet> style_context_anchors_;
     // A selector that looks at an element's earlier siblings (a + b, a ~ b, :nth-child(of S)):
     // an attribute changed can change what those after it match.
     bool sibling_matters_ = false;
@@ -2597,39 +2679,39 @@ struct Notes {
     Cow<std::map<std::string, const css::KeyframesRule*>> keyframes_;
     Cow<std::unordered_map<std::string, const css::PropertyRule*>> properties_;   // @property's
     bool state_any_ = false;   // an element's :hover, :focus or :active is asked: any's, or of these
-    Cow<std::unordered_set<uint32_t>> state_anchors_;
+    Cow<AnchorSet> state_anchors_;
     bool follow_any_ = false, follow_exact_any_ = false;
-    Cow<std::unordered_set<uint32_t>> follow_anchors_, follow_exact_anchors_;   // (exact: :nth-last-*)
+    Cow<AnchorSet> follow_anchors_, follow_exact_anchors_;   // (exact: :nth-last-*)
     // What's asked of the siblings before an element (precedingPrint): whether it's the
     // first (of its type); how many there are (:nth-child, :nth-of-type), of any element or
     // these; and which of them a `+` or `~` can match, of any or these.
     bool precede_first_ = false, precede_exact_any_ = false, sib_left_any_ = false;
-    Cow<std::unordered_set<uint32_t>> precede_exact_anchors_, sib_left_anchors_;
+    Cow<AnchorSet> precede_exact_anchors_, sib_left_anchors_;
     // Of the elements a rule asks that of, the ones it asks it of for what's in them
     // (`.a + .b .c`, `li:first-child > a`): of any, or these. In others' children's keys
     // their siblings are not (see elementKey).
     bool sib_context_any_ = false;
-    Cow<std::unordered_set<uint32_t>> sib_context_anchors_;
+    Cow<AnchorSet> sib_context_anchors_;
     Cow<std::unordered_set<std::string>> inherit_used_;   // properties a rule gives `inherit`
     // Of those, the elements it may be given to: by their subjects' anchors (as has_anchors_),
     // or any (inherit_any_, for one with none: `* { x: inherit }`).
-    Cow<std::unordered_map<std::string, std::unordered_set<uint32_t>>> inherit_anchors_;
+    Cow<std::unordered_map<std::string, AnchorSet>> inherit_anchors_;
     Cow<std::unordered_set<std::string>> inherit_any_;
     std::vector<const CompoundSelector*> has_args_;   // what the :has()s with no anchor look for
     bool has_args_siblings_ = false;                  // one among later siblings
     // A :has() looks at its element's later siblings (`:has(+ .x)`, `:has(~ .x)`): what
     // it sees is all under the element's parent, not only under the element.
     bool has_looks_aside_ = false;
-    Cow<std::unordered_set<uint32_t>> has_host_anchors_;   // tags of hosts a :host:has() is asked of
+    Cow<AnchorSet> has_host_anchors_;   // tags of hosts a :host:has() is asked of
     bool has_context_ = false;   // a :has() asked for another element, of any element
-    Cow<std::unordered_set<uint32_t>> has_context_anchors_;   // of these (as has_anchors_)
+    Cow<AnchorSet> has_context_anchors_;   // of these (as has_anchors_)
     // Of those, the ones asked for the siblings after it (`a:has(.b) + c`): of any element, or these.
     bool has_aside_ = false;
-    Cow<std::unordered_set<uint32_t>> has_aside_anchors_;
-    Cow<std::unordered_set<uint32_t>> has_ends_;   // a class or tag of each :has() argument's last compound (see endOf)
+    Cow<AnchorSet> has_aside_anchors_;
+    Cow<AnchorSet> has_ends_;   // a class or tag of each :has() argument's last compound (see endOf)
     // The compounds with those (in the rules' sheets, kept by the index or sheets_).
     std::vector<const CompoundSelector*> has_context_compounds_;
-    Cow<std::unordered_set<uint32_t>> has_anchors_;
+    Cow<AnchorSet> has_anchors_;
 
     void add(const Notes& o) {
         const auto all = [](auto& into, const auto& from) { into.insert(from.begin(), from.end()); };
@@ -7407,7 +7489,7 @@ private:
         const bool sequence = sib_left_any_ || !sib_left_anchors_.empty() || (uses_has_ && (has_aside_ || !has_aside_anchors_.empty()));
         const bool counts = precede_exact_any_ || !precede_exact_anchors_.empty();
         const bool types = precede_first_ || counts;
-        std::unordered_map<std::string_view, uint32_t> of_type;
+        TypeCounts of_type;
         uint32_t count = 0;
         uint64_t h = 0xC0FFEE;
         bool gap = false;
@@ -7450,26 +7532,31 @@ private:
     // (Exact counts for those too changed every child's key, a whole page's, when a
     // script added to the end of the body.)
     uint64_t followingPrint(const Node* el, bool exact) {
-        auto& prints = exact ? following_exact_ : following_any_;
-        if (const auto it = prints.find(el); it != prints.end()) return it->second;
+        const uint16_t have = exact ? kHaveFollowingExact : kHaveFollowingAny;
+        if (const ElementCache& r = cache(el); r.have & have) return exact ? r.following_exact : r.following_any;
         const Node* parent = el->parent;
         if (!parent) return 0;
-        std::unordered_map<std::string_view, uint32_t> of_type;
+        TypeCounts of_type;
         uint32_t after = 0;
         uint64_t whats_after = 0xAF7E;   // (exact: what they are too, for :nth-last-child(... of S))
         for (auto it = parent->children.rbegin(); it != parent->children.rend(); ++it) {
             const Node* c = *it;
             if (!c->isElement()) continue;
-            uint32_t same = of_type[c->name];
+            uint32_t& typed = of_type[c->name];
+            uint32_t same = typed;
             const uint32_t all = exact ? after : std::min<uint32_t>(after, 1);
             if (!exact) same = std::min<uint32_t>(same, 1);
-            prints[c] = mix(exact ? whats_after : 0xF0110, (static_cast<uint64_t>(all) << 32) | same);
+            {
+                ElementCache& r = cache(c);
+                (exact ? r.following_exact : r.following_any) = mix(exact ? whats_after : 0xF0110, (static_cast<uint64_t>(all) << 32) | same);
+                r.have |= have;
+            }
             ++after;
-            ++of_type[c->name];
+            ++typed;
             if (exact) whats_after = mix(whats_after, ownPrint(c));
         }
-        const auto it = prints.find(el);
-        return it != prints.end() ? it->second : 0;
+        const ElementCache& r = cache(el);
+        return r.have & have ? (exact ? r.following_exact : r.following_any) : 0;
     }
 
     // `exact`: counts them (:nth-last-*), not just whether there are any.
@@ -7662,7 +7749,7 @@ private:
         if (!for_children) return all;
         const std::shared_ptr<const std::vector<Declaration>> decls = parsedDeclarations(text);
         for (const Declaration& d : *decls) {
-            const SeenByChildren& seen = seenByChildren(d.name);
+            const SeenByChildren& seen = seenByChildren(d);
             if (seen.always) return all;
             if (seen.anchors.empty()) continue;
             // (A shadow tree's or a slot's children: told apart no further.)
@@ -7678,7 +7765,7 @@ private:
     // element; else in those the rules giving it `inherit` can be about (by their anchors).
     struct SeenByChildren {
         bool always = false;
-        std::unordered_set<uint32_t> anchors;
+        AnchorSet anchors;
     };
     // Whether its children can see it anywhere (as seenByChildren, by any anchor). By the
     // declaration, for each of an element's matched ones (by name, a tenth of restyling
@@ -7695,10 +7782,19 @@ private:
         }
         const auto [it, fresh] = seen_at_all_.try_emplace(&d, false);
         if (fresh) {
-            const SeenByChildren& seen = seenByChildren(d.name);
+            const SeenByChildren& seen = seenByChildren(d);
             it->second = seen.always || !seen.anchors.empty();
         }
         return it->second;
+    }
+    // By a declaration's number, when it has one (each style attribute's declarations
+    // asked by name, a hash of it each time). (The map's entries stay where they are.)
+    const SeenByChildren& seenByChildren(const Declaration& d) {
+        if (!d.id) return seenByChildren(d.name);
+        if (d.id >= seen_by_children_id_.size()) seen_by_children_id_.resize(d.id + 1u, nullptr);
+        const SeenByChildren*& known = seen_by_children_id_[d.id];
+        if (!known) known = &seenByChildren(d.name);
+        return *known;
     }
     const SeenByChildren& seenByChildren(const std::string& name) {
         if (const auto it = seen_by_children_.find(name); it != seen_by_children_.end()) return it->second;
@@ -7855,8 +7951,10 @@ private:
     }
 
     // Whether anything under `n` is what one of those looks for.
+    // (In the node's cache record, not a hash table by node: a twentieth of keeping
+    // YouTube's elements.)
     bool hasArgUnder(const Node* n) {
-        if (const auto it = has_arg_under_.find(n); it != has_arg_under_.end()) return it->second;
+        if (const ElementCache& r = cache(n); r.have & kHaveArgUnder) return r.arg_under;
         bool hit = false;
         for (const Node* c : n->children) {
             if (hit || !c->isElement()) continue;
@@ -7866,7 +7964,10 @@ private:
             }
             hit = hit || hasArgUnder(c);
         }
-        return has_arg_under_[n] = hit;
+        ElementCache& r = cache(n);   // (after the calls for its children: they make records)
+        r.arg_under = hit;
+        r.have |= kHaveArgUnder;
+        return hit;
     }
     // Whether a :has() with no anchor of its own could match this element.
     bool argAnchor(const Node* el) {
@@ -8004,7 +8105,7 @@ private:
     // Whether el has any of `anchors` (as compoundAnchor tells them): by its features, worked
     // out once a styling (an element kept had them worked out a dozen times, for each set
     // asked: four tenths of keeping youtube.com's elements).
-    bool anchorIn(const Node* el, const std::unordered_set<uint32_t>& anchors) const {
+    bool anchorIn(const Node* el, const AnchorSet& anchors) const {
         if (anchors.empty()) return false;
         ElementCache& c = cache(el);
         if (!(c.have & kHaveFeatures)) {
@@ -8046,7 +8147,7 @@ private:
             }
         }
     }
-    static bool anchorInSlow(const Node* el, const std::unordered_set<uint32_t>& anchors) {
+    static bool anchorInSlow(const Node* el, const AnchorSet& anchors) {
         if (anchors.empty()) return false;
         if (anchors.count(featureHash('t', lower(el->name)))) return true;
         // (As featureHash of the lowered name, and of name=value, without making either.)
@@ -8331,7 +8432,7 @@ private:
     std::vector<uint16_t> sheet_layer_ranks_;                  // the sheet being indexed's, by its own index
     bool recording_ = false, to_ua_ = false;
     std::unordered_map<std::string, SeenByChildren> seen_by_children_;   // seenByChildren's, by property
-    std::unordered_map<const Node*, bool> has_arg_under_;
+    std::vector<const SeenByChildren*> seen_by_children_id_;   // into that, by Declaration::id
     // The per-element maps below, from one pool let go at once: freeing them node by node
     // was a quarter of a restyle of 11st.co.kr's 8800 elements.
     std::pmr::monotonic_buffer_resource pool_{size_t{1} << 20};
@@ -8344,9 +8445,12 @@ private:
         const Node* prev_sibling = nullptr;   // (sib)
         const Node* next_sibling = nullptr;
         int sibling_index = 0, sibling_count = 0;
-        uint8_t have = 0;
+        uint16_t have = 0;
+        bool arg_under = false;   // (hasArgUnder)
+        uint64_t following_exact = 0, following_any = 0;   // (followingPrint)
     };
-    static constexpr uint8_t kHaveOwn = 1, kHaveTraits = 2, kHaveChildren = 4, kHavePreceding = 8, kHaveFeatures = 16, kHaveSiblings = 32;
+    static constexpr uint16_t kHaveOwn = 1, kHaveTraits = 2, kHaveChildren = 4, kHavePreceding = 8, kHaveFeatures = 16, kHaveSiblings = 32,
+                              kHaveArgUnder = 64, kHaveFollowingExact = 128, kHaveFollowingAny = 256;
     // (Its record; one made if this styling hasn't one. A reference good until the next made.)
     ElementCache& cache(const Node* el) const {
         if (el->style_mark != mark_) {
@@ -8368,8 +8472,6 @@ private:
     std::vector<int8_t> seen_by_id_;   // by Declaration::id (-1: not worked out yet)
     std::vector<const std::string*> physical_by_id_;   // (physicalOf)
     mutable std::vector<uint32_t> features_;
-    std::pmr::unordered_map<const Node*, uint64_t>
-        following_exact_{&pool_}, following_any_{&pool_};
     // The styles in the earlier documents' storage let go (keepGenerations): each copied
     // into this one's the first time it's kept, by where it was.
     std::unordered_map<const ComputedStyle*, const ComputedStyle*> moving_;
