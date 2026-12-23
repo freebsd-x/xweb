@@ -3659,6 +3659,15 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                     case OpLoadThis: r[o[1]] = thisOf(); pc += 2; break;
                     case OpGetNamed: {
                         Node* m = nodes[o[3]];
+                        // An array's length and a string's first, as the machine code has them
+                        // (never a property: they went through the caches, missed, and were
+                        // told so, before being answered: youtube.com's 600,000 a load).
+                        if ((r[o[2]].isString() || (r[o[2]].isObject() && r[o[2]].asObject()->cls == ObjectClass::Array)) && m->str.size() == 6 &&
+                            m->str == u"length") {
+                            r[o[1]] = Value::number(static_cast<double>(r[o[2]].isString() ? r[o[2]].stringLength() : r[o[2]].asObject()->elements.size()));
+                            pc += 4;
+                            break;
+                        }
                         if (r[o[2]].isObject()) {
                             Object* obj = r[o[2]].asObject();
                             // A typed array's length, in a loop over it: %TypedArray%'s getter's

@@ -699,6 +699,21 @@ TEST(Js, DeleteKeepsShape) {
               "k4,k5,k6,k7 7 5 false false");
 }
 
+// Many classes' prototypes started alike (more than a shape may go ways on from there):
+// each still gets and sets its methods and fields right, through instances, overridden
+// and deleted; and length read first, of arrays and strings (and through others).
+TEST(Js, ManyPrototypesAlike) {
+    EXPECT_EQ(run("const cs = []; for (let i = 0; i < 300; i++) { function C() { this.v = i; } C.prototype.common = function () { return 'c'; };"
+                  "  C.prototype['m' + i] = function () { return this.v; }; C.prototype.tail = i; cs.push(C); }"
+                  "function call(o, i) { return o['m' + i]() + o.common() + o.tail; } let s = ''; for (let i = 0; i < 300; i += 37) s += call(new cs[i](), i) + ' ';"
+                  "cs[74].prototype.common = function () { return 'x'; }; delete cs[111].prototype.tail; s += call(new cs[74](), 74) + ' ' + new cs[111]().tail;"
+                  "s"),
+              "0c0 37c37 74c74 111c111 148c148 185c185 222c222 259c259 296c296 74x74 undefined");
+    EXPECT_EQ(run("function len(x) { return x.length; } let s = 0; for (let i = 0; i < 300; i++) s += len([1, 2, 3]) + len('ab') + len({length: 4}) + len(function (a, b) {});"
+                  "const a = [1]; a.length = 5; [s, len(a), len(new String('xyz')), len(Object.create([1, 2]))].join()"),
+              "3300,5,3,2");
+}
+
 // Engine safety found by test262 under a memory limit: iterators taken one value at a
 // time and closed on failure, lengths checked before a result is built, accessors on
 // array elements, and super with no prototype.

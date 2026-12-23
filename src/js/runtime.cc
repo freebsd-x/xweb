@@ -215,7 +215,7 @@ ptrdiff_t Shape::find(const PropertyKey& key, size_t hash) const {
     }
 }
 
-Shape* Shape::with(const PropertyKey& key, size_t hash) {
+Shape* Shape::with(const PropertyKey& key, size_t hash, bool prototype) {
     if (next_idx_.empty()) {
         for (auto& [h, next] : next_)
             if (h == hash && next->key_ == key) return next.get();
@@ -235,7 +235,7 @@ Shape* Shape::with(const PropertyKey& key, size_t hash) {
     // And the shapes one key in go many ways too: every prototype starts with its
     // constructor, then its own first method (past 64 classes, String.prototype's and a
     // page's own were holding their keys themselves).
-    const size_t ways = count_ == 0 ? kMaxFirstKeys : count_ == 1 ? kMaxSecondKeys : 64;
+    const size_t ways = count_ == 0 || prototype ? kMaxFirstKeys : count_ == 1 ? kMaxSecondKeys : 64;
     if (count_ >= kMaxKeys || next_.size() >= ways || made >= 500'000) {
         t_shape_refused = count_ >= kMaxKeys ? "too many keys" : next_.size() >= ways ? "too many ways on" : "too many shapes made";
         t_shapes_made = made;
@@ -266,6 +266,20 @@ Shape* Shape::with(const PropertyKey& key, size_t hash) {
         next_idx_[j] = static_cast<uint32_t>(next_.size());
     }
     return next_.back().second.get();
+}
+
+// Its shape with key added. Past the ways a shape may go on (64 from two keys in), a
+// prototype may still go as many as the empty shape: a page's classes' prototypes start
+// alike (youtube.com's: past 64 of them each held its own keys, and no get through them
+// was remembered). (Asked only when the plain way says no.)
+Shape* Object::withKey(const PropertyKey& key, size_t hash) const {
+    if (Shape* next = shape_->with(key, hash)) return next;
+    return prototypeLike() ? shape_->with(key, hash, true) : nullptr;
+}
+
+bool Object::prototypeLike() const {
+    thread_local const PropertyKey k_constructor(u"constructor");
+    return shape_ && shape_->find(k_constructor, keyHash(k_constructor)) >= 0;
 }
 
 void Object::ownKeysNow() {
@@ -384,7 +398,7 @@ Property& Object::define(const PropertyKey& key, Property p) {
             values_[static_cast<size_t>(at)] = std::move(p);
             return values_[static_cast<size_t>(at)];
         }
-        if (Shape* next = shape_->with(key, h)) {
+        if (Shape* next = withKey(key, h)) {
             shape_ = next;
             values_.push_back(std::move(p));
             return values_.back();
@@ -406,7 +420,7 @@ Value NativeSlot::operator()(Runtime& rt, const Value& this_value, std::span<con
 Property& Object::defineNew(const PropertyKey& key, Property p) {
     if (later_) makeOwn();
     if (shape_) {
-        if (Shape* next = shape_->with(key, keyHash(key))) {
+        if (Shape* next = withKey(key, keyHash(key))) {
             shape_ = next;
             values_.push_back(std::move(p));
             return values_.back();
@@ -431,9 +445,8 @@ bool Object::remove(const PropertyKey& key) {
     // load (it takes off and puts back dozens). A prototype (one with its own constructor)
     // as many times as it likes; another only its first few, as one used as a map would
     // otherwise make a shape for each delete.
-    thread_local const PropertyKey k_constructor(u"constructor");
-    if (shape_ && shape_->count() <= kReshapeKeys &&
-        rare().reshaped < (shape_->find(k_constructor, keyHash(k_constructor)) >= 0 ? kPrototypeReshapes : kReshapes)) {
+    const bool prototype = prototypeLike();
+    if (shape_ && shape_->count() <= kReshapeKeys && rare().reshaped < (prototype ? kPrototypeReshapes : kReshapes)) {
         const size_t at = static_cast<size_t>(shape_->find(key, keyHash(key)));
         const Shape* root = shape_;
         while (root->parent()) root = root->parent();
@@ -441,7 +454,7 @@ bool Object::remove(const PropertyKey& key) {
         for (size_t i = 0; s && i < shape_->count(); ++i)
             if (i != at) {
                 const PropertyKey k = shape_->keyAt(i);
-                s = s->with(k, keyHash(k));
+                s = s->with(k, keyHash(k), prototype);
             }
         if (s) {
             ++rare().reshaped;

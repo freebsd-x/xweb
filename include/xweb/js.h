@@ -321,8 +321,9 @@ public:
     // Where a key is (-1: not here). `hash`: Object::keyHash's.
     [[nodiscard]] ptrdiff_t find(const PropertyKey& key, size_t hash) const;
     // This one with `key` added; null when there'd be too many (then the object holds
-    // its own keys).
-    Shape* with(const PropertyKey& key, size_t hash);
+    // its own keys). `prototype`: for a prototype, which may go as many ways on from here
+    // as the empty shape (see Object::withKey).
+    Shape* with(const PropertyKey& key, size_t hash, bool prototype = false);
     [[nodiscard]] const Shape* parent() const noexcept { return parent_; }
     // Whether any of its keys is a symbol (the collector marks those; when none is, it
     // needn't list the keys at all).
@@ -598,6 +599,8 @@ private:
     Shape* shape_ = nullptr;
     std::vector<Property> values_;
     void ownKeysNow();   // from the shape into props_ (and no shape from then on)
+    Shape* withKey(const PropertyKey& key, size_t hash) const;   // its shape with key added (see Shape::with)
+    [[nodiscard]] bool prototypeLike() const;   // it has its own constructor
     // Without one: in the order they were made. A removed one stays as a tombstone (flags
     // kTombstone) until enough have piled up to compact, so a delete is O(1).
     // (Most objects have a shape: the rest's, out of line, in the rare part.)
