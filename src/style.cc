@@ -5251,7 +5251,7 @@ private:
         if (slot) out_.uses_counters_ = true;
     }
 
-    static bool copyInherited(ComputedStyle& to, const ComputedStyle& from, const std::string& p) {
+    static bool copyInherited(ComputedStyle& to, const ComputedStyle& from, std::string_view p) {
         if (p == "color") to.color = from.color;
         else if (p == "font-size") to.font_size = from.font_size;
         else if (p == "font-weight") to.font_weight = from.font_weight;
@@ -5304,7 +5304,7 @@ private:
         return true;
     }
 
-    static void copyAny(ComputedStyle& to, const ComputedStyle& from, const std::string& p) {
+    static void copyAny(ComputedStyle& to, const ComputedStyle& from, std::string_view p) {
         // (Tailwind's a { text-decoration: inherit }: without it a link kept the user agent's
         // underline, weather.go.kr's menu all underlined.)
         if (p == "text-decoration" || p == "text-decoration-line") {
@@ -5696,7 +5696,9 @@ private:
     }
 
     void apply(ComputedStyle& s, const ComputedStyle& parent, const std::string& logical, const Tokens& raw) {
-        const std::string& p = physical(logical);
+        // A view of the name: a comparison with a literal of another length fails at once,
+        // not in libc (half of apply()'s own time went to comparing names).
+        const std::string_view p = physical(logical);
         Tokens substituted;
         const Tokens* vp = &raw;
         if (hasVar(raw)) {
@@ -5722,7 +5724,7 @@ private:
         // border triangle). Two values for -width/-style/-color are start and end.
         if (p.starts_with("border-block") || p.starts_with("border-inline")) {
             const bool block = p.starts_with("border-block");
-            const std::string part = p.substr(block ? 12 : 13);   // "", "-width", "-style", "-color"
+            const std::string part = std::string(p.substr(block ? 12 : 13));   // "", "-width", "-style", "-color"
             if (part.empty() || part == "-width" || part == "-style" || part == "-color") {
                 const char* first = block ? "border-top" : "border-left";
                 const char* second = block ? "border-bottom" : "border-right";
@@ -5932,9 +5934,9 @@ private:
             return;
         }
         if (p == "content") { setContent(s, v); return; }
-        if (p == "counter-reset" || p == "counter-set" || p == "counter-increment") { setCounters(s, p, v); return; }
+        if (p == "counter-reset" || p == "counter-set" || p == "counter-increment") { setCounters(s, std::string(p), v); return; }
         if (p == "mask" || p == "-webkit-mask" || p.starts_with("mask-") || p.starts_with("-webkit-mask-")) {
-            const std::string longhand = p == "mask" || p == "-webkit-mask" ? std::string{} : p.substr(p.find("mask-") + 5);
+            const std::string longhand = p == "mask" || p == "-webkit-mask" ? std::string{} : std::string(p.substr(p.find("mask-") + 5));
             if (longhand == "composite") {
                 // The first layer's; -webkit- spells them as Porter-Duff operators.
                 const std::string first = kw.substr(0, kw.find_first_of(", "));
@@ -6055,7 +6057,7 @@ private:
             return;
         }
         if (p.starts_with("grid") || p.starts_with("justify-") || p.starts_with("place-")) {
-            if (applyGrid(s, p, v, kw, c)) return;
+            if (applyGrid(s, std::string(p), v, kw, c)) return;
         }
         if (p == "flex") { setFlexShorthand(s, v, c); return; }
         if (p == "aspect-ratio") {
@@ -6308,7 +6310,7 @@ private:
         }
         if (p.starts_with("background-")) {
             BackgroundLayers layers = s.background_layers ? *s.background_layers : BackgroundLayers{};
-            if (setLayerLonghand(p.substr(11), v, c, s.color, layers)) s.background_layers = std::make_shared<BackgroundLayers>(std::move(layers));
+            if (setLayerLonghand(std::string(p.substr(11)), v, c, s.color, layers)) s.background_layers = std::make_shared<BackgroundLayers>(std::move(layers));
             return;
         }
         if (p == "margin") { setBoxSides(s.margin, v, c, true); return; }
