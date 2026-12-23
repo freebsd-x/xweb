@@ -714,6 +714,18 @@ TEST(Js, ManyPrototypesAlike) {
               "3300,5,3,2");
 }
 
+// A set that meets objects of several shapes (signals' fields, each kind of node its own
+// class): each written right, added where it's new, through setters and read-only ones
+// as they say, the interpreter's and the machine code's.
+TEST(Js, SetsOnSeveralShapes) {
+    EXPECT_EQ(run("const kinds = [() => ({a: 1, v: 0}), () => ({b: 1, v: 0}), () => ({c: 1, d: 2, v: 0}), () => ({v: 0}), () => ({e: 1, f: 1, g: 1, v: 0}), () => ({h: 1, v: 0})];"
+                  "function put(o, x) { o.v = x; o.w = x * 2; } const os = []; for (let i = 0; i < 600; i++) { const o = kinds[i % 6](); put(o, i); os.push(o); }"
+                  "const ro = kinds[0](); Object.defineProperty(ro, 'v', {value: 'ro', writable: false}); put(ro, 7);"
+                  "let seen = 0; const st = {set v(x) { seen = x; }}; put(st, 9); const fz = Object.freeze(kinds[1]()); put(fz, 3);"
+                  "let s = 0; for (const o of os) s += o.v + o.w; [s, os[5].v, os[5].w, Object.keys(os[4]).join(''), ro.v, ro.w, seen, 'v' in st && !Object.getOwnPropertyDescriptor(st, 'w') ? 'acc' : 'own', fz.v, fz.w].join()"),
+              "539100,5,10,efgvw,ro,14,9,own,0,");
+}
+
 // Engine safety found by test262 under a memory limit: iterators taken one value at a
 // time and closed on failure, lengths checked before a result is built, accessors on
 // array elements, and super with no prototype.

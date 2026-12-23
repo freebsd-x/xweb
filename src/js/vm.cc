@@ -125,6 +125,16 @@ struct VmCode {
         [[nodiscard]] bool givenUp() const noexcept { return fails >= 32 && fails * 4 > tries * 3; }
     };
     std::vector<std::unique_ptr<MoreGets>> more_gets;
+    // A set's other finds, past the one in set_cache, for a place that meets objects of
+    // several shapes (youtube.com's signals' producersTail, consumersTail, recomputing):
+    // each as set_cache's, a writable own property's shape and slot or the shape a key
+    // added made. Made at a place's first other shape; never moved.
+    struct MoreSets {
+        static constexpr uint32_t kWays = 4;
+        PropCache ways[kWays];
+        uint32_t next = 0;   // the next to fill, round and round
+    };
+    std::vector<std::unique_ptr<MoreSets>> more_sets;
     // As a constructor: how many properties its objects had by its end (room made for them).
     uint32_t ctor_props = 0;
     std::vector<uint32_t> stubs;     // where a finally's jumps out go on
@@ -2514,6 +2524,44 @@ inline bool cachedAdd(const VmCode::PropCache& c, Object* o) {
     return p == nullptr;
 }
 
+// A set by one of a place's caches: o's own writable property where the cache says, or the
+// key added as the cache saw it be. False: not one this cache knows (nothing done).
+inline bool cachedSet(const VmCode::PropCache& c, Object* o, const Value& v) {
+    if (c.shape && o->shape() == c.shape && !o->ownLater()) {
+        Property& p = o->slot(c.slot);
+        if ((p.flags & (kAccessor | kWritable)) == kWritable) {
+            p.value = v;
+            return true;
+        }
+    }
+    if (cachedAdd(c, o)) {
+        o->addShaped(const_cast<Shape*>(c.added), Property{v});
+        return true;
+    }
+    return false;
+}
+// By the place's other caches (past set_cache's own).
+inline bool moreSet(const VmCode& code, uint32_t at, Object* o, const Value& v) {
+    if (at >= code.more_sets.size() || !code.more_sets[at]) return false;
+    for (const VmCode::PropCache& w : code.more_sets[at]->ways)
+        if (cachedSet(w, o, v)) return true;
+    return false;
+}
+// A new find for a set at `at`: into set_cache (what the machine code checks first), what
+// was there going among the others.
+void rememberSet(VmCode& code, uint32_t at, const VmCode::PropCache& found) {
+    if (code.set_cache.size() < code.nodes.size()) code.set_cache.resize(code.nodes.size());
+    VmCode::PropCache& c = code.set_cache[at];
+    if ((found.shape && found.shape == c.shape && found.slot == c.slot) || (found.added && found.added == c.added)) return;   // (known)
+    if (c.shape || c.added) {
+        if (code.more_sets.size() < code.nodes.size()) code.more_sets.resize(code.nodes.size());
+        auto& m = code.more_sets[at];
+        if (!m) m = std::make_unique<VmCode::MoreSets>();
+        m->ways[m->next++ % VmCode::MoreSets::kWays] = c;
+    }
+    c = found;
+}
+
 }  // namespace
 
 // What the JIT's calls out work with: a running function's (runVm's).
@@ -3012,7 +3060,7 @@ struct JitHelpers {
         if (!obj || o[2] >= c.code->set_cache.size()) return false;
         const VmCode::PropCache& pc = c.code->set_cache[o[2]];
         if (!pc.shape || obj->shape() != pc.shape || obj->ownLater()) {
-            if (!cachedAdd(pc, obj)) return setNamedOwn(c, obj, o);
+            if (!cachedAdd(pc, obj)) return moreSet(*c.code, o[2], obj, c.r[o[3]]) || setNamedOwn(c, obj, o);
             obj->addShaped(const_cast<Shape*>(pc.added), Property{c.r[o[3]]});
             return true;
         }
@@ -3032,9 +3080,10 @@ struct JitHelpers {
         if (at < 0) return false;
         Property& prop = obj->slot(static_cast<size_t>(at));
         if ((prop.flags & (kAccessor | kWritable)) != kWritable) return false;
-        VmCode::PropCache& pc = c.code->set_cache[o[2]];
-        pc.shape = obj->shape();
-        pc.slot = static_cast<uint32_t>(at);
+        VmCode::PropCache found;
+        found.shape = obj->shape();
+        found.slot = static_cast<uint32_t>(at);
+        rememberSet(*c.code, o[2], found);
         prop.value = c.r[o[3]];
         return true;
     }
@@ -3784,21 +3833,9 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                     case OpSetNamed: {
                         Node* m = nodes[o[2]];
                         Object* obj = r[o[1]].isObject() ? r[o[1]].asObject() : nullptr;
-                        if (obj && o[2] < code.set_cache.size()) {
-                            VmCode::PropCache& c = code.set_cache[o[2]];
-                            if (c.shape && obj->shape() == c.shape && !obj->ownLater()) {
-                                Property& p = obj->slot(c.slot);
-                                if ((p.flags & (kAccessor | kWritable)) == kWritable) {
-                                    p.value = r[o[3]];
-                                    pc += 4;
-                                    break;
-                                }
-                            }
-                            if (cachedAdd(c, obj)) {
-                                obj->addShaped(const_cast<Shape*>(c.added), Property{r[o[3]]});
-                                pc += 4;
-                                break;
-                            }
+                        if (obj && o[2] < code.set_cache.size() && (cachedSet(code.set_cache[o[2]], obj, r[o[3]]) || moreSet(code, o[2], obj, r[o[3]]))) {
+                            pc += 4;
+                            break;
                         }
                         if (!m->key) m->key = std::make_unique<PropertyKey>(m->str);
                         const Shape* before = obj ? obj->shape() : nullptr;
@@ -3807,12 +3844,12 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                         // What it found, or what it added, kept for the next time.
                         if (obj && obj->shape() && !obj->ownLater() && shapeKey(*m->key) &&
                             (obj->cls == ObjectClass::Ordinary || obj->cls == ObjectClass::Function)) {
-                            if (code.set_cache.size() < code.nodes.size()) code.set_cache.resize(code.nodes.size());
-                            VmCode::PropCache& c = code.set_cache[o[2]];
+                            VmCode::PropCache c;
                             const ptrdiff_t at = obj->shape()->find(*m->key, Object::keyHash(*m->key));
                             if (at >= 0 && before == obj->shape()) {
                                 c.shape = obj->shape();
                                 c.slot = static_cast<uint32_t>(at);
+                                rememberSet(code, o[2], c);
                             } else if (at >= 0 && before && obj->shape()->parent() == before &&
                                        static_cast<size_t>(at) + 1 == obj->shape()->count() && obj->slot(static_cast<size_t>(at)).flags == kDefaultFlags) {
                                 bool ok = true;
@@ -3825,6 +3862,7 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                                 if (ok && !p) {
                                     c.added = obj->shape();
                                     std::copy(chain, chain + 3, c.chain);
+                                    rememberSet(code, o[2], c);
                                 }
                             }
                         }
