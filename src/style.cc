@@ -3894,26 +3894,29 @@ private:
     // children the first time one is asked about: most elements never are (only
     // sibling combinators and :nth-child and the like ask), and doing every element
     // each restyle cost more than matching.
-    const SiblingInfo& sib(const Node* el) {
-        if (const auto it = siblings_.find(el); it != siblings_.end()) return it->second;
-        static const SiblingInfo kNone;
+    // (In the element's cache, not a hash table by node: matching asked it of every
+    // element for each pseudo-class, a tenth of matching.)
+    SiblingInfo sib(const Node* el) {
+        const auto of = [](const ElementCache& c) { return SiblingInfo{c.prev_sibling, c.next_sibling, c.sibling_index, c.sibling_count}; };
+        if (const ElementCache& c = cache(el); c.have & kHaveSiblings) return of(c);
         const Node* n = el->parent;
-        if (!n) return kNone;
+        if (!n) return {};
         const Node* prev = nullptr;
         int index = 0;
         for (const Node* c : n->children) {
             if (!c->isElement()) continue;
-            SiblingInfo info;
-            info.prev = prev;
-            info.index = ++index;
-            if (prev) siblings_[prev].next = c;
-            siblings_[c] = info;
+            if (prev) cache(prev).next_sibling = c;
+            ElementCache& e = cache(c);   // (after cache(prev): a reference good until the next made)
+            e.prev_sibling = prev;
+            e.next_sibling = nullptr;
+            e.sibling_index = ++index;
+            e.have |= kHaveSiblings;
             prev = c;
         }
         for (const Node* c : n->children)
-            if (c->isElement()) siblings_[c].count = index;
-        const auto it = siblings_.find(el);
-        return it != siblings_.end() ? it->second : kNone;
+            if (c->isElement()) cache(c).sibling_count = index;
+        const ElementCache& c = cache(el);
+        return c.have & kHaveSiblings ? of(c) : SiblingInfo{};
     }
 
     // ── Matching ──────────────────────────────────────────────────────────────
@@ -4004,8 +4007,8 @@ private:
     }
 
     bool matchPseudo(const Node* el, const SimpleSelector& s) {
-        const std::string& n = s.name;
-        const SiblingInfo info = sib(el);
+        const Word n = s.name;   // (compared by length first: Word)
+        // Its place among its siblings only for what asks (sib(): from the element's cache).
         if (n == "not") {
             for (const ComplexSelector& a : s.args)
                 if (matchComplex(el, a)) return false;
@@ -4077,7 +4080,7 @@ private:
                 if (of_host) {
                     if (!siblings) todo.assign(el->shadow_root->children.begin(), el->shadow_root->children.end());
                 } else if (siblings) {
-                    for (const Node* p = info.next; p && fuel_-- > 0; p = sib(p).next) todo.push_back(p);
+                    for (const Node* p = sib(el).next; p && fuel_-- > 0; p = sib(p).next) todo.push_back(p);
                 } else {
                     todo.assign(el->children.begin(), el->children.end());
                 }
@@ -4114,9 +4117,9 @@ private:
             // Custom element names aren't defined until upgraded.
             return !(el->ns == Namespace::Html && el->name.find('-') != std::string::npos && el->custom_state != 2);
         }
-        if (n == "first-child") return info.index == 1;
-        if (n == "last-child") return info.index == info.count;
-        if (n == "only-child") return info.count == 1;
+        if (n == "first-child") return sib(el).index == 1;
+        if (n == "last-child") return sib(el).index == sib(el).count;
+        if (n == "only-child") return sib(el).count == 1;
         // :nth-child(An+B of S): it matches S, and it's that place among its siblings that do.
         if ((n == "nth-child" || n == "nth-last-child") && !s.args.empty()) {
             const auto inS = [&](const Node* x) {
@@ -4127,21 +4130,21 @@ private:
             if (!inS(el)) return false;
             int place = 1;
             if (n == "nth-child") {
-                for (const Node* p = info.prev; p && fuel_-- > 0; p = sib(p).prev)
+                for (const Node* p = sib(el).prev; p && fuel_-- > 0; p = sib(p).prev)
                     if (inS(p)) ++place;
             } else {
-                for (const Node* p = info.next; p && fuel_-- > 0; p = sib(p).next)
+                for (const Node* p = sib(el).next; p && fuel_-- > 0; p = sib(p).next)
                     if (inS(p)) ++place;
             }
             return nthMatches(s.a, s.b, place);
         }
-        if (n == "nth-child") return nthMatches(s.a, s.b, info.index);
-        if (n == "nth-last-child") return nthMatches(s.a, s.b, info.count - info.index + 1);
+        if (n == "nth-child") return nthMatches(s.a, s.b, sib(el).index);
+        if (n == "nth-last-child") return nthMatches(s.a, s.b, sib(el).count - sib(el).index + 1);
         if (n == "first-of-type" || n == "last-of-type" || n == "only-of-type" || n == "nth-of-type" || n == "nth-last-of-type") {
             int before = 0, after = 0;
-            for (const Node* p = info.prev; p && fuel_-- > 0; p = sib(p).prev)
+            for (const Node* p = sib(el).prev; p && fuel_-- > 0; p = sib(p).prev)
                 if (p->name == el->name) ++before;
-            for (const Node* p = info.next; p && fuel_-- > 0; p = sib(p).next)
+            for (const Node* p = sib(el).next; p && fuel_-- > 0; p = sib(p).next)
                 if (p->name == el->name) ++after;
             if (n == "first-of-type") return before == 0;
             if (n == "last-of-type") return after == 0;
@@ -4181,7 +4184,7 @@ private:
                 if (const std::string* v = p->attr("lang")) return lower(*v).starts_with(lower(s.value));
             return false;
         }
-        if (stateOf(n)) {
+        if (stateOf(s.name)) {
             const FormState* f = out_.forms_;
             if (!f) return false;
             if (n == "focus" || n == "focus-visible") return f->focused == el;
@@ -8338,9 +8341,12 @@ private:
     struct ElementCache {
         uint64_t own = 0, traits = 0, children = 0, preceding = 0;
         uint32_t features_from = 0, features_count = 0;   // into features_ (anchorIn)
+        const Node* prev_sibling = nullptr;   // (sib)
+        const Node* next_sibling = nullptr;
+        int sibling_index = 0, sibling_count = 0;
         uint8_t have = 0;
     };
-    static constexpr uint8_t kHaveOwn = 1, kHaveTraits = 2, kHaveChildren = 4, kHavePreceding = 8, kHaveFeatures = 16;
+    static constexpr uint8_t kHaveOwn = 1, kHaveTraits = 2, kHaveChildren = 4, kHavePreceding = 8, kHaveFeatures = 16, kHaveSiblings = 32;
     // (Its record; one made if this styling hasn't one. A reference good until the next made.)
     ElementCache& cache(const Node* el) const {
         if (el->style_mark != mark_) {
@@ -8419,7 +8425,6 @@ private:
     std::pmr::unordered_map<uint64_t, const ComputedStyle*> shared_styles_{&pool_};
     std::pmr::unordered_map<const ComputedStyle*, uint64_t> style_ids_{&pool_};   // by what each was made from
     bool resolving_pseudo_ = false;
-    std::pmr::unordered_map<const Node*, SiblingInfo> siblings_{&pool_};
     LengthContext lengths_;
     size_t order_ = 0;
     size_t import_count_ = 0;
