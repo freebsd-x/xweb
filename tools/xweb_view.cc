@@ -19,6 +19,7 @@
 #include <xkit/app_settings.h>
 #include <xkit/clipboard.h>
 #include <xkit/text_edit.h>
+#include <xkit/translator.h>
 #include <xkit/element.h>
 #include <xkit/fetch.h>
 #include <xkit/media_file.h>
@@ -289,7 +290,7 @@ Resource load(const std::string& address, bool cookies = false, const std::strin
     Resource r;
     r.final_url = address;
     if (url.scheme != "http" && url.scheme != "https") {
-        r.error = "This address isn't something a browser can open here: " + url.scheme + ":";
+        r.error = fbx::xkit::trf("This address isn't something a browser can open here: {0}", {url.scheme + ":"});
         return r;
     }
     // A fragment isn't sent to the server.
@@ -2465,7 +2466,7 @@ public:
         const int pages = static_cast<int>(breaks.size()) - 1;
         const int from = range.from > 0 ? range.from : 1, to = range.to > 0 ? std::min(range.to, pages) : pages;
         if (from > pages || from > to) {
-            error = "The page has " + std::to_string(pages) + (pages == 1 ? " page" : " pages") + " to print.";
+            error = fbx::xkit::trf(pages == 1 ? "The page has {0} page to print." : "The page has {0} pages to print.", {std::to_string(pages)});
             return {};
         }
         fbx::xkit::PdfWriter pdf;
@@ -5342,7 +5343,7 @@ public:
         }
         if (node_->page()) {
             showAddress(currentUrl());
-            XApplication::setTitle(node_->title().empty() ? "Web" : node_->title());
+            XApplication::setTitle(node_->title().empty() ? fbx::xkit::tr("Web") : node_->title());
             return;
         }
         if (dropped) {   // (a new process for it: the page before, again)
@@ -5352,12 +5353,11 @@ public:
         auto page = std::make_shared<Page>();
         page->url = got.final_url;
         std::string name = got.download_name.empty() ? got.final_url : got.download_name;
-        page->doc = web::parseHtml(pdf ? "<!doctype html><title>Opening in PDF Viewer</title><style>body{font-family:sans-serif;margin:64px;color:#333}"
-                                         "h1{font-size:24px;font-weight:600}p{color:#666;word-break:break-all}</style><h1>Opening " +
-                                         escapeHtml(name) + " in PDF Viewer</h1><p>It's kept in your Downloads folder.</p>"
-                                       : "<!doctype html><title>Downloading</title><style>body{font-family:sans-serif;margin:64px;color:#333}"
-                                         "h1{font-size:24px;font-weight:600}p{color:#666;word-break:break-all}</style><h1>Downloading " +
-                                         escapeHtml(name) + "</h1><p>It goes to your Downloads folder.</p>", web::ParseOptions{});
+        const std::string style = "<style>body{font-family:sans-serif;margin:64px;color:#333}h1{font-size:24px;font-weight:600}p{color:#666;word-break:break-all}</style>";
+        page->doc = web::parseHtml(pdf ? "<!doctype html><title>" + escapeHtml(fbx::xkit::tr("Opening in PDF Viewer")) + "</title>" + style + "<h1>" +
+                                         escapeHtml(fbx::xkit::trf("Opening {0} in PDF Viewer", {name})) + "</h1><p>" + escapeHtml(fbx::xkit::tr("It's kept in your Downloads folder.")) + "</p>"
+                                       : "<!doctype html><title>" + escapeHtml(fbx::xkit::tr("Downloading")) + "</title>" + style + "<h1>" +
+                                         escapeHtml(fbx::xkit::trf("Downloading {0}", {name})) + "</h1><p>" + escapeHtml(fbx::xkit::tr("It goes to your Downloads folder.")) + "</p>", web::ParseOptions{});
         page->base = findBase(*page->doc, page->url);
         install(page, 0);
     }
@@ -5442,7 +5442,7 @@ public:
     std::string cleared_;
     bool cookies_asked_ = false;   // "Clear cookies" pressed once: again to clear them
     void sayCleared(std::string what) {
-        cleared_ = std::move(what);
+        cleared_ = fbx::xkit::tr(what);
         if (on_library) on_library();
     }
     void clearHistory() {
@@ -5553,10 +5553,10 @@ public:
     // Started to carry on from another process ("xweb-handoff:<token>"): its history,
     // and the page it was going to.
     void takeOver(const std::string& token) {
-        XApplication::setTitle("Loading...");
+        XApplication::setTitle(fbx::xkit::tr("Loading..."));
         fbx::xkit::takeBrowsing(token, [this](std::optional<std::string> state) {
             if (!state || !restore(*state)) {
-                XApplication::setTitle("Web");
+                XApplication::setTitle(fbx::xkit::tr("Web"));
                 return;
             }
             keep_bounces_ = true;
@@ -5687,7 +5687,7 @@ public:
         static const bool perf = std::getenv("XWEB_DEBUG_PERF") != nullptr;
         if (perf) std::fprintf(stderr, "[perf] load scripts run at %.0f ms\n",
                                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - load_started_).count());
-        XApplication::post([this] { XApplication::setTitle(node_->title().empty() ? "Web" : node_->title()); });
+        XApplication::post([this] { XApplication::setTitle(node_->title().empty() ? fbx::xkit::tr("Web") : node_->title()); });
     }
 
     // <meta http-equiv="refresh" content="0; url=main/">: there, after so many seconds
@@ -5755,7 +5755,7 @@ public:
         }
         if (!challenge) return;
         handed_off_.insert(page.url);
-        XApplication::setTitle("Opening in Chromium (this site checks the browser)");
+        XApplication::setTitle(fbx::xkit::tr("Opening in Chromium (this site checks the browser)"));
         openInChromium(page.url);
     }
     std::set<std::string> handed_off_;
@@ -6054,7 +6054,7 @@ private:
         }
         handing_off_ = true;
         showAddress(url);
-        XApplication::setTitle("Loading...");
+        XApplication::setTitle(fbx::xkit::tr("Loading..."));
         const uint64_t mine = ++generation_;   // what this process was loading stops
         const auto stay = [this, url, mode, mine] {
             if (!handing_off_ || generation_.load() != mine) return;
@@ -6176,7 +6176,7 @@ private:
         const bool may_bounce = !site_url.empty() && bounces_ < kMaxBounces && !std::getenv("XWEB_NO_HANDOFF") && XApplication::getBus();
         if (mode == Mode::New) pushHistory(url);
         showAddress(url);
-        XApplication::setTitle("Loading...");
+        XApplication::setTitle(fbx::xkit::tr("Loading..."));
         const uint64_t mine = ++generation_;
         web::js::forgetParsed();   // the last page's, never run
         load_started_ = std::chrono::steady_clock::now();
@@ -6293,12 +6293,12 @@ private:
         if (type.starts_with("text/plain")) return "<!doctype html><title>" + escapeHtml(url) + "</title><pre>" + escapeHtml(web::decodeToUtf8(got.body, type)) + "</pre>";
         if (type.empty() || type.starts_with("text/") || type.find("html") != std::string::npos || type.find("xml") != std::string::npos)
             return web::decodeToUtf8(got.body, type);
-        return message("This is a " + type + " file, which can't be shown here.", url);
+        return message(fbx::xkit::trf("This is a {0} file, which can't be shown here.", {type}), url);
     }
 
     static std::string message(const std::string& text, const std::string& url) {
-        return "<!doctype html><title>Can't open this page</title><style>body{font-family:sans-serif;margin:64px;color:#333}"
-               "h1{font-size:24px;font-weight:600}p{color:#666;word-break:break-all}</style><h1>" + escapeHtml(text) + "</h1><p>" + escapeHtml(url) + "</p>";
+        return "<!doctype html><title>" + escapeHtml(fbx::xkit::tr("Can't open this page")) + "</title><style>body{font-family:sans-serif;margin:64px;color:#333}"
+               "h1{font-size:24px;font-weight:600}p{color:#666;word-break:break-all}</style><h1>" + escapeHtml(fbx::xkit::tr(text)) + "</h1><p>" + escapeHtml(url) + "</p>";
     }
 
     void install(const std::shared_ptr<Page>& page, float scroll) {
@@ -6314,7 +6314,7 @@ private:
         if (url.has_fragment && scroll == 0) scrollToFragment(url.fragment);
         XApplication::post([this, url = page->url] {
             // The title comes out of layout, which has just run.
-            XApplication::setTitle(node_->title().empty() ? "Web" : node_->title());
+            XApplication::setTitle(node_->title().empty() ? fbx::xkit::tr("Web") : node_->title());
             if (keepable(url)) fbx::xkit::webdata::visited(url, node_->title());   // (into History)
         });
         // Kept by the compositor: for Ctrl+Shift+T once it's closed, and the next start.
@@ -7616,7 +7616,7 @@ private:
 // joined to the toolbar under it, a close sign on each, and a new tab's button after
 // the last. What's left at the right is to move the window by, and its buttons'.
 struct TabStrip {
-    std::vector<std::string> titles{"Web"};
+    std::vector<std::string> titles{fbx::xkit::tr("Web")};
     size_t shown = 0;           // this process's own tab: the one in front
     int hover = -1;             // under the pointer: a tab, or kAdd
     bool hover_close = false;   // ... its close sign
@@ -7719,7 +7719,7 @@ public:
                 text_x += 2 * r + 7;
             }
             const float text_w = x + w - 12 - text_x - (close ? TabStrip::kClose + 4 : 0);
-            text(dl, text_x, y + (h - TabStrip::kFont) / 2 - 1, fitted(loading ? "Loading\xE2\x80\xA6" : s_->titles[i], text_w), shown ? c.text : c.dim, shown ? 600 : 400);
+            text(dl, text_x, y + (h - TabStrip::kFont) / 2 - 1, fitted(loading ? fbx::xkit::tr("Loading\xE2\x80\xA6") : s_->titles[i], text_w), shown ? c.text : c.dim, shown ? 600 : 400);
             if (close) {
                 const float cx = x + w - 10 - TabStrip::kClose, cy = y + (h - TabStrip::kClose) / 2;
                 if (hover && s_->hover_close) rect(dl, cx, cy, TabStrip::kClose, TabStrip::kClose, c.line, 4);
@@ -8672,7 +8672,7 @@ void openInChromium(const std::string& url) {
     const std::string target = "chromium:" + (u.scheme == "file" ? percentDecoded(u.path) : url);
     fbx::shared::ShellLaunchRequest req{};
     if (target.size() >= sizeof(req.file_path_)) {
-        XApplication::setTitle("This address is too long to hand to Chromium");
+        XApplication::setTitle(fbx::xkit::tr("This address is too long to hand to Chromium"));
         return;
     }
     std::strncpy(req.app_id_, "com.freebsdx.browser", sizeof(req.app_id_) - 1);
@@ -8716,7 +8716,7 @@ int webViewMain(int argc, char** argv) {
     static Browser browser(node);
 
     auto address = std::make_shared<TextInputWidget>();
-    address->setPlaceholder("Address");
+    address->setPlaceholder(fbx::xkit::tr("Address"));
     address->setFontSize(14);
     address->setPadding(6);
     address->setOnSubmit([](const std::string& text) {
@@ -8732,14 +8732,14 @@ int webViewMain(int argc, char** argv) {
     toolbar->setPadding(6);
     toolbar->setGap(6);
     toolbar->setCrossAxisAlignment(CrossAxisAlignment::Center);
-    const auto button = [&toolbar](const char* label, float width, std::function<void()> action) {
+    const auto button = [&toolbar](const std::string& label, float width, std::function<void()> action) {
         auto b = std::make_shared<ButtonWidget>(label, std::move(action));
         b->setFixedSize(width, 30);
         toolbar->addChild(b);
     };
-    button("Back", 56, [] { browser.back(); });
-    button("Forward", 72, [] { browser.forward(); });
-    button("Reload", 64, [] { browser.reload(); });
+    button(fbx::xkit::tr("Back"), 56, [] { browser.back(); });
+    button(fbx::xkit::tr("Forward"), 72, [] { browser.forward(); });
+    button(fbx::xkit::tr("Reload"), 64, [] { browser.reload(); });
     address->setFixedSize(0, 30);   // (as wide as the buttons leave it)
     // The zoom, when it isn't 100%: at the address field's right end, as in Edge; a click
     // puts it back to 100%.
@@ -8758,16 +8758,16 @@ int webViewMain(int argc, char** argv) {
     star->setFontSize(15);
     star->setStackAnchor(StackAnchor::TopRight);
     star->setMargin(3, 3, 0, 0);
-    star->setAccessibilityLabel("Add this page to favourites");
+    star->setAccessibilityLabel(fbx::xkit::tr("Add this page to favourites"));
     auto address_area = std::make_shared<StackWidget>(std::vector<std::shared_ptr<Widget>>{address_row, zoom_badge, star});
     address_area->setFixedSize(0, 30);
     address_area->setFlexGrow(1.0f);
     toolbar->addChild(address_area);
-    button("Favourites", 84, [] {   // and History: Ctrl+Shift+O, Ctrl+H
+    button(fbx::xkit::tr("Favourites"), 84, [] {   // and History: Ctrl+Shift+O, Ctrl+H
         browser.showLibrary(browser.library() == Browser::Library::Closed ? Browser::Library::Favourites : Browser::Library::Closed);
     });
     button("↓", 36, [] { browser.showDownloads(!browser.downloadsOpen()); });   // Downloads (Ctrl+J)
-    button("Open in Chromium", kChromiumButtonWidth, [] { openInChromium(browser.currentUrl()); });
+    button(fbx::xkit::tr("Open in Chromium"), kChromiumButtonWidth, [] { openInChromium(browser.currentUrl()); });
 
     // The toolbar is the window's title bar too: some of it to move the window by, and
     // room for the window's buttons (how much is known once the window's there).
@@ -8784,7 +8784,7 @@ int webViewMain(int argc, char** argv) {
         fbx::xkit::listTabs([](std::optional<std::pair<size_t, std::vector<std::string>>> got) {
             if (!got || got->second.empty()) return;
             for (std::string& title : got->second)
-                if (title.empty()) title = "Loading...";   // (none yet: its page is coming)
+                if (title.empty()) title = fbx::xkit::tr("Loading...");   // (none yet: its page is coming)
             if (got->first == tabs->shown && got->second == tabs->titles) return;
             tabs->shown = std::min(got->first, got->second.size() - 1);
             tabs->titles = std::move(got->second);
@@ -8830,7 +8830,7 @@ int webViewMain(int argc, char** argv) {
     // Find on the page (Ctrl+F): a box over the page's top right, as in Edge — what to look
     // for, which match of how many, the one before, the next, and close.
     auto find_field = std::make_shared<TextInputWidget>();
-    find_field->setPlaceholder("Find on page");
+    find_field->setPlaceholder(fbx::xkit::tr("Find on page"));
     find_field->setFontSize(14);
     find_field->setPadding(6);
     find_field->setFixedSize(220, 30);
@@ -8880,13 +8880,13 @@ int webViewMain(int argc, char** argv) {
     constexpr float kDownloadsWidth = 380;
     auto downloads_rows = std::make_shared<FlexColumn>();
     downloads_rows->setGap(8);
-    auto downloads_title = std::make_shared<TextWidget>("Downloads", 15.0f);
+    auto downloads_title = std::make_shared<TextWidget>(fbx::xkit::tr("Downloads"), 15.0f);
     downloads_title->setFlexGrow(1.0f);
     auto downloads_head = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{downloads_title});
     downloads_head->setCrossAxisAlignment(CrossAxisAlignment::Center);
     downloads_head->setGap(6);
     {
-        auto folder = std::make_shared<ButtonWidget>("Open folder", [] {
+        auto folder = std::make_shared<ButtonWidget>(fbx::xkit::tr("Open folder"), [] {
             if (!browser.downloads().empty()) openDownload(browser.downloads().front().id, false);
         });
         folder->setFixedSize(100, 28);
@@ -8923,7 +8923,7 @@ int webViewMain(int argc, char** argv) {
         };
         const auto& list = browser.downloads();
         if (list.empty()) {
-            auto none = std::make_shared<TextWidget>("Nothing downloaded yet", 13.0f);
+            auto none = std::make_shared<TextWidget>(fbx::xkit::tr("Nothing downloaded yet"), 13.0f);
             none->setColor(c.dim);
             downloads_rows->addChild(none);
         }
@@ -8936,13 +8936,13 @@ int webViewMain(int argc, char** argv) {
             std::string said;
             switch (d.state) {
                 case St::Active:
-                    said = d.total ? size(d.received) + " of " + size(d.total) + "  ·  " +
+                    said = d.total ? fbx::xkit::trf("{0} of {1}", {size(d.received), size(d.total)}) + "  ·  " +
                                          std::to_string(std::min<uint64_t>(100, d.received * 100 / d.total)) + "%"
                                    : size(d.received);
                     break;
-                case St::Done: said = size(d.received) + "  ·  Done"; break;
-                case St::Failed: said = "Failed"; break;
-                case St::Cancelled: said = "Cancelled"; break;
+                case St::Done: said = size(d.received) + "  ·  " + fbx::xkit::tr("Done"); break;
+                case St::Failed: said = fbx::xkit::tr("Failed"); break;
+                case St::Cancelled: said = fbx::xkit::tr("Cancelled"); break;
             }
             auto status = std::make_shared<TextWidget>(said, 12.0f);
             status->setColor(c.dim);
@@ -8971,7 +8971,7 @@ int webViewMain(int argc, char** argv) {
             actions->setGap(6);
             const uint32_t id = d.id;
             const auto act = [&actions](const char* label, float width, std::function<void()> f) {
-                auto b = std::make_shared<ButtonWidget>(label, std::move(f));
+                auto b = std::make_shared<ButtonWidget>(fbx::xkit::tr(label), std::move(f));
                 b->setFixedSize(width, 26);
                 b->setFontSize(12);
                 actions->addChild(b);
@@ -9008,11 +9008,11 @@ int webViewMain(int argc, char** argv) {
     constexpr float kLibraryWidth = 400;
     auto library_rows = std::make_shared<FlexColumn>();
     library_rows->setGap(2);
-    auto show_favourites = std::make_shared<ButtonWidget>("Favourites", [] { browser.showLibrary(Library::Favourites); });
+    auto show_favourites = std::make_shared<ButtonWidget>(fbx::xkit::tr("Favourites"), [] { browser.showLibrary(Library::Favourites); });
     show_favourites->setFixedSize(96, 28);
-    auto show_history = std::make_shared<ButtonWidget>("History", [] { browser.showLibrary(Library::History); });
+    auto show_history = std::make_shared<ButtonWidget>(fbx::xkit::tr("History"), [] { browser.showLibrary(Library::History); });
     show_history->setFixedSize(80, 28);
-    auto show_settings = std::make_shared<ButtonWidget>("Settings", [] { browser.showLibrary(Library::Settings); });
+    auto show_settings = std::make_shared<ButtonWidget>(fbx::xkit::tr("Settings"), [] { browser.showLibrary(Library::Settings); });
     show_settings->setFixedSize(84, 28);
     auto library_head = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{show_favourites, show_history, show_settings});
     library_head->setCrossAxisAlignment(CrossAxisAlignment::Center);
@@ -9024,12 +9024,12 @@ int webViewMain(int argc, char** argv) {
         library_head->addChild(close);
     }
     static auto history_search = std::make_shared<TextInputWidget>();
-    history_search->setPlaceholder("Search history");
+    history_search->setPlaceholder(fbx::xkit::tr("Search history"));
     history_search->setFontSize(13);
     history_search->setPadding(5);
     history_search->setFlexGrow(1.0f);
     history_search->setOnChanged([](const std::string& words) { browser.searchHistory(words); });
-    auto clear_history = std::make_shared<ButtonWidget>("Clear all", [] { browser.forgetPage({}); });
+    auto clear_history = std::make_shared<ButtonWidget>(fbx::xkit::tr("Clear all"), [] { browser.forgetPage({}); });
     clear_history->setFixedSize(76, 28);
     clear_history->setFontSize(12);
     static auto history_tools = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{history_search, clear_history});
@@ -9052,7 +9052,7 @@ int webViewMain(int argc, char** argv) {
         const bool kept = browser.bookmarked(browser.currentUrl());
         const char* mark = kept ? "★" : "☆";
         if (star->getText() != mark) star->setText(mark);
-        star->setAccessibilityLabel(kept ? "Remove this page from favourites" : "Add this page to favourites");
+        star->setAccessibilityLabel(fbx::xkit::tr(kept ? "Remove this page from favourites" : "Add this page to favourites"));
         star->setVisibility(Browser::keepable(browser.currentUrl()));
         const Library which = browser.library();
         library_box->setVisibility(which != Library::Closed);
@@ -9072,7 +9072,7 @@ int webViewMain(int argc, char** argv) {
         if (which == Library::Settings) {
             // As Edge's: the zoom for pages, where downloads go, clearing what's kept.
             const auto heading = [&](const char* text) {
-                auto t = std::make_shared<TextWidget>(text, 14.0f);
+                auto t = std::make_shared<TextWidget>(fbx::xkit::tr(text), 14.0f);
                 t->setColor(c.text);
                 t->setFontWeight(600);
                 t->setMargin(6, 0, 0, 0);
@@ -9098,18 +9098,18 @@ int webViewMain(int argc, char** argv) {
                     auto b = small(name, name == "DuckDuckGo" ? 100 : 72, [id] { browser.setEngine(id); });
                     const bool on = browser.engineName() == name;
                     if (on) b->setBackgroundColor(c.accent);
-                    b->setAccessibilityLabel(name + (on ? ": chosen" : ""));
+                    b->setAccessibilityLabel(on ? fbx::xkit::trf("{0}: chosen", {name}) : name);
                     row->addChild(b);
                 }
                 library_rows->addChild(row);
             }
-            note("Words typed in the address field are searched for with it");
+            note(fbx::xkit::tr("Words typed in the address field are searched for with it"));
 
             heading("Page zoom");
             auto less = small("−", 32, [] { browser.setDefaultZoom(-1); });
-            less->setAccessibilityLabel("Zoom pages out");
+            less->setAccessibilityLabel(fbx::xkit::tr("Zoom pages out"));
             auto more = small("+", 32, [] { browser.setDefaultZoom(1); });
-            more->setAccessibilityLabel("Zoom pages in");
+            more->setAccessibilityLabel(fbx::xkit::tr("Zoom pages in"));
             auto pct = std::make_shared<TextWidget>(std::to_string(std::lround(browser.defaultZoom() * 100)) + "%", 14.0f);
             pct->setColor(c.text);
             pct->setFixedSize(48, 0);
@@ -9117,19 +9117,19 @@ int webViewMain(int argc, char** argv) {
             zoom_row->setGap(6);
             zoom_row->setCrossAxisAlignment(CrossAxisAlignment::Center);
             library_rows->addChild(zoom_row);
-            note("Sites you've zoomed (Ctrl+plus, Ctrl+minus) keep their own");
+            note(fbx::xkit::tr("Sites you've zoomed (Ctrl+plus, Ctrl+minus) keep their own"));
 
             heading("Downloads");
-            auto ask = small(std::string(browser.askWhere() ? "☑" : "☐") + "  Ask where to save each file", kLibraryWidth - 20,
+            auto ask = small(std::string(browser.askWhere() ? "☑" : "☐") + "  " + fbx::xkit::tr("Ask where to save each file"), kLibraryWidth - 20,
                              [] { browser.setAskWhere(!browser.askWhere()); });
-            ask->setAccessibilityLabel(browser.askWhere() ? "Ask where to save each file: on" : "Ask where to save each file: off");
+            ask->setAccessibilityLabel(fbx::xkit::tr(browser.askWhere() ? "Ask where to save each file: on" : "Ask where to save each file: off"));
             library_rows->addChild(ask);
-            note(browser.askWhere() ? "A PDF you open still goes to Downloads" : "Files go to your Downloads folder");
+            note(fbx::xkit::tr(browser.askWhere() ? "A PDF you open still goes to Downloads" : "Files go to your Downloads folder"));
 
             heading("Clear browsing data");
             auto clear_row = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{
-                small("Clear history", 120, [] { browser.clearHistory(); }),
-                small("Clear cookies", 120, [] { browser.clearCookies(); })});
+                small(fbx::xkit::tr("Clear history"), 120, [] { browser.clearHistory(); }),
+                small(fbx::xkit::tr("Clear cookies"), 120, [] { browser.clearCookies(); })});
             clear_row->setGap(8);
             library_rows->addChild(clear_row);
             if (!browser.cleared().empty()) note(browser.cleared());
@@ -9137,8 +9137,8 @@ int webViewMain(int argc, char** argv) {
         }
         const auto& list = which == Library::Favourites ? browser.bookmarkList() : browser.historyShown();
         if (list.empty()) {
-            auto none = std::make_shared<TextWidget>(which == Library::Favourites ? "No favourites yet: ☆ in the address field, or Ctrl+D"
-                                                                                  : "Nothing in history", 13.0f);
+            auto none = std::make_shared<TextWidget>(fbx::xkit::tr(which == Library::Favourites ? "No favourites yet: ☆ in the address field, or Ctrl+D"
+                                                                                  : "Nothing in history"), 13.0f);
             none->setColor(c.dim);
             library_rows->addChild(none);
         }
@@ -9157,7 +9157,7 @@ int webViewMain(int argc, char** argv) {
             });
             remove->setFixedSize(26, 26);
             remove->setFontSize(12);
-            remove->setAccessibilityLabel(which == Library::Favourites ? "Remove from favourites" : "Remove from history");
+            remove->setAccessibilityLabel(fbx::xkit::tr(which == Library::Favourites ? "Remove from favourites" : "Remove from history"));
             auto row = std::make_shared<ListTileWidget>();
             row->setTitle(title).setSubtitle(where).setTrailing(remove).setOnTap([url] {
                 browser.showLibrary(Library::Closed);
