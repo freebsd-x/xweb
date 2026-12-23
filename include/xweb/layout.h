@@ -179,6 +179,7 @@ struct PageLayout {
     // (first, how many), painted again where they were.
     bool patched = false;
     std::vector<std::pair<size_t, size_t>> patched_ops;
+    uint32_t log = 0;   // which whole painting of its LayoutState it is, for the next to take from (0: none)
 };
 
 // A StyledDocument::ChMeasure that asks `text`.
@@ -226,8 +227,11 @@ struct StyleChange {
 
 // `places_only`: for a script that asks where something is, which needn't wait for what's
 // drawn to be worked out. (Painted from `state` before it's shown: repaintPage.)
+// `previous`: the last page made with `state`, as it was given, if it's not needed any more:
+// what's drawn of what's unchanged is taken from it, not worked out again.
 [[nodiscard]] PageLayout layoutPage(const Document& doc, const StyledDocument& styles, TextMeasurer& text,
                                     ImageSizes* images, float viewport_width, float viewport_height,
-                                    const class FormState* forms = nullptr, LayoutState* state = nullptr, bool places_only = false);
+                                    const class FormState* forms = nullptr, LayoutState* state = nullptr, bool places_only = false,
+                                    PageLayout* previous = nullptr);
 
 }  // namespace fbx::xweb

@@ -56,6 +56,29 @@ struct ClipsAround {
     size_t cb_depth = 0;              // how many of them its containing block's clip ends with
 };
 
+// A run of what a page draws (PageLayout's ops, boxes and links), and how far down it goes.
+struct PaintedRun {
+    uint32_t ops = 0, ops_n = 0, boxes = 0, boxes_n = 0, links = 0, links_n = 0;
+    float bottom = 0;
+};
+
+// How a box with much in it was last painted, for the same to be put in the next page
+// without going through it: where it went, and all it was painted by. What's positioned in
+// it and painted after it, with others of its stacking context, is in PaintLog::pops.
+struct PaintedBox {
+    uint32_t gen = 0;              // the PaintLog its places are of
+    uint32_t list = 0;             // the positioned boxes it, or those in it, took their turn among
+    uint32_t tree = 0, count = 0;  // its boxes' tree_index then
+    bool popped = false;           // itself one of those (then its run's in the log)
+    PaintedRun at;
+    float x = 0, y = 0, opacity = 1;
+    PaintRect cb;
+    float size[6] = {};
+    uint64_t clips = 0;            // those around it
+    size_t cb_depth = 0;
+    int pin = -1;
+};
+
 struct Box {
     // What every walk of the tree asks, together at the front: a page has ten thousand
     // boxes, and waiting for them to come from memory is most of painting them.
@@ -148,6 +171,7 @@ struct Box {
     // positioned in it opens them again, painted after the rest.
     mutable std::shared_ptr<const ClipsAround> slid_clips;
     Box* up = nullptr;   // the box it's in, as last kept (LayoutState)
+    mutable std::unique_ptr<PaintedBox> painted;
 
     struct Fragment {
         float x = 0, y = 0, w = 0, h = 0;
@@ -385,13 +409,41 @@ std::string counterText(const std::string& style, int n) {
     return out;
 }
 
+// What one whole painting of a page put where, for the next ones to take from it.
+struct PaintLog {
+    // One of the positioned boxes painted in its turn (or a kept box's, together).
+    struct Pop {
+        uint32_t list = 0;
+        int z = 0;
+        uint32_t tree = 0;
+        bool own = false;          // it can't be taken again (something in it is still to come)
+        PaintedRun at;             // (its ops: from after what `joined`)
+        uint32_t joined = 0;       // how many of the clips before it, closed, it had left open
+        uint32_t trimmed = 0;      // how many of its own at its end the next one did
+        uint32_t clips = 0, clips_n = 0, closed = 0, closed_n = 0;   // it was in, and closed last: in `rects`
+    };
+    // A run of the last page's put in this one.
+    struct Taken {
+        uint32_t from = 0, to = 0, n = 0;
+    };
+    // Where things were put in between afterwards (placeBelowContent), and how many up to there.
+    using Put = std::vector<std::pair<uint32_t, uint32_t>>;
+    uint32_t gen = 0;
+    std::vector<Pop> pops;         // by list, z and tree once done
+    std::vector<PaintRect> rects;
+    std::vector<Taken> ops, boxes, links;   // by `from` once done
+    Put ops_put, boxes_put;
+    uint32_t ops_before = 0;       // the canvas's own, put before all of it
+};
+
 class Layouter {
 public:
     Layouter(const StyledDocument& styles, TextMeasurer& text, ImageSizes* images, float vw, float vh, const FormState* forms,
              LayoutState* state = nullptr)
         : styles_(styles), text_(text), images_(images), forms_(forms), vw_(vw), vh_(vh), state_(state) {}
 
-    PageLayout run(const Document& doc) {
+    PageLayout run(const Document& doc, PageLayout* previous = nullptr) {
+        previous_ = previous;
         PageLayout page;
         page.width = vw_;
         // A news page has thousands, and a page laid out again has about as many as last
@@ -488,8 +540,10 @@ public:
         record(*root, root->x, root_y);
         // (Painted again: the same boxes, numbered already.)
         if (!repainting_) numberBoxes(*root, 0);
+        startLog();
         paintContents(*root, root->x, root_y, viewport, 1.0f);
         flushPositioned();
+        if (log_) notePut();
         placeBelowContent();
         page.places_only = places_only_;
         if (!places_only_) roundClippedCorners(page.ops);
@@ -505,8 +559,10 @@ public:
                 by += root->border[Top] + root->padding[Top] + skip_bg->y;
             }
             paintLayers(*skip_bg, bx, by, *skip_bg->style->background_layers, 1.0f, nullptr, Rect{0, 0, std::max(vw_, page.width), page.height}, true);
+            if (log_) log_->ops_before = static_cast<uint32_t>(page.ops.size());
             page.ops.insert(page.ops.end(), std::make_move_iterator(painted.begin()), std::make_move_iterator(painted.end()));
         }
+        endLog(page);
         keepFor(std::move(root));
     }
 
@@ -1168,6 +1224,7 @@ private:
         }
         if (state_) ++state_->laid;
         l.valid = false;
+        b.painted.reset();
         l.width = b.width;
         l.own_height = own;
         l.hint = b.cb_height_hint;
@@ -1415,6 +1472,7 @@ private:
 
     // What's in it, further down.
     static void lower(Box& b, float by) {
+        b.painted.reset();
         for (auto& k : b.kids) {
             if (k->outOfFlow()) k->static_y += by;
             else if (k->kind != BoxKind::Replaced || k->blockLevel()) k->y += by;
@@ -1725,6 +1783,7 @@ private:
     float intrinsicWidth(Box& b, bool max_content) {
         // (Measuring lays out what's in it, at other widths.)
         b.laid.valid = false;
+        b.painted.reset();
         b.laid_width = b.measured_width = -1;
         // A size container's is as if there were nothing in it.
         if (b.node && b.kind == BoxKind::Block && b.style && b.style->container_type) return 0;
@@ -3818,7 +3877,6 @@ private:
                 }
                 case BoxKind::Inline: {
                     InlineContext inner = ctx;
-                    const ComputedStyle& s = *k.style;
                     if (k.node && k.node->isHtml("a"))
                         if (k.node->attr("href")) inner.link = k.node;
                     resolveSpacing(k, cb_width);
@@ -5017,6 +5075,7 @@ private:
 
     void paintFrame(const Box& b, float x, float y, float opacity) {
         if (places_only_) return;
+        if (&b == skip_background_) ++unsettled_;
         const size_t from = out_->ops.size();
         paintFrameOps(b, x, y, opacity);
         b.deco_x = x;
@@ -5257,6 +5316,7 @@ private:
 
     // An image not here yet, asked for; and where it's drawn, through the transforms it's in.
     void wantImage(const std::string& src, float x, float y) {
+        ++unsettled_;
         if (out_->images_wanted.size() >= 512 || std::find(out_->images_wanted.begin(), out_->images_wanted.end(), src) != out_->images_wanted.end()) return;
         out_->images_wanted.push_back(src);
         if (!transforms_.empty()) {
@@ -5278,13 +5338,15 @@ private:
     void paintReplaced(const Box& b, float x, float y, float opacity) {
         if (places_only_) return;
         const ComputedStyle& s = *b.style;
+        // (Its state, or its frame, is asked for as it's painted.)
+        if (!b.node->isHtml("img") && !b.node->isHtml("iframe") && !b.node->isHtml("canvas") && b.node->ns != Namespace::Svg) ++unsettled_;
         paintFrame(b, x, y, opacity);
         if (s.hidden) {
             // Not shown, but fetched all the same, as browsers do: a page that hides each
             // picture until its load event (musinsa.com's banners) would wait forever.
             if (b.node->isHtml("img") && images_ && loadsLazily(b.node)) {
                 if (const std::optional<std::string> src = imgSource(b); src && !src->empty() && !images_->imageSize(*src) && out_->lazy_images.size() < 10000)
-                    out_->lazy_images.push_back({*src, y, b.height, x, b.width});
+                    ++unsettled_, out_->lazy_images.push_back({*src, y, b.height, x, b.width});
             } else if (b.node->isHtml("img") && images_)
                 if (const std::optional<std::string> src = imgSource(b); src && !src->empty() && !images_->imageSize(*src))
                     wantImage(*src, x, y);
@@ -5361,7 +5423,7 @@ private:
             if (src && images_ && is_img && loadsLazily(n)) {
                 if (out_->lazy_images.size() < 10000) {
                     const Point at = transforms_.empty() ? Point{cx, cy} : transforms_.back().apply({cx, cy});
-                    out_->lazy_images.push_back({*src, at.y, b.height, at.x, b.width});
+                    ++unsettled_, out_->lazy_images.push_back({*src, at.y, b.height, at.x, b.width});
                 }
                 if (!b.alt.empty() && !images_->imageLoading(*src)) addText(cx, cy, b.alt, s, opacity);
                 return;
@@ -5684,6 +5746,7 @@ private:
                 const auto it = std::find_if(made.begin(), made.end(), [&](const auto& e) { return e.first == f.style; });
                 Box* box = it != made.end() ? it->second : nullptr;
                 if (!box) {
+                    ++unsettled_;   // (the box is this painting's only)
                     box = &deferred_boxes_.emplace_back();
                     box->kind = BoxKind::Block;
                     box->style = f.style;
@@ -5798,6 +5861,7 @@ private:
     [[nodiscard]] int currentPin() const { return pin_stack_.empty() ? -1 : pin_stack_.back(); }
     void beginPin(Pin pin) {
         pin.parent = pin_stack_.empty() ? -1 : pin_stack_.back();
+        ++unsettled_;
         const int index = static_cast<int>(out_->pins.size());
         out_->pins.push_back(pin);
         PaintOp op;
@@ -6020,13 +6084,19 @@ private:
         const bool owns_positioned = stacking && &b != root_ &&
                                      (s.position == Position::Static || (s.linearlyTransformed() && s.position != Position::Fixed));
         std::vector<Positioned> outer_positioned;
-        if (owns_positioned) outer_positioned.swap(positioned_);
+        const uint32_t outer_list = list_;
+        if (owns_positioned) {
+            outer_positioned.swap(positioned_);
+            list_ = ++lists_;
+        }
         // Where what's deferred here gets painted: at this box's end, inside its transform.
         const size_t outer_owner_depth = positioned_owner_depth_;
         if (owns_positioned) positioned_owner_depth_ = transforms_.size();
         // Floats paint above their context's in-flow blocks: later siblings' backgrounds
         // must not cover them. So they wait for the context's end.
-        const bool context_root = establishesBfc(b);
+        // (Or its stacking context's, before what's positioned in it: they went over that, and
+        // in the turn of one they weren't in.)
+        const bool context_root = establishesBfc(b) || owns_positioned;
         std::vector<PendingFloat> outer_floats;
         if (context_root) outer_floats.swap(pending_floats_);
 
@@ -6080,7 +6150,6 @@ private:
                 batch.swap(pending_floats_);
                 for (const PendingFloat& p : batch) paint(*p.box, p.cx, p.cy, p.cb, p.opacity);
             }
-            pending_floats_.swap(outer_floats);
         }
         if (clips) {
             PaintOp op;
@@ -6092,8 +6161,10 @@ private:
         if (owns_positioned) {
             flushPositioned();
             positioned_.swap(outer_positioned);
+            list_ = outer_list;
             positioned_owner_depth_ = outer_owner_depth;
         }
+        if (context_root) pending_floats_.swap(outer_floats);
         if (stacking) {
             ended_ctx_ops_ = ctx_ops_;
             ended_ctx_boxes_ = ctx_boxes_;
@@ -6156,10 +6227,9 @@ private:
         }
     }
 
-    // `parent_w`: the content width of the block it's in, which a relative box's left and
-    // right percentages are of (w3.org's full-width sections, left: 50% in a padded <main>,
-    // came out a padding's width to the right); cb's when not known.
-    void paint(const Box& b, float parent_x, float parent_y, const Rect& cb, float opacity, float parent_w = -1) {
+    // Where a box in flow is painted: its place in its parent's content box at (parent_x,
+    // parent_y), moved as it's positioned and shifted.
+    static std::pair<float, float> placeOf(const Box& b, float parent_x, float parent_y, const Rect& cb, float parent_w) {
         const ComputedStyle& s = *b.style;
         float x = parent_x + b.x, y = parent_y + b.y;
         if (s.position == Position::Relative && !s.sticky) {
@@ -6170,6 +6240,122 @@ private:
             else if (!s.offset[Bottom].is_auto) y -= s.offset[Bottom].resolve(cb.h);
         }
         shift(b, x, y);
+        return {x, y};
+    }
+
+    // ── Painted as it was ──
+    //
+    // A page laid out again has nearly all of its boxes kept, and each was gone through and
+    // painted just as the last time. A kept box with much in it, around which nothing's
+    // different either, has what it drew moved over from the last page instead: what it
+    // drew in its place, and what's positioned in it in their turn, those of one z-index
+    // together (among all of its stacking context's they follow each other, in tree order).
+
+    static constexpr uint32_t kMuch = 12;   // boxes
+    static bool muchIn(const Box& b) {
+        return b.boxes_in >= kMuch && (b.kind == BoxKind::Block || b.kind == BoxKind::InlineBlock) && !(b.node && (b.node->isHtml("body") || b.node->isHtml("html")));
+    }
+    // Nothing around what's being painted that shows in it but what PaintedBox has.
+    [[nodiscard]] bool plainly() const {
+        return !painting_below_ && transforms_.empty() && color_filters_.empty() && !clip_text_ && inline_clip_text_.empty();
+    }
+    static uint64_t printClips(const std::vector<Rect>& clips) {
+        uint64_t h = clips.size();
+        for (const Rect& c : clips)
+            for (const float f : {c.x, c.y, c.w, c.h, c.rx, c.ry}) {
+                uint32_t bits = 0;
+                std::memcpy(&bits, &f, 4);
+                h = (h ^ bits) * 0x9E3779B97F4A7C15ull;
+                h ^= h >> 29;
+            }
+        return h;
+    }
+    static void sizesOf(const Box& b, float (&to)[6]) {
+        to[0] = b.outerWidth();
+        to[1] = b.outerHeight();
+        to[2] = b.border[Left] + b.padding[Left];
+        to[3] = b.border[Top] + b.padding[Top];
+        to[4] = b.width;
+        to[5] = b.height;
+    }
+    struct Positioned;
+    struct ClipsOpened {
+        size_t ops, kept, below, positioned, outside = 0;
+    };
+    struct RunBegun {
+        uint32_t ops, boxes, links;
+        float bottom;
+        size_t settled;
+    };
+    RunBegun beginRun() {
+        const RunBegun b{static_cast<uint32_t>(out_->ops.size()), static_cast<uint32_t>(out_->boxes.size()), static_cast<uint32_t>(out_->links.size()), max_bottom_, unsettled_};
+        max_bottom_ = -kMaxCoord;
+        return b;
+    }
+    PaintedRun endRun(const RunBegun& b) {
+        const PaintedRun r{b.ops, static_cast<uint32_t>(out_->ops.size()) - b.ops, b.boxes, static_cast<uint32_t>(out_->boxes.size()) - b.boxes,
+                           b.links, static_cast<uint32_t>(out_->links.size()) - b.links, max_bottom_};
+        max_bottom_ = std::max(max_bottom_, b.bottom);
+        return r;
+    }
+    struct PopBegun {
+        RunBegun run;
+        bool plain;
+    };
+    PopBegun beginPop() { return {beginRun(), plainly()}; }
+    void endPop(const Box& k, const PopBegun& begun, const ClipsOpened& opened, float x, float y, const Rect& cb, float opacity, const std::vector<Rect>& clips);
+    void notePainted(const Box& b, float x, float y, const Rect& cb, float opacity, const std::vector<Rect>& clips, size_t cb_depth, bool popped);
+    // The clips last closed, so many of them left open after all.
+    void leaveOpen(size_t n) {
+        out_->ops.resize(out_->ops.size() - n);
+        // (What's painted aside, to go in below, isn't in the log.)
+        if (!n || !log_ || painting_below_) return;
+        if (last_pop_ < log_->pops.size()) log_->pops[last_pop_].trimmed += static_cast<uint32_t>(n);
+        // (Some may be of a run taken from the last page: it hasn't those here.)
+        for (auto& taken = log_->ops; !taken.empty() && taken.back().to + taken.back().n > out_->ops.size();) {
+            if (taken.back().to < out_->ops.size()) taken.back().n = static_cast<uint32_t>(out_->ops.size()) - taken.back().to;
+            else taken.pop_back();
+        }
+    }
+    // What's to be put again: its run in the last page, and how it's joined to what's before.
+    struct Again {
+        const Box* box = nullptr;
+        int z = 0;
+        PaintedRun at;
+        const PaintLog* log = nullptr;
+        size_t first = 0, last = 0;   // of its pops
+    };
+    std::vector<Again> again_;
+    bool paintedAsWas(const Box& b, float x, float y, const Rect& cb, float opacity, const std::vector<Rect>& clips, size_t cb_depth, bool popped,
+                      std::vector<Positioned>* outer, uint32_t list, const std::function<bool(const Positioned&, const Positioned&)>& later);
+    void putRun(const PaintedRun& from);
+    void putAgain(const Again& a);
+    bool findRun(uint32_t gen, PaintedRun& run) const;
+    void startLog();
+    void notePut();
+    void endLog(PageLayout& page);
+    PageLayout* previous_ = nullptr;      // the last page, if its owner gives it back
+    std::unique_ptr<PaintLog> log_;       // of this painting, if it's whole and kept
+    bool taking_ = false;                 // from the last page
+    size_t unsettled_ = 0;                // things painted that may be otherwise with nothing in them changed
+    uint32_t list_ = 0, lists_ = 0;       // the positioned boxes being gathered: which; how many there were
+    size_t last_pop_ = ~size_t{0};        // the pop that closed closed_
+    const Box* popping_ = nullptr;        // the one in flow being painted in its turn
+
+    // `parent_w`: the content width of the block it's in, which a relative box's left and
+    // right percentages are of (w3.org's full-width sections, left: 50% in a padded <main>,
+    // came out a padding's width to the right); cb's when not known.
+    void paint(const Box& b, float parent_x, float parent_y, const Rect& cb, float opacity, float parent_w = -1) {
+        const ComputedStyle& s = *b.style;
+        const auto [x, y] = placeOf(b, parent_x, parent_y, cb, parent_w);
+        // (One painted in its turn among the positioned: flushPositioned has seen to it.)
+        const bool much = muchIn(b) && &b != popping_;
+        if (much) {
+            if (paintedAsWas(b, x, y, cb, opacity, clip_stack_, cb_clip_depth_, false, nullptr, list_, {})) return;
+            closed_at_ = ~size_t{0};   // (it begins, and ends, with nothing left open for others)
+        }
+        const RunBegun begun = beginRun();
+        const size_t floats = pending_floats_.size();
         const bool transformed = beginTransform(b, x, y);
         record(b, x, y);
         // A picture (an <img> positioned relatively, lifted to take its z-index's turn:
@@ -6177,6 +6363,16 @@ private:
         if (b.kind == BoxKind::Replaced) paintReplaced(b, x, y, opacity * s.opacity);
         else paintContents(b, x, y, cb, opacity);
         if (transformed) endTransform();
+        const PaintedRun run = endRun(begun);
+        if (much) {
+            closed_at_ = ~size_t{0};
+            if (log_ && begun.settled == unsettled_ && pending_floats_.size() == floats && plainly()) {
+                notePainted(b, x, y, cb, opacity, clip_stack_, cb_clip_depth_, false);
+                b.painted->at = run;
+            } else if (log_ || !taking_) {
+                b.painted.reset();
+            }
+        }
         b.slid = !transformed;
         if (!transformed) {
             b.slid_px = parent_x;
@@ -6317,9 +6513,6 @@ private:
     // Inside a transform, those it began inside are open already, outside it: opened again
     // inside, they'd be turned and scaled with it (toss.im's hero, scaled to 0.64 inside a
     // round-cornered box, was cut to 0.64 of the box).
-    struct ClipsOpened {
-        size_t ops, kept, below, positioned, outside = 0;
-    };
     [[nodiscard]] size_t clipsOutsideTransform(const std::vector<Rect>& clips) const {
         if (transform_clips_.empty()) return 0;
         const std::vector<Rect>& outer = transform_clips_.back();
@@ -6334,7 +6527,7 @@ private:
         size_t same = 0;
         if (closed_at_ == ops.size())
             while (same < clips.size() && same < closed_.size() && clips[same] == closed_[same]) ++same;
-        ops.resize(ops.size() - same);
+        leaveOpen(same);
         closed_at_ = ~size_t{0};   // (the number may come round again)
         for (size_t i = same; i < clips.size(); ++i) {
             PaintOp& op = ops.emplace_back();
@@ -6377,6 +6570,10 @@ private:
             std::pop_heap(positioned_.begin(), positioned_.end(), later);
             Positioned p = std::move(positioned_.back());
             positioned_.pop_back();
+            if (p.again >= 0) {
+                putAgain(again_[static_cast<size_t>(p.again)]);
+                continue;
+            }
             // One that's a stacking context of its own paints its positioned descendants
             // inside it, whatever their z-index: all of it at its own level (netflix.com's
             // z-index:1 hero, with a z-index:3 box in it, went over the z-index:2 header).
@@ -6385,7 +6582,11 @@ private:
             const bool own_context = ps.z_set || ps.filter || ps.opacity < 1 || ps.linearlyTransformed() || ps.makes_stacking_context ||
                                      ps.position == Position::Fixed;
             std::vector<Positioned> outer;
-            if (own_context) outer.swap(positioned_);
+            const uint32_t outer_list = list_;
+            if (own_context) {
+                outer.swap(positioned_);
+                list_ = ++lists_;
+            }
             // Its own positioned descendants, in its stacking context: what they put under its
             // content (z-index -1) goes in where its content starts, not where the context
             // outside it does (11st.co.kr's banner pictures, in a moved relative list, went
@@ -6404,6 +6605,7 @@ private:
                 ctx_ops_ = saved_ops;
                 ctx_boxes_ = saved_boxes;
                 positioned_.swap(outer);   // the rest, a heap still
+                list_ = outer_list;
             };
             const size_t before = positioned_.size();
             {
@@ -6423,6 +6625,9 @@ private:
                     ctx_boxes_ = p.ctx_boxes;
                 }
                 if (p.in_flow) {
+                    const auto [x, y] = placeOf(k, p.static_x, p.static_y, p.cb, p.parent_w);
+                    if (!below && paintedAsWas(k, x, y, p.cb, p.opacity, p.clips, p.clips.size(), true, own_context ? &outer : nullptr, outer_list, later)) continue;
+                    const PopBegun begun = beginPop();
                     const ClipsOpened opened = openClips(p.clips);
                     clip_stack_.swap(p.clips);   // (till it's painted: what's put on is taken off again)
                     const size_t saved_depth = cb_clip_depth_;
@@ -6436,7 +6641,9 @@ private:
                         pin.max_shift = p.parent_bottom - (pin.y + k.outerHeight() + k.margin[Bottom]);
                         beginPin(pin);
                     }
+                    const Box* const outer_popping = std::exchange(popping_, &k);
                     paint(k, p.static_x, p.static_y, p.cb, p.opacity, p.parent_w);
+                    popping_ = outer_popping;
                     ended();
                     // Its floats, whose context has been painted already: now, over it.
                     while (!pending_floats_.empty()) {
@@ -6449,7 +6656,9 @@ private:
                     clip_stack_.swap(p.clips);
                     cb_clip_depth_ = saved_depth;
                     closeClips(p.clips, opened);
+                    endPop(k, begun, opened, x, y, p.cb, p.opacity, p.clips);
                     if (below) {
+                        ++unsettled_;
                         below_content_.push_back({p.ctx_ops, p.ctx_boxes, below_content_.size(), std::move(out_->ops), std::move(out_->boxes)});
                         out_->ops = std::move(main_ops);
                     closed_at_ = ~size_t{0};
@@ -6470,6 +6679,8 @@ private:
                 if (!s.offset[Top].is_auto) y = cb.y + s.offset[Top].resolve(cb.h) + k.margin[Top];
                 else if (!s.offset[Bottom].is_auto) y = cb.y + cb.h - s.offset[Bottom].resolve(cb.h) - k.outerHeight() - k.margin[Bottom];
                 shift(k, x, y);
+                if (!below && paintedAsWas(k, x, y, cb, p.opacity, p.clips, p.clips.size(), true, own_context ? &outer : nullptr, outer_list, later)) continue;
+                const PopBegun begun = beginPop();
                 // Inside the clips it was inside, as far as its containing block, and its own
                 // transform inside those: the clips aren't turned with it (a rotated ::after
                 // in an overflow: hidden banner, yes24.com's, showed below the banner).
@@ -6494,7 +6705,9 @@ private:
                 clip_stack_.swap(p.clips);
                 cb_clip_depth_ = saved_depth;
                 closeClips(p.clips, opened);
+                endPop(k, begun, opened, x, y, cb, p.opacity, p.clips);
                 if (below) {
+                    ++unsettled_;
                     below_content_.push_back({p.ctx_ops, p.ctx_boxes, below_content_.size(), std::move(out_->ops), std::move(out_->boxes)});
                     out_->ops = std::move(main_ops);
                     closed_at_ = ~size_t{0};
@@ -6558,6 +6771,7 @@ private:
         // (Its place in the order, at hand: sorting asked each one's style and box.)
         int z = box->style->z_index;
         uint32_t tree = box->tree_index;
+        int again = -1;   // painted as it was last time, with those in the box of its z-index: which of again_
     };
     // A negative z-index box's paint, to go in under its stacking context's content.
     struct BelowContent {
@@ -6636,6 +6850,11 @@ struct LayoutState::Impl {
     std::deque<Node> synthetic_nodes;
     std::vector<std::shared_ptr<const void>> alive;   // what the boxes' styles are in
     uint64_t painted = 0;   // paintings of `root` (a page's PageLayout::state_painted)
+    // The last whole paintings' logs, the latest last (Box::painted is of one of them); and
+    // the page of the latest, when its owner has given it back.
+    std::deque<PaintLog> logs;
+    PageLayout last_page;
+    uint32_t last_gen = 0;
 };
 
 LayoutState::LayoutState() : impl(std::make_unique<Impl>()) {}
@@ -6887,6 +7106,9 @@ std::optional<PageLayout> Layouter::repaint(const Document& doc, PageLayout* pre
         }
     }
     for (auto& [f, style] : moves) f->style = style;
+    // (What they're in, painted otherwise with them.)
+    for (const Box* c : changed)
+        for (const Box* b = c; b; b = b->up) b->painted.reset();
     // What the boxes were made from isn't what they have now, and their old styles are about
     // to go: one made later in the place of an old one would be taken for it, and the box
     // kept with a style gone since. So those, what they're in and what's right in them are
@@ -6919,6 +7141,7 @@ std::optional<PageLayout> Layouter::repaint(const Document& doc, PageLayout* pre
         // (The boxes have the new styles now: those are what to keep alive, as keepFor does.)
         st.alive = styles_.keepAlive();
         previous->state_painted = ++st.painted;
+        if (!previous->patched) previous->log = 0;   // (its ops not where they were)
         if (dbg) std::fprintf(stderr, "[layout] decoration painted again (%zu boxes, %zu moved): %.1f ms\n", redecorated.size(), moved.size(),
                               std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
         return std::move(*previous);
@@ -6933,6 +7156,7 @@ std::optional<PageLayout> Layouter::repaint(const Document& doc, PageLayout* pre
     std::unique_ptr<Box> root = std::move(st.root);
     root_ = root.get();
     repainting_ = true;
+    previous_ = previous;
     paintAll(doc, page, std::move(root), *root_style);
     repainting_ = false;
     last_ops = std::max<size_t>(1024, page.ops.size());
@@ -7245,11 +7469,278 @@ bool Layouter::repaintChanged(PageLayout& page, const std::vector<StyleChange>& 
     // (As repaint does: what they're in made afresh when the page is next laid out.)
     constexpr uint64_t kStalePrint = 2;
     for (const Was& w : moved)
-        for (Box* b = w.box; b; b = b->up)
+        for (Box* b = w.box; b; b = b->up) {
+            b->painted.reset();
             if (b->print) b->print = kStalePrint;
+        }
     st.alive = styles_.keepAlive();
     page.state_painted = ++st.painted;
+    if (!page.patched) page.log = 0;
     return true;
+}
+
+void Layouter::startLog() {
+    // XWEB_NO_KEPT_PAINT=1: every box painted, every time.
+    static const bool off = std::getenv("XWEB_NO_KEPT_PAINT") != nullptr;
+    if (!state_ || off) return;
+    LayoutState::Impl& st = *state_->impl;
+    if (previous_ && previous_->log && previous_->log == st.last_gen && !previous_->places_only) {
+        st.last_page = std::move(*previous_);
+        previous_->log = 0;
+    }
+    previous_ = nullptr;
+    taking_ = st.last_gen && st.last_page.log == st.last_gen;
+    if (places_only_) return;
+    log_ = std::make_unique<PaintLog>();
+    log_->gen = ++st.last_gen;
+}
+
+void Layouter::notePut() {
+    const auto put = [&](PaintLog::Put& to, auto at, auto n) {
+        for (const BelowContent& b : below_content_) to.emplace_back(static_cast<uint32_t>(at(b)), static_cast<uint32_t>(n(b)));
+        std::sort(to.begin(), to.end());
+        for (size_t i = 1; i < to.size(); ++i) to[i].second += to[i - 1].second;
+    };
+    put(log_->ops_put, [](const BelowContent& b) { return b.at_ops; }, [](const BelowContent& b) { return b.ops.size(); });
+    put(log_->boxes_put, [](const BelowContent& b) { return b.at_boxes; }, [](const BelowContent& b) { return b.boxes.size(); });
+}
+
+void Layouter::endLog(PageLayout& page) {
+    taking_ = false;
+    if (!log_) return;
+    LayoutState::Impl& st = *state_->impl;
+    std::stable_sort(log_->pops.begin(), log_->pops.end(), [](const PaintLog::Pop& a, const PaintLog::Pop& b) { return std::tie(a.list, a.z, a.tree) < std::tie(b.list, b.z, b.tree); });
+    for (auto* t : {&log_->ops, &log_->boxes, &log_->links})
+        std::sort(t->begin(), t->end(), [](const PaintLog::Taken& a, const PaintLog::Taken& b) { return a.from < b.from; });
+    page.log = log_->gen;
+    st.last_page = {};
+    st.logs.push_back(std::move(*log_));
+    log_.reset();
+    // (What was painted longer ago than these is painted afresh once.)
+    constexpr size_t kLogs = 24;
+    if (st.logs.size() > kLogs) st.logs.pop_front();
+}
+
+// Where a run of the page painted `gen`th is in the last one, if all of it has been taken
+// over from each to the next since.
+bool Layouter::findRun(uint32_t gen, PaintedRun& run) const {
+    const std::deque<PaintLog>& logs = state_->impl->logs;
+    if (logs.empty() || gen < logs.front().gen || gen > logs.back().gen) return false;
+    const size_t at = gen - logs.front().gen;
+    const auto follow = [&](uint32_t& from, uint32_t n, auto taken, auto put, bool ops) {
+        if (!n) return true;
+        // (As painted, to as it was in the page when done.)
+        const auto placed = [&](const PaintLog& log, uint32_t p) {
+            uint32_t by = ops ? log.ops_before : 0;
+            if (const PaintLog::Put* in = put(log)) {
+                const auto it = std::upper_bound(in->begin(), in->end(), p, [](uint32_t v, const auto& e) { return v < e.first; });
+                if (it != in->begin()) by += std::prev(it)->second;
+            }
+            return p + by;
+        };
+        uint32_t p = placed(logs[at], from);
+        for (size_t i = at + 1; i < logs.size(); ++i) {
+            const std::vector<PaintLog::Taken>& in = taken(logs[i]);
+            const auto it = std::upper_bound(in.begin(), in.end(), p, [](uint32_t v, const PaintLog::Taken& t) { return v < t.from; });
+            if (it == in.begin()) return false;
+            const PaintLog::Taken& t = *std::prev(it);
+            if (p + n > t.from + t.n) return false;
+            p = placed(logs[i], t.to + (p - t.from));
+        }
+        from = p;
+        return true;
+    };
+    const PageLayout& last = state_->impl->last_page;
+    return follow(run.ops, run.ops_n, [](const PaintLog& l) -> auto& { return l.ops; }, [](const PaintLog& l) { return &l.ops_put; }, true) &&
+           follow(run.boxes, run.boxes_n, [](const PaintLog& l) -> auto& { return l.boxes; }, [](const PaintLog& l) { return &l.boxes_put; }, false) &&
+           follow(run.links, run.links_n, [](const PaintLog& l) -> auto& { return l.links; }, [](const PaintLog&) -> const PaintLog::Put* { return nullptr; }, false) &&
+           run.ops + run.ops_n <= last.ops.size() && run.boxes + run.boxes_n <= last.boxes.size() && run.links + run.links_n <= last.links.size();
+}
+
+void Layouter::notePainted(const Box& b, float x, float y, const Rect& cb, float opacity, const std::vector<Rect>& clips, size_t cb_depth, bool popped) {
+    if (!b.painted) b.painted = std::make_unique<PaintedBox>();
+    PaintedBox& p = *b.painted;
+    p.gen = log_->gen;
+    p.list = list_;
+    p.tree = b.tree_index;
+    p.count = b.boxes_in;
+    p.popped = popped;
+    p.at = {};
+    p.x = x;
+    p.y = y;
+    p.opacity = opacity;
+    p.cb = cb;
+    sizesOf(b, p.size);
+    p.clips = printClips(clips);
+    p.cb_depth = cb_depth;
+    p.pin = currentPin();
+}
+
+void Layouter::endPop(const Box& k, const PopBegun& begun, const ClipsOpened& opened, float x, float y, const Rect& cb, float opacity, const std::vector<Rect>& clips) {
+    const PaintedRun run = endRun(begun.run);
+    if (!log_) return;
+    PaintLog::Pop pop;
+    pop.list = list_;
+    pop.z = k.style->z_index;
+    pop.tree = k.tree_index;
+    pop.own = painting_below_ || !begun.plain || begun.run.settled != unsettled_;
+    if (painting_below_) {   // (goes in elsewhere: what it's in can't be taken without it)
+        k.painted.reset();
+        log_->pops.push_back(pop);
+        return;
+    }
+    pop.at = run;
+    pop.at.ops = static_cast<uint32_t>(opened.ops - opened.kept);
+    pop.at.ops_n = static_cast<uint32_t>(out_->ops.size()) - pop.at.ops;
+    pop.joined = static_cast<uint32_t>(clips.size() - std::min(opened.outside, clips.size()) - opened.kept);
+    pop.clips = static_cast<uint32_t>(log_->rects.size());
+    pop.clips_n = static_cast<uint32_t>(clips.size());
+    log_->rects.insert(log_->rects.end(), clips.begin(), clips.end());
+    pop.closed = static_cast<uint32_t>(log_->rects.size());
+    pop.closed_n = static_cast<uint32_t>(closed_.size());
+    log_->rects.insert(log_->rects.end(), closed_.begin(), closed_.end());
+    last_pop_ = log_->pops.size();
+    log_->pops.push_back(pop);
+    if (!muchIn(k)) return;
+    if (pop.own) k.painted.reset();
+    else notePainted(k, x, y, cb, opacity, clips, clips.size(), true);
+}
+
+// Whether a box would be painted just as it was, and all that is still in the last page:
+// then that's put in this one, and what's positioned in it (or beside it, if it's one of
+// them itself) given its turn. `outer`: the list it's of, swapped out for its own.
+bool Layouter::paintedAsWas(const Box& b, float x, float y, const Rect& cb, float opacity, const std::vector<Rect>& clips, size_t cb_depth, bool popped,
+                            std::vector<Positioned>* outer, uint32_t list, const std::function<bool(const Positioned&, const Positioned&)>& later) {
+    if (!taking_ || !b.painted || !b.laid.valid || !plainly()) return false;
+    const PaintedBox& p = *b.painted;
+    if (p.popped != popped || p.x != x || p.y != y || p.opacity != opacity || p.count != b.boxes_in || p.cb_depth != cb_depth || p.pin != currentPin() || !(p.cb == cb)) return false;
+    float size[6];
+    sizesOf(b, size);
+    if (!std::equal(size, size + 6, p.size) || p.clips != printClips(clips)) return false;
+    const std::deque<PaintLog>& logs = state_->impl->logs;
+    if (logs.empty() || p.gen < logs.front().gen || p.gen > logs.back().gen) return false;
+    const PaintLog& log = logs[p.gen - logs.front().gen];
+    PaintedRun here = p.at;
+    if (!popped && !findRun(p.gen, here)) return false;
+    // Those painted in their turn, by z-index.
+    const size_t made = again_.size();
+    const auto no = [&] {
+        again_.resize(made);
+        return false;
+    };
+    const auto& pops = log.pops;
+    const auto before = [](const PaintLog::Pop& a, const std::tuple<uint32_t, int, uint32_t>& k) { return std::tie(a.list, a.z, a.tree) < k; };
+    auto it = std::lower_bound(pops.begin(), pops.end(), std::tuple{p.list, std::numeric_limits<int>::min(), 0u}, before);
+    while (it != pops.end() && it->list == p.list) {
+        const int z = it->z;
+        const auto first = std::lower_bound(it, pops.end(), std::tuple{p.list, z, p.tree}, before);
+        const auto end = std::lower_bound(first, pops.end(), std::tuple{p.list, z, p.tree + p.count}, before);
+        if (first != end) {
+            Again a{&b, z, first->at, &log, static_cast<size_t>(first - pops.begin()), static_cast<size_t>(end - pops.begin()) - 1};
+            for (auto e = first; e != end; ++e) {
+                if (e->own) return no();
+                a.at.bottom = std::max(a.at.bottom, e->at.bottom);
+            }
+            const PaintLog::Pop& last = *std::prev(end);
+            a.at.ops_n = last.at.ops + last.at.ops_n - last.trimmed - first->at.ops;
+            a.at.boxes_n = last.at.boxes + last.at.boxes_n - first->at.boxes;
+            a.at.links_n = last.at.links + last.at.links_n - first->at.links;
+            if (!findRun(p.gen, a.at)) return no();
+            again_.push_back(a);
+        }
+        if (z == std::numeric_limits<int>::max()) break;
+        it = std::lower_bound(end, pops.end(), std::tuple{p.list, z + 1, 0u}, before);
+    }
+    if (popped && (again_.size() == made || log.pops[again_[made].first].tree != p.tree || again_[made].z != b.style->z_index)) return no();
+    if (outer) positioned_.swap(*outer);
+    list_ = list;
+    size_t next = made;
+    if (popped) putAgain(again_[next++]);
+    else putRun(here);
+    for (; next < again_.size(); ++next) {
+        Positioned later_on{&b, 0, 0, Rect{}, 1, order_++, {}};
+        later_on.z = again_[next].z;
+        later_on.again = static_cast<int>(next);
+        positioned_.push_back(std::move(later_on));
+        if (popped) std::push_heap(positioned_.begin(), positioned_.end(), later);
+    }
+    return true;
+}
+
+// A run of the last page, at the end of this one so far.
+void Layouter::putRun(const PaintedRun& from) {
+    PageLayout& last = state_->impl->last_page;
+    const auto at = [](size_t n) { return static_cast<std::ptrdiff_t>(n); };
+    const auto taken = [&](std::vector<PaintLog::Taken>& in, uint32_t f, size_t to, uint32_t n) {
+        if (n) in.push_back({f, static_cast<uint32_t>(to), n});
+    };
+    if (log_) {
+        taken(log_->ops, from.ops, out_->ops.size(), from.ops_n);
+        taken(log_->boxes, from.boxes, out_->boxes.size(), from.boxes_n);
+        taken(log_->links, from.links, out_->links.size(), from.links_n);
+        // (Each is put once: they needn't be copied.)
+        out_->ops.insert(out_->ops.end(), std::make_move_iterator(last.ops.begin() + at(from.ops)), std::make_move_iterator(last.ops.begin() + at(from.ops + from.ops_n)));
+        out_->links.insert(out_->links.end(), std::make_move_iterator(last.links.begin() + at(from.links)), std::make_move_iterator(last.links.begin() + at(from.links + from.links_n)));
+    } else {
+        out_->links.insert(out_->links.end(), last.links.begin() + at(from.links), last.links.begin() + at(from.links + from.links_n));
+    }
+    out_->boxes.insert(out_->boxes.end(), last.boxes.begin() + at(from.boxes), last.boxes.begin() + at(from.boxes + from.boxes_n));
+    max_bottom_ = std::max(max_bottom_, from.bottom);
+    closed_at_ = ~size_t{0};
+}
+
+// What was painted in its turn last time, in its turn: joined to the clips just closed as
+// openClips would, and leaving its own closed for the next as closeClips does.
+void Layouter::putAgain(const Again& a) {
+    if (!log_) return putRun(a.at);
+    const PaintLog::Pop first = a.log->pops[a.first], last = a.log->pops[a.last];
+    const auto rects = [&](uint32_t at, uint32_t n) { return std::span(a.log->rects).subspan(at, n); };
+    const std::span<const Rect> clips = rects(first.clips, first.clips_n), closed = rects(last.closed, last.closed_n);
+    const size_t waiting = closed_at_ == out_->ops.size() ? closed_.size() : 0;
+    uint32_t same = 0;
+    while (same < first.joined && same < waiting && clips[same] == closed_[same]) ++same;
+    // (Those it had begun itself, if they're the ones closed now, left open as well.)
+    PaintedRun run = a.at;
+    const std::vector<PaintOp>& from = state_->impl->last_page.ops;
+    while (same >= first.joined && same < clips.size() && same < waiting && clips[same] == closed_[same] && run.ops_n > 1 &&
+           from[run.ops].kind == PaintKind::ClipBegin) {
+        ++same, ++run.ops, --run.ops_n;
+    }
+    leaveOpen(same);
+    PaintLog::Pop pop;
+    pop.list = list_;
+    pop.z = a.z;
+    pop.tree = a.box->tree_index;
+    pop.joined = same;
+    pop.at.ops = static_cast<uint32_t>(out_->ops.size());
+    pop.at.boxes = static_cast<uint32_t>(out_->boxes.size());
+    pop.at.boxes_n = a.at.boxes_n;
+    pop.at.links = static_cast<uint32_t>(out_->links.size());
+    pop.at.links_n = a.at.links_n;
+    pop.at.bottom = a.at.bottom;
+    for (uint32_t i = same; i < first.joined; ++i) {
+        PaintOp& op = out_->ops.emplace_back();
+        op.kind = PaintKind::ClipBegin;
+        op.x = clips[i].x;
+        op.y = clips[i].y;
+        op.w = clips[i].w;
+        op.h = clips[i].h;
+        op.radius = clips[i].rx;
+        op.radius_y = clips[i].ry;
+    }
+    putRun(run);
+    for (uint32_t i = 0; i < last.trimmed; ++i) out_->ops.emplace_back().kind = PaintKind::ClipEnd;
+    pop.at.ops_n = static_cast<uint32_t>(out_->ops.size()) - pop.at.ops;
+    closed_.assign(closed.begin(), closed.end());
+    closed_at_ = out_->ops.size();
+    pop.clips = static_cast<uint32_t>(log_->rects.size());
+    pop.clips_n = first.clips_n;
+    log_->rects.insert(log_->rects.end(), clips.begin(), clips.end());
+    pop.closed = static_cast<uint32_t>(log_->rects.size());
+    pop.closed_n = last.closed_n;
+    log_->rects.insert(log_->rects.end(), closed.begin(), closed.end());
+    last_pop_ = log_->pops.size();
+    log_->pops.push_back(pop);
 }
 
 void Layouter::startKeeping(const Node* root_el) {
@@ -7372,14 +7863,49 @@ uint32_t Layouter::noteBoxes(std::unique_ptr<Box>* b, const Node* in, bool all) 
     return k.prints_in = n;
 }
 
+// What a page draws, less the clips that come to nothing: with nothing in them, or closed
+// and the same opened again (one taken from the last page may have others than a fresh one).
+std::vector<const PaintOp*> drawnOps(const PageLayout& page) {
+    std::vector<const PaintOp*> out, closed;
+    std::vector<std::pair<const PaintOp*, std::vector<const PaintOp*>>> open;   // and `closed` then
+    if (page.places_only) return out;
+    for (const PaintOp& op : page.ops) {
+        if (op.kind == PaintKind::ClipBegin) {
+            const PaintOp* c = closed.empty() ? nullptr : closed.back();
+            if (c && c->x == op.x && c->y == op.y && c->w == op.w && c->h == op.h && c->radius == op.radius && c->radius_y == op.radius_y) {
+                closed.pop_back();
+                out.pop_back();
+                open.push_back({&op, {}});
+            } else {
+                open.push_back({&op, std::exchange(closed, {})});
+                out.push_back(&op);
+            }
+        } else if (op.kind == PaintKind::ClipEnd && !open.empty()) {
+            if (!out.empty() && out.back()->kind == PaintKind::ClipBegin) {
+                out.pop_back();
+                closed = std::move(open.back().second);
+            } else {
+                out.push_back(&op);
+                closed.push_back(open.back().first);
+            }
+            open.pop_back();
+        } else {
+            closed.clear();
+            out.push_back(&op);
+        }
+    }
+    return out;
+}
+
 // XWEB_CHECK_LAYOUT=1: each layout that kept anything compared with one that didn't.
-void checkLayout(const PageLayout& a, const PageLayout& b) {
+void checkLayout(const PageLayout& a, const PageLayout& b, const char* how) {
+    const std::vector<const PaintOp*> ours = drawnOps(a), theirs = drawnOps(b);
     static size_t checks = 0, told = 0;
     size_t differ = 0;
     const auto off = [](float p, float q) { return std::fabs(p - q) > 0.02f; };
-    if (a.boxes.size() != b.boxes.size() || a.ops.size() != b.ops.size()) {
+    if (a.boxes.size() != b.boxes.size() || ours.size() != theirs.size()) {
         ++differ;
-        if (told++ < 30) std::fprintf(stderr, "[keep] %zu boxes and %zu ops, afresh %zu and %zu\n", a.boxes.size(), a.ops.size(), b.boxes.size(), b.ops.size());
+        if (told++ < 30) std::fprintf(stderr, "[keep] %zu boxes and %zu ops, afresh %zu and %zu\n", a.boxes.size(), ours.size(), b.boxes.size(), theirs.size());
     }
     for (size_t i = 0; i < std::min(a.boxes.size(), b.boxes.size()); ++i) {
         const ElementBox &p = a.boxes[i], &q = b.boxes[i];
@@ -7389,27 +7915,27 @@ void checkLayout(const PageLayout& a, const PageLayout& b) {
             std::fprintf(stderr, "[keep] <%s class=\"%s\"> %.1f,%.1f %.1fx%.1f, afresh <%s> %.1f,%.1f %.1fx%.1f\n", p.node ? p.node->name.c_str() : "?",
                          p.node && p.node->attr("class") ? p.node->attr("class")->substr(0, 50).c_str() : "", p.x, p.y, p.w, p.h, q.node ? q.node->name.c_str() : "?", q.x, q.y, q.w, q.h);
     }
-    for (size_t i = 0; i < std::min(a.ops.size(), b.ops.size()); ++i) {
-        const PaintOp &p = a.ops[i], &q = b.ops[i];
+    for (size_t i = 0; i < std::min(ours.size(), theirs.size()); ++i) {
+        const PaintOp &p = *ours[i], &q = *theirs[i];
         if (p.kind == q.kind && !off(p.x, q.x) && !off(p.y, q.y) && !off(p.w, q.w) && !off(p.h, q.h) && p.text == q.text && p.color == q.color) continue;
         ++differ;
         if (told++ < 30)
             std::fprintf(stderr, "[keep] op %zu kind %d %.1f,%.1f %.1fx%.1f '%s', afresh kind %d %.1f,%.1f %.1fx%.1f '%s'\n", i, static_cast<int>(p.kind), p.x, p.y, p.w, p.h,
                          p.text.substr(0, 30).c_str(), static_cast<int>(q.kind), q.x, q.y, q.w, q.h, q.text.substr(0, 30).c_str());
     }
-    if (++checks % 20 == 0 || differ) std::fprintf(stderr, "[keep] check %zu: %zu of %zu differ\n", checks, differ, b.boxes.size() + b.ops.size());
+    if (++checks % 20 == 0 || differ) std::fprintf(stderr, "[keep] check %zu: %zu of %zu differ (%s)\n", checks, differ, b.boxes.size() + theirs.size(), how);
 }
 
 }  // namespace
 
 PageLayout layoutPage(const Document& doc, const StyledDocument& styles, TextMeasurer& text, ImageSizes* images,
-                      float viewport_width, float viewport_height, const FormState* forms, LayoutState* state, bool places_only) {
+                      float viewport_width, float viewport_height, const FormState* forms, LayoutState* state, bool places_only, PageLayout* previous) {
     // XWEB_NO_LAYOUT_STATE=1: each layout afresh.
     static const bool off = std::getenv("XWEB_NO_LAYOUT_STATE") != nullptr;
     static const bool check = std::getenv("XWEB_CHECK_LAYOUT") != nullptr;
     if (off) state = nullptr;
-    PageLayout page = Layouter(styles, text, images, viewport_width, viewport_height, forms, state).placesOnly(places_only && state).run(doc);
-    if (check && state) checkLayout(page, Layouter(styles, text, images, viewport_width, viewport_height, forms).placesOnly(places_only).run(doc));
+    PageLayout page = Layouter(styles, text, images, viewport_width, viewport_height, forms, state).placesOnly(places_only && state).run(doc, previous);
+    if (check && state) checkLayout(page, Layouter(styles, text, images, viewport_width, viewport_height, forms).placesOnly(places_only).run(doc), "laid out");
     return page;
 }
 
@@ -7423,7 +7949,7 @@ std::optional<PageLayout> repaintPage(const Document& doc, const StyledDocument&
     static const bool check = std::getenv("XWEB_CHECK_LAYOUT") != nullptr;
     if (off) return std::nullopt;
     auto page = Layouter(styles, text, images, viewport_width, viewport_height, forms, &state).placesOnly(places_only).repaint(doc, previous, changed);
-    if (check && page) checkLayout(*page, Layouter(styles, text, images, viewport_width, viewport_height, forms).placesOnly(page->places_only).run(doc));
+    if (check && page) checkLayout(*page, Layouter(styles, text, images, viewport_width, viewport_height, forms).placesOnly(page->places_only).run(doc), page->patched ? "painted in place" : "painted again");
     return page;
 }
 

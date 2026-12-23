@@ -3306,11 +3306,13 @@ private:
         // The page's ops with its frames' in, as last drawn: what's painted again put into
         // them, if that's all there is to do (patchDrawn).
         Drawn drawn;
-        if (paint_only && !fonts_changed_before && keepsLayouts()) {
-            // The page as last painted (its frames' ops not in it): a change to some boxes'
-            // decoration alone is painted into it, those boxes only.
-            web::PageLayout previous = std::move(layout_);
-            if (animated_only && !places_only && !unpainted_ && !frames_dirty_) {
+        // The page as last painted (its frames' ops not in it): what's unchanged is taken from
+        // it, and a change to some boxes' decoration alone is painted into it, those only.
+        web::PageLayout previous;
+        const bool paint_again = paint_only && !fonts_changed_before && keepsLayouts();
+        if (keepsLayouts()) {
+            previous = std::move(layout_);
+            if (paint_again && animated_only && !places_only && !unpainted_ && !frames_dirty_) {
                 drawn.count = previous.ops.size();
                 drawn.images = previous.images_wanted;
                 drawn.images_at = previous.images_wanted_at;
@@ -3322,6 +3324,8 @@ private:
                 previous.images_wanted_at.resize(std::min(previous.images_wanted_at.size(), own_images_));
                 own_ops_.reset();
             }
+        }
+        if (paint_again) {
             std::vector<web::StyleChange> changed;
             if (animated_only && moved)
                 for (const auto& [node, pseudo] : *moved) changed.push_back({node, pseudo});
@@ -3332,7 +3336,7 @@ private:
             layout_ = std::move(*again);
             ++perf_.repaints;
         } else {
-            layout_ = web::layoutPage(*page.doc, styles, measurer_, &images_, width, height, &page_->forms, &layout_state_, places_only);
+            layout_ = web::layoutPage(*page.doc, styles, measurer_, &images_, width, height, &page_->forms, &layout_state_, places_only, &previous);
         }
         styles_unbroken_ = true;
         // Text a script put in since the fonts were asked for, in one nothing used before
@@ -4824,6 +4828,8 @@ private:
         if (resplice) {
             own_ops_ = layout_.ops;
             own_images_ = layout_.images_wanted.size();
+        } else {
+            layout_.log = 0;   // (not to be taken from, with its frames' in)
         }
         size_t frames_drawn = 0;
         layout_.ops = spliceInto(std::move(layout_.ops), page_, 0, 0, 0, frames_drawn);

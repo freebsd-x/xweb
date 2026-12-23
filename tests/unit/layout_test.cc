@@ -1738,6 +1738,41 @@ TEST(Text, LettersToSpace) {
     EXPECT_EQ(spacedLetters("\xFF\xC3").size(), 2u);     // not UTF-8: no reading past it
 }
 
+// What a page draws, less the clips that come to nothing: with nothing in them, or closed
+// and the same opened again. (Taken from the last page, a part may have those a fresh one
+// hasn't, or not have those it has.)
+static std::vector<PaintOp> drawn(const PageLayout& page) {
+    std::vector<PaintOp> out;
+    std::vector<PaintOp> closed;   // clips just ended, the last ended last
+    std::vector<std::pair<PaintOp, std::vector<PaintOp>>> open;   // those begun, and `closed` then
+    for (const PaintOp& op : page.ops) {
+        if (op.kind == PaintKind::ClipBegin) {
+            const auto same = [&](const PaintOp& c) { return c.x == op.x && c.y == op.y && c.w == op.w && c.h == op.h && c.radius == op.radius && c.radius_y == op.radius_y; };
+            if (!closed.empty() && same(closed.back())) {
+                closed.pop_back();
+                out.pop_back();
+                open.push_back({op, {}});
+            } else {
+                open.push_back({op, std::exchange(closed, {})});
+                out.push_back(op);
+            }
+        } else if (op.kind == PaintKind::ClipEnd && !open.empty()) {
+            if (!out.empty() && out.back().kind == PaintKind::ClipBegin) {
+                out.pop_back();
+                closed = std::move(open.back().second);
+            } else {
+                out.push_back(op);
+                closed.push_back(open.back().first);
+            }
+            open.pop_back();
+        } else {
+            closed.clear();
+            out.push_back(op);
+        }
+    }
+    return out;
+}
+
 // Paint-only changes (as animations make them: transforms, opacity, colours of backgrounds and
 // borders, corners, filters) painted again on the last layout's boxes: every box and op as a
 // layout afresh gives. Changes of other kinds between them are laid out, kept.
@@ -1834,7 +1869,8 @@ TEST(Keep, PaintOnlyChangesPaintAsAfresh) {
             styles = std::move(next);
             const PageLayout b = layoutPage(*doc, *styles, text, nullptr, 400, 300);
             ASSERT_EQ(a->boxes.size(), b.boxes.size()) << round << " " << step;
-            ASSERT_EQ(a->ops.size(), b.ops.size()) << round << " " << step;
+            const std::vector<PaintOp> ours = drawn(*a), theirs = drawn(b);
+            ASSERT_EQ(ours.size(), theirs.size()) << round << " " << step;
             for (size_t i = 0; i < b.boxes.size(); ++i) {
                 ASSERT_EQ(a->boxes[i].node, b.boxes[i].node) << round << " " << step;
                 ASSERT_NEAR(a->boxes[i].x, b.boxes[i].x, 0.01) << round << " " << step;
@@ -1842,8 +1878,8 @@ TEST(Keep, PaintOnlyChangesPaintAsAfresh) {
                 ASSERT_NEAR(a->boxes[i].w, b.boxes[i].w, 0.01) << round << " " << step;
                 ASSERT_NEAR(a->boxes[i].h, b.boxes[i].h, 0.01) << round << " " << step;
             }
-            for (size_t i = 0; i < b.ops.size(); ++i) {
-                const PaintOp &p = a->ops[i], &q = b.ops[i];
+            for (size_t i = 0; i < theirs.size(); ++i) {
+                const PaintOp &p = ours[i], &q = theirs[i];
                 ASSERT_EQ(static_cast<int>(p.kind), static_cast<int>(q.kind)) << round << " " << step << " op " << i;
                 ASSERT_NEAR(p.x, q.x, 0.01) << round << " " << step << " op " << i;
                 ASSERT_NEAR(p.y, q.y, 0.01) << round << " " << step << " op " << i;
@@ -2128,8 +2164,8 @@ TEST(Keep, WhatsInKeptBoxesIsStillKnown) {
         else if (step % 3 == 2) in.insert(in.begin() + static_cast<std::ptrdiff_t>(at), gone);
         else first->children[0]->data += " more";
         styles = styled(styles.get());
-        page = layoutPage(*doc, *styles, text, nullptr, 400, 300, nullptr, &state, step % 4 == 0);
-        if (step % 4 == 0) page = layoutPage(*doc, *styles, text, nullptr, 400, 300, nullptr, &state);
+        page = layoutPage(*doc, *styles, text, nullptr, 400, 300, nullptr, &state, step % 4 == 0, &page);
+        if (step % 4 == 0) page = layoutPage(*doc, *styles, text, nullptr, 400, 300, nullptr, &state, false, &page);
         EXPECT_GT(state.kept, 0u) << step;
         same(page, layoutPage(*doc, *styles, text, nullptr, 400, 300), step);
         // One deep in a kept box found, and it alone painted again.
@@ -2146,6 +2182,56 @@ TEST(Keep, WhatsInKeptBoxesIsStillKnown) {
 }
 
 // Nothing laid out yet, or a style change a box can't take: nothing painted again.
+// What's drawn of what's unchanged comes from the last page, not painted again: what's in
+// flow, and what's positioned in it, joined to the clips of what's before and after.
+TEST(Keep, UnchangedPartsAreTakenFromTheLastPage) {
+    std::string html = "<!doctype html><style>p{margin:4px} .c{position:relative;overflow:hidden;height:60px} .a{position:absolute;left:5px;top:2px}"
+                       " .z{position:absolute;left:9px;top:4px;z-index:3} .u{position:absolute;z-index:-1;top:0}</style><body><p id=first>One</p>";
+    for (int i = 0; i < 6; ++i) {
+        const std::string n = std::to_string(i);
+        html += "<section class=" + std::string(i % 2 ? "c" : "n") + "><p>a" + n + "</p><p>b" + n + "</p><p>c" + n + " <b>bold</b></p><p>d" + n + "</p><i class=a>under" + n +
+                "</i><i class=z>over" + n + "</i><p>e" + n + "</p><p>f" + n + "</p><p>g</p><p>h</p><p>i</p><p>j</p>" + (i == 4 ? "<i class=u>below</i>" : "") + "</section>";
+    }
+    auto doc = parseHtml(html + "<p>last</p></body>");
+    Node* first = nullptr;
+    for (Node* c : doc->body()->children)
+        if (c->isHtml("p")) { first = c; break; }
+    ASSERT_TRUE(first);
+    LayoutState state;
+    FixedText text;
+    std::unique_ptr<StyledDocument> styles = std::make_unique<StyledDocument>(*doc, css::MediaContext{400, 300});
+    PageLayout page = layoutPage(*doc, *styles, text, nullptr, 400, 300, nullptr, &state);
+    // (Marked, to know what's the same one.)
+    const auto marked = [](const PageLayout& p) {
+        return static_cast<size_t>(std::count_if(p.ops.begin(), p.ops.end(), [](const PaintOp& o) { return o.kind == PaintKind::Text && o.opacity == 0.25f; }));
+    };
+    for (PaintOp& o : page.ops)
+        if (o.kind == PaintKind::Text) o.opacity = 0.25f;
+    const size_t all = marked(page);
+    for (int step = 0; step < 40; ++step) {
+        first->children[0]->data = step % 2 ? "One" : "Two";
+        styles = std::make_unique<StyledDocument>(*doc, css::MediaContext{400, 300}, StyledDocument::SheetLoader{}, StyledDocument::ChMeasure{}, nullptr, styles.get());
+        if (step % 3 == 0) page = layoutPage(*doc, *styles, text, nullptr, 400, 300, nullptr, &state, /*places_only=*/true, &page);
+        page = layoutPage(*doc, *styles, text, nullptr, 400, 300, nullptr, &state, false, &page);
+        // (All but the first line, the last, and the section with something under it.)
+        // (Till they're of too long ago to be known: afresh once, then taken again.)
+        if (step < 20) EXPECT_GE(marked(page) + 18, all) << step;
+        const PageLayout afresh = layoutPage(*doc, *styles, text, nullptr, 400, 300);
+        const std::vector<PaintOp> ours = drawn(page), theirs = drawn(afresh);
+        ASSERT_EQ(ours.size(), theirs.size()) << step;
+        for (size_t i = 0; i < theirs.size(); ++i) {
+            EXPECT_TRUE(ours[i].kind == theirs[i].kind && ours[i].text == theirs[i].text) << step << " op " << i;
+            EXPECT_NEAR(ours[i].y, theirs[i].y, 0.01) << step << " op " << i;
+        }
+        EXPECT_FLOAT_EQ(page.height, afresh.height);
+    }
+    // One of them moved: it and what's after it, painted where they are now.
+    first->children[0]->data = "One and a good many more words, enough of them for this to be three lines or so of text at this width";
+    styles = std::make_unique<StyledDocument>(*doc, css::MediaContext{400, 300}, StyledDocument::SheetLoader{}, StyledDocument::ChMeasure{}, nullptr, styles.get());
+    page = layoutPage(*doc, *styles, text, nullptr, 400, 300, nullptr, &state, false, &page);
+    EXPECT_EQ(marked(page), 0u);
+}
+
 TEST(Keep, RepaintOnlyWhatItCan) {
     auto doc = parseHtml("<!doctype html><body><div id=a style='transform:translateX(5px)'>x</div></body>");
     FixedText text;
@@ -2296,7 +2382,7 @@ TEST(Keep, RandomChangesLayOutAsAfresh) {
         "position:relative;top:3px", "margin:10px 5%", "padding:4%", "width:50%", "height:50%", "display:none", "display:contents", "overflow:hidden", "clear:both",
         "display:table", "display:table-cell;vertical-align:middle;height:40px", "text-align:center", "font-size:20px", "min-height:30px;max-width:90px", "display:inline",
         "display:inline-flex", "height:120px;display:grid", "flex:1;min-width:0", "margin-top:-5px", "position:absolute;width:50%;height:50%", "border:1px solid", "column-gap:7px;display:flex;flex-wrap:wrap",
-        "opacity:.5;z-index:0;position:relative", "aspect-ratio:2;width:30%", "position:sticky;top:0", "white-space:nowrap;text-overflow:ellipsis;overflow:hidden;width:70px", "text-wrap:balance", "display:list-item"};
+        "opacity:.5;z-index:0;position:relative", "aspect-ratio:2;width:30%", "position:sticky;top:0", "position:absolute;z-index:2;overflow:hidden", "position:relative;z-index:-1", "position:relative;overflow:hidden", "white-space:nowrap;text-overflow:ellipsis;overflow:hidden;width:70px", "text-wrap:balance", "display:list-item"};
     static const char* const kTags[] = {"div", "span", "p", "button", "li", "a", "table", "td", "section", "input", "img"};
     for (int round = 0; round < rounds; ++round) {
         auto doc = parseHtml("<!doctype html><style>.r{color:red}.w{width:30px}.f:hover{width:9px}b::before{content:'q'} .r .w{padding:3px} ul{margin:0}</style><body><div id=top></div></body>");
@@ -2327,6 +2413,7 @@ TEST(Keep, RandomChangesLayOutAsAfresh) {
         };
         for (int i = 0; i < 25; ++i) add(all[rnd(static_cast<uint32_t>(all.size()))]);
         LayoutState state;
+        PageLayout a;
         std::unique_ptr<StyledDocument> styles;
         FixedText text;
         for (int step = 0; step < 30; ++step) {
@@ -2354,7 +2441,9 @@ TEST(Keep, RandomChangesLayOutAsAfresh) {
             }
             const float width = step % 11 == 10 ? 500.0f : 400.0f;
             auto next = std::make_unique<StyledDocument>(*doc, css::MediaContext{width, 300}, StyledDocument::SheetLoader{}, StyledDocument::ChMeasure{}, nullptr, styles.get());
-            const PageLayout a = layoutPage(*doc, *next, text, nullptr, width, 300, nullptr, &state);
+            // (Now and then only its places first, as a script asks.)
+            if (step % 7 == 3) a = layoutPage(*doc, *next, text, nullptr, width, 300, nullptr, &state, /*places_only=*/true, &a);
+            a = layoutPage(*doc, *next, text, nullptr, width, 300, nullptr, &state, /*places_only=*/false, &a);
             kept += state.kept;
             made += state.made;
             skipped += state.skipped;
@@ -2385,7 +2474,8 @@ TEST(Keep, RandomChangesLayOutAsAfresh) {
                     }
             }
             ASSERT_EQ(a.boxes.size(), b.boxes.size()) << round << " " << step;
-            ASSERT_EQ(a.ops.size(), b.ops.size()) << round << " " << step;
+            const std::vector<PaintOp> ours = drawn(a), theirs = drawn(b);
+            ASSERT_EQ(ours.size(), theirs.size()) << round << " " << step;
             for (size_t i = 0; i < a.boxes.size(); ++i) {
                 ASSERT_EQ(a.boxes[i].node, b.boxes[i].node) << round << " " << step;
                 const std::string* st = a.boxes[i].node->attr("style");
@@ -2400,10 +2490,11 @@ TEST(Keep, RandomChangesLayOutAsAfresh) {
                 ASSERT_GE(clips, 0);
             }
             ASSERT_EQ(clips, 0);
-            for (size_t i = 0; i < a.ops.size(); ++i) {
-                ASSERT_EQ(a.ops[i].text, b.ops[i].text) << round << " " << step;
-                ASSERT_NEAR(a.ops[i].x, b.ops[i].x, 0.01) << round << " " << step;
-                ASSERT_NEAR(a.ops[i].y, b.ops[i].y, 0.01) << round << " " << step;
+            for (size_t i = 0; i < ours.size(); ++i) {
+                ASSERT_EQ(ours[i].kind, theirs[i].kind) << round << " " << step;
+                ASSERT_EQ(ours[i].text, theirs[i].text) << round << " " << step;
+                ASSERT_NEAR(ours[i].x, theirs[i].x, 0.01) << round << " " << step;
+                ASSERT_NEAR(ours[i].y, theirs[i].y, 0.01) << round << " " << step;
             }
         }
     }
