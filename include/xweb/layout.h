@@ -175,6 +175,10 @@ struct PageLayout {
     // drawn, in repaintPage's.
     bool places_only = false;
     uint64_t state_painted = 0;   // which painting of its LayoutState it is (0: none kept)
+    // Given back by repaintPage: its ops are the previous page's, but for these runs of them
+    // (first, how many), painted again where they were.
+    bool patched = false;
+    std::vector<std::pair<size_t, size_t>> patched_ops;
 };
 
 // A StyledDocument::ChMeasure that asks `text`.

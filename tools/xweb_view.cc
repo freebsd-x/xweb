@@ -1380,7 +1380,7 @@ public:
     struct PerfLog {
         bool on = std::getenv("XWEB_DEBUG_PERF") != nullptr;
         std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
-        int paints = 0, layouts = 0, repaints = 0, script_restyles = 0, script_layouts = 0, script_chains = 0, script_kept = 0, script_same = 0, styled_parts = 0, hidden_only = 0, frames_only = 0;
+        int paints = 0, layouts = 0, repaints = 0, script_restyles = 0, script_layouts = 0, script_chains = 0, script_kept = 0, script_same = 0, styled_parts = 0, hidden_only = 0, frames_only = 0, patched = 0;
         double paint_ms = 0, layout_ms = 0, layout_style_ms = 0, script_restyle_ms = 0, script_layout_ms = 0;
         mutable int prints = 0;   // contentPrint: how often, and what it took
         mutable double print_ms = 0;
@@ -1388,10 +1388,10 @@ public:
         void report() {
             const auto now = std::chrono::steady_clock::now();
             if (!on || now - since < std::chrono::seconds(5)) return;
-            std::fprintf(stderr, "[perf] 5s: %d paints (%.0f ms), %d layouts (%.0f ms, styling %.0f; %d painted again, %d hidden only, %d frames only); for scripts %d restyles (%.0f ms), %d layouts (%.0f ms; %d kept, %d same), %d chains; %d styled in part; %d prints (%.0f ms)\n",
-                         paints, paint_ms, layouts, layout_ms, layout_style_ms, repaints, hidden_only, frames_only, script_restyles, script_restyle_ms, script_layouts, script_layout_ms, script_kept, script_same, script_chains, styled_parts, prints, print_ms);
+            std::fprintf(stderr, "[perf] 5s: %d paints (%.0f ms), %d layouts (%.0f ms, styling %.0f; %d painted again, %d of them in place, %d hidden only, %d frames only); for scripts %d restyles (%.0f ms), %d layouts (%.0f ms; %d kept, %d same), %d chains; %d styled in part; %d prints (%.0f ms)\n",
+                         paints, paint_ms, layouts, layout_ms, layout_style_ms, repaints, patched, hidden_only, frames_only, script_restyles, script_restyle_ms, script_layouts, script_layout_ms, script_kept, script_same, script_chains, styled_parts, prints, print_ms);
             since = now;
-            paints = layouts = repaints = script_restyles = script_layouts = script_chains = script_kept = script_same = styled_parts = hidden_only = frames_only = prints = 0;
+            paints = layouts = repaints = patched = script_restyles = script_layouts = script_chains = script_kept = script_same = styled_parts = hidden_only = frames_only = prints = 0;
             paint_ms = layout_ms = layout_style_ms = script_restyle_ms = script_layout_ms = print_ms = 0;
         }
     } perf_;
@@ -3303,11 +3303,20 @@ private:
         static const bool whole = std::getenv("XWEB_NO_PLACES_ONLY") != nullptr;
         const bool places_only = for_script && !whole && keepsLayouts() && std::chrono::steady_clock::now() - painted_at_ < std::chrono::milliseconds(100);
         std::optional<web::PageLayout> again;
+        // The page's ops with its frames' in, as last drawn: what's painted again put into
+        // them, if that's all there is to do (patchDrawn).
+        Drawn drawn;
         if (paint_only && !fonts_changed_before && keepsLayouts()) {
             // The page as last painted (its frames' ops not in it): a change to some boxes'
             // decoration alone is painted into it, those boxes only.
             web::PageLayout previous = std::move(layout_);
+            if (animated_only && !places_only && !unpainted_ && !frames_dirty_) {
+                drawn.count = previous.ops.size();
+                drawn.images = previous.images_wanted;
+                drawn.images_at = previous.images_wanted_at;
+            }
             if (own_ops_) {
+                drawn.ops = std::move(previous.ops);
                 previous.ops = std::move(*own_ops_);
                 previous.images_wanted.resize(std::min(previous.images_wanted.size(), own_images_));
                 previous.images_wanted_at.resize(std::min(previous.images_wanted_at.size(), own_images_));
@@ -3348,6 +3357,7 @@ private:
         ++layout_gen_;
         computed_cache_.clear();
         computed_values_.clear();
+        if (again && drawn.count && patchDrawn(drawn)) return;
         if (!missing_sheets.empty() && on_sheets_) {
             for (const std::string& url : missing_sheets) page_->sheets_requested.insert(url);
             on_sheets_(page_, std::move(missing_sheets));
@@ -3356,6 +3366,67 @@ private:
         if (unpainted_) own_ops_.reset();
         else painted();
     }
+    // What was drawn before an animation's step.
+    struct Drawn {
+        size_t count = 0;                // how many ops (0: not to be patched)
+        std::vector<web::PaintOp> ops;   // them, if some are its frames' (else they're layout_'s)
+        std::vector<std::string> images;   // what they wanted, its frames' too
+        std::vector<std::pair<float, float>> images_at;
+    };
+    // An animation's step that painted only some of the page's ops again, where they were
+    // (PageLayout::patched): just those put into what was drawn, the rest and the frames as
+    // they are. (naver.com's turning ring had 3350 ops copied, its frames put in and all its
+    // text placed, 16 times a second.) False: something else is to be done; layout_ as it was.
+    bool patchDrawn(Drawn& drawn) {
+        static const bool off = std::getenv("XWEB_NO_PATCH_DRAWN") != nullptr;
+        if (off || !layout_.patched || layout_.places_only || frames_dirty_ || text_y_.size() != drawn.count) return false;
+        const bool framed = !drawn.ops.empty();
+        if (framed ? own_at_.size() != layout_.ops.size() : layout_.ops.size() != drawn.count) return false;
+        for (const auto& [from, count] : layout_.patched_ops)
+            for (size_t i = from; i < from + count; ++i) {
+                if (layout_.ops[i].kind == web::PaintKind::Image && layout_.ops[i].text == web::kFrameSource) return false;   // (a frame moved)
+                if (framed && own_at_[i] >= drawn.count) return false;
+            }
+        const std::vector<std::pair<size_t, size_t>> patched = std::move(layout_.patched_ops);
+        layout_.patched_ops.clear();
+        if (framed) {
+            own_ops_ = std::move(layout_.ops);
+            layout_.ops = std::move(drawn.ops);
+        }
+        layout_.images_wanted = std::move(drawn.images);
+        layout_.images_wanted_at = std::move(drawn.images_at);
+        // (What's kept of the other ops for drawing them stands: layout_gen_ was one less.)
+        const bool memo = op_memo_gen_ + 1 == layout_gen_ && op_memo_.size() == layout_.ops.size();
+        if (memo) op_memo_gen_ = layout_gen_;
+        for (const auto& [from, count] : patched)
+            for (size_t i = from; i < from + count; ++i) {
+                const size_t at = framed ? own_at_[i] : i;
+                if (framed) layout_.ops[at] = (*own_ops_)[i];
+                if (memo) op_memo_[at] = {};
+                text_y_[at] = textTop(layout_.ops[at]);
+            }
+        unpainted_ = false;
+        painted_at_ = std::chrono::steady_clock::now();
+        ++perf_.patched;
+        static const bool check = std::getenv("XWEB_CHECK_LAYOUT") != nullptr;
+        if (check) checkDrawn();
+        return true;
+    }
+    // XWEB_CHECK_LAYOUT=1: what patchDrawn made compared with the page's ops put together afresh.
+    void checkDrawn() {
+        const std::vector<std::string> images = layout_.images_wanted;
+        std::vector<web::PaintOp> ops = own_ops_ ? *own_ops_ : layout_.ops;
+        size_t frames_drawn = 0, differ = 0;
+        if (own_ops_) ops = spliceInto(std::move(ops), page_, 0, 0, 0, frames_drawn);
+        layout_.images_wanted = images;
+        for (size_t i = 0; i < std::min(ops.size(), layout_.ops.size()); ++i) {
+            const web::PaintOp &a = ops[i], &b = layout_.ops[i];
+            differ += a.kind != b.kind || a.x != b.x || a.y != b.y || a.w != b.w || a.h != b.h || a.text != b.text || !(a.color == b.color) || a.node != b.node || a.gradient != b.gradient ||
+                      a.box != b.box || a.opacity != b.opacity || a.transform.a != b.transform.a || a.transform.e != b.transform.e || a.transform.f != b.transform.f || text_y_[i] != textTop(a);
+        }
+        std::fprintf(stderr, "[keep] put in place: %zu of %zu differ%s\n", differ, layout_.ops.size(), ops.size() == layout_.ops.size() ? "" : " (not as many)");
+    }
+
     // The layout made for a script's question, what's drawn of it worked out: before it's
     // drawn, or something in what's drawn is asked for. (The page as it was then: a change
     // since has it laid out again first.)
@@ -3431,10 +3502,10 @@ private:
     void textBaselines() {
         text_y_.assign(layout_.ops.size(), 0);
         for (size_t i = 0; i < layout_.ops.size(); ++i)
-            if (layout_.ops[i].kind == web::PaintKind::Text) {
-                const web::PaintOp& op = layout_.ops[i];
-                text_y_[i] = op.y + measurer_.ascent(op.font) - 0.8f * op.font.size;
-            }
+            text_y_[i] = textTop(layout_.ops[i]);
+    }
+    float textTop(const web::PaintOp& op) {
+        return op.kind == web::PaintKind::Text ? op.y + measurer_.ascent(op.font) - 0.8f * op.font.size : 0;
     }
 
     // The page's own ops as last laid out, with its frames' put in again (a frame's page
@@ -4763,8 +4834,10 @@ private:
     std::vector<web::PaintOp> spliceInto(std::vector<web::PaintOp> ops, const std::shared_ptr<Page>& owner, float ox, float oy, int depth, size_t& frames_drawn) {
         std::vector<web::PaintOp> out;
         out.reserve(ops.size());
+        if (depth == 0) own_at_.assign(ops.size(), ~size_t{0});
         for (web::PaintOp& op : ops) {
             if (!(op.kind == web::PaintKind::Image && op.text == web::kFrameSource && op.node)) {
+                if (depth == 0) own_at_[static_cast<size_t>(&op - ops.data())] = out.size();
                 out.push_back(std::move(op));
                 continue;
             }
@@ -4903,6 +4976,7 @@ private:
     bool frames_dirty_ = false;                          // a frame's page changed since
     std::optional<std::vector<web::PaintOp>> own_ops_;   // the page's ops before its frames' went in
     size_t own_images_ = 0;                              // and how many images it wanted
+    std::vector<size_t> own_at_;                         // where each of own_ops_ is in layout_.ops (~0: a frame's place)
     bool shown_changed_ = true;   // since the last layout, a change taken that could show   // of the script's changes, those onlyHiddenChanged() has looked at
     bool fonts_changed_ = false;   // fonts have come since the layout
     bool page_changed_ = false;    // the styles are another page's

@@ -42,6 +42,18 @@ constexpr size_t kMaxTableColumns = 1000;
 
 enum class BoxKind { Block, Inline, InlineBlock, Text, Replaced, LineBreak };
 
+struct PaintRect {
+    float x, y, w, h;
+    float rx = 0, ry = 0;   // an overflow clip's rounded corners (all four alike)
+    bool operator==(const PaintRect&) const = default;
+};
+// The clips a box was painted inside, for it to be painted again alone (Box::slid_clips).
+struct ClipsAround {
+    std::vector<PaintRect> clips;     // all of them, the outermost first
+    std::vector<PaintRect> outside;   // those the transform it's in began inside, if it's in one
+    size_t cb_depth = 0;              // how many of them its containing block's clip ends with
+};
+
 struct Box {
     BoxKind kind = BoxKind::Block;
     const Node* node = nullptr;
@@ -126,6 +138,9 @@ struct Box {
     mutable float slid_px = 0, slid_py = 0, slid_opacity = 1, slid_parent_w = -1;
     mutable float slid_cb[4] = {0, 0, 0, 0};   // (its containing block: x, y, w, h)
     mutable bool slid = false;
+    // And the clips it was inside, if it's a stacking context (what moves is): what's
+    // positioned in it opens them again, painted after the rest.
+    mutable std::shared_ptr<const ClipsAround> slid_clips;
     Box* up = nullptr;   // the box it's in, as last kept (LayoutState)
 
     struct Fragment {
@@ -499,11 +514,7 @@ public:
 
 private:
     bool places_only_ = false;
-    struct Rect {
-        float x, y, w, h;
-        float rx = 0, ry = 0;   // an overflow clip's rounded corners (all four alike)
-        bool operator==(const Rect&) const = default;
-    };
+    using Rect = PaintRect;
 
     // ── Keeping what's unchanged from the last layout ──
 
@@ -6166,6 +6177,11 @@ private:
             b.slid_cb[3] = cb.h;
             b.slid_opacity = opacity;
             b.slid_parent_w = parent_w;
+            if (s.makes_stacking_context || s.opacity < 1 || s.filter)
+                b.slid_clips = std::make_shared<const ClipsAround>(
+                    ClipsAround{clip_stack_, transform_clips_.empty() ? std::vector<Rect>{} : transform_clips_.back(), cb_clip_depth_});
+            else
+                b.slid_clips.reset();
             b.tf_inside = !transforms_.empty();
             if (b.tf_inside) b.tf_outer = transforms_.back();
             b.tf_pin = pin_stack_.empty() ? -1 : pin_stack_.back();
@@ -6764,6 +6780,10 @@ std::optional<PageLayout> Layouter::repaint(const Document& doc, PageLayout* pre
         return no("root or viewport");
     using Clock = std::chrono::steady_clock;
     const auto t0 = Clock::now();
+    if (previous) {
+        previous->patched = true;   // (unless what's put in it moves the rest)
+        previous->patched_ops.clear();
+    }
     // Only these elements' styles changed (an animation's frame): their boxes alone looked at.
     if (only_changed && previous && previous->state_painted != 0 && previous->state_painted == st.painted && repaintChanged(*previous, *only_changed)) {
         if (dbg) std::fprintf(stderr, "[layout] %zu changed painted again alone: %.2f ms\n", only_changed->size(),
@@ -6938,6 +6958,8 @@ bool Layouter::patchDecorations(PageLayout& page, const std::vector<const Box*>&
         if (runs[i].to > runs[i - 1].from) return false;   // (overlapping: can't be)
     for (Run& r : runs) {
         const size_t n = std::min(r.to - r.from, r.ops.size());
+        if (r.ops.size() == r.to - r.from) page.patched_ops.emplace_back(r.from, n);
+        else page.patched = false;   // (the rest have moved along)
         std::move(r.ops.begin(), r.ops.begin() + static_cast<ptrdiff_t>(n), page.ops.begin() + static_cast<ptrdiff_t>(r.from));
         if (r.ops.size() > n)
             page.ops.insert(page.ops.begin() + static_cast<ptrdiff_t>(r.to), std::make_move_iterator(r.ops.begin() + static_cast<ptrdiff_t>(n)),
@@ -7010,7 +7032,13 @@ bool Layouter::patchMoved(PageLayout& page, const std::vector<const Box*>& boxes
         if (b->tf_pin >= 0) pin_stack_.push_back(b->tf_pin);
         bool transformed = false;
         const size_t positioned = positioned_.size(), below = below_content_.size(), floats = pending_floats_.size();
+        const size_t outer_cb_clip_depth = cb_clip_depth_;
         if (slid) {
+            if (const std::shared_ptr<const ClipsAround> around = b->slid_clips) {
+                clip_stack_ = around->clips;
+                cb_clip_depth_ = around->cb_depth;
+                if (b->tf_inside) transform_clips_.push_back(around->outside);
+            }
             paint(*b, b->slid_px, b->slid_py, Rect{b->slid_cb[0], b->slid_cb[1], b->slid_cb[2], b->slid_cb[3]}, b->slid_opacity, b->slid_parent_w);
             transformed = b->slid;   // (painted with no transform still)
             b->slid = true;
@@ -7027,6 +7055,8 @@ bool Layouter::patchMoved(PageLayout& page, const std::vector<const Box*>& boxes
         closed_at_ = ~size_t{0};
         transforms_.clear();
         transform_clips_.clear();
+        clip_stack_.clear();
+        cb_clip_depth_ = outer_cb_clip_depth;
         pin_stack_.clear();
         // Something in it painted elsewhere (positioned, below its content, a float put off):
         // the page, which has that where it was.
@@ -7109,10 +7139,19 @@ bool Layouter::patchMoved(PageLayout& page, const std::vector<const Box*>& boxes
             places.emplace_back(at, place);
         }
     }
+    bool any_slid = false;
     for (Run& r : runs) {
+        any_slid = any_slid || r.slid;
+        if (r.ops.size() == r.to - r.from + 1) {
+            std::move(r.ops.begin(), r.ops.end(), page.ops.begin() + static_cast<ptrdiff_t>(r.from));
+            page.patched_ops.emplace_back(r.from, r.ops.size());
+            continue;
+        }
+        page.patched = false;   // (the rest have moved along)
         page.ops.erase(page.ops.begin() + static_cast<ptrdiff_t>(r.from), page.ops.begin() + static_cast<ptrdiff_t>(r.to + 1));
         page.ops.insert(page.ops.begin() + static_cast<ptrdiff_t>(r.from), std::make_move_iterator(r.ops.begin()), std::make_move_iterator(r.ops.end()));
     }
+    if (any_slid) roundClippedCorners(page.ops);   // (as each painting does; again on the rest changes nothing)
     for (auto& [at, place] : places) page.boxes[at] = place;
     return true;
 }

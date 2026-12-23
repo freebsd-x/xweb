@@ -2026,6 +2026,60 @@ TEST(Keep, MovedBoxesWithContentsPaintedAlone) {
     EXPECT_GT(patched, 0);
 }
 
+// A strip sliding along inside boxes that clip it, with something positioned in it (painted
+// after the rest, the clips around it opened again: naver.com's rolling prices): painted
+// again alone all the same, and which of the page's ops those are is said.
+TEST(Keep, MovedBoxesInClipsPaintedAlone) {
+    auto doc = parseHtml("<!doctype html><style>p{margin:8px} #outer{overflow:hidden;width:300px} #inner{overflow:hidden;width:200px;height:60px;border-radius:9px;position:relative}"
+                         " #strip{display:flex;width:400px;will-change:transform} .cell{width:200px;height:60px;overflow:hidden;background:#eee}"
+                         " .up{position:relative;z-index:1;height:20px;overflow:hidden} #strip i{position:absolute;left:3px;top:30px}</style>"
+                         "<body><p>Above</p><div id=outer><div id=inner><div id=strip><div class=cell><div class=up>one</div>1,234<i>a</i></div>"
+                         "<div class=cell><div class=up>two</div>5,678</div></div></div></div><p>Below</p></body>");
+    Node* strip = nullptr;
+    std::vector<Node*> todo{doc->root()};
+    while (!todo.empty()) {
+        Node* n = todo.back();
+        todo.pop_back();
+        if (const std::string* v = n->attr("id"); v && *v == "strip") strip = n;
+        for (Node* k : n->children) todo.push_back(k);
+    }
+    ASSERT_TRUE(strip);
+    strip->attrs.push_back({"style", "transform:translateX(0px)"});
+    LayoutState state;
+    FixedText text;
+    auto styles = std::make_unique<StyledDocument>(*doc, css::MediaContext{400, 300}, StyledDocument::SheetLoader{}, StyledDocument::ChMeasure{}, nullptr, nullptr);
+    std::optional<PageLayout> last = layoutPage(*doc, *styles, text, nullptr, 400, 300, nullptr, &state);
+    for (int step = 1; step <= 10; ++step) {
+        strip->attrs.back().value = "transform:translateX(-" + std::to_string(step * 17) + "px)";
+        auto next = std::make_unique<StyledDocument>(*doc, css::MediaContext{400, 300}, StyledDocument::SheetLoader{}, StyledDocument::ChMeasure{}, nullptr, styles.get());
+        const PageLayout before = *last;
+        PageLayout previous = std::move(*last);
+        const std::vector<StyleChange> changed{{strip, 0}};
+        std::optional<PageLayout> a = repaintPage(*doc, *next, text, nullptr, 400, 300, nullptr, state, &previous, false, step % 2 ? &changed : nullptr);
+        ASSERT_TRUE(a) << step;
+        EXPECT_TRUE(a->patched) << step;
+        ASSERT_EQ(a->patched_ops.size(), 1u) << step;
+        const auto [from, count] = a->patched_ops[0];
+        EXPECT_LT(count, a->ops.size()) << step;
+        styles = std::move(next);
+        const PageLayout b = layoutPage(*doc, *styles, text, nullptr, 400, 300);
+        EXPECT_FALSE(b.patched);
+        ASSERT_EQ(a->ops.size(), b.ops.size()) << step;
+        ASSERT_EQ(a->ops.size(), before.ops.size()) << step;
+        for (size_t i = 0; i < b.ops.size(); ++i) {
+            const auto same = [&](const PaintOp& p, const PaintOp& q) {
+                return p.kind == q.kind && p.text == q.text && std::abs(p.x - q.x) < 0.01f && std::abs(p.y - q.y) < 0.01f && std::abs(p.w - q.w) < 0.01f &&
+                       std::abs(p.h - q.h) < 0.01f && p.radius == q.radius && p.color == q.color && p.node == q.node;
+            };
+            EXPECT_TRUE(same(a->ops[i], b.ops[i])) << step << " op " << i;
+            if (i < from || i >= from + count) EXPECT_TRUE(same(a->ops[i], before.ops[i])) << step << " op " << i << " changed, and not said to be";
+        }
+        ASSERT_EQ(a->boxes.size(), b.boxes.size()) << step;
+        for (size_t i = 0; i < b.boxes.size(); ++i) EXPECT_NEAR(a->boxes[i].x, b.boxes[i].x, 0.01) << step << " box " << i;
+        last = std::move(a);
+    }
+}
+
 // Nothing laid out yet, or a style change a box can't take: nothing painted again.
 TEST(Keep, RepaintOnlyWhatItCan) {
     auto doc = parseHtml("<!doctype html><body><div id=a style='transform:translateX(5px)'>x</div></body>");
