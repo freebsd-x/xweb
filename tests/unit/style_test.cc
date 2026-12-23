@@ -2226,6 +2226,73 @@ TEST(Restyle, SiblingPutInBetween) {
 // before it (`* + x`): what's in that one is kept (youtube.com's hidden <iframe> before the
 // page restyled all of it), but for what a rule asks for it (`.a + .b .c`, `section:first-child
 // > i`), and what it takes of a style that changed (an inherited colour).
+// An attribute or class asked only of the element itself (`app[watch]`, `.big`): what's in
+// it is kept when it changes, unless its own style changed what they inherit; one asked
+// of it for others (`app[theater] .c`, `.dark p`, :has(), a table's cellpadding) still
+// restyles them, each as styling afresh has it.
+TEST(Restyle, OwnAttributesKeepWhatsIn) {
+    auto doc = parseHtml("<!doctype html><style>app[watch]{margin-top:3px} app[tint]{color:rgb(7,0,0)} app[theater] .c{color:rgb(0,7,0)}"
+                         " .big{padding-top:2px} .dark p{color:rgb(0,0,7)} :is(.x .y){font-size:31px} span{margin-left:1px}"
+                         " div:has(> [mark]) span{font-size:29px}</style>"
+                         "<body><app id=app><div id=d><span id=s class=c>x</span><p id=p>y</p><b class=y id=y>z</b></div></app>"
+                         "<table id=t><tr><td id=td>c</td></tr></table></body>");
+    auto styles = std::make_unique<StyledDocument>(*doc, css::MediaContext{800, 600});
+    const auto by = [&](const char* id) { return styles->styleOf(elementById(*doc, id)); };
+    const auto again = [&](Node* changed, const char* what) {
+        auto next = StyledDocument::withStyleAttributes({}, {changed}, *doc, css::MediaContext{800, 600}, {}, {}, nullptr, *styles);
+        ASSERT_TRUE(next);
+        styles = std::move(next);
+        expectSameAsFresh(*doc, *styles, what);
+    };
+    const auto set = [](Node* e, const char* name, const char* value) {
+        for (Attribute& a : e->attrs)
+            if (a.name == name) { a.value = value; return; }
+        e->attrs.push_back({name, value});
+    };
+    const auto unset = [](Node* e, const char* name) {
+        std::erase_if(e->attrs, [&](const Attribute& a) { return a.name == name; });
+    };
+    Node* app = elementById(*doc, "app");
+    Node* d = elementById(*doc, "d");
+    const ComputedStyle* s0 = by("s");
+    const ComputedStyle* p0 = by("p");
+    // Asked of <app> only: its own margin, and what's in it kept.
+    set(app, "watch", "");
+    again(app, "own attribute");
+    EXPECT_FLOAT_EQ(by("app")->margin[Top].px, 3);
+    EXPECT_EQ(by("s"), s0);
+    EXPECT_EQ(by("p"), p0);
+    set(app, "class", "big other");
+    again(app, "own class");
+    EXPECT_EQ(by("s"), s0);
+    // Its own colour changes what's in it (inherited).
+    set(app, "tint", "");
+    again(app, "inherited");
+    EXPECT_EQ(by("p")->color.r, 7);
+    unset(app, "tint");
+    again(app, "inherited, back");
+    EXPECT_EQ(by("p")->color.r, 0);
+    // Asked of it for what's in it.
+    set(app, "theater", "");
+    again(app, "context attribute");
+    EXPECT_EQ(by("s")->color.g, 7);
+    set(app, "class", "big dark");
+    again(app, "context class");
+    EXPECT_EQ(by("p")->color.b, 7);
+    set(d, "class", "x");
+    again(d, "context class in :is()");
+    EXPECT_EQ(by("y")->font_size, 31);
+    // :has() of an attribute under <div>.
+    set(elementById(*doc, "p"), "mark", "");
+    again(elementById(*doc, "p"), ":has() attribute");
+    EXPECT_EQ(by("s")->font_size, 29);
+    // A table's cellpadding is its cells' padding.
+    Node* table = elementById(*doc, "t");
+    set(table, "cellpadding", "6");
+    again(table, "cellpadding");
+    EXPECT_FLOAT_EQ(by("td")->padding[Top].px, 6);
+}
+
 TEST(Restyle, PutInBeforeMuch) {
     auto doc = parseHtml("<!doctype html><style>* + main{color:rgb(9,0,0)} .a + .b .c{color:rgb(0,9,0)} section:first-child > i{font-size:30px}"
                          " span{margin-top:1px}</style><body id=body><b id=first></b><main id=m><div><span id=in>x</span><p><span id=deep>y</span></p></div></main>"

@@ -2553,6 +2553,13 @@ struct Notes {
     // (attr()): a data- or aria- attribute nothing asks about changes no style.
     Cow<std::unordered_set<std::string>> attr_names_;
     bool attr_function_ = false;
+    // What selectors ask of an element for others than itself (an ancestor's or a
+    // sibling's compound, or anything in :has() or :host-context()): those attributes
+    // (lower case) and classes, or any class (an attribute selector on class there). The
+    // rest of an element's attributes and classes are in its children's keys only by the
+    // rules it matched (see childrenPrint).
+    Cow<std::unordered_set<std::string>> context_attrs_, context_classes_;
+    bool context_class_any_ = false;
     // Elements asked about siblings after them (:last-child, ...): any, or with these.
     Cow<std::map<std::string, const css::KeyframesRule*>> keyframes_;
     Cow<std::unordered_map<std::string, const css::PropertyRule*>> properties_;   // @property's
@@ -2602,6 +2609,9 @@ struct Notes {
         sibling_matters_ |= o.sibling_matters_;
         all(attr_names_, o.attr_names_);
         attr_function_ |= o.attr_function_;
+        all(context_attrs_, o.context_attrs_);
+        all(context_classes_, o.context_classes_);
+        context_class_any_ |= o.context_class_any_;
         for (const auto& [name, rule] : o.keyframes_) keyframes_[name] = rule;
         for (const auto& [name, rule] : o.properties_) properties_[name] = rule;
         state_any_ |= o.state_any_;
@@ -3620,6 +3630,7 @@ private:
                 }
                 if (!sibling_matters_) sibling_matters_ = looksAtSiblings(sel);
                 noteAttributes(sel);
+                noteContext(sel);
                 noteFollowing(sel);
                 notePreceding(sel);
                 noteSiblingContext(sel);
@@ -6672,7 +6683,7 @@ private:
     }
 
     void resolveInto(const Node* el, const ComputedStyle& parent, ComputedStyle& s, const Scope* scope, const Node* slot,
-                     uint64_t* match_print = nullptr) {
+                     uint64_t* match_print = nullptr, uint64_t* children_print = nullptr) {
         inherit(parent, s);
         std::vector<MatchedDecl> matched;
         host_context_ = nullptr;
@@ -6741,18 +6752,22 @@ private:
             for (const Declaration& d : *inline_decls) matched.push_back({&d, d.important, Origin::Inline, 0, 0});
         }
         // The rules' declarations (the hints' and the style attribute's are its own print's).
-        uint64_t rules = 0x4A5;
+        uint64_t rules = 0x4A5, for_children = 0xC4A5;
         // XWEB_NO_STYLE_SHARING=1: each element's style worked out on its own (for telling
         // whether a wrong style came from sharing one).
         static const bool no_sharing = std::getenv("XWEB_NO_STYLE_SHARING") != nullptr;
         bool shareable = !no_sharing && !resolving_pseudo_ && el->parent && el->parent->type != NodeType::Document;
         for (size_t i = 0; i < matched.size(); ++i) {
             const MatchedDecl& m = matched[i];
-            if (i < from_rules)
-                rules = mix(mix(rules, reinterpret_cast<uintptr_t>(m.decl)), (m.important ? 2u : 1u) + 4u * static_cast<unsigned>(m.origin));
+            if (i < from_rules) {
+                const uint64_t how = (m.important ? 2u : 1u) + 4u * static_cast<unsigned>(m.origin);
+                rules = mix(mix(rules, reinterpret_cast<uintptr_t>(m.decl)), how);
+                if (children_print && seenByChildrenAtAll(m.decl->name)) for_children = mix(mix(for_children, reinterpret_cast<uintptr_t>(m.decl)), how);
+            }
             if (m.decl->name == "content") shareable = false;   // attr() is the element's
         }
         if (match_print) *match_print = rules;
+        if (children_print) *children_print = for_children;
 
         // The same declarations from the same parent's style come to the same style: a
         // list's items, a grid's cards, styled once (by the hints' and style attribute's
@@ -7240,6 +7255,13 @@ private:
         // data-turbo-loaded, put on <html>, restyled all of it.)
         for (const Attribute& a : el->attrs)
             if ((a.name != "style" || styleAskedInContext(el)) && attributeMatters(a.name)) h = mixText(mixText(h, a.name), a.value);
+        h = mix(h, traitsPrintStates(el));
+        trait_prints_[el] = h;
+        return h;
+    }
+    // traitsPrint's :empty and form state.
+    uint64_t traitsPrintStates(const Node* el) {
+        uint64_t h = 0x57A7E5;
         const bool empty = std::none_of(el->children.begin(), el->children.end(), [](const Node* c) {
             return c->isElement() || (c->type == NodeType::Text && !c->data.empty());
         });
@@ -7259,7 +7281,49 @@ private:
                 if (sel && sel->isHtml("select")) h = mix(h, static_cast<uint64_t>(f->selected(sel) + 7));
             }
         }
-        trait_prints_[el] = h;
+        return h;
+    }
+
+    // What an element's children's keys have of it: which it is, and of what traitsPrint has,
+    // only what a selector asks of it for others (an attribute or class of
+    // context_attrs_/context_classes_), what a hint makes of it (its own look's attributes,
+    // a table's for its cells: kHintAttributes) or a state pseudo-class may ask; the rest
+    // changes its children's styles only through its own, by the rules it matched
+    // (visit mixes those in). youtube.com's is-watch-page, put on ytd-app, and its
+    // watch page's flags restyled all 900-1600 elements in them, 25-50 ms each, a few
+    // dozen a load. All of traitsPrint for an SVG element, a shadow host or a slot.
+    uint64_t childrenPrint(const Node* el) {
+        if (el->ns != Namespace::Html || el->shadow_root || el->isHtml("slot") || attr_function_) return ownPrint(el);
+        if (const auto it = children_prints_.find(el); it != children_prints_.end()) return it->second;
+        static const std::unordered_set<std::string_view> kHintAttributes = {
+            "align", "bgcolor", "border", "cellpadding", "cellspacing", "color", "face", "size", "text", "link", "vlink",
+            "alink", "valign", "nowrap", "noshade", "leftmargin", "topmargin", "marginwidth", "marginheight", "width",
+            "height", "dir", "lang", "xml:lang", "href", "disabled", "checked", "selected", "open", "readonly", "required",
+            "multiple", "type", "value", "placeholder", "contenteditable", "popover", "inert", "id"};
+        uint64_t h = mix(mix(0x0C41D, reinterpret_cast<uintptr_t>(el)), 0);
+        h = mixText(h, el->name);
+        h = mix(h, static_cast<uint64_t>(el->custom_state));
+        for (const Attribute& a : el->attrs) {
+            if (a.name == "style" ? !styleAskedInContext(el) : !attributeMatters(a.name)) continue;
+            if (a.name == "class" && !context_class_any_) {
+                if (context_classes_.empty()) continue;
+                size_t i = 0;
+                const std::string& v = a.value;
+                while (i < v.size()) {
+                    while (i < v.size() && std::isspace(static_cast<unsigned char>(v[i]))) ++i;
+                    size_t j = i;
+                    while (j < v.size() && !std::isspace(static_cast<unsigned char>(v[j]))) ++j;
+                    if (j > i && context_classes_.count(v.substr(i, j - i))) h = mixText(h, std::string_view(v).substr(i, j - i));
+                    i = j;
+                }
+                continue;
+            }
+            if (a.name == "class" || a.name == "style" || kHintAttributes.count(a.name) || context_attrs_.count(a.name))
+                h = mixText(mixText(h, a.name), a.value);
+        }
+        // (Its :empty, and its form state's, as traitsPrint has them: rarely changing.)
+        h = mix(h, traitsPrintStates(el));
+        children_prints_[el] = h;
         return h;
     }
 
@@ -7489,11 +7553,11 @@ private:
         // Its own style attribute's `inherit`s are of anything in the parent's.
         if (style_attr && style_attr->find("inherit") != std::string::npos) parent_key = parent_full_key;
         uint64_t h = mix(parent_key, ownPrint(el));
+        uint64_t c = mix(parent_key, childrenPrint(el));
         // Its siblings: in its own key, and in its children's only if a rule asks them of it
         // for those (else youtube.com's script putting a hidden <iframe> before the page in
         // its body restyled all 1700-2300 elements of it, 45-55 ms each, some 6 a load).
         // Those others' children have the rules it matched instead (see visit).
-        uint64_t c = h;
         h = mix(h, precedingPrint(el));
         if (follow_exact_any_ || anchorIn(el, follow_exact_anchors_)) h = mix(h, followingPrint(el, true));
         else if (follow_any_ || anchorIn(el, follow_anchors_)) h = mix(h, followingPrint(el, false));
@@ -7546,6 +7610,11 @@ private:
         bool always = false;
         std::unordered_set<uint32_t> anchors;
     };
+    // Whether its children can see it anywhere (as seenByChildren, by any anchor).
+    bool seenByChildrenAtAll(const std::string& name) {
+        const SeenByChildren& seen = seenByChildren(name);
+        return seen.always || !seen.anchors.empty();
+    }
     const SeenByChildren& seenByChildren(const std::string& name) {
         if (const auto it = seen_by_children_.find(name); it != seen_by_children_.end()) return it->second;
         SeenByChildren& seen = seen_by_children_[name];
@@ -7730,6 +7799,36 @@ private:
                 if (x.kind == SimpleKind::Attribute) attr_names_.insert(lower(x.name));
                 for (const ComplexSelector& a : x.args) noteAttributes(a);
             }
+    }
+    // What sel asks of others than its subject: into context_attrs_ and context_classes_.
+    void noteContext(const ComplexSelector& sel) {
+        for (size_t i = 0; i < sel.parts.size(); ++i) {
+            const bool context = i + 1 < sel.parts.size();
+            for (const SimpleSelector& x : sel.parts[i].simple) {
+                if (context) noteContextSimple(x);
+                else
+                    for (const ComplexSelector& a : x.args) {
+                        // (:has() and :host-context() ask of others; :is(), :not() and the
+                        // like of the subject, but their own context of others.)
+                        if (x.kind == SimpleKind::PseudoClass && (x.name == "has" || x.name == "host-context" || x.name.starts_with("nth-")))
+                            for (const CompoundSelector& c : a.parts)
+                                for (const SimpleSelector& y : c.simple) noteContextSimple(y);
+                        else noteContext(a);
+                    }
+            }
+        }
+    }
+    void noteContextSimple(const SimpleSelector& x) {
+        if (x.kind == SimpleKind::Attribute) {
+            const std::string n = lower(x.name);
+            context_attrs_.insert(n);
+            if (n == "class") context_class_any_ = true;
+        } else if (x.kind == SimpleKind::Class) {
+            context_classes_.insert(x.name);
+        }
+        for (const ComplexSelector& a : x.args)
+            for (const CompoundSelector& c : a.parts)
+                for (const SimpleSelector& y : c.simple) noteContextSimple(y);
     }
     // Whether an attribute can change a style: not a data- or aria- one nothing asks about.
     [[nodiscard]] bool attributeMatters(const std::string& name) const {
@@ -7991,9 +8090,10 @@ private:
         if (!kept) {
             out_.storage_->emplace_back();
             ComputedStyle& made = out_.storage_->back();
-            uint64_t rules_print = 0;
-            resolveInto(el, parent, made, scope, slot, &rules_print);
+            uint64_t rules_print = 0, children_print = 0;
+            resolveInto(el, parent, made, scope, slot, &rules_print, &children_print);
             made.rules_print.value = rules_print;
+            made.rules_print.children = children_print;
             if (print_matches) match_print = rules_print;
             if (print_matches && context_anchor) {
                 for (const CompoundSelector* c : has_context_compounds_) {
@@ -8007,7 +8107,7 @@ private:
         if (have_print) out_.has_prints_[el] = match_print;
         const ComputedStyle& s = *out_.styles_[el];
         // (With its siblings not in it: what was made of them, by the rules it matched.)
-        if (children_rules) base = mix(base, s.rules_print.value);
+        if (children_rules) base = mix(base, s.rules_print.children);
         uint64_t children_key =
             have_print ? mix(base, match_print) : anchored ? mix(base, anchorPrint(el)) : base;
         // A container's size is in the keys of all that's in it.
@@ -8106,7 +8206,7 @@ private:
     // was a quarter of a restyle of 11st.co.kr's 8800 elements.
     std::pmr::monotonic_buffer_resource pool_{size_t{1} << 20};
     const StyledDocument* previous_ = nullptr;
-    std::pmr::unordered_map<const Node*, uint64_t> own_prints_{&pool_}, trait_prints_{&pool_}, preceding_prints_{&pool_},
+    std::pmr::unordered_map<const Node*, uint64_t> own_prints_{&pool_}, trait_prints_{&pool_}, children_prints_{&pool_}, preceding_prints_{&pool_},
         following_exact_{&pool_}, following_any_{&pool_};
     // The styles in the earlier documents' storage let go (keepGenerations): each copied
     // into this one's the first time it's kept, by where it was.

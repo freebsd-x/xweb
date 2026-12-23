@@ -475,6 +475,7 @@ struct ComputedStyle {
     // the style, so not told apart by ==.
     struct RulesPrint {
         uint64_t value = 0;
+        uint64_t children = 0;   // of those, the declarations its children can see (StyleResolver::seenByChildren)
         bool operator==(const RulesPrint&) const { return true; }
     } rules_print;
 
