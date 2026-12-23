@@ -1683,6 +1683,45 @@ TEST(Js, BodiesReadAgain) {
     EXPECT_EQ(run("function f(n) { " + pad + " return n ? f(n - 1) + 1 : 0 } f(2000)"), "2000");
 }
 
+// A body inside one that's read again is passed over to its end, not read once more until
+// it's called itself: with all that reading it found (strict, arguments, what it closes over).
+TEST(Js, BodiesInsideArePassedOver) {
+    const std::string pad = "'" + std::string(120, '.') + "';";
+    EXPECT_EQ(run("let log = [];"
+                  "function one(a) { " + pad + " let seen = a;"
+                  "  function two(b) { " + pad + " var hoisted = b + seen;"
+                  "    const three = (c) => { " + pad + " seen += c; return [arguments.length, arguments[0], hoisted, c / 2 / 1].join(); };"
+                  "    function strict() { 'use strict'; " + pad + " return this === undefined; }"
+                  "    function sloppy() { " + pad + " return this === undefined; }"
+                  "    function Made() { " + pad + " const f = () => { " + pad + " return new.target === Made; }; this.ok = f(); }"
+                  "    const re = { m() { " + pad + " return () => { " + pad + " return super.toString === Object.prototype.toString; }; } };"
+                  "    return [three(8), strict(), sloppy(), new Made().ok, re.m()(), seen, /}{/.test('}{'), `${(() => { " + pad + " return '}'; })()}`].join(' ');"
+                  "  }"
+                  "  function gen() { " + pad + " function* g() { " + pad + " const inner = function () { " + pad + " return seen; }; yield inner(); yield 2; } return [...g()].join(); }"
+                  "  return [two(1, 2), gen(), two(3)].join('|'); }"
+                  "log.push(one(10)); log.push(one(20)); log.join(' & ')"),
+              "2,1,11,4 true false true true 18 true }|18,2|1,3,21,4 true false true true 26 true }"
+              " & 2,1,21,4 true false true true 28 true }|28,2|1,3,31,4 true false true true 36 true }");
+    // Lines after one passed over are still counted right.
+    EXPECT_EQ(run("function outer() { " + pad + "\n function mid() {\n " + pad + "\n\n return 1; }\n function bad() { " + pad + "\n return new Error('x').stack; }\n"
+                  " return [mid(), /:(\\d+):/.exec(bad())[1]].join(); } outer()"),
+              "1,7");
+}
+
+// Text is looked for in blocks: found at every place in and past them, and only whole.
+TEST(Js, TextIsFoundAnywhere) {
+    EXPECT_EQ(run("let bad = 0; const base = 'ab'.repeat(40);"
+                  " for (let n = 1; n < 24; ++n) for (let at = 0; at + n <= 80; ++at) {"
+                  "   const needle = 'x'.repeat(n - 1) + 'y', s = base.slice(0, at) + needle + base.slice(at + n);"
+                  "   if (s.indexOf(needle) !== at || !s.includes(needle) || s.indexOf(needle, at) !== at || s.indexOf(needle, at + 1) !== -1) ++bad;"
+                  "   if (s.split(needle).length !== 2 || s.replace(needle, '') !== base.slice(0, at) + base.slice(at + n)) ++bad;"
+                  " }"
+                  " [bad, base.indexOf('abc'), base.indexOf(''), base.indexOf('', 99), base.indexOf('ba', 60), base.split('ab').length,"
+                  " ('q'.repeat(50) + 'qz').indexOf('qz'), base.includes('b'.repeat(200))].join()"),
+              "0,-1,0,80,61,41,50,false");
+    EXPECT_EQ(run("[''.repeat(2147483647).length, 'ab'.repeat(3), 'a'.repeat(0)].join()"), "0,ababab,");
+}
+
 // Objects with hundreds of keys keep a shape (big prototypes: their lookups remembered),
 // and shapes along one line share their key list: each finds only its own, in order,
 // however the objects made along it interleave or branch off it.

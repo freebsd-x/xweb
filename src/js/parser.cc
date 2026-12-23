@@ -1047,11 +1047,18 @@ private:
     }
 
     // Lets a body just read go: see LazyBody.
-    void letGo(FunctionInfo* fn, uint32_t pos, uint32_t line, bool no_in, size_t had_nodes, size_t had_functions, size_t had_lexicals) {
+    void letGo(FunctionInfo* fn, uint32_t pos, uint32_t line, uint32_t end, uint32_t end_line, bool no_in, bool was_strict,
+               size_t had_nodes, size_t had_functions, size_t had_lexicals) {
         if (!surveyFunction(p_, fn)) return;
         // (A direct eval in a class may ask for its private names.)
         if (!private_scopes_.empty() && (!fn->names || fn->names->eval)) return;
         fn->lazy = std::make_unique<LazyBody>(LazyBody{&p_, pos, line, non_arrow_depth_ > 0, super_property_ok_, super_call_ok_, no_in});
+        // (Only a function that may be let go as well reads this one again.)
+        if (may_go_ > 0) {
+            PassedBody& b = p_.passed[pos];
+            b = PassedBody{end, end_line, deepest_ - depth_, non_arrow_depth_ > 0, super_property_ok_, super_call_ok_, no_in, was_strict,
+                           fn->strict, fn->uses_arguments, fn->own_arguments, fn->uses_this, fn->scope_escapes, fn->names};
+        }
         fn->body = nullptr;
         fn->function_decls.clear();
         while (p_.functions.size() > had_functions) {
@@ -1060,6 +1067,33 @@ private:
         }
         while (p_.nodes.size() > had_nodes) p_.nodes.pop_back();
         p_.lexicals.resize(had_lexicals);
+    }
+    // Passes over a body read before and let go, in the same surroundings: true at the token
+    // after its "}", with the function as letGo left it.
+    bool passOver(FunctionInfo* fn) {
+        const auto it = p_.passed.find(cur_.begin);
+        if (it == p_.passed.end()) return false;
+        PassedBody& b = it->second;
+        if (b.new_target != (non_arrow_depth_ > 0) || b.super_property != super_property_ok_ || b.super_call != super_call_ok_ ||
+            b.no_in != no_in_ || b.was_strict != strict_)
+            return false;
+        fn->lazy = std::make_unique<LazyBody>(LazyBody{&p_, cur_.begin, cur_.line, b.new_target, b.super_property, b.super_call, b.no_in});
+        fn->strict = strict_ = b.strict;
+        fn->uses_arguments = b.uses_arguments;
+        fn->own_arguments = b.own_arguments;
+        fn->uses_this = b.uses_this;
+        fn->scope_escapes = b.scope_escapes;
+        deepest_ = std::max(deepest_, depth_ + b.deep);
+        lex_.reset(b.end, b.end_line);
+        if (may_go_ > 0) {
+            fn->names = b.names;
+        } else {   // (what's around it stays: nobody comes by again)
+            fn->names = std::move(b.names);
+            p_.passed.erase(it);
+        }
+        cur_ = lex_.next(false);
+        advance();
+        return true;
     }
     static size_t lazyMin() {
         static const size_t min = [] {
@@ -1073,8 +1107,11 @@ private:
 
     enum class Keep { Yes, IfUsed };
     void functionBody(FunctionInfo* fn, Keep keep = Keep::Yes) {
+        const bool may_go = keep == Keep::IfUsed && lazy_ok_;
+        if (may_go && !p_.passed.empty() && passOver(fn)) return;
         const uint32_t body_pos = cur_.begin, body_line = cur_.line;
-        const bool body_no_in = no_in_;
+        const bool body_no_in = no_in_, body_strict = strict_;
+        if (may_go) ++may_go_;
         const size_t had_nodes = p_.nodes.size(), had_functions = p_.functions.size(), had_lexicals = p_.lexicals.size(), had_uses = privateUses();
         const int outer_deepest = std::exchange(deepest_, depth_);
         expect(u"{");
@@ -1099,14 +1136,16 @@ private:
         in_function_ = saved_top;
         var_stop_ = saved_stop;
         popScope();
+        const uint32_t body_end = cur_.begin, body_end_line = cur_.line;
         advance();
         if (!lexical->empty()) body->lexical = keepLexical(lexical);
         fn->body = body;
         checkParams(fn);
+        if (may_go) --may_go_;
         // (Not one with private names: they're looked up when their class ends. Nor one
         // nested deep: it may be called first with little of the stack left.)
-        if (keep == Keep::IfUsed && lazy_ok_ && privateUses() == had_uses && deepest_ - depth_ <= kLazyNesting && prev_end_ - body_pos >= lazyMin())
-            letGo(fn, body_pos, body_line, body_no_in, had_nodes, had_functions, had_lexicals);
+        if (may_go && privateUses() == had_uses && deepest_ - depth_ <= kLazyNesting && prev_end_ - body_pos >= lazyMin())
+            letGo(fn, body_pos, body_line, body_end, body_end_line, body_no_in, body_strict, had_nodes, had_functions, had_lexicals);
         deepest_ = std::max(outer_deepest, deepest_);
     }
 
@@ -1683,6 +1722,7 @@ private:
         const size_t had_nodes = p_.nodes.size(), had_functions = p_.functions.size(), had_scopes = lexical_.size();
         const bool saved_strict = strict_;
         const size_t saved_base = base_lexical_depth_, saved_stop = var_stop_;
+        const int saved_may_go = may_go_;
         const size_t pos = lex_.pos();
         const uint32_t line = lex_.line();
         const Token saved = cur_;
@@ -1722,6 +1762,7 @@ private:
             strict_ = saved_strict;
             base_lexical_depth_ = saved_base;
             var_stop_ = saved_stop;
+            may_go_ = saved_may_go;
             lexical_.resize(had_scopes);
             scope_vars_.resize(had_scopes);
             while (p_.functions.size() > had_functions) {
@@ -2453,6 +2494,7 @@ private:
     int deepest_ = 0;                  // the most depth_ has been, in the function being read
     static constexpr int kLazyNesting = 150;
     bool lazy_ok_ = true;
+    int may_go_ = 0;                   // functions around here that may be let go once read
     FunctionInfo* fn_ = nullptr;
     std::vector<std::vector<std::u16string>*> lexical_;
     std::unordered_map<const std::vector<std::u16string>*, std::pair<size_t, std::unordered_set<std::u16string>>> lexical_sets_;

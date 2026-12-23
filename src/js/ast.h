@@ -165,6 +165,17 @@ struct LazyBody {
     bool new_target = false, super_property = false, super_call = false, no_in = false;
 };
 
+// What reading a let-go body found, kept while a function around it is let go too: read
+// again for a call, that one passes over this body to its end instead of reading it (and
+// each inside it) once more. By its "{"'s place, in Program::passed.
+struct PassedBody {
+    uint32_t end = 0, end_line = 0;   // its "}"
+    int deep = 0;                     // how deep its nesting went
+    bool new_target = false, super_property = false, super_call = false, no_in = false, was_strict = false;   // where it was
+    bool strict = false, uses_arguments = false, own_arguments = false, uses_this = false, scope_escapes = false;
+    std::shared_ptr<const FunctionNames> names;
+};
+
 struct FunctionInfo {
     std::u16string name;
     // A class's constructor's, if there's an eval in the class: its private names and their
@@ -249,6 +260,7 @@ struct Program {
     std::vector<std::shared_ptr<const std::vector<std::u16string>>> lexicals;   // what nodes' `lexical` point to
     std::deque<FunctionInfo> functions;
     std::unordered_set<std::u16string> kept_names;   // those of bodies let go (FunctionInfo::names' views)
+    std::unordered_map<uint32_t, PassedBody> passed;
     Node* root = nullptr;
     FunctionInfo* top = nullptr;   // the script itself, as a function: its hoisting
     Node* make(N kind, uint32_t line) {

@@ -19,6 +19,29 @@ namespace fbx::xweb::js {
 
 namespace {
 
+// s.find(needle, from), sixteen places at a time: where the needle's first and last
+// characters both are where they'd be is where the rest is looked at. (The library's goes
+// character by character, and scripts look through whole pages' text.)
+size_t findText(std::u16string_view s, std::u16string_view needle, size_t from) {
+    constexpr size_t kBlock = 16;
+    const size_t n = needle.size();
+    if (n == 0 || from > s.size() || s.size() - from < n + kBlock) return s.find(needle, from);
+    const char16_t first = needle.front(), last = needle.back();
+    const char16_t* const p = s.data();
+    const size_t end = s.size() - n + 1;   // (places it can start before)
+    size_t i = from;
+    for (; i + kBlock <= end; i += kBlock) {
+        const char16_t* const a = p + i;
+        const char16_t* const b = a + n - 1;
+        uint16_t any = 0;
+        for (size_t k = 0; k < kBlock; ++k) any |= static_cast<uint16_t>((a[k] == first) & (b[k] == last));
+        if (!any) continue;
+        for (size_t k = 0; k < kBlock; ++k)
+            if (a[k] == first && b[k] == last && s.compare(i + k, n, needle) == 0) return i + k;
+    }
+    return s.find(needle, i);
+}
+
 // ArraySpeciesCreate's length check, before a result is built element by element: past
 // 2^32 - 1 it's a RangeError by the spec, and past the engine's limit on a dense array
 // one too (rather than a C++ allocation the size of whatever `length` claims).
@@ -2104,9 +2127,9 @@ void Runtime::installBuiltins() {
         return Value::string(std::u16string(1, s[static_cast<size_t>(i)]));
     });
     method(string_prototype, u"indexOf", 1, [thisString](Runtime& rt, const Value& t, Args a) {
-        const JSString s_ref = thisString(rt, t); const std::u16string& s = *s_ref; const std::u16string needle = *rt.toString(arg(a, 0));
+        const JSString s_ref = thisString(rt, t); const std::u16string& s = *s_ref; const JSString needle = rt.toString(arg(a, 0));
         const double from = std::clamp(rt.toIntegerOrInfinity(arg(a, 1)), 0.0, static_cast<double>(s.size()));
-        const size_t at = s.find(needle, static_cast<size_t>(from));
+        const size_t at = findText(s, *needle, static_cast<size_t>(from));
         return Value::number(at == std::u16string::npos ? -1 : static_cast<double>(at));
     });
     method(string_prototype, u"lastIndexOf", 1, [thisString](Runtime& rt, const Value& t, Args a) {
@@ -2121,9 +2144,9 @@ void Runtime::installBuiltins() {
     };
     method(string_prototype, u"includes", 1, [thisString, noRegex](Runtime& rt, const Value& t, Args a) {
         noRegex(rt, arg(a, 0));
-        const JSString s_ref = thisString(rt, t); const std::u16string& s = *s_ref; const std::u16string needle = *rt.toString(arg(a, 0));
+        const JSString s_ref = thisString(rt, t); const std::u16string& s = *s_ref; const JSString needle = rt.toString(arg(a, 0));
         const double from = std::clamp(rt.toIntegerOrInfinity(arg(a, 1)), 0.0, static_cast<double>(s.size()));
-        return Value::boolean(s.find(needle, static_cast<size_t>(from)) != std::u16string::npos);
+        return Value::boolean(findText(s, *needle, static_cast<size_t>(from)) != std::u16string::npos);
     });
     method(string_prototype, u"startsWith", 1, [thisString, noRegex](Runtime& rt, const Value& t, Args a) {
         noRegex(rt, arg(a, 0));
@@ -2189,7 +2212,7 @@ void Runtime::installBuiltins() {
         }
         size_t start = 0;
         while (out.size() < limit) {
-            const size_t at = s.find(sep, start);
+            const size_t at = findText(s, sep, start);
             if (at == std::u16string::npos) {
                 out.push_back(Value::string(s.substr(start)));
                 break;
@@ -2209,7 +2232,7 @@ void Runtime::installBuiltins() {
             std::u16string out;
             size_t start = 0;
             while (true) {
-                const size_t at = pat.empty() && start > s.size() ? std::u16string::npos : s.find(pat, start);
+                const size_t at = pat.empty() && start > s.size() ? std::u16string::npos : findText(s, pat, start);
                 if (at == std::u16string::npos) break;
                 out += s.substr(start, at - start);
                 if (fn) {
@@ -2248,6 +2271,8 @@ void Runtime::installBuiltins() {
         if (n < 0 || std::isinf(n)) rt.throwError("RangeError", "invalid repeat count");
         if (s.size() * n > (1u << 29)) rt.throwError("RangeError", "string too long");
         std::u16string out;
+        if (s.empty()) return Value::string(std::move(out));   // (however many times)
+        out.reserve(s.size() * static_cast<size_t>(n));
         for (int i = 0; i < static_cast<int>(n); ++i) out += s;
         return Value::string(std::move(out));
     });
