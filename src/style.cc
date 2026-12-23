@@ -116,6 +116,27 @@ constexpr int kMaxVarDepth = 16;
 constexpr int kMaxImportDepth = 4;
 constexpr size_t kMaxImports = 64;
 
+// A name or keyword, compared with literals by its length and first letter before its
+// bytes: apply()'s hundred-odd tests of the property name (and of its keyword), each a
+// call into libc as a string's, were a quarter of applying a declaration.
+struct Word : std::string_view {
+    Word() = default;
+    Word(std::string_view s) : std::string_view(s) {}
+    Word(const std::string& s) : std::string_view(s) {}
+    template <size_t N>
+    [[nodiscard]] bool operator==(const char (&lit)[N]) const {
+        return size() == N - 1 && (N == 1 || (front() == lit[0] && std::memcmp(data(), lit, N - 1) == 0));
+    }
+    template <size_t N>
+    [[nodiscard]] bool starts_with(const char (&lit)[N]) const {
+        return size() >= N - 1 && (N == 1 || (front() == lit[0] && std::memcmp(data(), lit, N - 1) == 0));
+    }
+    template <size_t N>
+    [[nodiscard]] bool ends_with(const char (&lit)[N]) const {
+        return size() >= N - 1 && std::memcmp(data() + size() - (N - 1), lit, N - 1) == 0;
+    }
+};
+
 std::string lower(std::string_view s) {
     std::string out(s);
     std::transform(out.begin(), out.end(), out.begin(),
@@ -667,7 +688,11 @@ struct LengthContext {
     float root_font_size = 16;
     float viewport_w = 0, viewport_h = 0;
     float cq_w = -1, cq_h = -1;   // the container's, for cqw and the like (-1: the viewport's)
-    float ch = 0;   // the width of "0" in this font, if known
+    mutable float ch = 0;   // the width of "0" in this font, if known
+    // How to measure it, of which style, when a length asks (most never do: measuring it
+    // for every declaration was a twentieth of styling YouTube).
+    const std::function<float(const ComputedStyle&)>* measure_ch = nullptr;
+    const ComputedStyle* ch_style = nullptr;
     float line_height = 0, root_line_height = 0;   // for lh and rlh (0: 1.2 of the font size)
     bool* ch_asked = nullptr;   // set once ch is
 };
@@ -679,6 +704,7 @@ bool dimensionPx(const Token& t, const LengthContext& c, float& out) {
     else if (u == "em") out = v * c.font_size;
     else if (u == "rem") out = v * c.root_font_size;
     else if (u == "ch") {
+        if (c.ch <= 0 && c.measure_ch && c.ch_style) c.ch = (*c.measure_ch)(*c.ch_style);
         out = v * (c.ch > 0 ? c.ch : c.font_size * 0.5f);
         if (c.ch_asked) *c.ch_asked = true;
     }
@@ -2453,8 +2479,15 @@ void setAncestorHashes(IndexedSelector& entry) {
     }
 }
 
+// Looked up by a view of the name, without making a string of it first.
+struct NameHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view s) const noexcept { return std::hash<std::string_view>{}(s); }
+};
+using SelectorTable = std::unordered_map<std::string, std::vector<IndexedSelector>, NameHash, std::equal_to<>>;
+
 struct Buckets {
-    std::unordered_map<std::string, std::vector<IndexedSelector>> by_id, by_class, by_type;
+    SelectorTable by_id, by_class, by_type;
     std::vector<IndexedSelector> universal;
     [[nodiscard]] bool empty() const { return by_id.empty() && by_class.empty() && by_type.empty() && universal.empty(); }
 };
@@ -4592,7 +4625,10 @@ private:
                 c.cq_w = size->first;
                 if (size->second > 0) c.cq_h = size->second;
             }
-        if (out_.measure_ch_) c.ch = out_.measure_ch_(s);
+        if (out_.measure_ch_) {
+            c.measure_ch = &out_.measure_ch_;
+            c.ch_style = &s;
+        }
         return c;
     }
 
@@ -5437,6 +5473,18 @@ private:
     }
 
     // A logical property's physical one, for horizontal left-to-right text; others as they are.
+    // A declaration's physical name, by its number (not a hash of its name each time).
+    const std::string& physicalOf(const Declaration& d) {
+        static const std::string kItself;
+        if (!d.id) return physical(d.name);
+        if (d.id >= physical_by_id_.size()) physical_by_id_.resize(d.id + 1u, nullptr);
+        const std::string*& known = physical_by_id_[d.id];
+        if (!known) {
+            const std::string& p = physical(d.name);
+            known = &p == &d.name ? &kItself : &p;
+        }
+        return known == &kItself ? d.name : *known;
+    }
     static const std::string& physical(const std::string& p) {
         static const std::unordered_map<std::string, std::string> map = [] {
             std::unordered_map<std::string, std::string> m;
@@ -5695,10 +5743,12 @@ private:
         if (!list->empty()) s.animations = std::move(list);
     }
 
-    void apply(ComputedStyle& s, const ComputedStyle& parent, const std::string& logical, const Tokens& raw) {
+    // (`known_physical`: the name's physical one, if already looked up: physicalOf.)
+    void apply(ComputedStyle& s, const ComputedStyle& parent, const std::string& logical, const Tokens& raw,
+               const std::string* known_physical = nullptr) {
         // A view of the name: a comparison with a literal of another length fails at once,
         // not in libc (half of apply()'s own time went to comparing names).
-        const std::string_view p = physical(logical);
+        const Word p = known_physical ? *known_physical : physical(logical);
         Tokens substituted;
         const Tokens* vp = &raw;
         if (hasVar(raw)) {
@@ -5718,7 +5768,8 @@ private:
             vp = &lightened;
         }
         const Tokens& v = *vp;
-        const std::string kw = keyword(v);
+        const std::string kw_text = keyword(v);
+        const Word kw = kw_text;
         // border-block, border-inline and their -width, -style and -color: the two sides of an
         // axis (Tailwind v4's border-y-4 is border-block-width: hankookilbo.com's ▸ bullets, a
         // border triangle). Two values for -width/-style/-color are start and end.
@@ -5816,7 +5867,7 @@ private:
             if (parseColor(v, s.color, parsed)) into = parsed;
         };
 
-        if (p == "display") { if (!kw.empty()) setDisplay(s, kw); return; }
+        if (p == "display") { if (!kw.empty()) setDisplay(s, kw_text); return; }
         if (p == "float") {
             s.float_side = kw == "left" || kw == "inline-start" ? Float::Left : kw == "right" || kw == "inline-end" ? Float::Right : Float::None;
             return;
@@ -5939,7 +5990,7 @@ private:
             const std::string longhand = p == "mask" || p == "-webkit-mask" ? std::string{} : std::string(p.substr(p.find("mask-") + 5));
             if (longhand == "composite") {
                 // The first layer's; -webkit- spells them as Porter-Duff operators.
-                const std::string first = kw.substr(0, kw.find_first_of(", "));
+                const std::string first = kw_text.substr(0, kw_text.find_first_of(", "));
                 if (first == "add" || first == "source-over") s.mask_composite = 0;
                 else if (first == "subtract" || first == "source-out") s.mask_composite = 1;
                 else if (first == "intersect" || first == "source-in") s.mask_composite = 2;
@@ -6057,7 +6108,7 @@ private:
             return;
         }
         if (p.starts_with("grid") || p.starts_with("justify-") || p.starts_with("place-")) {
-            if (applyGrid(s, std::string(p), v, kw, c)) return;
+            if (applyGrid(s, std::string(p), v, kw_text, c)) return;
         }
         if (p == "flex") { setFlexShorthand(s, v, c); return; }
         if (p == "aspect-ratio") {
@@ -6093,9 +6144,9 @@ private:
             }
             return;
         }
-        if (p == "align-items") { s.align_items = kw == "normal" ? FlexAlign::Stretch : flexAlign(kw, s.align_items); return; }
-        if (p == "align-self") { s.align_self = kw == "normal" ? FlexAlign::Auto : flexAlign(kw, s.align_self); return; }
-        if (p == "align-content") { s.align_content = kw == "normal" ? FlexAlign::Stretch : flexAlign(kw, s.align_content); return; }
+        if (p == "align-items") { s.align_items = kw == "normal" ? FlexAlign::Stretch : flexAlign(kw_text, s.align_items); return; }
+        if (p == "align-self") { s.align_self = kw == "normal" ? FlexAlign::Auto : flexAlign(kw_text, s.align_self); return; }
+        if (p == "align-content") { s.align_content = kw == "normal" ? FlexAlign::Stretch : flexAlign(kw_text, s.align_content); return; }
         if (p == "order") { if (i < v.size() && v[i].type == TokenType::Number) s.order = static_cast<int>(std::clamp(v[i].number, -1e6, 1e6)); return; }
         if (p == "grid-row-gap" || p == "grid-column-gap") {
             Length l;
@@ -6819,22 +6870,26 @@ private:
     void collect(const Node* el, const Buckets& buckets, std::vector<MatchedDecl>& matched) {
         fuel_ = kSelectorFuel;
         element_fuel_ = kElementFuel;
-        const auto lookup = [&](const auto& table, const std::string& key) {
+        const auto lookup = [&](const SelectorTable& table, std::string_view key) {
             const auto it = table.find(key);
             if (it != table.end()) gather(el, it->second, matched);
         };
         if (const std::string* id = el->attr("id")) lookup(buckets.by_id, *id);
         if (const std::string* cls = el->attr("class")) {
             std::string_view list = *cls;
-            std::set<std::string> seen;
+            // Each word once (a list is short: a scan, not a set of strings).
+            std::vector<std::string_view> seen;
             size_t i = 0;
             while (i < list.size()) {
                 while (i < list.size() && isWsChar(list[i])) ++i;
                 const size_t b = i;
                 while (i < list.size() && !isWsChar(list[i])) ++i;
                 if (i > b) {
-                    std::string word(list.substr(b, i - b));
-                    if (seen.insert(word).second) lookup(buckets.by_class, word);
+                    const std::string_view word = list.substr(b, i - b);
+                    if (std::find(seen.begin(), seen.end(), word) == seen.end()) {
+                        seen.push_back(word);
+                        lookup(buckets.by_class, word);
+                    }
                 }
             }
         }
@@ -7116,7 +7171,7 @@ private:
                     }
                 }
             }
-            apply(s, parent, p, m.decl->value);
+            apply(s, parent, p, m.decl->value, &physicalOf(*m.decl));
         }
         finishMotion(s, parent);
 
@@ -7626,6 +7681,15 @@ private:
     // declaration, for each of an element's matched ones (by name, a tenth of restyling
     // youtube.com's in part).
     bool seenByChildrenAtAll(const Declaration& d) {
+        if (d.id) {   // (by its number: a pointer's hash table was a twentieth of resolving)
+            if (d.id >= seen_by_id_.size()) seen_by_id_.resize(d.id + 1u, -1);
+            int8_t& seen = seen_by_id_[d.id];
+            if (seen < 0) {
+                const SeenByChildren& by_name = seenByChildren(d.name);
+                seen = by_name.always || !by_name.anchors.empty() ? 1 : 0;
+            }
+            return seen == 1;
+        }
         const auto [it, fresh] = seen_at_all_.try_emplace(&d, false);
         if (fresh) {
             const SeenByChildren& seen = seenByChildren(d.name);
@@ -8295,6 +8359,8 @@ private:
     const uint32_t mark_ = newMark();
     mutable std::vector<ElementCache> element_cache_;
     std::pmr::unordered_map<const Declaration*, bool> seen_at_all_{&pool_};   // (seenByChildrenAtAll)
+    std::vector<int8_t> seen_by_id_;   // by Declaration::id (-1: not worked out yet)
+    std::vector<const std::string*> physical_by_id_;   // (physicalOf)
     mutable std::vector<uint32_t> features_;
     std::pmr::unordered_map<const Node*, uint64_t>
         following_exact_{&pool_}, following_any_{&pool_};

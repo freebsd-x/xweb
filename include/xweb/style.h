@@ -222,9 +222,15 @@ enum SvgSetBits : uint32_t {
 struct CustomProperties {
     std::shared_ptr<const CustomProperties> base;
     // Set here, or (nullopt) made the guaranteed-invalid value here.
-    std::map<std::string, std::optional<std::vector<css::Token>>> own;
+    // Hashed, not sorted: a var() looks in each layer, and the names compared down a tree
+    // of YouTube's thousand on :root were most of applying its declarations.
+    struct NameHash {
+        using is_transparent = void;
+        size_t operator()(std::string_view s) const noexcept { return std::hash<std::string_view>{}(s); }
+    };
+    std::unordered_map<std::string, std::optional<std::vector<css::Token>>, NameHash, std::equal_to<>> own;
     uint32_t depth = 0;   // layers below this one
-    [[nodiscard]] const std::vector<css::Token>* find(const std::string& name) const {
+    [[nodiscard]] const std::vector<css::Token>* find(std::string_view name) const {
         for (const CustomProperties* p = this; p; p = p->base.get()) {
             const auto it = p->own.find(name);
             if (it != p->own.end()) return it->second ? &*it->second : nullptr;

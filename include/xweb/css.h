@@ -37,11 +37,17 @@ struct Token {
 
 struct Declaration {
     std::string name;            // lower case, except custom properties
+    uint16_t id = 0;             // the name's number (propertyId), 0: none (a custom property)
     std::vector<Token> value;    // without the !important
     bool important = false;
 };
 
 [[nodiscard]] std::vector<Declaration> parseDeclarations(std::string_view css);
+
+// A number for a (lower-case, not custom) property name, the same for the same name in
+// every sheet, for tables by property rather than by name. 0 for a custom property, and
+// past the first few thousand names (a page making them up).
+[[nodiscard]] uint16_t propertyId(std::string_view name);
 
 // ── Selectors ─────────────────────────────────────────────────────────────────
 

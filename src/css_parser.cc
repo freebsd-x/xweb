@@ -5,7 +5,10 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <mutex>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 
 #include "xweb/css.h"
 
@@ -403,7 +406,10 @@ void parseDeclarationsInto(const std::vector<Token>& tokens, size_t begin, size_
             continue;
         }
         s.take();
-        if (!d.name.starts_with("--")) d.name = lower(d.name);
+        if (!d.name.starts_with("--")) {
+            d.name = lower(d.name);
+            d.id = propertyId(d.name);
+        }
         s.skipWs();
         const size_t value_begin = s.pos();
         bool nested_rule = false;
@@ -1492,6 +1498,23 @@ bool mediaMatchesAt(const std::vector<Token>& query, const MediaContext& context
 bool supportsCondition(std::string_view condition) {
     const std::vector<Token> tokens = tokenize(condition);
     return supportsMatches(tokens);
+}
+
+uint16_t propertyId(std::string_view name) {
+    constexpr size_t kMaxIds = 4096;
+    if (name.empty() || name.starts_with("--")) return 0;
+    struct Hash {
+        using is_transparent = void;
+        size_t operator()(std::string_view s) const noexcept { return std::hash<std::string_view>{}(s); }
+    };
+    static std::mutex mutex;   // (sheets are parsed on more than one thread)
+    static std::unordered_map<std::string, uint16_t, Hash, std::equal_to<>> ids;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (const auto it = ids.find(name); it != ids.end()) return it->second;
+    if (ids.size() + 1 >= kMaxIds) return 0;
+    const auto id = static_cast<uint16_t>(ids.size() + 1);
+    ids.emplace(std::string(name), id);
+    return id;
 }
 
 }  // namespace fbx::xweb::css

@@ -257,6 +257,16 @@ TEST(Values, InvalidDeclarationsAreIgnored) {
     EXPECT_FLOAT_EQ(s.of("a").margin[Top].px, 0);
 }
 
+TEST(Css, PropertyNumbers) {
+    const auto decls = css::parseDeclarations("Margin-Inline-Start: 1px; margin-inline-start: 2px; --Tw: 3; color: red");
+    ASSERT_EQ(decls.size(), 4u);
+    EXPECT_NE(decls[0].id, 0);
+    EXPECT_EQ(decls[0].id, decls[1].id);   // the same name, any case
+    EXPECT_EQ(decls[2].id, 0);             // custom: none
+    EXPECT_NE(decls[3].id, decls[0].id);
+    EXPECT_EQ(css::propertyId("color"), decls[3].id);
+}
+
 TEST(CustomProperties, ResolveAndInherit) {
     const auto s = style("<style>:root{--c:#f00;--w:10px;--d:var(--w)}#a{color:var(--c);width:var(--d);height:var(--none,5px);margin:var(--none)}"
                          "#b{--c:blue;color:var(--c)}</style><div id=a><i id=k></i></div><div id=b></div>");
