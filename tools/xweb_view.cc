@@ -52,6 +52,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <tuple>
 #include <vector>
 
 #include "shared/ime_text.h"
@@ -6186,7 +6187,7 @@ private:
             const Color c = newTabGround();
             char css[64];
             std::snprintf(css, sizeof(css), "rgb(%d,%d,%d)", static_cast<int>(c.r * 255 + 0.5f), static_cast<int>(c.g * 255 + 0.5f), static_cast<int>(c.b * 255 + 0.5f));
-            built_in = std::string("<!doctype html><title>New tab</title><body style='margin:0;height:100vh;background:") + css + "'>";
+            built_in = "<!doctype html><title>" + fbx::xkit::tr("New tab") + std::string("</title><body style='margin:0;height:100vh;background:") + css + "'>";
         }
         std::thread([this, url, mine, mode, restore, post = std::move(post), site_url, may_bounce, built_in = std::move(built_in)] {
             // XWEB_DEBUG_PERF: how long each step of the load took.
@@ -8736,6 +8737,7 @@ int webViewMain(int argc, char** argv) {
         auto b = std::make_shared<ButtonWidget>(label, std::move(action));
         b->setFixedSize(width, 30);
         toolbar->addChild(b);
+        return b;
     };
     button(fbx::xkit::tr("Back"), 56, [] { browser.back(); });
     button(fbx::xkit::tr("Forward"), 72, [] { browser.forward(); });
@@ -8766,7 +8768,8 @@ int webViewMain(int argc, char** argv) {
     button(fbx::xkit::tr("Favourites"), 84, [] {   // and History: Ctrl+Shift+O, Ctrl+H
         browser.showLibrary(browser.library() == Browser::Library::Closed ? Browser::Library::Favourites : Browser::Library::Closed);
     });
-    button("↓", 36, [] { browser.showDownloads(!browser.downloadsOpen()); });   // Downloads (Ctrl+J)
+    button("↓", 36, [] { browser.showDownloads(!browser.downloadsOpen()); })   // Downloads (Ctrl+J)
+        ->setAccessibilityLabel(fbx::xkit::tr("Downloads"));
     button(fbx::xkit::tr("Open in Chromium"), kChromiumButtonWidth, [] { openInChromium(browser.currentUrl()); });
 
     // The toolbar is the window's title bar too: some of it to move the window by, and
@@ -8853,9 +8856,11 @@ int webViewMain(int argc, char** argv) {
         find_box->setVisibility(false);
         XApplication::requestFocus(nullptr);   // (keys to the page again)
     };
-    for (const auto& [label, action] : std::vector<std::pair<const char*, std::function<void()>>>{
-             {"\u2191", [] { browser.findStep(-1); }}, {"\u2193", [] { browser.findStep(1); }}, {"\u2715", close_find}}) {
+    for (const auto& [label, says, action] : std::vector<std::tuple<const char*, const char*, std::function<void()>>>{
+             {"\u2191", "Previous match", [] { browser.findStep(-1); }}, {"\u2193", "Next match", [] { browser.findStep(1); }},
+             {"\u2715", "Close", close_find}}) {
         auto b = std::make_shared<ButtonWidget>(label, action);
+        b->setAccessibilityLabel(fbx::xkit::tr(says));   // (an arrow has no sound)
         b->setFixedSize(30, 30);
         find_row->addChild(b);
     }
