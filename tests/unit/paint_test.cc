@@ -940,3 +940,41 @@ TEST(Style, OverflowResetKeywords) {
     }
     EXPECT_TRUE(styleById(*doc, styles, "h")->overflow_clip);
 }
+
+// CSS gradients drawn pixel by pixel: each has the colour GradientPaint::at gives its
+// middle; a conic one turned, recoloured, moved and resized between pictures too (its
+// angles are kept from one to the next).
+TEST(Paint, GradientPixels) {
+    const auto stop = [](Color c, float percent) {
+        GradientStop s;
+        s.color = c;
+        s.has_position = true;
+        s.position.percent = percent;
+        return s;
+    };
+    Gradient g;
+    g.kind = Gradient::Kind::Conic;
+    g.stops = {stop({0, 0, 0, 0}, 0), stop({0, 0, 0, 0}, 20), stop({0, 216, 192, 128}, 40), stop({26, 236, 240, 255}, 70), stop({0, 0, 0, 0}, 100)};
+    for (const auto& [from, cx, w, h] : {std::tuple{0.0f, 50.0f, 40u, 40u}, {75.0f, 50.0f, 40u, 40u}, {-400.0f, 50.0f, 40u, 40u}, {75.0f, 10.0f, 40u, 40u}, {75.0f, 10.0f, 25u, 64u}}) {
+        g.from = from;
+        g.center_x.percent = cx;
+        g.center_y.percent = 50;
+        g.stops[2].color.a = static_cast<uint8_t>(from + 100);
+        const Raster r = renderGradient(g, static_cast<float>(w), static_cast<float>(h), w, h);
+        GradientPaint p;
+        p.kind = GradientPaint::Kind::Conic;
+        p.cx = static_cast<float>(w) * cx / 100;
+        p.cy = static_cast<float>(h) / 2;
+        p.start_angle = from * 3.14159265358979323846f / 180.0f;
+        for (const GradientStop& s : g.stops) p.stops.push_back({s.position.percent / 100.0f, s.color});
+        ASSERT_EQ(r.rgba.size(), static_cast<size_t>(w) * h * 4);
+        size_t off = 0;
+        for (uint32_t y = 0; y < h; ++y)
+            for (uint32_t x = 0; x < w; ++x) {
+                const Color c = p.at({static_cast<float>(x) + 0.5f, static_cast<float>(y) + 0.5f});
+                const uint8_t* q = &r.rgba[(static_cast<size_t>(y) * w + x) * 4];
+                off += std::abs(q[0] - c.r) > 1 || std::abs(q[1] - c.g) > 1 || std::abs(q[2] - c.b) > 1 || std::abs(q[3] - c.a) > 1;
+            }
+        EXPECT_EQ(off, 0u) << "from " << from << " " << w << "x" << h;
+    }
+}

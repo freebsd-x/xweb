@@ -1312,6 +1312,88 @@ Matrix parseTransform(const std::string& text) {
     return total;
 }
 
+namespace {
+
+// std::floor, without the call it is for this processor's baseline.
+inline float whole(float v) {
+    if (!(std::fabs(v) < 1e9f)) return std::floor(v);
+    const auto n = static_cast<float>(static_cast<int32_t>(v));
+    return n > v ? n - 1 : n;
+}
+
+// A gradient's colours by position, worked out for many pixels: what GradientPaint::at
+// gives for a position, to the byte, with what only depends on the stops done once.
+class Ramp {
+public:
+    explicit Ramp(const GradientPaint& g) : g_(g) {
+        for (size_t i = 1; i < g.stops.size(); ++i) {
+            const Premul a = premul(g.stops[i - 1].color, 1), b = premul(g.stops[i].color, 1);
+            Step s{g.stops[i - 1].offset, g.stops[i].offset, 0, a, {b.r - a.r, b.g - a.g, b.b - a.b, b.a - a.a}, false, {}};
+            s.span = s.to - s.from;
+            s.flat = s.change.r == 0 && s.change.g == 0 && s.change.b == 0 && s.change.a == 0;
+            s.color = mixed(s, 0);
+            steps_.push_back(s);
+        }
+    }
+    Color at(float t) {
+        const std::vector<ColorStop>& stops = g_.stops;
+        if (!std::isfinite(t)) return stops.back().color;
+        if (g_.spread == GradientPaint::Spread::Repeat) {
+            const float period = g_.period_end - g_.period_start;
+            if (period <= 1e-6f) return stops.back().color;
+            float u = (t - g_.period_start) / period;
+            u -= whole(u);
+            t = g_.period_start + u * period;
+        }
+        if (t <= stops.front().offset) return stops.front().color;
+        if (t >= stops.back().offset) return stops.back().color;
+        // (Mostly the step the pixel before was in: there's one a position is in.)
+        if (!(steps_[last_].from < t && t <= steps_[last_].to)) {
+            last_ = 0;
+            while (last_ + 1 < steps_.size() && steps_[last_].to < t) ++last_;
+        }
+        const Step& s = steps_[last_];
+        return s.flat ? s.color : mixed(s, s.span <= 1e-9f ? 1.0f : (t - s.from) / s.span);
+    }
+
+private:
+    struct Step {
+        float from, to, span;
+        Premul start, change;
+        bool flat;
+        Color color;   // when it's flat
+    };
+    static Color mixed(const Step& s, float f) {
+        const float a = s.start.a + s.change.a * f;
+        if (a <= 0) return {0, 0, 0, 0};
+        return {toByte((s.start.r + s.change.r * f) / a), toByte((s.start.g + s.change.g * f) / a), toByte((s.start.b + s.change.b * f) / a), toByte(a)};
+    }
+    const GradientPaint& g_;
+    std::vector<Step> steps_;
+    size_t last_ = 0;
+};
+
+// Each pixel's angle about a conic gradient's centre, the last ones kept: one that turns or
+// fades is drawn anew every frame, and only this part of it stays (naver.com's ring).
+const std::vector<float>& conicAngles(float cx, float cy, float kx, float ky, uint32_t w, uint32_t h) {
+    struct Field {
+        float cx = 0, cy = 0, kx = 0, ky = 0;
+        uint32_t w = 0, h = 0;
+        std::vector<float> angle;
+    };
+    static thread_local Field f;
+    if (f.angle.empty() || f.cx != cx || f.cy != cy || f.kx != kx || f.ky != ky || f.w != w || f.h != h) {
+        f = {cx, cy, kx, ky, w, h, std::vector<float>(static_cast<size_t>(w) * h)};
+        float* out = f.angle.data();
+        for (uint32_t y = 0; y < h; ++y)
+            for (uint32_t x = 0; x < w; ++x)
+                *out++ = std::atan2((static_cast<float>(x) + 0.5f) * kx - cx, -((static_cast<float>(y) + 0.5f) * ky - cy));
+    }
+    return f.angle;
+}
+
+}  // namespace
+
 // ── CSS gradients ────────────────────────────────────────────────────────────
 
 Raster renderGradient(const Gradient& g, float box_w, float box_h, uint32_t px_w, uint32_t px_h) {
@@ -1418,15 +1500,32 @@ Raster renderGradient(const Gradient& g, float box_w, float box_h, uint32_t px_w
     const std::optional<Matrix> inv = p.to_canvas.inverse();
     if (!inv) return {};
     const float kx = box_w / static_cast<float>(px_w), ky = box_h / static_cast<float>(px_h);
+    Ramp ramp(p);
+    uint8_t* o = out.rgba.data();
+    const auto put = [&](Color c) {
+        o[0] = c.r;
+        o[1] = c.g;
+        o[2] = c.b;
+        o[3] = c.a;
+        o += 4;
+    };
+    // Where each pixel is along it, as GradientPaint::at has it for these.
+    constexpr size_t kKeptPixels = 1u << 20;
+    if (p.kind == GradientPaint::Kind::Conic && static_cast<size_t>(px_w) * px_h <= kKeptPixels) {
+        for (const float angle : conicAngles(p.cx, p.cy, kx, ky, px_w, px_h)) {
+            float t = (angle - p.start_angle) / (2 * kPi);
+            t -= whole(t);
+            put(ramp.at(t));
+        }
+        return out;
+    }
+    const float dx = p.x2 - p.x1, dy = p.y2 - p.y1, len2 = dx * dx + dy * dy;
     for (uint32_t y = 0; y < px_h; ++y)
         for (uint32_t x = 0; x < px_w; ++x) {
             const Point q = inv->apply({(static_cast<float>(x) + 0.5f) * kx, (static_cast<float>(y) + 0.5f) * ky});
-            const Color c = p.at(q);
-            uint8_t* o = out.rgba.data() + (static_cast<size_t>(y) * px_w + x) * 4;
-            o[0] = c.r;
-            o[1] = c.g;
-            o[2] = c.b;
-            o[3] = c.a;
+            if (p.kind == GradientPaint::Kind::Linear) put(len2 <= 1e-12f ? p.stops.back().color : ramp.at(((q.x - p.x1) * dx + (q.y - p.y1) * dy) / len2));
+            else if (p.kind == GradientPaint::Kind::Radial) put(ramp.at(std::sqrt(q.x * q.x + q.y * q.y)));   // (a unit circle about 0, 0)
+            else put(p.at(q));
         }
     return out;
 }
