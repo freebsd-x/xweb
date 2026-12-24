@@ -2182,6 +2182,59 @@ TEST(Keep, WhatsInKeptBoxesIsStillKnown) {
 }
 
 // Nothing laid out yet, or a style change a box can't take: nothing painted again.
+// A change painted alone goes in the place of the box's own decoration, not of another's just
+// like it; and one that takes in all that's in the box, a mask, isn't its decoration's.
+TEST(Keep, PaintedAloneInItsOwnPlace) {
+    const auto check = [](const char* body, const char* before, const char* after) {
+        auto doc = parseHtml(std::string("<!doctype html><body>") + body + "</body>");
+        Node* x = nullptr;
+        std::vector<Node*> todo{doc->root()};
+        while (!todo.empty()) {
+            Node* n = todo.back();
+            todo.pop_back();
+            if (n->attr("id")) x = n;
+            for (Node* k : n->children) todo.push_back(k);
+        }
+        ASSERT_TRUE(x) << body;
+        x->attrs.push_back({"style", before});
+        LayoutState state;
+        FixedText text;
+        const StyledDocument s0(*doc, css::MediaContext{400, 300});
+        PageLayout page = layoutPage(*doc, s0, text, nullptr, 400, 300, nullptr, &state);
+        x->attrs.back().value = after;
+        const StyledDocument s1(*doc, css::MediaContext{400, 300}, StyledDocument::SheetLoader{}, StyledDocument::ChMeasure{}, nullptr, &s0);
+        const std::optional<PageLayout> again = repaintPage(*doc, s1, text, nullptr, 400, 300, nullptr, state, &page);
+        ASSERT_TRUE(again) << body;
+        const std::vector<PaintOp> ours = drawn(*again), theirs = drawn(layoutPage(*doc, s1, text, nullptr, 400, 300));
+        ASSERT_EQ(ours.size(), theirs.size()) << body << " " << after;
+        for (size_t i = 0; i < theirs.size(); ++i) {
+            EXPECT_EQ(static_cast<int>(ours[i].kind), static_cast<int>(theirs[i].kind)) << body << " " << after << " op " << i;
+            EXPECT_NEAR(ours[i].x, theirs[i].x, 0.01) << body << " " << after << " op " << i;
+            EXPECT_NEAR(ours[i].w, theirs[i].w, 0.01) << body << " " << after << " op " << i;
+        }
+    };
+    const char* const moved = "transform:translateX(5px)";
+    check("<button></button><div id=x></div>", moved, "transform:translateX(5px);box-shadow:2px 3px 4px #333");
+    check("<div id=x></div><a href=x>word</a><li></li>", moved, "transform:translateX(5px);outline:2px solid red");
+    check("<button></button><div id=x></div>", "transform:translateX(5px);box-shadow:2px 3px 4px #333", moved);
+    const char* const mask = "background:#00f;mask:linear-gradient(#000,transparent)";
+    check("<div id=x><p>in it</p></div>", "background:#0a0", mask);
+    check("<div id=x><p>in it</p></div>", mask, "background:#0a0");
+}
+
+TEST(Table, WhatsPositionedRightInItIsLaidOut) {
+    const auto r = layout("<style>.p{position:absolute;top:4px;width:30px;height:20px}</style>"
+                          "<div style='display:table'><div id=a class=p style='position:fixed'><p id=in style='margin:0'>w</p></div>"
+                          "<div style='display:table-row-group'><div id=b class=p></div><div style='display:table-row'><div id=c class=p></div>"
+                          "<div style='display:table-cell'>cell</div></div></div></div>");
+    for (const char* id : {"a", "b", "c"}) {
+        EXPECT_FLOAT_EQ(r.box(id).w, 30) << id;
+        EXPECT_FLOAT_EQ(r.box(id).h, 20) << id;
+        EXPECT_FLOAT_EQ(r.box(id).y, 4) << id;
+    }
+    EXPECT_FLOAT_EQ(r.box("in").w, 30);
+}
+
 // What's drawn of what's unchanged comes from the last page, not painted again: what's in
 // flow, and what's positioned in it, joined to the clips of what's before and after.
 TEST(Keep, UnchangedPartsAreTakenFromTheLastPage) {

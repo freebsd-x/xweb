@@ -2282,6 +2282,22 @@ private:
     }
 
     void layoutTable(Box& t, std::optional<float> own_height) {
+        // What's positioned right in it, its row groups or rows takes no part in the grid
+        // (and had no size, nor anything in it shown).
+        const auto positionedIn = [&](Box& in) {
+            for (auto& k : in.kids)
+                if (k->outOfFlow()) {
+                    k->static_x = k->static_y = 0;
+                    layoutOutOfFlow(*k, t.width);
+                }
+        };
+        positionedIn(t);
+        for (auto& g : t.kids) {
+            if (g->display() != Display::TableRowGroup) continue;
+            positionedIn(*g);
+            for (auto& row : g->kids)
+                if (row->display() == Display::TableRow) positionedIn(*row);
+        }
         TableGrid grid = tableGrid(t);
         const float spacing = tableSpacing(t);
         const float gaps = spacing * static_cast<float>(grid.columns + 1);
@@ -6433,8 +6449,8 @@ private:
     // something in it: the box and all in it a group, through those gradients' alpha
     // (wireshark.org's screenshot, faded in from its left). Its own background then isn't
     // masked again on its own.
-    static bool groupMask(const Box& b) {
-        const ComputedStyle& s = *b.style;
+    static bool groupMask(const Box& b) { return groupMask(b, *b.style); }
+    static bool groupMask(const Box& b, const ComputedStyle& s) {
         if (!s.mask_layers || s.masked || s.mask_ring || s.mask_layers->images.empty() || b.kids.empty() || b.kind == BoxKind::Replaced) return false;
         if (s.mask_layers->images.size() > 1 && s.mask_composite != 0) return false;
         const BackgroundLayers& L = *s.mask_layers;
@@ -7071,7 +7087,8 @@ std::optional<PageLayout> Layouter::repaint(const Document& doc, PageLayout* pre
         // held by the state, till the next layout.)
         if (!laysOutAs(*b->style, *s)) return no(el->name.c_str());
         if (patchable && !paintsAs(*b->style, *s)) {
-            if (b->decorated && decoratesOnlyOtherwise(*b->style, *s)) redecorated.push_back(b);
+            // (A mask over all that's in it isn't its decoration's.)
+            if (b->decorated && !groupMask(*b, *b->style) && !groupMask(*b, *s) && decoratesOnlyOtherwise(*b->style, *s)) redecorated.push_back(b);
             else if (movesAlone(*b, *s))
                 moved.push_back(b);
             else {
@@ -7318,10 +7335,14 @@ bool Layouter::patchMoved(PageLayout& page, const std::vector<const Box*>& boxes
         // Only slid or faded: where the page has just these ops, and these places (the one
         // place: what it's painted with is its own, the elements and their text).
         if (slid) {
+            // (Its own decoration, not another's just like it; and as much of it: a first
+            // shadow went in for the border of a button beside it.)
+            const auto own = [&](const std::vector<PaintOp>& ops) { return std::count_if(ops.begin(), ops.end(), [&](const PaintOp& o) { return o.decoration_of == b; }); };
+            if (own(fresh.ops) != own(page.ops)) return no("its decoration is otherwise");
             const auto sameOps = [&](size_t at) {
                 for (size_t i = 0; i < fresh.ops.size(); ++i) {
                     const PaintOp &a = fresh.ops[i], &was = page.ops[at + i];
-                    if (a.kind != was.kind || a.node != was.node || a.transform_of != was.transform_of || a.text != was.text) return false;
+                    if (a.kind != was.kind || a.node != was.node || a.transform_of != was.transform_of || a.decoration_of != was.decoration_of || a.text != was.text) return false;
                 }
                 return true;
             };
