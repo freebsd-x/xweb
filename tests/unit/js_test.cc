@@ -1207,6 +1207,35 @@ TEST(Js, MachineCodeCallsOutAsTheInterpreterWould) {
               "19962028,five,5992|5993|5994|5995|5996|5997|5998|5999,9,6001,five,42000,2999.5,0:1000:2000:3000:4000:5000,15000");
 }
 
+// Which names an inner function takes from outside, and which are its own (vm.cc's
+// namesIn): defaults, blocks, loops, switches, catches and fields.
+TEST(Js, InnerFunctionsTakeOnlyWhatIsNotTheirs) {
+    EXPECT_EQ(run(R"X((function () {
+  const out = [], x = 'outer', y = 'Y';
+  // Each reads the outer name although it has one of its own somewhere.
+  function M(b, c) {
+    const fs = [];
+    for (let i = 0; i < 3; i++) fs.push(() => i);                       // really taken
+    for (let i = 0; i < 2; i++) fs.push((i) => i);                      // its own
+    fs.push((a = b) => { var b = 9; return a + ':' + b; });             // a default: the outer b
+    fs.push(() => { switch (c) { case 4: let c = 5; return 'in' } return 'out' });   // on the outer c
+    fs.push(() => { const r = []; for (const c of [b, 1]) r.push(c); return r.join('') + c; });
+    fs.push(() => { { let c = 8; } return c; });                        // past the block: outer
+    fs.push(() => { try { throw 1 } catch (b) { b = 2 } return b; });
+    fs.push(() => new (class { c = c; constructor(c) { this.d = c } })(6).c);   // a field: the outer c
+    fs.push(() => { const { c: q = c } = {}; return q; }, () => ({ b }).b);
+    fs.push(function b() { return typeof b; }, () => (() => { let b = 0; return c; })());
+    b++; c += 0;
+    return fs.map(f => f()).join();
+  }
+  for (let k = 0; k < 30; k++) out[k % 2] = M(3, 4);
+  return out.join('\n') + x + y;
+})()
+)X"),
+              R"X(0,1,2,,,4:9,in,414,4,4,4,4,4,function,4
+0,1,2,,,4:9,in,414,4,4,4,4,4,function,4outerY)X");
+}
+
 // Numbers kept in machine registers from one instruction to the next (jit.cc's Known): a
 // hash as pages have it, a register's kind changing under it, and elements added to arrays.
 TEST(Js, MachineCodeKeepsNumbersInRegisters) {

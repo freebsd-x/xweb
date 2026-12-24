@@ -380,37 +380,72 @@ private:
         if (n->kind == N::Call && n->a && n->a->kind == N::Identifier && n->a->str == u"eval") direct_eval_ = true;
         // (A shorthand property's value is its name.)
         if (in && n->kind == N::Property && (n->flags & kShorthand)) sees(n);
-        survey(n->a, in);
-        survey(n->b, in);
+        // Inside a nested function, a block's own names (a loop's, a switch's) are its own.
+        // (What a for-of goes over and a switch is on are read outside them. Many names:
+        // left as if they were from outside, which is only slower.)
+        const size_t bound_before = bound_.size();
+        const bool binds = in && n->lexical && n != function_body_ && bound_.size() + n->lexical->size() <= 48;
+        const bool b_outside = n->kind == N::ForOf || n->kind == N::ForIn, a_outside = n->kind == N::Switch;
+        if (binds && b_outside) survey(n->b, in);
+        if (binds && a_outside) survey(n->a, in);
+        if (binds) bound_.insert(bound_.end(), n->lexical->begin(), n->lexical->end());
+        if (!(binds && a_outside)) survey(n->a, in);
+        if (!(binds && b_outside)) survey(n->b, in);
         survey(n->c, in);
         survey(n->d, in);
         for (Node* k : n->kids) survey(k, in);
         if (n->fn) {
             const FunctionNames& inner = namesIn(n->fn);
             if (inner.eval) direct_eval_ = true;
-            seen_inside_.insert(inner.names.begin(), inner.names.end());
+            for (const std::u16string_view name : inner.names)
+                if (!bound(name)) seen_inside_.insert(name);
         }
+        bound_.resize(bound_before);
     }
+    bool bound(std::u16string_view name) const { return std::find(bound_.begin(), bound_.end(), name) != bound_.end(); }
     // A name used inside: as the script's text has it, or kept by its Program (the nodes go).
     void sees(const Node* n) {
         const std::u16string_view name = n->str;
-        if (seen_inside_.count(name)) return;
+        if (seen_inside_.count(name) || bound(name)) return;
         Program& prog = *info_->program;
         const std::u16string_view text = prog.text;
         if (n->offset <= text.size() && text.substr(n->offset, name.size()) == name) seen_inside_.insert(text.substr(n->offset, name.size()));
         else seen_inside_.insert(*prog.kept_names.emplace(name).first);
     }
-    // Every name used in a function or inside it: worked out once, for the functions it's
-    // in to have when each is compiled. (Read again for each, one in a module in a bundle
-    // was read as deep as it was in: daum.net's took a fifth of its scripts' time.)
+    // The names a function takes from outside it (used in it or in one inside it, and not its
+    // own): worked out once, for the functions it's in to have when each is compiled. (Read
+    // again for each, one in a module in a bundle was read as deep as it was in: daum.net's
+    // took a fifth of its scripts' time. With its own among them, a loop anywhere around made
+    // a scope each turn for a variable of the same name, i in minified code: 350 ns, not 13.)
     const FunctionNames& namesIn(FunctionInfo* fn) {
         if (fn->names) return *fn->names;
-        std::unordered_set<std::u16string_view> outer;
+        std::unordered_set<std::u16string_view> outer, elsewhere;
         outer.swap(seen_inside_);
+        std::vector<std::u16string_view> outer_bound;
+        outer_bound.swap(bound_);
+        const Node* const outer_body = std::exchange(function_body_, fn->body);
         const bool eval = std::exchange(direct_eval_, false);
-        for (Node* p : fn->params) survey(p, true);
-        if (fn->body) survey(fn->body, true);
+        std::vector<std::u16string> params;
+        for (Node* p : fn->params) patternNames(p, params);
+        const auto notParams = [&] {
+            for (const std::u16string& name : params) seen_inside_.erase(name);
+        };
+        // A default's names may be the parameters, not the body's variables; a class's
+        // fields' (kept with its constructor) are neither.
         for (Node* fld : fn->fields) survey(fld, true);
+        elsewhere.swap(seen_inside_);
+        for (Node* p : fn->params)
+            if (p && p->kind != N::Identifier) survey(p, true);
+        notParams();
+        elsewhere.insert(seen_inside_.begin(), seen_inside_.end());
+        seen_inside_.clear();
+        if (fn->body) survey(fn->body, true);
+        notParams();
+        for (const std::u16string& name : fn->var_names) seen_inside_.erase(name);
+        for (const Node* f : fn->function_decls) seen_inside_.erase(f->str);
+        if (fn->body && fn->body->lexical)
+            for (const std::u16string& name : *fn->body->lexical) seen_inside_.erase(name);
+        seen_inside_.insert(elsewhere.begin(), elsewhere.end());
         // A nested function that uses `arguments` or `this`: they're found in this
         // function's scope by name (arguments) or as its function scope (this).
         if (fn->uses_arguments) seen_inside_.insert(u"arguments");
@@ -419,6 +454,8 @@ private:
         made->eval = direct_eval_;
         fn->names = std::move(made);
         seen_inside_.swap(outer);
+        bound_.swap(outer_bound);
+        function_body_ = outer_body;
         direct_eval_ = eval;
         return *fn->names;
     }
@@ -2115,6 +2152,8 @@ private:
     std::vector<Target> targets_;
     Label* short_ = nullptr;
     std::unordered_set<std::u16string_view> seen_inside_;   // (see `sees`)
+    std::vector<std::u16string_view> bound_;   // (see `survey`)
+    const Node* function_body_ = nullptr;      // of the function namesIn reads
     std::vector<int> scope_env_;   // each scope's block scope (block_envs), or -1
     uint32_t env_depth_ = 0;
     bool makes_functions_ = false;
