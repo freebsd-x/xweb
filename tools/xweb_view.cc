@@ -7700,6 +7700,7 @@ private:
 // the last. What's left at the right is to move the window by, and its buttons'.
 struct TabStrip {
     std::vector<std::string> titles{fbx::xkit::tr("Web")};
+    std::vector<uint32_t> ids{0};   // each one's, to close it by (0: not known yet)
     size_t shown = 0;           // this process's own tab: the one in front
     int hover = -1;             // under the pointer: a tab, or kAdd
     bool hover_close = false;   // ... its close sign
@@ -7812,6 +7813,17 @@ public:
         const float ax = at.x_ + p.add_x, ay = at.y_ + (kTabRowHeight - TabStrip::kAddSize) / 2 + 2;
         if (s_->hover == TabStrip::kAdd) rect(dl, ax, ay, TabStrip::kAddSize, TabStrip::kAddSize, c.hover, 6);
         text(dl, ax + 9, ay + 4, "+", c.text, 300, 20);
+        // As drawn, told to the desktop: it takes the clicks that close one, so that a page
+        // that's busy (this process is, then) can't keep its tab open.
+        std::vector<XApplication::BarTab> bar;
+        for (size_t i = 0; i < p.tabs.size() && i < s_->ids.size(); ++i) {
+            if (s_->ids[i] == 0) continue;
+            const auto [x0, w] = p.tabs[i];
+            const float x = at.x_ + x0, cx = x + w - 10 - TabStrip::kClose;
+            const bool cross = s_->closeShown(i, w);
+            bar.push_back({s_->ids[i], x, x + w, cross ? cx - 2 : 0, cross ? cx + TabStrip::kClose + 2 : 0});
+        }
+        XApplication::setTitleBarTabs(std::move(bar));
     }
 
     // Which tab is at `x` (and whether on its close sign), or kAdd, or -1.
@@ -8869,13 +8881,14 @@ int webViewMain(int argc, char** argv) {
     static auto tabs = std::make_shared<TabStrip>();
     static std::function<void()> refresh_tabs;
     refresh_tabs = [] {
-        fbx::xkit::listTabs([](std::optional<std::pair<size_t, std::vector<std::string>>> got) {
-            if (!got || got->second.empty()) return;
-            for (std::string& title : got->second)
+        fbx::xkit::listTabs([](std::optional<fbx::xkit::TabGroup> got) {
+            if (!got || got->titles.empty()) return;
+            for (std::string& title : got->titles)
                 if (title.empty()) title = fbx::xkit::tr("Loading...");   // (none yet: its page is coming)
-            if (got->first == tabs->shown && got->second == tabs->titles) return;
-            tabs->shown = std::min(got->first, got->second.size() - 1);
-            tabs->titles = std::move(got->second);
+            if (got->shown == tabs->shown && got->titles == tabs->titles && got->ids == tabs->ids) return;
+            tabs->shown = std::min(got->shown, got->titles.size() - 1);
+            tabs->titles = std::move(got->titles);
+            tabs->ids = std::move(got->ids);
             XApplication::requestFrame();
         });
     };
@@ -8884,14 +8897,11 @@ int webViewMain(int argc, char** argv) {
         if (i != tabs->shown) fbx::xkit::showTab(static_cast<uint32_t>(i), tabsChanged);
     };
     tabs->close = [](size_t i) {
-        // Another's: shown first, then closed (by its own Ctrl+W). Our own: the next one
-        // shown, and this process ends.
+        // The desktop does it, whichever it is and whatever its page is doing (and shows the
+        // next first): this process is told to end when it's this one's. The only tab: the
+        // window's closed.
         if (tabs->titles.size() <= 1) std::_Exit(0);
-        if (i == tabs->shown) {
-            const size_t next = i + 1 < tabs->titles.size() ? i + 1 : i - 1;
-            // (Kept to open again first: Ctrl+Shift+T.)
-            fbx::xkit::tabClosing([next] { fbx::xkit::showTab(static_cast<uint32_t>(next), [](bool) { std::_Exit(0); }); });
-        }
+        if (i < tabs->ids.size()) fbx::xkit::closeTab(tabs->ids[i], [](bool) { refresh_tabs(); });
     };
     tabs->add = [] { browser.newTab(); };
     tabs->move = [](size_t from, size_t to) {
@@ -8901,6 +8911,11 @@ int webViewMain(int argc, char** argv) {
         std::string moved = std::move(t[from]);
         t.erase(t.begin() + static_cast<std::ptrdiff_t>(from));
         t.insert(t.begin() + static_cast<std::ptrdiff_t>(to), std::move(moved));
+        if (tabs->ids.size() == t.size()) {
+            const uint32_t id = tabs->ids[from];
+            tabs->ids.erase(tabs->ids.begin() + static_cast<std::ptrdiff_t>(from));
+            tabs->ids.insert(tabs->ids.begin() + static_cast<std::ptrdiff_t>(to), id);
+        }
         if (tabs->shown == from) tabs->shown = to;
         else if (from < tabs->shown && to >= tabs->shown) --tabs->shown;
         else if (from > tabs->shown && to <= tabs->shown) ++tabs->shown;
