@@ -1207,6 +1207,77 @@ TEST(Js, MachineCodeCallsOutAsTheInterpreterWould) {
               "19962028,five,5992|5993|5994|5995|5996|5997|5998|5999,9,6001,five,42000,2999.5,0:1000:2000:3000:4000:5000,15000");
 }
 
+// Numbers kept in machine registers from one instruction to the next (jit.cc's Known): a
+// hash as pages have it, a register's kind changing under it, and elements added to arrays.
+TEST(Js, MachineCodeKeepsNumbersInRegisters) {
+    EXPECT_EQ(run(R"X((function () {
+  // SHA-256, as a page's script has it: sums past 32 bits, undefined |= at an array's end.
+  function sha(text) {
+    const K = [], H = [];
+    for (let n = 2, c = 0; c < 64; n++) {
+      let prime = true;
+      for (let f = 2; f * f <= n; f++) if (n % f === 0) { prime = false; break; }
+      if (!prime) continue;
+      const part = x => ((x - Math.floor(x)) * 4294967296) | 0;
+      if (c < 8) H[c] = part(Math.sqrt(n));
+      K[c++] = part(Math.cbrt(n));
+    }
+    const w = [], len = text.length;
+    for (let i = 0; i < len; i++) w[i >>> 2] |= (text.charCodeAt(i) & 255) << (24 - i % 4 * 8);
+    w[len >>> 2] |= 128 << (24 - len % 4 * 8);
+    const end = ((len + 8 >>> 6) << 4) + 15;
+    while (w.length <= end) w[w.length] = 0;
+    w[end] = len * 8;
+    const W = [];
+    for (let at = 0; at < w.length; at += 16) {
+      let a = H[0], b = H[1], c = H[2], d = H[3], e = H[4], f = H[5], g = H[6], h = H[7];
+      for (let n = 0; n < 64; n++) {
+        if (n < 16) W[n] = w[at + n] | 0;
+        else {
+          const x = W[n - 15], y = W[n - 2];
+          W[n] = ((x << 25 | x >>> 7) ^ (x << 14 | x >>> 18) ^ x >>> 3) + W[n - 7] + ((y << 15 | y >>> 17) ^ (y << 13 | y >>> 19) ^ y >>> 10) + W[n - 16];
+        }
+        const t = h + ((e << 26 | e >>> 6) ^ (e << 21 | e >>> 11) ^ (e << 7 | e >>> 25)) + (e & f ^ ~e & g) + K[n] + W[n];
+        const u = ((a << 30 | a >>> 2) ^ (a << 19 | a >>> 13) ^ (a << 10 | a >>> 22)) + (a & b ^ a & c ^ b & c);
+        h = g, g = f, f = e, e = d + t | 0, d = c, c = b, b = a, a = t + u | 0;
+      }
+      [a, b, c, d, e, f, g, h].forEach((v, i) => { H[i] = H[i] + v | 0; });
+    }
+    return H.map(v => (v >>> 0).toString(16).padStart(8, '0')).join('');
+  }
+  const out = [sha('abc'), sha('x'.repeat(5000))];
+  // A register's kind changing between turns: a number, a string, undefined, -0, NaN.
+  const kinds = [7, 'ab', undefined, -0, NaN, 4294967301, 0.5, null];
+  let s = '', z = 0, m = 0;
+  for (let i = 0; i < 4000; i++) {
+    let v = kinds[i & 7], q = v;
+    const n = (v | 0) + 1;
+    v = n + i; q = v; q = q ^ i;
+    z = (z + q | 0) + n;
+    if (i === 3999 || i === 3995 || i === 3994) s += [n, q, Object.is(kinds[i & 7] % 4, -0), v].join(':') + ' ';
+    m = -0 % 8;
+  }
+  out.push(s + z, Object.is(m, -0));
+  // Written at the end and in holes; and where it mayn't be.
+  const grown = [], holes = [1, , 3], named = [], frozen = Object.freeze([1]), fixed = [1, 2], sealed = Object.preventExtensions([1]);
+  named.x = 1;
+  Object.defineProperty(fixed, 'length', { writable: false });
+  for (let i = 0; i < 3000; i++) {
+    grown[i] = i; holes[1] = i; named[i] = i;
+    frozen[1] = i; fixed[2] = i; sealed[1] = i;
+  }
+  grown[3005] = 1;
+  out.push([grown.length, grown[2999], 3002 in grown, holes, named.length, named.x, frozen.length, fixed.length, sealed.length].join());
+  return out.join('\n');
+})()
+)X"),
+              R"X(ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+c59d3c0480cc2d71d8f646e735e92da65450311eec46e81a5db8c7e6e8a92054
+1:1:false:3995 1:7:true:3996 1:63:false:4000 120440
+true
+3006,2999,false,1,2999,3,3000,1,1,2,1)X");
+}
+
 // Calls from and into machine code: what they throw, where its guards leave off to the
 // interpreter midway, `this`, new objects, a collection while they run.
 TEST(Js, CallsInMachineCode) {

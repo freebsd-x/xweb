@@ -2299,7 +2299,7 @@ inline bool int32Exact(double d) { return d > -9.2e18 && d < 9.2e18; }
 inline double numberMod(double x, double y) {
     if (x >= 0 && y > 0 && x <= 2147483647.0 && y <= 2147483647.0) {
         const auto xi = static_cast<int32_t>(x), yi = static_cast<int32_t>(y);
-        if (static_cast<double>(xi) == x && static_cast<double>(yi) == y) return static_cast<double>(xi % yi);
+        if (static_cast<double>(xi) == x && static_cast<double>(yi) == y) return xi == 0 ? x : static_cast<double>(xi % yi);   // (-0 is its own remainder)
     }
     return std::fmod(x, y);
 }
@@ -2472,6 +2472,27 @@ static bool stringElemFast(Runtime& rt, const Value& base, const Value& k, Value
         out = one;
     } else {
         out = Value::string(std::u16string(1, c));
+    }
+    return true;
+}
+
+// a[d] = v at an array's end, or in a hole: as Runtime::set puts it there (which asks for
+// the key as a string first). A page's hash filled its arrays so, `words[i >>> 2] |= x`,
+// one write in four at the end. False: not that case, or no memory; nothing done.
+static bool elementAdded(Object* a, double d, const Value& v) noexcept {
+    if (a->cls != ObjectClass::Array || !a->extensible || a->length_readonly || !a->shape() || a->shapedCount() != 0) return false;
+    if (!(d >= 0 && d <= static_cast<double>(a->elements.size()))) return false;
+    const auto i = static_cast<size_t>(d);
+    if (static_cast<double>(i) != d || i > 100'000'000) return false;
+    if (i < a->elements.size()) {
+        if (!a->elements[i].isEmpty()) return false;
+        a->elements[i] = v;
+        return true;
+    }
+    try {
+        a->elements.push_back(v);
+    } catch (...) {
+        return false;
     }
     return true;
 }
@@ -2976,9 +2997,9 @@ struct JitHelpers {
         Object* a = base.asObject();
         const double d = k.asNumber();
         if (a->cls == ObjectClass::Array) {
-            if (!a->extensible || !(d >= 0 && d < static_cast<double>(a->elements.size()))) return false;
+            if (!a->extensible || !(d >= 0 && d < static_cast<double>(a->elements.size()))) return elementAdded(a, d, r[o[3]]);
             const auto i = static_cast<size_t>(d);
-            if (static_cast<double>(i) != d || a->elements[i].isEmpty()) return false;
+            if (static_cast<double>(i) != d || a->elements[i].isEmpty()) return elementAdded(a, d, r[o[3]]);
             a->elements[i] = r[o[3]];
             return true;
         }
@@ -4101,6 +4122,10 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                                     pc += 4;
                                     break;
                                 }
+                            }
+                            if (elementAdded(a, d, r[o[3]])) {
+                                pc += 4;
+                                break;
                             }
                         }
                         if (k.isNumber() && base.isObject() && base.asObject()->cls == ObjectClass::TypedArray &&
