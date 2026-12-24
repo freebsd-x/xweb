@@ -77,6 +77,7 @@ struct VmCode {
     std::vector<uint32_t> inline_tried;
     std::vector<Value> consts;
     std::vector<Node*> nodes;
+    std::unique_ptr<NodeArena> kept;   // those of the function's body that are still needed (keepWhatRuns)
     struct Handler {
         uint32_t start, end, target, reg;
         uint32_t env_depth = 0;   // how many block scopes deep its target is
@@ -168,7 +169,7 @@ struct Unsupported {
 class Compiler {
 public:
     explicit Compiler(FunctionInfo* info) : info_(info), code_(std::make_shared<VmCode>()) {}
-    FunctionNames surveyOne(FunctionInfo* fn) { return namesIn(fn); }
+    void surveyOne(FunctionInfo* fn) { (void)namesIn(fn); }
     void surveyAll(Node* root) { survey(root, false); }
 
     std::shared_ptr<VmCode> run() {
@@ -358,10 +359,10 @@ private:
         const bool fn_like = n->fn || n->kind == N::ClassExpr || n->kind == N::ClassDecl;
         if (fn_like) makes_functions_ = true;
         const bool in = inside || fn_like;
-        if (in && (n->kind == N::Identifier)) seen_inside_.insert(std::u16string_view(n->str));
+        if (in && (n->kind == N::Identifier)) sees(n);
         if (n->kind == N::Call && n->a && n->a->kind == N::Identifier && n->a->str == u"eval") direct_eval_ = true;
         // (A shorthand property's value is its name.)
-        if (in && n->kind == N::Property && (n->flags & kShorthand)) seen_inside_.insert(std::u16string_view(n->str));
+        if (in && n->kind == N::Property && (n->flags & kShorthand)) sees(n);
         survey(n->a, in);
         survey(n->b, in);
         survey(n->c, in);
@@ -372,6 +373,15 @@ private:
             if (inner.eval) direct_eval_ = true;
             seen_inside_.insert(inner.names.begin(), inner.names.end());
         }
+    }
+    // A name used inside: as the script's text has it, or kept by its Program (the nodes go).
+    void sees(const Node* n) {
+        const std::u16string_view name = n->str;
+        if (seen_inside_.count(name)) return;
+        Program& prog = *info_->program;
+        const std::u16string_view text = prog.text;
+        if (n->offset <= text.size() && text.substr(n->offset, name.size()) == name) seen_inside_.insert(text.substr(n->offset, name.size()));
+        else seen_inside_.insert(*prog.kept_names.emplace(name).first);
     }
     // Every name used in a function or inside it: worked out once, for the functions it's
     // in to have when each is compiled. (Read again for each, one in a module in a bundle
@@ -519,7 +529,13 @@ private:
     int enterLexical(const std::vector<std::u16string>* names, const std::vector<Node*>& stmts, bool top = false) {
         scopes_.emplace_back();
         scope_env_.push_back(-1);
-        if (!names) return -1;
+        // Its functions, made as it's entered. (In strict code; in sloppy code each is also
+        // the function's var once it's reached, which isn't compiled.)
+        std::vector<Node*> functions;
+        if (!top && info_->strict)
+            for (Node* s : stmts)
+                if (s && s->kind == N::FunctionDecl) functions.push_back(s);
+        if (!names && functions.empty()) return -1;
         std::unordered_set<std::u16string> consts;
         for (Node* s : stmts)
             if (s && s->kind == N::VarDecl && (s->flags & kConst))
@@ -528,11 +544,11 @@ private:
                     patternNames(d->a, names);
                     consts.insert(names.begin(), names.end());
                 }
-        for (const auto& name : *names) {
+        const auto add = [&](const std::u16string& name, bool lexical) {
             const uint32_t r = next_++;
             max_ = std::max(max_, next_);
             floor_ = next_;
-            Local l{r, true, consts.count(name) != 0};
+            Local l{r, lexical, lexical && consts.count(name) != 0};
             if (captured(name)) {
                 if (top) {
                     l.slot = envSlot(name, true, l.is_const);   // in its dead zone from the start
@@ -553,10 +569,19 @@ private:
                 emit(OpEmpty, {r});
             }
             scopes_.back()[name] = l;
-        }
+        };
+        if (names)
+            for (const auto& name : *names) add(name, true);
+        for (const Node* f : functions) add(f->str, false);
         if (scope_env_.back() >= 0) {
             emit(OpPushEnv, {static_cast<uint32_t>(scope_env_.back())});
             ++env_depth_;
+        }
+        for (Node* f : functions) {
+            TempMark m(*this);
+            const uint32_t t = temp();
+            emit(OpClosure, {t, node(f)});
+            initLocal(scopes_.back()[f->str], t);
         }
         return scope_env_.back();
     }
@@ -662,7 +687,9 @@ private:
             case N::Break: case N::Continue: site(n); jumpOut(n); return;
             case N::Try: tryStatement(n); return;
             case N::With: fail("with");
-            case N::FunctionDecl: fail("a function declared in a block");
+            case N::FunctionDecl:   // (made at its block's start: enterLexical)
+                if (!info_->strict) fail("a function declared in a block");
+                return;
             case N::ClassDecl: {
                 site(n);
                 const Local* l = findLocal(n->str);
@@ -2005,7 +2032,7 @@ private:
     std::vector<Stub> stubs_;
     std::vector<Target> targets_;
     Label* short_ = nullptr;
-    std::unordered_set<std::u16string_view> seen_inside_;   // (the nodes' own strings)
+    std::unordered_set<std::u16string_view> seen_inside_;   // (see `sees`)
     std::vector<int> scope_env_;   // each scope's block scope (block_envs), or -1
     uint32_t env_depth_ = 0;
     bool makes_functions_ = false;
@@ -2028,6 +2055,7 @@ void surveyNames(Program& prog) {
     if (vmOff() || !prog.root) return;
     try {
         FunctionInfo none;
+        none.program = &prog;
         Compiler(&none).surveyAll(prog.root);
     } catch (const Unsupported&) {   // (nested too deeply: each says so when it's compiled)
     }
@@ -2037,14 +2065,109 @@ bool surveyFunction(Program& prog, FunctionInfo* fn) {
     if (vmOff()) return true;   // (nobody asks)
     try {
         FunctionInfo none;
-        FunctionNames names = Compiler(&none).surveyOne(fn);
-        for (std::u16string_view& n : names.names) n = *prog.kept_names.emplace(n).first;
-        fn->names = std::make_shared<FunctionNames>(std::move(names));
+        none.program = &prog;
+        Compiler(&none).surveyOne(fn);
         return true;
     } catch (const Unsupported&) {
         return false;
     }
 }
+
+namespace {
+
+// Once a function is compiled, its body goes: a page's functions that have run were most
+// of what its scripts held (154 MB on naver.com). What its code still asks of the nodes is
+// copied first: a name, a place in the source, the name of what's called; and whole, the
+// functions and classes inside it (not their bodies, which have arenas of their own).
+// Nothing inside it has run yet, as it's compiled before its own first call.
+class KeepWhatRuns {
+public:
+    KeepWhatRuns(FunctionInfo* info, VmCode& code) : from_(*info->own), code_(code) {}
+    void run() {
+        size_t many = 0;
+        for (const Node* n : code_.nodes) {
+            if (!from_.owns(n)) continue;
+            if (n->fn || n->kind == N::ClassExpr || n->kind == N::ClassDecl) many += count(n);
+            else many += n->kind == N::Template ? 1 + (n->kids.size() + 1) / 2 : (n->kind == N::Call || n->kind == N::New) && n->a ? n->a->kind == N::OptionalChain && n->a->a ? 3 : 2 : 1;
+        }
+        counted_.clear();
+        code_.kept = std::make_unique<NodeArena>(std::max<size_t>(many, 1));
+        for (Node*& n : code_.nodes) {
+            if (!from_.owns(n)) continue;   // (a parameter's: they're with what's around the function)
+            const Node* was = n;
+            if (was->fn || was->kind == N::ClassExpr || was->kind == N::ClassDecl) {
+                n = whole(was);
+                continue;
+            }
+            n = alone(was);
+            if (was->kind == N::Template) {   // its texts, every other one (OpTemplate)
+                for (size_t i = 0; i < was->kids.size(); ++i) n->kids.push_back(i % 2 == 0 ? alone(was->kids[i]) : nullptr);
+            } else if ((was->kind == N::Call || was->kind == N::New) && was->a) {   // (calleeName)
+                n->a = alone(was->a);
+                if (was->a->kind == N::OptionalChain && was->a->a) n->a->a = alone(was->a->a);
+            }
+        }
+    }
+
+private:
+    // How many nodes whole() will make of it.
+    size_t count(const Node* n) {
+        if (!n || !counted_.insert(n).second) return 0;
+        size_t many = 1 + count(n->a) + count(n->b) + count(n->c) + count(n->d);
+        for (const Node* kid : n->kids) many += count(kid);
+        if (const FunctionInfo* fn = n->fn; fn && counted_.insert(fn).second) {
+            for (const Node* p : fn->params) many += count(p);
+            for (const Node* f : fn->fields) many += count(f);
+            if (!fn->own) many += count(fn->body);
+        }
+        return many;
+    }
+    // Without what's under it.
+    Node* alone(const Node* n) {
+        Node* k = code_.kept->make(n->kind);
+        k->op = n->op;
+        k->line = n->line;
+        k->flags = n->flags;
+        k->offset = n->offset;
+        k->str = n->str;
+        k->str2 = n->str2;
+        if (n->key) k->key = std::make_unique<PropertyKey>(*n->key);
+        if (n->literal) k->literal = std::make_unique<JSString>(*n->literal);
+        k->number = n->number;
+        k->scope_hops = n->scope_hops;
+        k->scope_slot = n->scope_slot;
+        return k;
+    }
+    Node* whole(const Node* n) {
+        if (!n) return nullptr;
+        if (const auto it = done_.find(n); it != done_.end()) return it->second;
+        Node* k = done_[n] = alone(n);
+        k->a = whole(n->a);
+        k->b = whole(n->b);
+        k->c = whole(n->c);
+        k->d = whole(n->d);
+        k->kids.reserve(n->kids.size());
+        for (const Node* kid : n->kids) k->kids.push_back(whole(kid));
+        if (n->lexical) {
+            auto names = std::make_shared<const std::vector<std::u16string>>(*n->lexical);
+            k->lexical = names.get();
+            code_.kept->lexicals.push_back(std::move(names));
+        }
+        if (FunctionInfo* fn = k->fn = n->fn; fn && functions_.insert(fn).second) {
+            for (Node*& p : fn->params) p = whole(p);
+            for (Node*& f : fn->fields) f = whole(f);
+            if (!fn->own && fn->body) fn->body = whole(fn->body);
+        }
+        return k;
+    }
+    const NodeArena& from_;
+    VmCode& code_;
+    std::unordered_map<const Node*, Node*> done_;
+    std::unordered_set<const FunctionInfo*> functions_;
+    std::unordered_set<const void*> counted_;
+};
+
+}  // namespace
 
 VmCode* vmCodeForSlow(FunctionInfo* info) {
     if (info->vm_state == 1) return info->vm.get();
@@ -2056,6 +2179,12 @@ VmCode* vmCodeForSlow(FunctionInfo* info) {
     try {
         info->vm = c.run();
         info->vm_state = 1;
+        if (info->own) {
+            KeepWhatRuns(info, *info->vm).run();
+            info->body = nullptr;
+            info->function_decls.clear();
+            info->own.reset();
+        }
         return info->vm.get();
     } catch (const Unsupported& u) {
         if (vmStats()) {

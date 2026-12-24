@@ -4,7 +4,9 @@
 
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
+#include <new>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -148,7 +150,56 @@ enum : uint32_t {
     kCaptureKnown = 1u << 19, kCaptures = 1u << 20,   // For: whether its parts make functions or eval
 };
 
-// Names used in a function and those inside it (the nodes' own strings), and whether
+// Where nodes are made: never moved, and let go all at once (or the last ones made, when
+// what they were read as turns out to be something else). A function's body has one of its
+// own, so that it can go when the function has been compiled (keepWhatRuns in vm.cc).
+class NodeArena {
+public:
+    NodeArena() = default;
+    explicit NodeArena(size_t nodes) : first_(nodes) {}   // room for so many, known beforehand
+    ~NodeArena() { popTo(0); }
+    NodeArena(const NodeArena&) = delete;
+    NodeArena& operator=(const NodeArena&) = delete;
+    Node* make(N kind) {
+        if (chunks_.empty() || used_ == capacity(chunks_.size() - 1)) {
+            chunks_.push_back(nullptr);   // (first: it may throw)
+            chunks_.back() = static_cast<Node*>(::operator new(capacity(chunks_.size() - 1) * sizeof(Node)));
+            used_ = 0;
+        }
+        Node* n = new (chunks_.back() + used_) Node{kind};
+        ++used_;
+        ++size_;
+        return n;
+    }
+    [[nodiscard]] size_t size() const noexcept { return size_; }
+    void popTo(size_t n) {
+        while (size_ > n) {
+            chunks_.back()[--used_].~Node();
+            --size_;
+            if (used_ == 0) {
+                ::operator delete(chunks_.back());
+                chunks_.pop_back();
+                used_ = chunks_.empty() ? 0 : capacity(chunks_.size() - 1);
+            }
+        }
+    }
+    [[nodiscard]] bool owns(const Node* n) const noexcept {
+        for (size_t i = chunks_.size(); i-- > 0;)
+            if (!std::less<const Node*>()(n, chunks_[i]) && std::less<const Node*>()(n, chunks_[i] + capacity(i))) return true;
+        return false;
+    }
+    std::vector<std::shared_ptr<const std::vector<std::u16string>>> lexicals;   // what its nodes' `lexical` point to
+
+private:
+    [[nodiscard]] size_t capacity(size_t chunk) const noexcept { return chunk == 0 ? first_ : size_t{4} << (chunk < 6 ? chunk : 6); }
+    std::vector<Node*> chunks_;
+    size_t used_ = 0;   // of the last chunk
+    size_t size_ = 0;
+    size_t first_ = 4;
+};
+
+// Names used in a function and those inside it (parts of its Program's text, or its
+// kept_names: they outlive the nodes), and whether
 // there's a direct eval there.
 struct FunctionNames {
     std::vector<std::u16string_view> names;
@@ -184,6 +235,8 @@ struct FunctionInfo {
     std::vector<Node*> params;        // patterns
     Node* body = nullptr;             // a Block, or an arrow's expression; null while `lazy`
     std::unique_ptr<LazyBody> lazy;
+    std::unique_ptr<NodeArena> own;   // its body's nodes (null: an arrow's expression, with those around it)
+    Program* program = nullptr;       // what it's in
     bool arrow = false;
     bool expression_body = false;
     bool strict = false;
@@ -256,18 +309,18 @@ struct Program {
     std::vector<uint32_t> line_starts;   // the offset each line starts at, for columns
     uint32_t make_offset = 0;        // set by the parser: where the token being read starts
     bool module = false;
-    std::deque<Node> nodes;
-    std::vector<std::shared_ptr<const std::vector<std::u16string>>> lexicals;   // what nodes' `lexical` point to
+    NodeArena nodes;                 // those outside any function's body
+    NodeArena* making = &nodes;      // where the parser is making them now
     std::deque<FunctionInfo> functions;
-    std::unordered_set<std::u16string> kept_names;   // those of bodies let go (FunctionInfo::names' views)
+    std::unordered_set<std::u16string> kept_names;   // FunctionInfo::names' that aren't as `text` has them
     std::unordered_map<uint32_t, PassedBody> passed;
     Node* root = nullptr;
     FunctionInfo* top = nullptr;   // the script itself, as a function: its hoisting
     Node* make(N kind, uint32_t line) {
-        Node& n = nodes.emplace_back(kind);
-        n.line = line;
-        n.offset = make_offset;
-        return &n;
+        Node* n = making->make(kind);
+        n->line = line;
+        n->offset = make_offset;
+        return n;
     }
 };
 

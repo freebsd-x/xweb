@@ -1775,3 +1775,48 @@ TEST(Js, PlacesRememberSeveralShapes) {
                   " [seen, absent, after.join(), tag(plain), onP, got, named].join(' ')"),
               "1,2,3,4,getter,6, 6000 now,  on P got 6000");
 }
+
+// A function's tree goes once it's compiled, but for what its code still asks of it: names,
+// texts, what's called in an error, and the functions and classes inside (their parameters'
+// defaults, fields and arrows' expressions with them), at whatever time each first runs.
+TEST(Js, CompiledBodiesLeaveWhatRuns) {
+    EXPECT_EQ(run(R"JS(
+        function outer(k) {
+          const later = [];
+          class C {
+            #x = 7; f = () => this.#x + k; static s = `t${1 + 1}u`; ['c' + k] = [k, 'v'];
+            m(a = () => this.#x, { b = 2, ...c } = {}) { return a() + b + Object.keys(c).length; }
+            get g() { return this.#x * 2; }
+          }
+          later.push(() => new C().f(), () => C.s, () => new C()['c' + k][1], () => new C().m(undefined, { b: 1, z: 1 }), () => new C().g);
+          later.push(function named(n) { return n ? named(n - 1) + 1 : 0; }, (a, b = a => a + k) => b(a ?? 1));
+          later.push(() => { try { k.nope(); } catch (e) { return e.message; } }, () => { try { k?.x.y(); } catch (e) { return e.message; } });
+          later.push(() => { try { new later.nope(); } catch (e) { return e.message; } }, () => /a(\d)/gi.exec('xA5').join() + `<${k}|${k + 1}>`);
+          return later;
+        }
+        const made = [outer(1), outer(2)];   // (compiled at the first; what's in it runs only now)
+        made.map(fs => fs.map(f => f(3)).join(' ')).join(' / ');
+        )JS"),
+              "8 t2u v 9 14 3 4 nope is not a function can't read property 'y' of undefined nope is not a constructor A5,5<1|2> / 9 t2u v 9 14 3 5 nope is not a function can't read property 'y' of undefined nope is not a constructor A5,5<2|3>");
+}
+
+// Functions declared in a block of strict code are made as it's entered, each turn of a
+// loop its own, and seen by one another; not outside it.
+TEST(Js, FunctionsInBlocksOfStrictCode) {
+    const std::string src = R"JS('use strict';
+        function t(k) {
+          const out = [];
+          { out.push(typeof a, a()); function a() { return b() + k; } function b() { return 'b'; } }
+          out.push(typeof a);
+          const fs = [];
+          for (let i = 0; i < 3; i++) { fs.push(f); function f() { return i * 2; } }
+          out.push(fs.map(x => x()).join());
+          switch (k) { case 0: out.push(g()); break; default: out.push(g() + 1); function g() { return 'g'; } }
+          { let h = 1; { function h() { return 'in'; } out.push(h()); h = 5; out.push(h); } out.push(h); }
+          try { { function q() { throw new Error('q'); } q(); } } catch (e) { out.push(e.message); }
+          return out.join('|');
+        }
+        let r; for (let i = 0; i < 300; i++) r = t(i % 2);
+        t(0) + ' ' + r;)JS";
+    EXPECT_EQ(run(src), "function|b0|undefined|0,2,4|g|in|5|1|q function|b1|undefined|0,2,4|g1|in|5|1|q");
+}

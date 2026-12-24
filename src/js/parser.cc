@@ -200,6 +200,7 @@ private:
         // Whatever is being parsed now encloses the new function, which closes over it.
         if (fn_) fn_->scope_escapes = true;
         p_.functions.emplace_back();
+        p_.functions.back().program = &p_;
         return &p_.functions.back();
     }
 
@@ -241,9 +242,9 @@ private:
         addVar(name);
     }
 
-    // A scope's lexical names, kept by the program for the node that has them.
+    // A scope's lexical names, kept with the node that has them.
     const std::vector<std::u16string>* keepLexical(std::shared_ptr<std::vector<std::u16string>> lexical) {
-        p_.lexicals.push_back(lexical);
+        p_.making->lexicals.push_back(lexical);
         return lexical.get();
     }
 
@@ -1048,7 +1049,7 @@ private:
 
     // Lets a body just read go: see LazyBody.
     void letGo(FunctionInfo* fn, uint32_t pos, uint32_t line, uint32_t end, uint32_t end_line, bool no_in, bool was_strict,
-               size_t had_nodes, size_t had_functions, size_t had_lexicals) {
+               size_t had_functions) {
         if (!surveyFunction(p_, fn)) return;
         // (A direct eval in a class may ask for its private names.)
         if (!private_scopes_.empty() && (!fn->names || fn->names->eval)) return;
@@ -1065,8 +1066,7 @@ private:
             var_sets_.erase(&p_.functions.back());
             p_.functions.pop_back();
         }
-        while (p_.nodes.size() > had_nodes) p_.nodes.pop_back();
-        p_.lexicals.resize(had_lexicals);
+        fn->own.reset();
     }
     // Passes over a body read before and let go, in the same surroundings: true at the token
     // after its "}", with the function as letGo left it.
@@ -1099,7 +1099,7 @@ private:
         static const size_t min = [] {
             if (std::getenv("XWEB_NO_LAZY")) return std::numeric_limits<size_t>::max();
             const char* s = std::getenv("XWEB_LAZY_MIN");   // (0: every function, for testing)
-            return s ? static_cast<size_t>(std::atol(s)) : size_t{100};
+            return s ? static_cast<size_t>(std::atol(s)) : size_t{30};
         }();
         return min;
     }
@@ -1112,7 +1112,15 @@ private:
         const uint32_t body_pos = cur_.begin, body_line = cur_.line;
         const bool body_no_in = no_in_, body_strict = strict_;
         if (may_go) ++may_go_;
-        const size_t had_nodes = p_.nodes.size(), had_functions = p_.functions.size(), had_lexicals = p_.lexicals.size(), had_uses = privateUses();
+        const size_t had_functions = p_.functions.size(), had_uses = privateUses();
+        // Its nodes in an arena of its own.
+        struct Making {
+            Program& p;
+            NodeArena* outer;
+            ~Making() { p.making = outer; }
+        } making{p_, p_.making};
+        fn->own = std::make_unique<NodeArena>();
+        p_.making = fn->own.get();
         const int outer_deepest = std::exchange(deepest_, depth_);
         expect(u"{");
         Node* body = p_.make(N::Block, cur_.line);
@@ -1145,7 +1153,7 @@ private:
         // (Not one with private names: they're looked up when their class ends. Nor one
         // nested deep: it may be called first with little of the stack left.)
         if (may_go && privateUses() == had_uses && deepest_ - depth_ <= kLazyNesting && prev_end_ - body_pos >= lazyMin())
-            letGo(fn, body_pos, body_line, body_end, body_end_line, body_no_in, body_strict, had_nodes, had_functions, had_lexicals);
+            letGo(fn, body_pos, body_line, body_end, body_end_line, body_no_in, body_strict, had_functions);
         deepest_ = std::max(outer_deepest, deepest_);
     }
 
@@ -1719,7 +1727,7 @@ private:
                                (static_block_ ? 32u : 0u) | (in_params_ ? 64u : 0u) | (no_in_ ? 128u : 0u);
         if (failed_arrows_.count(tried)) return nullptr;
         if (!mayBeArrowParams()) return nullptr;
-        const size_t had_nodes = p_.nodes.size(), had_functions = p_.functions.size(), had_scopes = lexical_.size();
+        const size_t had_nodes = p_.making->size(), had_functions = p_.functions.size(), had_scopes = lexical_.size();
         const bool saved_strict = strict_;
         const size_t saved_base = base_lexical_depth_, saved_stop = var_stop_;
         const int saved_may_go = may_go_;
@@ -1769,7 +1777,7 @@ private:
                 var_sets_.erase(&p_.functions.back());
                 p_.functions.pop_back();
             }
-            while (p_.nodes.size() > had_nodes) p_.nodes.pop_back();
+            p_.making->popTo(had_nodes);
             failed_arrows_.insert(tried);
             return nullptr;
         }
@@ -2534,7 +2542,9 @@ void readBody(FunctionInfo* fn) {
     } catch (const ParseError& e) {
         // (It was read before without one: a fault of ours. An empty body beats a crash.)
         std::fprintf(stderr, "[js] a function can't be read again: %s (line %u)\n", e.message.c_str(), e.line);
-        fn->body = prog.make(N::Block, at->line);
+        fn->own = std::make_unique<NodeArena>();
+        fn->body = fn->own->make(N::Block);
+        fn->body->line = at->line;
         fn->function_decls.clear();
     }
 }
@@ -2547,7 +2557,7 @@ std::unique_ptr<Program> parse(std::u16string_view source, std::string& error, b
     if (module) parser.setModule();
     if (eval) {
         parser.setEvalContext(*eval);
-        parser.neverLazy();
+        if (!eval->privates.empty()) parser.neverLazy();   // (they're not known when it's read again)
     }
     // Where each line starts, for the columns errors report.
     prog->line_starts.push_back(0);
