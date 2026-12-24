@@ -107,7 +107,17 @@ struct VmCode {
         const Shape* added = nullptr;
         const Shape* chain[3] = {};
     };
-    std::vector<PropCache> get_cache, set_cache;
+    // A table with room for those nodes only that one kind of instruction names: they're
+    // numbered in a row (Compiler::numberNodes), from `first`. Most nodes are none of
+    // these kinds, and with a slot for each the tables were 37 MB on naver.com.
+    struct Range {
+        uint32_t first = 0, count = 0;
+        // Its place in the table, or past any table's end when it's not one of them.
+        [[nodiscard]] uint32_t of(uint32_t node) const noexcept { return node - first; }
+    };
+    Range set_nodes, free_nodes;   // OpSetNamed's and OpDefineNamed's; names' from outside
+    uint32_t gets = 0;             // OpGetNamed's: the first so many, as the machine code has them
+    std::vector<PropCache> get_cache, set_cache;   // of gets; of set_nodes
     // A get's other finds, past the one in get_cache (which the machine code checks
     // itself), for a place that meets objects of several shapes: each the shapes from the
     // receiver up to where the key was, or to the chain's end when it's nowhere (then
@@ -154,7 +164,7 @@ struct VmCode {
     };
     std::vector<EnvName> env_names;
     std::vector<std::vector<EnvName>> block_envs;
-    // Per node: where a name found on the global object was (its place there, and the
+    // Of free_nodes: where a name found on the global object was (its place there, and the
     // scope generation it was found in).
     struct GlobalCache {
         uint64_t gen = 0;
@@ -268,7 +278,8 @@ public:
         }
         for (Label* l : labels_owned_) resolve(*l);
         if (max_ > kMaxRegs) fail("too many registers");
-        code_->globals.resize(code_->nodes.size());
+        numberNodes();
+        code_->globals.resize(code_->free_nodes.count);
         code_->nregs = std::max(max_, next_);
         if (code_->nregs == 0) code_->nregs = 1;
         return code_;
@@ -450,21 +461,79 @@ private:
 
     // ── Code ──
 
-    void emit(Opc op, std::initializer_list<uint32_t> args) {
+    // A node's number, as an operand: a type of its own, so that where each is written is
+    // known (numberNodes changes them).
+    struct NodeRef {
+        uint32_t at;
+    };
+    struct Arg {
+        Arg(uint32_t v) : value(v) {}
+        Arg(NodeRef n) : value(n.at), node(true) {}
+        uint32_t value;
+        bool node = false;
+    };
+    void emit(Opc op, std::initializer_list<Arg> args) {
         code_->starts.push_back(static_cast<uint32_t>(code_->ops.size()));
         code_->ops.push_back(op);
-        code_->ops.insert(code_->ops.end(), args.begin(), args.end());
+        for (const Arg& a : args) {
+            if (a.node) {
+                node_args_.push_back(here());
+                node_uses_[a.value] |= useOf(op);
+            }
+            code_->ops.push_back(a.value);
+        }
     }
+    // Which of the tables an instruction has for its node.
+    enum Use : uint8_t { kGets = 1, kSets = 2, kFree = 4 };
+    static uint8_t useOf(Opc op) {
+        switch (op) {
+            case OpGetNamed: return kGets;
+            case OpSetNamed: case OpDefineNamed: return kSets;
+            case OpLoadFree: case OpLoadCallee: case OpTypeofFree: case OpStoreFree: case OpAppendFree: case OpDeleteFree: return kFree;
+            default: return 0;
+        }
+    }
+    // The nodes in their last order: gets' first, then sets', names' from outside, and the
+    // rest, so that each table is only as long as its own (one that's two kinds is in both
+    // ranges, which may take in a few others).
+    void numberNodes() {
+        static constexpr uint8_t kPlace[8] = {7, 1, 3, 2, 5, 0, 4, 0};   // by its uses
+        const size_t many = code_->nodes.size();
+        std::vector<uint32_t> order(many), number(many);
+        for (uint32_t i = 0; i < many; ++i) order[i] = i;
+        std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return kPlace[node_uses_[a]] < kPlace[node_uses_[b]]; });
+        std::vector<Name*> nodes(many);
+        const auto take = [](VmCode::Range& range, uint32_t i) {
+            if (range.count == 0) range.first = i;
+            range.count = i - range.first + 1;
+        };
+        for (uint32_t i = 0; i < many; ++i) {
+            nodes[i] = code_->nodes[order[i]];
+            number[order[i]] = i;
+            const uint8_t uses = node_uses_[order[i]];
+            if (uses & kGets) code_->gets = i + 1;
+            if (uses & kSets) take(code_->set_nodes, i);
+            if (uses & kFree) take(code_->free_nodes, i);
+        }
+        code_->nodes = std::move(nodes);
+        for (uint32_t at : node_args_) code_->ops[at] = number[code_->ops[at]];
+        code_->ops.shrink_to_fit();
+        code_->starts.shrink_to_fit();
+        code_->consts.shrink_to_fit();
+    }
+    std::vector<uint32_t> node_args_;   // where in ops there's a node's number
+    std::vector<uint8_t> node_uses_;    // per node
     uint32_t here() const { return static_cast<uint32_t>(code_->ops.size()); }
-    uint32_t node(Node* n) {
-        if (auto it = node_index_.find(n); it != node_index_.end()) return it->second;
+    NodeRef node(Node* n) {
+        if (auto it = node_index_.find(n); it != node_index_.end()) return {it->second};
         const auto i = static_cast<uint32_t>(code_->nodes.size());
         code_->nodes.push_back(n);
+        node_uses_.push_back(0);
         node_index_[n] = i;
-        return i;
+        return {i};
     }
     // A call or new, with what it calls as an error has it (runVm's calleeName).
-    uint32_t callSite(Node* n) {
+    NodeRef callSite(Node* n) {
         const Node* c = n->a;
         if (c->kind == N::OptionalChain) c = c->a;
         if (n->str.empty() && (c->kind == N::Identifier || (c->kind == N::Member && !(c->flags & kComputed)))) n->str = c->str;
@@ -482,12 +551,12 @@ private:
     }
     std::unordered_map<std::u16string, uint32_t> string_consts_;
     // A jump whose target comes later: where its target operand is.
-    uint32_t jumpFwd(Opc op, std::initializer_list<uint32_t> args = {}) {
+    uint32_t jumpFwd(Opc op, std::initializer_list<Arg> args = {}) {
         emit(op, args);
         code_->ops.push_back(kNone);
         return here() - 1;
     }
-    void jumpTo(Opc op, std::initializer_list<uint32_t> args, uint32_t target) {
+    void jumpTo(Opc op, std::initializer_list<Arg> args, uint32_t target) {
         emit(op, args);
         code_->ops.push_back(target);
     }
@@ -2315,7 +2384,7 @@ const jit::Code* compileJit(VmCode& code) {
     std::vector<uint64_t> bits(code.consts.size());
     static_assert(sizeof(Value) == sizeof(uint64_t));
     if (!bits.empty()) std::memcpy(bits.data(), static_cast<const void*>(code.consts.data()), bits.size() * sizeof(uint64_t));
-    if (code.places.empty()) code.places.resize(code.nodes.size());
+    if (code.places.empty()) code.places.resize(code.free_nodes.first + code.free_nodes.count);
     if (code.jit) code.jit_retired.push_back(std::move(code.jit));
     // Calls of small functions that work on their registers alone, done in place.
     std::vector<jit::Inline> inlines;
@@ -2332,13 +2401,13 @@ const jit::Code* compileJit(VmCode& code) {
         if (!in.consts.empty()) std::memcpy(in.consts.data(), static_cast<const void*>(cc->consts.data()), in.consts.size() * sizeof(uint64_t));
         in.nregs = cc->nregs;
         in.nparams = cc->nparams;
-        if (cc->places.empty()) cc->places.resize(cc->nodes.size());
-        if (cc->get_cache.size() < cc->nodes.size()) cc->get_cache.resize(cc->nodes.size());   // (never again: they stay put)
+        if (cc->places.empty()) cc->places.resize(cc->free_nodes.first + cc->free_nodes.count);
+        if (cc->get_cache.size() < cc->gets) cc->get_cache.resize(cc->gets);   // (never again: they stay put)
         in.places = cc->places.data();
         in.caches = {cc->get_cache.data(), cc->get_cache.size()};
         in.arrow = info->arrow;
     }
-    if (code.get_cache.size() < code.nodes.size()) code.get_cache.resize(code.nodes.size());
+    if (code.get_cache.size() < code.gets) code.get_cache.resize(code.gets);
     code.jit = jit::compile(code.ops, code.starts, bits, jitHelpers(), jitLayout(), code.places.data(), code.jit_avoid, inlines,
                              jit::Caches{code.get_cache.data(), code.get_cache.size()});
     code.inline_notes = jitLayout().calls ? kInlineNotes : 0;
@@ -2607,14 +2676,14 @@ VmCode::MoreGets::Way wayOf(const VmCode::PropCache& c) {
 }
 
 VmCode::MoreGets& moreOf(VmCode& code, uint32_t at) {
-    if (code.more_gets.size() < code.nodes.size()) code.more_gets.resize(code.nodes.size());
+    if (code.more_gets.size() < code.gets) code.more_gets.resize(code.gets);
     auto& m = code.more_gets[at];
     if (!m) m = std::make_unique<VmCode::MoreGets>();
     return *m;
 }
 
 const Property* lookupCached(VmCode& code, uint32_t at, Object* o, const PropertyKey& key, bool& absent) {
-    if (code.get_cache.size() < code.nodes.size()) code.get_cache.resize(code.nodes.size());
+    if (code.get_cache.size() < code.gets) code.get_cache.resize(code.gets);
     VmCode::PropCache& c = code.get_cache[at];
     if (const Property* p = cachedGet(c, o)) return p;
     if (!shapeKey(key)) {
@@ -2699,14 +2768,14 @@ inline bool moreSet(const VmCode& code, uint32_t at, Object* o, const Value& v) 
         if (cachedSet(w, o, v)) return true;
     return false;
 }
-// A new find for a set at `at`: into set_cache (what the machine code checks first), what
+// A new find for the set at `at` (set_nodes.of): into set_cache (what the machine code checks first), what
 // was there going among the others.
 void rememberSet(VmCode& code, uint32_t at, const VmCode::PropCache& found) {
-    if (code.set_cache.size() < code.nodes.size()) code.set_cache.resize(code.nodes.size());
+    if (code.set_cache.size() < code.set_nodes.count) code.set_cache.resize(code.set_nodes.count);
     VmCode::PropCache& c = code.set_cache[at];
     if ((found.shape && found.shape == c.shape && found.slot == c.slot) || (found.added && found.added == c.added)) return;   // (known)
     if (c.shape || c.added) {
-        if (code.more_sets.size() < code.nodes.size()) code.more_sets.resize(code.nodes.size());
+        if (code.more_sets.size() < code.set_nodes.count) code.more_sets.resize(code.set_nodes.count);
         auto& m = code.more_sets[at];
         if (!m) m = std::make_unique<VmCode::MoreSets>();
         m->ways[m->next++ % VmCode::MoreSets::kWays] = c;
@@ -2919,7 +2988,7 @@ struct JitHelpers {
         JitCtx& c = *static_cast<JitCtx*>(p);
         const uint32_t ni = o[2];
         Name* nm = c.code->nodes[ni];
-        const VmCode::GlobalCache& g = c.code->globals[ni];
+        const VmCode::GlobalCache& g = c.code->globals[c.code->free_nodes.of(ni)];
         if (g.gen == c.rt->scope_gen && c.plain_global && c.global->elements.empty()) {
             const Property* prop = c.global->ownAt(g.pos, Interpreter::nameKey(nm), Interpreter::nameHash(nm));
             if (prop && !(prop->flags & kAccessor)) {
@@ -3059,8 +3128,8 @@ struct JitHelpers {
         if (!c.r[o[1]].isObject()) return false;
         Object* obj = c.r[o[1]].asObject();
         // The same shape on from the same shape as the last time.
-        if (o[2] < code.set_cache.size()) {
-            const VmCode::PropCache& pc = code.set_cache[o[2]];
+        if (const uint32_t at = code.set_nodes.of(o[2]); at < code.set_cache.size()) {
+            const VmCode::PropCache& pc = code.set_cache[at];
             if (pc.added && obj->shape() == pc.added->parent()) {
                 obj->addShaped(const_cast<Shape*>(pc.added), Property{c.r[o[3]]});
                 return true;
@@ -3209,10 +3278,11 @@ struct JitHelpers {
     static bool setNamed(void* p, const uint32_t* o) noexcept {
         JitCtx& c = *static_cast<JitCtx*>(p);
         Object* obj = c.r[o[1]].isObject() ? c.r[o[1]].asObject() : nullptr;
-        if (!obj || o[2] >= c.code->set_cache.size()) return false;
-        const VmCode::PropCache& pc = c.code->set_cache[o[2]];
+        const uint32_t at = c.code->set_nodes.of(o[2]);
+        if (!obj || at >= c.code->set_cache.size()) return false;
+        const VmCode::PropCache& pc = c.code->set_cache[at];
         if (!pc.shape || obj->shape() != pc.shape || obj->ownLater()) {
-            if (!cachedAdd(pc, obj)) return moreSet(*c.code, o[2], obj, c.r[o[3]]) || setNamedOwn(c, obj, o);
+            if (!cachedAdd(pc, obj)) return moreSet(*c.code, at, obj, c.r[o[3]]) || setNamedOwn(c, obj, o);
             obj->addShaped(const_cast<Shape*>(pc.added), Property{c.r[o[3]]});
             return true;
         }
@@ -3235,7 +3305,7 @@ struct JitHelpers {
         VmCode::PropCache found;
         found.shape = obj->shape();
         found.slot = static_cast<uint32_t>(at);
-        rememberSet(*c.code, o[2], found);
+        rememberSet(*c.code, c.code->set_nodes.of(o[2]), found);
         prop.value = c.r[o[3]];
         return true;
     }
@@ -3646,7 +3716,7 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
     Object* const global = rt_.global();
     const bool plain_global = global->cls == ObjectClass::Ordinary || global->cls == ObjectClass::Function;
     const auto cachedGlobal = [&](uint32_t ni) -> const Value* {
-        VmCode::GlobalCache& c = code.globals[ni];
+        VmCode::GlobalCache& c = code.globals[code.free_nodes.of(ni)];
         if (c.gen != rt_.scope_gen || !plain_global || !global->elements.empty()) return nullptr;
         Name* nm = code.nodes[ni];
         const Property* p = global->ownAt(c.pos, nameKey(nm), nameHash(nm));
@@ -3662,7 +3732,7 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
             const ptrdiff_t at = global->ownPos(nameKey(nm), nameHash(nm));
             if (at >= 0)
                 if (const Property* p = global->ownAt(static_cast<size_t>(at), nameKey(nm), nameHash(nm)); p && !(p->flags & kAccessor)) {
-                    code.globals[ni] = {rt_.scope_gen, static_cast<uint32_t>(at)};
+                    code.globals[code.free_nodes.of(ni)] = {rt_.scope_gen, static_cast<uint32_t>(at)};
                     return p->value;
                 }
         }
@@ -3981,13 +4051,14 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                     case OpSetNamed: {
                         Name* m = nodes[o[2]];
                         Object* obj = r[o[1]].isObject() ? r[o[1]].asObject() : nullptr;
-                        if (obj && o[2] < code.set_cache.size() && (cachedSet(code.set_cache[o[2]], obj, r[o[3]]) || moreSet(code, o[2], obj, r[o[3]]))) {
+                        const uint32_t set_at = code.set_nodes.of(o[2]);
+                        if (obj && set_at < code.set_cache.size() && (cachedSet(code.set_cache[set_at], obj, r[o[3]]) || moreSet(code, set_at, obj, r[o[3]]))) {
                             pc += 4;
                             break;
                         }
                         if (!m->key) m->key = std::make_unique<PropertyKey>(m->str);
                         const Shape* before = obj ? obj->shape() : nullptr;
-                        noteLookup(obj && o[2] < code.set_cache.size() && code.set_cache[o[2]].shape ? "set: the slow way, cache on another" : "set: the slow way", obj, m->key.get(), &r[o[1]]);
+                        noteLookup(obj && set_at < code.set_cache.size() && code.set_cache[set_at].shape ? "set: the slow way, cache on another" : "set: the slow way", obj, m->key.get(), &r[o[1]]);
                         rt_.set(r[o[1]], *m->key, r[o[3]], strict);
                         // What it found, or what it added, kept for the next time.
                         if (obj && obj->shape() && !obj->ownLater() && shapeKey(*m->key) &&
@@ -3997,7 +4068,7 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                             if (at >= 0 && before == obj->shape()) {
                                 c.shape = obj->shape();
                                 c.slot = static_cast<uint32_t>(at);
-                                rememberSet(code, o[2], c);
+                                rememberSet(code, set_at, c);
                             } else if (at >= 0 && before && obj->shape()->parent() == before &&
                                        static_cast<size_t>(at) + 1 == obj->shape()->count() && obj->slot(static_cast<size_t>(at)).flags == kDefaultFlags) {
                                 bool ok = true;
@@ -4010,7 +4081,7 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                                 if (ok && !p) {
                                     c.added = obj->shape();
                                     std::copy(chain, chain + 3, c.chain);
-                                    rememberSet(code, o[2], c);
+                                    rememberSet(code, set_at, c);
                                 }
                             }
                         }
@@ -4547,8 +4618,9 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                         Name* p = nodes[o[2]];
                         Object* obj = r[o[1]].asObject();
                         // A literal's next key: the same shape on from the same shape as the last time.
-                        if (o[2] < code.set_cache.size()) {
-                            const VmCode::PropCache& c = code.set_cache[o[2]];
+                        const uint32_t set_at = code.set_nodes.of(o[2]);
+                        if (set_at < code.set_cache.size()) {
+                            const VmCode::PropCache& c = code.set_cache[set_at];
                             if (c.added && obj->shape() == c.added->parent()) {
                                 obj->addShaped(const_cast<Shape*>(c.added), Property{r[o[3]]});
                                 pc += 4;
@@ -4559,8 +4631,8 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                         const Shape* before = obj->shape();
                         obj->define(*p->key, {r[o[3]]});
                         if (before && obj->shape() && obj->shape()->parent() == before && !obj->ownLater()) {
-                            if (code.set_cache.size() < code.nodes.size()) code.set_cache.resize(code.nodes.size());
-                            code.set_cache[o[2]].added = obj->shape();
+                            if (code.set_cache.size() < code.set_nodes.count) code.set_cache.resize(code.set_nodes.count);
+                            code.set_cache[set_at].added = obj->shape();
                         }
                         pc += 4;
                         break;

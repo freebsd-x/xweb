@@ -1800,6 +1800,32 @@ TEST(Js, CompiledBodiesLeaveWhatRuns) {
               "8 t2u v 9 14 3 4 nope is not a function can't read property 'y' of undefined nope is not a constructor A5,5<1|2> / 9 t2u v 9 14 3 5 nope is not a function can't read property 'y' of undefined nope is not a constructor A5,5<2|3>");
 }
 
+// Names of several kinds at once (read off an object, set on it, from outside) each find
+// their own place in the tables of what was found before.
+TEST(Js, NamesOfSeveralKinds) {
+    EXPECT_EQ(run(R"JS(
+        var g1 = 1, g2 = 2, a, b, c = 0;
+        function mix(o, i) {
+          ({ a, b } = o);                  // (a, b: read off o, and names from outside)
+          ({ a: o.z, ...c } = o);
+          o.x += i; o.y = o.x + g1; o.n ??= 5; g2 += o.y; delete o.n;
+          const k = { x: a, y: b, w: o.z };
+          try { nope(); } catch (e) { k.e = e.message; }
+          return typeof missing + k.x + k.y + k.w + k.e + o.y;
+        }
+        function P(i) { this.a = i; this.b = i * 2; if (i % 3) this.c = i; else this.d = i; }
+        let s = 0, last;
+        for (let i = 0; i < 3000; ++i) {   // (long enough for the machine code)
+          const p = new P(i);
+          p.x = 1; p.y = 2;
+          last = mix(p, i);
+          s = (s + last.length + g2 + a + b) % 1000003;
+        }
+        [s, last, g2, a, b, JSON.stringify(c)].join(' ');
+        )JS"),
+              "618555 undefined299959982999nope is not defined3001 4504502 2999 5998 {\"b\":5998,\"c\":2999,\"x\":1,\"y\":2,\"z\":2999}");
+}
+
 // Functions declared in a block of strict code are made as it's entered, each turn of a
 // loop its own, and seen by one another; not outside it.
 TEST(Js, FunctionsInBlocksOfStrictCode) {
