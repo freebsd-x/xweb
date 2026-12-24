@@ -277,7 +277,7 @@ struct PageScript::Impl {
         for (auto& [n, m] : attrmaps)
             if (m.map) roots.push_back(Value::object(m.map));
         domRoots(roots);
-        for (const Value& t : tasks) roots.push_back(t);
+        for (const Task& t : tasks) roots.push_back(t.fn);
         for (const Timer& t : timers) {
             roots.push_back(t.fn);
             roots.insert(roots.end(), t.args.begin(), t.args.end());
@@ -648,7 +648,11 @@ struct PageScript::Impl {
     };
     std::vector<Timer> timers;
     int timer_level = 0;                // of the one running
-    std::deque<Value> tasks;            // to run as soon as may be, each a task (posted messages)
+    struct Task {
+        Value fn;
+        double at;   // when it was posted
+    };
+    std::deque<Task> tasks;             // to run as soon as may be, each a task (posted messages)
     double last_frames = -1000;         // when the animation frames last ran
     std::vector<std::pair<int, Value>> frames;
     // This round's animation frame callbacks, while they run (the next round's go to

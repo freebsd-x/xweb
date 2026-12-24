@@ -1253,6 +1253,27 @@ TEST(Script, MessageChannelDeliversAsATask) {
     EXPECT_EQ(p.console, "log:sync 0\nlog:1,2 true\n") << p.console;
 }
 
+// Timers that fell due while something else ran go before a message posted since: what
+// each asks for by a message (React's drawing) is done once for all of them. And a message
+// posted before a timer is due still goes first.
+TEST(Script, TimersDueBeforeAMessageRunBeforeIt) {
+    Page p(R"(<body><script>
+        const c = new MessageChannel(), got = [];
+        const spin = (ms) => { const end = performance.now() + ms; while (performance.now() < end); };
+        let asked = false, draws = 0;
+        const ask = (n) => { got.push(n); if (!asked) { asked = true; c.port1.postMessage(0); } };
+        c.port2.onmessage = () => { asked = false; got.push('draw'); if (++draws === 2) console.log(got.join()); };
+        for (let n = 1; n <= 8; n++) setTimeout(() => ask(n), n);
+        c.port1.postMessage(0);
+        spin(30);
+        </script>)");
+    for (int i = 0; i < 100 && p.script->busy(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        p.script->tick();
+    }
+    EXPECT_EQ(p.console, "log:draw,1,2,3,4,5,6,7,8,draw\n") << p.console;
+}
+
 TEST(Script, NodeConstantsAndCustomElementsMadeInsideAnUpgrade) {
     // ShadyDOM reads Node.DOCUMENT_FRAGMENT_NODE; Polymer's constructors make other elements.
     Page p(R"(<body><x-outer></x-outer><script>
@@ -2512,9 +2533,10 @@ TEST(Script, MediaSourceAppends) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         script.tick();
     }
-    // (The element's events are tasks after the buffer's: loadedmetadata after the second updateend.)
+    // (The element's events are tasks after the buffer's: loadedmetadata after the second
+    // updateend. The last two were posted before the timer was set, and run before it.)
     EXPECT_NE(console.find("got true false; closed blob:; open open true; 1 true; InvalidStateError; Infinity 0-2 4; durationchange; loadedmetadata; "
-                           "0-2 5-7 / 0-2 5-7; ended 7\n"),
+                           "0-2 5-7 / 0-2 5-7; ended 7; canplay; durationchange\n"),
               std::string::npos)
         << console;
     EXPECT_EQ(script.mediaSource("blob:nothing"), nullptr);

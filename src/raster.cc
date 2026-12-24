@@ -35,6 +35,12 @@ int toInt(float v) {
     return static_cast<int>(v);
 }
 
+// toInt(std::floor(v)), without the call that is on a plain x86-64 (one or two a pixel).
+int floorInt(float v) {
+    const int t = toInt(v);
+    return t - (static_cast<float>(t) > v ? 1 : 0);
+}
+
 uint8_t toByte(float v) { return static_cast<uint8_t>(std::clamp(v * 255.0f + 0.5f, 0.0f, 255.0f)); }
 
 }  // namespace
@@ -134,8 +140,8 @@ Canvas::Canvas(uint32_t width, uint32_t height)
 }
 
 void Canvas::setClip(float x, float y, float w, float h) {
-    clip_x0_ = std::clamp(toInt(std::floor(x)), 0, static_cast<int>(width_));
-    clip_y0_ = std::clamp(toInt(std::floor(y)), 0, static_cast<int>(height_));
+    clip_x0_ = std::clamp(floorInt(x), 0, static_cast<int>(width_));
+    clip_y0_ = std::clamp(floorInt(y), 0, static_cast<int>(height_));
     clip_x1_ = std::clamp(toInt(std::ceil(x + w)), clip_x0_, static_cast<int>(width_));
     clip_y1_ = std::clamp(toInt(std::ceil(y + h)), clip_y0_, static_cast<int>(height_));
 }
@@ -294,8 +300,8 @@ void Canvas::fillRect(float x, float y, float w, float h, Color color, float rad
 
 void Canvas::drawRaster(const Raster& image, float x, float y, float w, float h, float opacity, const Color* tint) {
     if (image.empty() || w <= 0 || h <= 0 || !std::isfinite(x) || !std::isfinite(y)) return;
-    const int x0 = std::max(clip_x0_, toInt(std::floor(x)));
-    const int y0 = std::max(clip_y0_, toInt(std::floor(y)));
+    const int x0 = std::max(clip_x0_, floorInt(x));
+    const int y0 = std::max(clip_y0_, floorInt(y));
     const int x1 = std::min(clip_x1_, toInt(std::ceil(x + w)));
     const int y1 = std::min(clip_y1_, toInt(std::ceil(y + h)));
     const float sx = static_cast<float>(image.width) / w, sy = static_cast<float>(image.height) / h;
@@ -312,14 +318,14 @@ void Canvas::drawRaster(const Raster& image, float x, float y, float w, float h,
         const float cov_y = std::min(static_cast<float>(py + 1), y + h) - std::max(static_cast<float>(py), y);
         if (cov_y <= 0) continue;
         const float v = (static_cast<float>(py) + 0.5f - y) * sy - 0.5f;
-        const int ty = toInt(std::floor(v));
+        const int ty = floorInt(v);
         const float fy = v - static_cast<float>(ty);
         float* row = px_.data() + static_cast<size_t>(py) * width_ * 4;
         for (int px = x0; px < x1; ++px) {
             const float cov_x = std::min(static_cast<float>(px + 1), x + w) - std::max(static_cast<float>(px), x);
             if (cov_x <= 0) continue;
             const float u = (static_cast<float>(px) + 0.5f - x) * sx - 0.5f;
-            const int tx = toInt(std::floor(u));
+            const int tx = floorInt(u);
             const float fx = u - static_cast<float>(tx);
             const Premul a = texel(tx, ty), b = texel(tx + 1, ty), c = texel(tx, ty + 1), d = texel(tx + 1, ty + 1);
             const auto mix = [&](float pa, float pb, float pc, float pd) {
@@ -351,8 +357,26 @@ void Canvas::drawRaster(const Raster& image, const Matrix& to_canvas, float opac
         maxx = std::max(maxx, q.x);
         maxy = std::max(maxy, q.y);
     }
-    const int x0 = std::max(clip_x0_, toInt(std::floor(minx))), x1 = std::min(clip_x1_, toInt(std::ceil(maxx)));
-    const int y0 = std::max(clip_y0_, toInt(std::floor(miny))), y1 = std::min(clip_y1_, toInt(std::ceil(maxy)));
+    const int x0 = std::max(clip_x0_, floorInt(minx)), x1 = std::min(clip_x1_, toInt(std::ceil(maxx)));
+    const int y0 = std::max(clip_y0_, floorInt(miny)), y1 = std::min(clip_y1_, toInt(std::ceil(maxy)));
+    // Pixel for pixel (a canvas drawing an image at its own size): each as it is.
+    if (!tint && to_canvas.a == 1 && to_canvas.b == 0 && to_canvas.c == 0 && to_canvas.d == 1 && std::abs(to_canvas.e) < 1e6f &&
+        std::abs(to_canvas.f) < 1e6f && to_canvas.e == std::floor(to_canvas.e) && to_canvas.f == std::floor(to_canvas.f) &&
+        iw < 1e6f && ih < 1e6f) {
+        const int ox = static_cast<int>(to_canvas.e), oy = static_cast<int>(to_canvas.f);
+        for (int py = y0; py < y1; ++py) {
+            const uint8_t* p = image.rgba.data() + (static_cast<size_t>(py - oy) * image.width + static_cast<size_t>(x0 - ox)) * 4;
+            float* o = px_.data() + (static_cast<size_t>(py) * width_ + static_cast<size_t>(x0)) * 4;
+            for (int px = x0; px < x1; ++px, p += 4, o += 4) {
+                const float a = p[3] / 255.0f, sa = a * opacity;
+                o[0] = p[0] / 255.0f * a * opacity + o[0] * (1 - sa);
+                o[1] = p[1] / 255.0f * a * opacity + o[1] * (1 - sa);
+                o[2] = p[2] / 255.0f * a * opacity + o[2] * (1 - sa);
+                o[3] = sa + o[3] * (1 - sa);
+            }
+        }
+        return;
+    }
     // How many image pixels one canvas pixel spans along each image axis: for the edges.
     // (u = a x + c y + e: its gradient is (a, c).)
     const float su = std::hypot(inv->a, inv->c), sv = std::hypot(inv->b, inv->d);
@@ -374,7 +398,7 @@ void Canvas::drawRaster(const Raster& image, const Matrix& to_canvas, float opac
             const float cv = std::clamp(std::min(uv.y, ih - uv.y) / std::max(sv, 1e-6f) + 0.5f, 0.0f, 1.0f);
             if (cu <= 0 || cv <= 0) continue;
             const float u = uv.x - 0.5f, v = uv.y - 0.5f;
-            const int tx = toInt(std::floor(u)), ty = toInt(std::floor(v));
+            const int tx = floorInt(u), ty = floorInt(v);
             const float fx = u - static_cast<float>(tx), fy = v - static_cast<float>(ty);
             const Premul a = texel(tx, ty), b = texel(tx + 1, ty), c = texel(tx, ty + 1), d = texel(tx + 1, ty + 1);
             const auto mix = [&](float pa, float pb, float pc, float pd) {

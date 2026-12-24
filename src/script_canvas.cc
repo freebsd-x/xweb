@@ -163,27 +163,27 @@ std::string encodePng(const Raster& r) {
     for (uint32_t y = 0; y < r.height; ++y) {
         const uint8_t* now = &r.rgba[y * stride];
         const uint8_t* up = y ? &r.rgba[(y - 1) * stride] : zeros.data();
-        // None, Sub, Up, Average, Paeth; the one whose bytes (as signed) sum least.
+        // None, Sub, Up, Average, Paeth; the one whose bytes (as signed) sum least. (Each a
+        // loop of its own, with nothing to decide in it: done many bytes at a time.)
         size_t best = 0;
         uint64_t least = UINT64_MAX;
-        for (int f = 0; f < 5; ++f) {
-            uint64_t sum = 0;
-            for (size_t i = 0; i < stride; ++i) {
-                const int a = i >= 4 ? now[i - 4] : 0, b = up[i], c = i >= 4 ? up[i - 4] : 0;
-                int predict = 0;
-                if (f == 1) predict = a;
-                else if (f == 2) predict = b;
-                else if (f == 3) predict = (a + b) / 2;
-                else if (f == 4) {
-                    const int p = a + b - c, pa = std::abs(p - a), pb = std::abs(p - b), pc = std::abs(p - c);
-                    predict = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
-                }
-                const uint8_t v = static_cast<uint8_t>(now[i] - predict);
-                rows[f][i] = v;
-                sum += v < 128 ? v : 256 - v;
-            }
-            if (sum < least) least = sum, best = static_cast<size_t>(f);
-        }
+        const auto filtered = [&](size_t f, auto predict) {
+            uint8_t* out_row = rows[f].data();
+            const size_t first = std::min<size_t>(4, stride);
+            for (size_t i = 0; i < first; ++i) out_row[i] = static_cast<uint8_t>(now[i] - predict(0, up[i], 0));
+            for (size_t i = 4; i < stride; ++i) out_row[i] = static_cast<uint8_t>(now[i] - predict(now[i - 4], up[i], up[i - 4]));
+            uint32_t sum = 0;   // (128 a byte at most, of a row under 2^25)
+            for (size_t i = 0; i < stride; ++i) sum += static_cast<uint32_t>(std::abs(static_cast<int>(static_cast<int8_t>(out_row[i]))));
+            if (sum < least) least = sum, best = f;
+        };
+        filtered(0, [](int, int, int) { return 0; });
+        filtered(1, [](int a, int, int) { return a; });
+        filtered(2, [](int, int b, int) { return b; });
+        filtered(3, [](int a, int b, int) { return (a + b) / 2; });
+        filtered(4, [](int a, int b, int c) {
+            const int pa = std::abs(b - c), pb = std::abs(a - c), pc = std::abs(a + b - 2 * c);
+            return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+        });
         raw += static_cast<char>(best);
         raw.append(reinterpret_cast<const char*>(rows[best].data()), stride);
     }
@@ -197,17 +197,25 @@ std::string encodePng(const Raster& r) {
     return out;
 }
 
-std::string base64(const std::string& in) {
+std::u16string base64(const std::string& in, std::u16string_view before) {
     static const char* const table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out;
-    out.reserve((in.size() + 2) / 3 * 4);
-    for (size_t i = 0; i < in.size(); i += 3) {
-        const uint32_t n = (static_cast<uint8_t>(in[i]) << 16) | (i + 1 < in.size() ? static_cast<uint8_t>(in[i + 1]) << 8 : 0) |
-                           (i + 2 < in.size() ? static_cast<uint8_t>(in[i + 2]) : 0);
-        out += table[(n >> 18) & 63];
-        out += table[(n >> 12) & 63];
-        out += i + 1 < in.size() ? table[(n >> 6) & 63] : '=';
-        out += i + 2 < in.size() ? table[n & 63] : '=';
+    std::u16string out(before.size() + (in.size() + 2) / 3 * 4, u'=');
+    std::copy(before.begin(), before.end(), out.begin());
+    char16_t* to = out.data() + before.size();
+    const auto* from = reinterpret_cast<const uint8_t*>(in.data());
+    size_t left = in.size();
+    for (; left >= 3; left -= 3, from += 3, to += 4) {
+        const uint32_t n = static_cast<uint32_t>(from[0]) << 16 | static_cast<uint32_t>(from[1]) << 8 | from[2];
+        to[0] = static_cast<char16_t>(table[n >> 18]);
+        to[1] = static_cast<char16_t>(table[(n >> 12) & 63]);
+        to[2] = static_cast<char16_t>(table[(n >> 6) & 63]);
+        to[3] = static_cast<char16_t>(table[n & 63]);
+    }
+    if (left) {
+        const uint32_t n = static_cast<uint32_t>(from[0]) << 16 | (left > 1 ? static_cast<uint32_t>(from[1]) << 8 : 0);
+        to[0] = static_cast<char16_t>(table[n >> 18]);
+        to[1] = static_cast<char16_t>(table[(n >> 12) & 63]);
+        if (left > 1) to[2] = static_cast<char16_t>(table[(n >> 6) & 63]);
     }
     return out;
 }
@@ -487,7 +495,7 @@ void PageScript::Impl::installCanvas() {
         const std::shared_ptr<const Raster> pixels = self->canvasPixels(canvasArg(r, a));
         if (pixels->tainted) return Value::null();
         const std::string png = encodePng(*pixels);
-        return Value::string(js::utf16("data:image/png;base64," + base64(png)));
+        return Value::string(base64(png, u"data:image/png;base64,"));
     });
     rt.put(rt.global(), u"__xwebCanvas2d", Value::object(n), js::kWritable | js::kConfigurable);
     // For live lists (childNodes, children, getElementsBy*): what they hold may have

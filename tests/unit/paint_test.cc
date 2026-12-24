@@ -929,6 +929,30 @@ TEST(Raster, DrawsAnImageThroughAMatrix) {
     EXPECT_EQ(at(r, 4, 7).a, 0);
 }
 
+TEST(Raster, AnImageAtItsOwnSizeIsCopiedPixelForPixel) {
+    // Through a matrix that only moves it by whole pixels, on and past every edge, over
+    // what's there: as drawn into the same rectangle.
+    Raster img;
+    img.width = 5;
+    img.height = 4;
+    for (uint32_t i = 0; i < 20; ++i)
+        img.rgba.insert(img.rgba.end(), {static_cast<uint8_t>(i * 12), static_cast<uint8_t>(255 - i * 9), static_cast<uint8_t>(i * 37), static_cast<uint8_t>(i * 13)});
+    Raster under;
+    under.width = under.height = 1;
+    under.rgba = {200, 40, 90, 160};
+    for (int y = -6; y <= 10; ++y)
+        for (int x = -7; x <= 10; ++x) {
+            Canvas moved(8, 7), placed(8, 7);
+            for (Canvas* c : {&moved, &placed}) c->drawRaster(under, 1, 1, 5, 5, 1);
+            const float fx = static_cast<float>(x), fy = static_cast<float>(y);
+            moved.drawRaster(img, Matrix::translate(fx, fy), 0.7f);
+            placed.drawRaster(img, fx, fy, 5, 4, 0.7f);
+            const Raster a = moved.toRaster(), b = placed.toRaster();
+            ASSERT_EQ(a.rgba.size(), b.rgba.size());
+            for (size_t i = 0; i < a.rgba.size(); ++i) ASSERT_NEAR(a.rgba[i], b.rgba[i], 1) << x << ',' << y << " at " << i;
+        }
+}
+
 TEST(Raster, RoundedCornersCutTheAlpha) {
     Raster img;
     img.width = img.height = 20;

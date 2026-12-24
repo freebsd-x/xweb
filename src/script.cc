@@ -1786,7 +1786,7 @@ void PageScript::Impl::installWindow() {
     method(g, u"__xwebTask", 1, [self](Runtime& rt, const Value&, Args a) {
         if (!rt.isCallable(arg(a, 0))) rt.throwError("TypeError", "not a function");
         if (self->tasks.size() >= kMaxTimers) rt.throwError("RangeError", "too many tasks");
-        self->tasks.push_back(arg(a, 0));
+        self->tasks.push_back({arg(a, 0), self->now()});
         return Value::undefined();
     });
     method(g, u"setTimeout", 2, addTimer(false));
@@ -2758,29 +2758,28 @@ void PageScript::tick(bool draw) {
         for (const auto& [n, ok] : events) s.fire(n, ok ? u"load" : u"error", false, false);
         s.drainMicrotasks();
     }
-    // Tasks in their order, and due timers, earliest first, by turns; for so long a tick,
+    // Tasks and due timers by when each was to run: timers that fell due while something
+    // else ran go before a task posted since. (By turns, a page's eight countdown timers
+    // each had React draw all of it again by itself, a message after each: 11st.co.kr's
+    // kept a core busy for good, where all eight then one drawing do.) For so long a tick,
     // so the page can't starve the window. (Hidden: its timers once a second at most.)
     const bool timers_wait = s.hidden && now < s.hidden_timers_at;
     if (s.hidden && !timers_wait) s.hidden_timers_at = now + 1000;
-    bool task_turn = true;
-    for (int ran = 0; ran < 5000 && (ran == 0 || s.now() - now < 30); ++ran, task_turn = !task_turn) {
+    for (int ran = 0; ran < 5000 && (ran == 0 || s.now() - now < 30); ++ran) {
         const double at = s.now();
         auto it = std::min_element(s.timers.begin(), s.timers.end(), [](const Impl::Timer& a, const Impl::Timer& b) {
             return a.due < b.due || (a.due == b.due && a.id < b.id);
         });
         const bool timer_due = !timers_wait && it != s.timers.end() && it->due <= at;
-        if (!s.tasks.empty() && (task_turn || !timer_due)) {
-            const Value fn = s.tasks.front();
+        if (!s.tasks.empty() && (!timer_due || s.tasks.front().at < it->due)) {
+            const Value fn = s.tasks.front().fn;
             s.tasks.pop_front();
             s.timer_level = 0;
             timed("task", fn, [&] { s.task([&] { s.rt.call(fn, Value::undefined(), {}); }); });
             s.drainMicrotasks();
             continue;
         }
-        if (!timer_due) {
-            if (s.tasks.empty()) break;
-            continue;
-        }
+        if (!timer_due) break;
         Impl::Timer t = *it;
         if (t.repeat) it->due = at + t.interval;
         else s.timers.erase(it);
