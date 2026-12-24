@@ -235,7 +235,7 @@ private:
     // The binding an identifier found last time, if it is surely that one still: the
     // common case of findBinding, small enough to be inlined where names are read and
     // written. (Nothing found: findBinding decides, searching if it must.)
-    Binding* cachedBinding(Env* env, Node* site) {
+    Binding* cachedBinding(Env* env, Name* site) {
         const int32_t hops = site->scope_hops;
         const uint32_t slot = site->scope_slot;
         if (hops < 0 || slot >= kGlobalPos || !site->name_hash) return nullptr;
@@ -255,7 +255,7 @@ private:
     // `with_hit`: where a with statement's object has the name first (the binding is
     // then its property, and nothing is returned). Without it, with scopes are passed by.
     Binding* findBinding(Env* env, const std::u16string& name, Env** where, bool* imported = nullptr, Object** with_hit = nullptr,
-                         size_t hash = 0, Node* site = nullptr) {
+                         size_t hash = 0, Name* site = nullptr) {
         const size_t h = hash ? hash : VarMap::hashOf(name);
         // Where this identifier was found last time. A scope's names are all made when
         // it is (only a direct eval adds any later), so the same code finds a name in
@@ -334,18 +334,18 @@ private:
     }
 
     // An identifier's name hash, worked out once.
-    static size_t nameHash(Node* n) {
+    static size_t nameHash(Name* n) {
         if (!n->name_hash) n->name_hash = VarMap::hashOf(n->str);
         return n->name_hash;
     }
 
     // An identifier's name as a property key, made once (globals are looked up by it).
-    static const PropertyKey& nameKey(Node* n) {
+    static const PropertyKey& nameKey(Name* n) {
         if (!n->key) n->key = std::make_unique<PropertyKey>(n->str);
         return *n->key;
     }
 
-    Value lookup(Env* env, const std::u16string& name, size_t hash = 0, const PropertyKey* name_key = nullptr, Node* site = nullptr) {
+    Value lookup(Env* env, const std::u16string& name, size_t hash = 0, const PropertyKey* name_key = nullptr, Name* site = nullptr) {
         Object* with = nullptr;
         if (Binding* b = findBinding(env, name, nullptr, nullptr, &with, hash, site)) {
             if (!b->initialized) rt_.throwError("ReferenceError", "can't use '" + utf8(name) + "' before it's declared");
@@ -377,7 +377,7 @@ private:
         rt_.throwError("ReferenceError", utf8(name) + " is not defined");
     }
 
-    void assignName(Env* env, const std::u16string& name, const Value& v, bool strict, Node* site = nullptr) {
+    void assignName(Env* env, const std::u16string& name, const Value& v, bool strict, Name* site = nullptr) {
         if (site)
             if (Binding* b = cachedBinding(env, site); b && b->initialized && b->is_mutable) {
                 b->value = v;
@@ -475,7 +475,7 @@ private:
     Value evalArray(Node* n, Env* env, bool strict);
     Value evalTemplate(Node* n, Env* env, bool strict);
     Value evalTagged(Node* n, Env* env, bool strict);
-    void here(const Node* n);
+    void here(const Name* n);
     std::vector<Value> evalArgs(const std::vector<Node*>& args, Env* env, bool strict);
     void assignPattern(Node* pattern, const Value& v, Env* env, bool strict);
     Value superBase(Env* env);

@@ -104,24 +104,18 @@ inline constexpr uint32_t kGlobalSlot = 0xFFFFFFFFu;
 // kGlobalPos + n: in none, the global object's property made n-th (as last found there).
 inline constexpr uint32_t kGlobalPos = 0x80000000u;
 
-struct Node {
+// What's asked of most nodes once their function is compiled: a name, a place in the
+// source. Compiled code keeps this much of them (KeepWhatRuns in vm.cc).
+struct Name {
+    explicit Name(N k) noexcept : kind(k) {}
     N kind;
     Op op = Op::None;
     uint32_t line = 0;
     uint32_t flags = 0;
     uint32_t offset = 0;          // where in its source it starts (a column, with Program::line_starts)
-    std::u16string str;           // a name, a string's value
-    RareString str2;              // a template's raw text, a regex's flags, an import's local name
-    Node* a = nullptr;
-    Node* b = nullptr;
-    Node* c = nullptr;
-    Node* d = nullptr;
-    std::vector<Node*> kids;
-    FunctionInfo* fn = nullptr;   // functions, arrows, methods, classes' constructors
-    const std::vector<std::u16string>* lexical = nullptr;   // a block's let/const/class names (its Program keeps them)
+    std::u16string str;           // a name, a string's value; a compiled call's: what it calls, for errors
     // A member access's key (a.b's "b"), made once: each access used to copy the name.
     std::unique_ptr<PropertyKey> key;
-    std::unique_ptr<JSString> literal;   // a string literal's value, shared by each evaluation
     // A number literal's value, or an identifier's name hash for scope lookups (0 until
     // it's asked): no node is both, and these are millions of nodes.
     union {
@@ -132,6 +126,19 @@ struct Node {
     // kGlobalSlot: in none, so the global object's). -1 not yet, -2 never (a with).
     int32_t scope_hops = -1;
     uint32_t scope_slot = 0;
+};
+
+struct Node : Name {
+    explicit Node(N k) noexcept : Name(k) {}
+    RareString str2;              // a template's raw text, a regex's flags, an import's local name
+    Node* a = nullptr;
+    Node* b = nullptr;
+    Node* c = nullptr;
+    Node* d = nullptr;
+    std::vector<Node*> kids;
+    FunctionInfo* fn = nullptr;   // functions, arrows, methods, classes' constructors
+    const std::vector<std::u16string>* lexical = nullptr;   // a block's let/const/class names (its Program keeps them)
+    std::unique_ptr<JSString> literal;   // a string literal's value, shared by each evaluation
 };
 
 // Node flags.
@@ -166,7 +173,7 @@ public:
             chunks_.back() = static_cast<Node*>(::operator new(capacity(chunks_.size() - 1) * sizeof(Node)));
             used_ = 0;
         }
-        Node* n = new (chunks_.back() + used_) Node{kind};
+        Node* n = new (chunks_.back() + used_) Node(kind);
         ++used_;
         ++size_;
         return n;

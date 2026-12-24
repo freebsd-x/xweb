@@ -76,8 +76,11 @@ struct VmCode {
     uint32_t inline_recompiles = 0;
     std::vector<uint32_t> inline_tried;
     std::vector<Value> consts;
-    std::vector<Node*> nodes;
-    std::unique_ptr<NodeArena> kept;   // those of the function's body that are still needed (keepWhatRuns)
+    // What its instructions name by number. Those of the function's body are in `names`,
+    // or in `kept` when more is asked of them (KeepWhatRuns; see fullNode).
+    std::vector<Name*> nodes;
+    std::vector<Name> names;
+    std::unique_ptr<NodeArena> kept;
     struct Handler {
         uint32_t start, end, target, reg;
         uint32_t env_depth = 0;   // how many block scopes deep its target is
@@ -159,6 +162,9 @@ struct VmCode {
     };
     std::vector<GlobalCache> globals;
 };
+// One of a compiled function's nodes that's kept in full: a function, a class, a template,
+// a regular expression.
+inline Node* fullNode(Name* n) noexcept { return static_cast<Node*>(n); }
 
 namespace {
 
@@ -456,6 +462,13 @@ private:
         code_->nodes.push_back(n);
         node_index_[n] = i;
         return i;
+    }
+    // A call or new, with what it calls as an error has it (runVm's calleeName).
+    uint32_t callSite(Node* n) {
+        const Node* c = n->a;
+        if (c->kind == N::OptionalChain) c = c->a;
+        if (n->str.empty() && (c->kind == N::Identifier || (c->kind == N::Member && !(c->flags & kComputed)))) n->str = c->str;
+        return node(n);
     }
     uint32_t constant(Value v) {
         // A string once per function, however often written: then `x = 'a'; ... x === 'a'`
@@ -1450,7 +1463,7 @@ private:
                 const uint32_t start = next_;
                 for (size_t i = 0; i < n->kids.size(); ++i) (void)temp();
                 for (size_t i = 0; i < n->kids.size(); ++i) expr(n->kids[i], start + static_cast<uint32_t>(i));
-                emit(OpNew, {dst, fn_kept, start, static_cast<uint32_t>(n->kids.size()), node(n)});
+                emit(OpNew, {dst, fn_kept, start, static_cast<uint32_t>(n->kids.size()), callSite(n)});
                 return;
             }
             case N::FunctionExpr: case N::Arrow: emit(OpClosure, {dst, node(n)}); return;
@@ -1944,12 +1957,12 @@ private:
                 if (k->kind == N::Spread) emit(OpArraySpread, {arr, value(k->a)});
                 else emit(OpArrayPush, {arr, value(k)});
             }
-            emit(OpCallArray, {dst, fn, self, arr, node(n)});
+            emit(OpCallArray, {dst, fn, self, arr, callSite(n)});
         } else {
             const uint32_t start = next_;
             for (size_t i = 0; i < n->kids.size(); ++i) (void)temp();
             for (size_t i = 0; i < n->kids.size(); ++i) expr(n->kids[i], start + static_cast<uint32_t>(i));
-            emit(OpCall, {dst, fn, self, start, static_cast<uint32_t>(n->kids.size()), node(n)});
+            emit(OpCall, {dst, fn, self, start, static_cast<uint32_t>(n->kids.size()), callSite(n)});
         }
         if (chain) {
             short_ = saved_short;
@@ -2084,32 +2097,34 @@ class KeepWhatRuns {
 public:
     KeepWhatRuns(FunctionInfo* info, VmCode& code) : from_(*info->own), code_(code) {}
     void run() {
-        size_t many = 0;
-        for (const Node* n : code_.nodes) {
-            if (!from_.owns(n)) continue;
-            if (n->fn || n->kind == N::ClassExpr || n->kind == N::ClassDecl) many += count(n);
-            else many += n->kind == N::Template ? 1 + (n->kids.size() + 1) / 2 : (n->kind == N::Call || n->kind == N::New) && n->a ? n->a->kind == N::OptionalChain && n->a->a ? 3 : 2 : 1;
+        size_t names = 0, nodes = 0;
+        for (const Name* n : code_.nodes) {
+            const Node* was = ofBody(n);
+            if (was && was->kind == N::Template) nodes += 1 + (was->kids.size() + 1) / 2;
+            else if (was && inFull(was)) nodes += count(was);
+            else if (was) ++names;
         }
         counted_.clear();
-        code_.kept = std::make_unique<NodeArena>(std::max<size_t>(many, 1));
-        for (Node*& n : code_.nodes) {
-            if (!from_.owns(n)) continue;   // (a parameter's: they're with what's around the function)
-            const Node* was = n;
-            if (was->fn || was->kind == N::ClassExpr || was->kind == N::ClassDecl) {
-                n = whole(was);
-                continue;
-            }
-            n = alone(was);
-            if (was->kind == N::Template) {   // its texts, every other one (OpTemplate)
-                for (size_t i = 0; i < was->kids.size(); ++i) n->kids.push_back(i % 2 == 0 ? alone(was->kids[i]) : nullptr);
-            } else if ((was->kind == N::Call || was->kind == N::New) && was->a) {   // (calleeName)
-                n->a = alone(was->a);
-                if (was->a->kind == N::OptionalChain && was->a->a) n->a->a = alone(was->a->a);
-            }
+        if (nodes) code_.kept = std::make_unique<NodeArena>(nodes);
+        code_.names.reserve(names);   // (they stay put)
+        for (Name*& n : code_.nodes) {
+            const Node* was = ofBody(n);
+            if (was && was->kind == N::Template) n = texts(was);
+            else if (was && inFull(was)) n = whole(was);
+            else if (was) copy(*was, *(n = &code_.names.emplace_back(was->kind)));
         }
     }
 
 private:
+    // (Null: a parameter's, which are with what's around the function.)
+    const Node* ofBody(const Name* n) const {
+        const Node* node = static_cast<const Node*>(n);
+        return from_.owns(node) ? node : nullptr;
+    }
+    // Those the code asks more of than a name (fullNode).
+    static bool inFull(const Node* n) {
+        return n->fn || n->kind == N::ClassExpr || n->kind == N::ClassDecl || n->kind == N::Regex;
+    }
     // How many nodes whole() will make of it.
     size_t count(const Node* n) {
         if (!n || !counted_.insert(n).second) return 0;
@@ -2122,26 +2137,34 @@ private:
         }
         return many;
     }
-    // Without what's under it.
-    Node* alone(const Node* n) {
+    static void copy(const Name& n, Name& k) {
+        k.op = n.op;
+        k.line = n.line;
+        k.flags = n.flags;
+        k.offset = n.offset;
+        k.str = n.str;
+        if (n.key) k.key = std::make_unique<PropertyKey>(*n.key);
+        k.number = n.number;
+        k.scope_hops = n.scope_hops;
+        k.scope_slot = n.scope_slot;
+    }
+    // A template with its texts, every other one of its parts (OpTemplate).
+    Node* texts(const Node* n) {
         Node* k = code_.kept->make(n->kind);
-        k->op = n->op;
-        k->line = n->line;
-        k->flags = n->flags;
-        k->offset = n->offset;
-        k->str = n->str;
-        k->str2 = n->str2;
-        if (n->key) k->key = std::make_unique<PropertyKey>(*n->key);
-        if (n->literal) k->literal = std::make_unique<JSString>(*n->literal);
-        k->number = n->number;
-        k->scope_hops = n->scope_hops;
-        k->scope_slot = n->scope_slot;
+        copy(*n, *k);
+        for (size_t i = 0; i < n->kids.size(); ++i) {
+            k->kids.push_back(i % 2 == 0 ? code_.kept->make(n->kids[i]->kind) : nullptr);
+            if (i % 2 == 0) copy(*n->kids[i], *k->kids[i]);
+        }
         return k;
     }
     Node* whole(const Node* n) {
         if (!n) return nullptr;
         if (const auto it = done_.find(n); it != done_.end()) return it->second;
-        Node* k = done_[n] = alone(n);
+        Node* k = done_[n] = code_.kept->make(n->kind);
+        copy(*n, *k);
+        k->str2 = n->str2;
+        if (n->literal) k->literal = std::make_unique<JSString>(*n->literal);
         k->a = whole(n->a);
         k->b = whole(n->b);
         k->c = whole(n->c);
@@ -2895,7 +2918,7 @@ struct JitHelpers {
     static bool loadFree(void* p, const uint32_t* o) noexcept {
         JitCtx& c = *static_cast<JitCtx*>(p);
         const uint32_t ni = o[2];
-        Node* nm = c.code->nodes[ni];
+        Name* nm = c.code->nodes[ni];
         const VmCode::GlobalCache& g = c.code->globals[ni];
         if (g.gen == c.rt->scope_gen && c.plain_global && c.global->elements.empty()) {
             const Property* prop = c.global->ownAt(g.pos, Interpreter::nameKey(nm), Interpreter::nameHash(nm));
@@ -2965,7 +2988,7 @@ struct JitHelpers {
         // Another shape than the one remembered (a place that meets several): looked up
         // and remembered here, as the interpreter would, not left to it.
         if (!prop) {
-            Node* m = c.code->nodes[o[3]];
+            Name* m = c.code->nodes[o[3]];
             if (!m->key) m->key = std::make_unique<PropertyKey>(m->str);
             bool absent = false;
             prop = lookupCached(*c.code, o[3], from, *m->key, absent);
@@ -2997,7 +3020,7 @@ struct JitHelpers {
         JitCtx& c = *static_cast<JitCtx*>(p);
         try {
             Env* env = c.rt->env_stack.back();
-            Node* fnode = c.code->nodes[o[2]];
+            Node* fnode = fullNode(c.code->nodes[o[2]]);
             if (fnode->kind == N::FunctionExpr && !fnode->str.empty()) {
                 // A named function expression sees its own name.
                 Env* named = c.rt->allocate<Env>(env);
@@ -3201,7 +3224,7 @@ struct JitHelpers {
     // Set where the cache's shape isn't o's (a place that meets several): an own property
     // that's there and writable, found and remembered here, as the interpreter would.
     static bool setNamedOwn(JitCtx& c, Object* obj, const uint32_t* o) noexcept {
-        const Node* m = c.code->nodes[o[2]];
+        const Name* m = c.code->nodes[o[2]];
         if (!m->key || !obj->shape() || obj->ownLater() || !shapeKey(*m->key) ||
             (obj->cls != ObjectClass::Ordinary && obj->cls != ObjectClass::Function))
             return false;
@@ -3363,7 +3386,7 @@ struct JitEntry {
     // Where errors are reported from: the statement machine code ran last, if any.
     static void siteAt(const jit::Frame& jf, const VmCode& code, const Program* prog, ThrowSite& site) {
         if (jf.site == kNone) return;
-        const Node* n = code.nodes[code.ops[jf.site + 1]];
+        const Name* n = code.nodes[code.ops[jf.site + 1]];
         site.url = &prog->url;
         site.line_starts = &prog->line_starts;
         site.line = n->line;
@@ -3625,12 +3648,12 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
     const auto cachedGlobal = [&](uint32_t ni) -> const Value* {
         VmCode::GlobalCache& c = code.globals[ni];
         if (c.gen != rt_.scope_gen || !plain_global || !global->elements.empty()) return nullptr;
-        Node* nm = code.nodes[ni];
+        Name* nm = code.nodes[ni];
         const Property* p = global->ownAt(c.pos, nameKey(nm), nameHash(nm));
         return p && !(p->flags & kAccessor) ? &p->value : nullptr;
     };
     const auto findGlobal = [&](uint32_t ni) -> Value {
-        Node* nm = code.nodes[ni];
+        Name* nm = code.nodes[ni];
         Object* with = nullptr;
         // (Not cached when a with scope was passed on the way: its object may have the
         // name later, and then it's that.)
@@ -3675,7 +3698,7 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
     };
 
     const uint32_t* const ops = code.ops.data();
-    Node* const* const nodes = code.nodes.data();
+    Name* const* const nodes = code.nodes.data();
     const Value* const consts = code.consts.data();
     uint32_t pc = from ? from->pc : 0;
     uint32_t at = 0;   // where the instruction running now starts (for its handler)
@@ -3702,14 +3725,10 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
         return to;
     };
 
-    const auto nameError = [&](Node* nm) {
+    const auto nameError = [&](const Name* nm) {
         rt_.throwError("ReferenceError", "can't use '" + utf8(nm->str) + "' before it's declared");
     };
-    const auto calleeName = [&](Node* call) {
-        Node* c = call->a;
-        if (c->kind == N::OptionalChain) c = c->a;
-        return c->kind == N::Identifier ? utf8(c->str) : c->kind == N::Member && !(c->flags & kComputed) ? utf8(c->str) : std::string("expression");
-    };
+    const auto calleeName = [](const Name* call) { return call->str.empty() ? std::string("expression") : utf8(call->str); };   // (callSite)
 
     const auto makeArguments = [&]() -> Object* {
         static const std::vector<PropertyKey> k_index = [] {
@@ -3752,7 +3771,7 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                 switch (static_cast<Opc>(o[0])) {
                     case OpSite: {
                         rt_.step();
-                        const Node* n = nodes[o[1]];
+                        const Name* n = nodes[o[1]];
                         site.url = &prog_->url;
                         site.line_starts = &prog_->line_starts;
                         site.line = n->line;
@@ -3781,7 +3800,7 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                     }
                     case OpThrowConst: rt_.throwError("TypeError", "assignment to constant '" + utf8(nodes[o[1]]->str) + "'"); pc += 2; break;
                     case OpLoadFree: {
-                        Node* nm = nodes[o[2]];
+                        Name* nm = nodes[o[2]];
                         if (const Value* g = cachedGlobal(o[2])) r[o[1]] = *g;
                         else if (Binding* b = cachedBinding(closure, nm); b && b->initialized) r[o[1]] = b->value;
                         else r[o[1]] = findGlobal(o[2]);
@@ -3789,7 +3808,7 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                         break;
                     }
                     case OpLoadCallee: {
-                        Node* nm = nodes[o[3]];
+                        Name* nm = nodes[o[3]];
                         if (const Value* g = cachedGlobal(o[3])) {
                             r[o[1]] = *g;
                             r[o[2]] = Value::undefined();
@@ -3810,13 +3829,13 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                         break;
                     }
                     case OpStoreFree: {
-                        Node* nm = nodes[o[1]];
+                        Name* nm = nodes[o[1]];
                         assignName(closure, nm->str, r[o[2]], strict, nm);
                         pc += 3;
                         break;
                     }
                     case OpTypeofFree: {
-                        Node* nm = nodes[o[2]];
+                        Name* nm = nodes[o[2]];
                         Object* with = nullptr;
                         if (!findBinding(closure, nm->str, nullptr, nullptr, &with) && !with && !rt_.has(globalObject(closure), nm->str))
                             r[o[1]] = Value::string(u"undefined");
@@ -3826,7 +3845,7 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                         break;
                     }
                     case OpDeleteFree: {
-                        Node* nm = nodes[o[2]];
+                        Name* nm = nodes[o[2]];
                         Object* with = nullptr;
                         if (findBinding(closure, nm->str, nullptr, nullptr, &with)) r[o[1]].setBoolean(false);
                         else if (with) r[o[1]].setBoolean(rt_.deleteProperty(with, nm->str));
@@ -3836,7 +3855,7 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                     }
                     case OpLoadThis: r[o[1]] = thisOf(); pc += 2; break;
                     case OpGetNamed: {
-                        Node* m = nodes[o[3]];
+                        Name* m = nodes[o[3]];
                         // An array's length and a string's first, as the machine code has them
                         // (never a property: they went through the caches, missed, and were
                         // told so, before being answered: youtube.com's 600,000 a load).
@@ -3960,7 +3979,7 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                         break;
                     }
                     case OpSetNamed: {
-                        Node* m = nodes[o[2]];
+                        Name* m = nodes[o[2]];
                         Object* obj = r[o[1]].isObject() ? r[o[1]].asObject() : nullptr;
                         if (obj && o[2] < code.set_cache.size() && (cachedSet(code.set_cache[o[2]], obj, r[o[3]]) || moreSet(code, o[2], obj, r[o[3]]))) {
                             pc += 4;
@@ -4322,7 +4341,7 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                     case OpAppendFree: {
                         // As the tree-walker's name += string: appended where the name's value
                         // is when nothing else holds it (else a quadratic copy each time).
-                        Node* nm = nodes[o[2]];
+                        Name* nm = nodes[o[2]];
                         Value& old = r[o[3]];
                         const Value& rhs = r[o[4]];
                         Env* where = nullptr;
@@ -4407,7 +4426,7 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
 #undef XWEB_JIMM
 
                     case OpCall: {
-                        Node* call = nodes[o[6]];
+                        Name* call = nodes[o[6]];
                         here(call);
                         const Value& fn = r[o[2]];
                         if (fn.isObject() && charCodeAtFast(rt_, fn.asObject(), r, o)) {
@@ -4465,7 +4484,7 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                         break;
                     }
                     case OpCallArray: {
-                        Node* call = nodes[o[5]];
+                        Name* call = nodes[o[5]];
                         here(call);
                         const Value& fn = r[o[2]];
                         if (!rt_.isCallable(fn)) rt_.throwError("TypeError", calleeName(call) + " is not a function");
@@ -4477,13 +4496,11 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                         break;
                     }
                     case OpNew: {
-                        Node* nw = nodes[o[5]];
+                        Name* nw = nodes[o[5]];
                         here(nw);
                         const Value& fn = r[o[2]];
                         if (!rt_.isConstructor(fn)) {
-                            Node* c = nw->a;
-                            std::string what = c->kind == N::Identifier ? utf8(c->str) : c->kind == N::Member && !(c->flags & kComputed) ? utf8(c->str) : "expression";
-                            rt_.throwError("TypeError", what + " is not a constructor");
+                            rt_.throwError("TypeError", calleeName(nw) + " is not a constructor");
                         }
                         // A compiled constructor: straight into it, as a call is.
                         if (Object* fo = fn.asObject(); fo->cls == ObjectClass::Function && fo->code && !fo->native && !fo->bound() && !vmProfiling()) {
@@ -4527,7 +4544,7 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                         break;
                     }
                     case OpDefineNamed: {
-                        Node* p = nodes[o[2]];
+                        Name* p = nodes[o[2]];
                         Object* obj = r[o[1]].asObject();
                         // A literal's next key: the same shape on from the same shape as the last time.
                         if (o[2] < code.set_cache.size()) {
@@ -4577,7 +4594,7 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                         break;
                     }
                     case OpTemplate: {
-                        Node* t = nodes[o[2]];
+                        Node* t = fullNode(nodes[o[2]]);
                         std::u16string out;
                         uint32_t sub = o[3];
                         for (size_t i = 0; i < t->kids.size(); ++i) {
@@ -4595,7 +4612,7 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                         break;
                     }
                     case OpRegex: {
-                        Node* rx = nodes[o[2]];
+                        Node* rx = fullNode(nodes[o[2]]);
                         r[o[1]] = Value::object(rt_.newRegExp(rx->str, rx->str2));
                         pc += 3;
                         break;
@@ -4740,7 +4757,7 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                         break;
                     }
                     case OpClosure: {
-                        Node* fnode = nodes[o[2]];
+                        Node* fnode = fullNode(nodes[o[2]]);
                         if (fnode->kind == N::FunctionExpr && !fnode->str.empty()) {
                             // A named function expression sees its own name.
                             Env* named = rt_.allocate<Env>(env);
@@ -4755,9 +4772,9 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                         pc += 3;
                         break;
                     }
-                    case OpClass: r[o[1]] = Value::object(classDefinition(nodes[o[2]], env)); pc += 3; break;
+                    case OpClass: r[o[1]] = Value::object(classDefinition(fullNode(nodes[o[2]]), env)); pc += 3; break;
                     case OpDefineMethod: {
-                        Node* p = nodes[o[2]];
+                        Node* p = fullNode(nodes[o[2]]);
                         Object* obj = r[o[1]].asObject();
                         const PropertyKey key = o[3] != kNone ? rt_.toPropertyKey(r[o[3]]) : PropertyKey(p->str);
                         Object* fn = makeFunction(p->fn, env, obj);
@@ -4796,7 +4813,7 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                     }
                     case OpSuperGet: case OpSuperSet: {
                         const bool get = o[0] == OpSuperGet;
-                        Node* m = nodes[get ? o[2] : o[1]];
+                        Name* m = nodes[get ? o[2] : o[1]];
                         const uint32_t kreg = get ? o[3] : o[2];
                         Object* base;
                         if (info->arrow) base = superObject(closure);

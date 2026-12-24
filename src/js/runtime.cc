@@ -2606,7 +2606,7 @@ void Interpreter::declare(Node* decl, Env* env, bool strict) {
 }
 
 // The site errors are reported at: this node, in this interpreter's program.
-void Interpreter::here(const Node* n) {
+void Interpreter::here(const Name* n) {
     ThrowSite& site = throwSite();
     site.url = &prog_->url;
     site.line_starts = &prog_->line_starts;
