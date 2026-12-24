@@ -13,6 +13,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <fcntl.h>
+#include <malloc_np.h>
 #include <unistd.h>
 
 #include <xkit/application.h>
@@ -67,6 +68,7 @@
 #include "xweb/js.h"
 #include "xweb/layout.h"
 #include "xweb/paint.h"
+#include "xweb/raster_cache.h"
 #include "xweb/script.h"
 #include "xweb/style.h"
 #include "xweb/text_measurer.h"
@@ -1243,7 +1245,6 @@ public:
         animate_only_ = states_only_ = paint_only_ = false;
         images_.setPage(page_.get());
         rasters_.clear();
-        raster_pixels_ = 0;   // (kept counting, it went past the budget in a few pages, and each was drawn again every paint)
         canvas_images_.clear();   // another page's nodes
         dirty_ = true;
         unpainted_ = false;
@@ -1570,7 +1571,7 @@ public:
         ++perf_.paints;
         perf_.report();
         Timed timed{perf_.on, perf_.paint_ms};
-        ++paint_frame_;
+        rasters_.beginPaint(std::chrono::steady_clock::now());
         // (As far down as the window goes: a tall page's next 8000 px were drawn too,
         // most of naver.com's frame.)
         const float win_h = pageWindowSize().second;
@@ -1740,6 +1741,23 @@ public:
 
     // For a script's question about what's drawn (after refreshForScript): that's known.
     void paintForScript() { finishPainting(); }
+    // Drawings no paint has used for a while let go: how long till there may be more.
+    std::optional<double> sweepRasters() {
+        const uint64_t before = rasters_.pixels();
+        const auto next = rasters_.sweep(std::chrono::steady_clock::now());
+        swept_pixels_ += before - rasters_.pixels();
+        if (!next) {
+            // The allocator gives back what's freed as it's used, and a page gone still
+            // doesn't use it: so it's asked to once the last have gone, if they were much.
+            // (By a thread of its own: some 9 ms on naver.com, half a frame.)
+            static_assert(MALLCTL_ARENAS_ALL == 4096);
+            if (swept_pixels_ > 1'000'000)
+                std::thread([] { (void)mallctl("arena.4096.purge", nullptr, nullptr, nullptr, 0); }).detach();
+            swept_pixels_ = 0;
+            return std::nullopt;
+        }
+        return std::chrono::duration<double, std::milli>(*next).count() + 1;
+    }
 
     // The window's another size: laid out at it, for the next frame or the first question
     // of a script told of it.
@@ -3646,12 +3664,7 @@ private:
     }
 
     // Rasters we've drawn on the CPU (SVG, gradients, tinted masks), by what they show.
-    struct CachedRaster {
-        web::Raster raster;
-        uint32_t id = 0;
-        uint64_t used = 0;
-        uint64_t frame = 0;   // the last paint that put its pixels in a display list
-    };
+    using CachedRaster = web::RasterCache::Entry;
 
     // How many pixels to draw something shown this big: all of them, within limits.
     static std::pair<uint32_t, uint32_t> rasterSize(float w, float h) {
@@ -3662,30 +3675,12 @@ private:
     }
 
     const CachedRaster* cached(const std::string& key, const std::function<web::Raster()>& draw) {
-        ++use_clock_;
-        if (auto it = rasters_.find(key); it != rasters_.end()) {
-            it->second.used = use_clock_;
-            it->second.frame = paint_frame_;
-            return it->second.raster.empty() ? nullptr : &it->second;
+        const CachedRaster* r = rasters_.find(key);
+        if (!r) {
+            web::Raster made = draw();   // (which may draw others)
+            r = &rasters_.add(key, std::move(made), nextImageId());
         }
-        CachedRaster c;
-        c.raster = draw();
-        c.id = nextImageId();
-        c.used = use_clock_;
-        c.frame = paint_frame_;
-        raster_pixels_ += static_cast<uint64_t>(c.raster.width) * c.raster.height;
-        const CachedRaster& kept = rasters_[key] = std::move(c);
-        // Past the budget, the longest unused go; never one this paint has already handed
-        // to the display list, whose pixels the compositor has yet to read.
-        while (raster_pixels_ > kMaxRasterCachePixels && rasters_.size() > 1) {
-            auto oldest = rasters_.end();
-            for (auto it = rasters_.begin(); it != rasters_.end(); ++it)
-                if (it->second.frame != paint_frame_ && (oldest == rasters_.end() || it->second.used < oldest->second.used)) oldest = it;
-            if (oldest == rasters_.end()) break;
-            raster_pixels_ -= static_cast<uint64_t>(oldest->second.raster.width) * oldest->second.raster.height;
-            rasters_.erase(oldest);
-        }
-        return kept.raster.empty() ? nullptr : &kept;
+        return r->raster.empty() ? nullptr : r;
     }
 
     void drawRaster(fbx::xrender::DisplayList& dl, const CachedRaster& r, float x, float y, float w, float h, float opacity = 1) {
@@ -4988,12 +4983,12 @@ private:
     bool page_changed_ = false;    // the styles are another page's
     uint64_t fresh_gen_ = UINT64_MAX;   // the change a script's forced layout was made after
     uint64_t asked_gen_ = 0;            // the change a script's questions (or a layout) last took in
-    std::map<std::string, CachedRaster> rasters_;
+    web::RasterCache rasters_{kMaxRasterCachePixels};
+    uint64_t swept_pixels_ = 0;   // what sweepRasters() let go, till it had them all
     const web::Node* popup_ = nullptr;   // a <select> whose list is open
     Page* popup_page_ = nullptr;         // whose it is
     int popup_highlight_ = -1, popup_first_ = 0;
     bool dirty_paint_ = false;
-    uint64_t raster_pixels_ = 0, use_clock_ = 0, paint_frame_ = 0;
     PageImages images_;
     web::XrenderTextMeasurer measurer_;
     web::PageLayout layout_;
@@ -5922,6 +5917,7 @@ public:
             runSomeScripts();
         }
         if (const auto again = node_->animate()) XApplication::wakeIn(*again);
+        if (const auto again = node_->sweepRasters()) XApplication::wakeIn(*again);
         if (auto events = node_->takeAnimationEvents(); !events.empty())
             if (Page* page = node_->page(); page && page->script) {
                 for (const web::Animator::Event& e : events)

@@ -11,6 +11,7 @@
 #include "xweb/html_parser.h"
 #include "xweb/layout.h"
 #include "xweb/paint.h"
+#include "xweb/raster_cache.h"
 #include "xweb/style.h"
 
 using namespace fbx::xweb;
@@ -60,6 +61,115 @@ Raster svgOf(const std::string& markup, uint32_t w, uint32_t h) {
     auto img = SvgImage::parse(markup);
     if (!img) return {};
     return img->render(w, h);
+}
+
+// ── Drawings kept ──
+
+Raster sized(uint32_t w, uint32_t h) { return Raster{w, h, std::vector<uint8_t>(size_t{4} * w * h)}; }
+
+// An animation's frames, each drawn for one paint, go once they've not been used for a
+// while; what's on the screen stays, however long ago it was painted.
+TEST(RasterCache, FramesOfAnAnimationGo) {
+    RasterCache cache(32'000'000);
+    RasterCache::Clock::time_point now{};
+    for (uint32_t i = 0; i < 20; ++i) {
+        cache.beginPaint(now);
+        if (!cache.find("still")) cache.add("still", sized(10, 10), 1);
+        cache.add("frame " + std::to_string(i), sized(100, 100), 2 + i);
+        now += std::chrono::milliseconds(40);
+    }
+    EXPECT_EQ(cache.size(), 21u);
+    const auto next = cache.sweep(now);
+    ASSERT_TRUE(next);
+    EXPECT_GT(*next, std::chrono::seconds(4));
+    EXPECT_EQ(cache.size(), 21u);
+    now += std::chrono::seconds(6);
+    EXPECT_FALSE(cache.sweep(now));   // (nothing more to wait for)
+    EXPECT_EQ(cache.size(), 2u);
+    EXPECT_EQ(cache.pixels(), 10'100u);
+    now += std::chrono::hours(1);
+    EXPECT_FALSE(cache.sweep(now));
+    cache.beginPaint(now);
+    ASSERT_TRUE(cache.find("frame 19"));
+    EXPECT_EQ(cache.find("frame 19")->id, 21u);
+    EXPECT_TRUE(cache.find("still"));
+}
+
+// One that has gone off the screen after several paints is kept, to scroll back to; so are
+// a spinner's frames, which come round again.
+TEST(RasterCache, WhatIsUsedAgainStays) {
+    RasterCache cache(32'000'000);
+    RasterCache::Clock::time_point now{};
+    for (uint32_t i = 0; i < 400; ++i) {
+        cache.beginPaint(now);
+        if (i < 5 && !cache.find("scrolled off")) cache.add("scrolled off", sized(50, 50), 1000);
+        const std::string turn = "turn " + std::to_string(i % 60);
+        if (!cache.find(turn)) cache.add(turn, sized(32, 32), 1 + i);
+        EXPECT_EQ(cache.find(turn)->id, 1 + i % 60);
+        (void)cache.sweep(now);
+        now += std::chrono::milliseconds(50);
+    }
+    (void)cache.sweep(now + std::chrono::minutes(1));
+    EXPECT_EQ(cache.size(), 61u);
+}
+
+// Many big ones used once don't wait for it; never the paint's own, nor the last one's.
+TEST(RasterCache, BigOnesGoSooner) {
+    RasterCache cache(32'000'000);
+    const RasterCache::Clock::time_point now{};
+    for (uint32_t i = 0; i < 30; ++i) {
+        cache.beginPaint(now);
+        cache.add("a" + std::to_string(i), sized(1000, 500), 2 * i + 1);
+        cache.add("b" + std::to_string(i), sized(1000, 500), 2 * i + 2);
+        EXPECT_LE(cache.pixels(), RasterCache::kMaxPassingPixels + 2'000'000);
+        EXPECT_TRUE(cache.find("a" + std::to_string(i)));
+    }
+    cache.beginPaint(now);
+    EXPECT_TRUE(cache.find("a29"));
+    EXPECT_TRUE(cache.find("b29"));
+    EXPECT_FALSE(cache.find("a0"));
+}
+
+// What a paint has been given is good till the next, however much it adds past both limits.
+TEST(RasterCache, ThisPaintsStayPut) {
+    RasterCache cache(1'000'000);
+    RasterCache::Clock::time_point now{};
+    cache.beginPaint(now);
+    cache.add("before", sized(100, 100), 1);
+    cache.beginPaint(now += std::chrono::seconds(20));
+    const RasterCache::Entry* before = cache.find("before");
+    const RasterCache::Entry* first = &cache.add("first", sized(1000, 500), 2);
+    const uint8_t *pixels = first->raster.rgba.data(), *earlier = before->raster.rgba.data();
+    for (uint32_t i = 0; i < 40; ++i) cache.add("more " + std::to_string(i), sized(1000, 500), 3 + i);
+    EXPECT_GT(cache.pixels(), 2 * RasterCache::kMaxPassingPixels);
+    EXPECT_EQ(cache.find("first"), first);
+    EXPECT_EQ(cache.find("before"), before);
+    EXPECT_EQ(first->raster.rgba.data(), pixels);
+    EXPECT_EQ(before->raster.rgba.data(), earlier);
+    EXPECT_EQ(first->id, 2u);
+    // All of it on the screen: nothing goes, and nothing asks to be woken for.
+    EXPECT_FALSE(cache.sweep(now + std::chrono::seconds(6)));
+    EXPECT_EQ(cache.size(), 42u);
+    EXPECT_FALSE(cache.sweep(now + std::chrono::seconds(60)));
+}
+
+// The budget for all: the longest unused first, though a paint that uses more keeps them all.
+TEST(RasterCache, StaysInItsBudget) {
+    RasterCache cache(1'000'000);
+    RasterCache::Clock::time_point now{};
+    for (int paint = 0; paint < 2; ++paint) {
+        cache.beginPaint(now);
+        for (uint32_t i = 0; i < 4; ++i)
+            if (!cache.find(std::to_string(i))) cache.add(std::to_string(i), sized(1000, 500), 1 + i);
+        EXPECT_EQ(cache.size(), 4u);
+    }
+    cache.beginPaint(now);
+    EXPECT_TRUE(cache.find("0"));
+    cache.add("new", sized(1000, 500), 9);
+    EXPECT_EQ(cache.size(), 2u);
+    EXPECT_TRUE(cache.find("0"));
+    cache.clear();
+    EXPECT_EQ(cache.pixels(), 0u);
 }
 
 }  // namespace
