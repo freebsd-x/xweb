@@ -516,6 +516,9 @@ struct Page {
     std::map<std::string, std::string> sheets;   // by absolute URL
     std::map<std::string, std::shared_ptr<LoadedImage>> images;   // by absolute URL, UI thread only
     std::set<std::string> requested;   // images asked for, loaded or not; UI thread only
+    // The user has clicked or typed in it (a browser's "sticky activation"): its videos may
+    // be heard from then on, played or unmuted by its own controls a while later.
+    bool activated = false;
     // Those still to be fetched, and how many threads are at it.
     struct ImageJob {
         std::string url;
@@ -6703,11 +6706,14 @@ private:
                 v = std::make_shared<VideoPlayer>();
                 v->muted = n->attr("muted") != nullptr;
             }
-            if (op == "play") {
-                v->want_play = true, v->rate = value > 0 ? value : 1;
-                // Started by the user (a click or key just now): it may be heard.
-                if (std::chrono::steady_clock::now() - g_last_activation < std::chrono::seconds(5)) v->sound_allowed = true;
-            } else if (op == "pause") v->want_play = false;
+            // Played, unmuted or turned up once the user has clicked or typed in the page (or
+            // a click or key just now): it may be heard. A page that starts its video muted
+            // and unmutes it from its own button stayed silent when only a play counted.
+            if ((op == "play" || op == "muted" || op == "volume") &&
+                (p->activated || std::chrono::steady_clock::now() - g_last_activation < std::chrono::seconds(5)))
+                v->sound_allowed = true;
+            if (op == "play") v->want_play = true, v->rate = value > 0 ? value : 1;
+            else if (op == "pause") v->want_play = false;
             else if (op == "muted") v->muted = value != 0;
             else if (op == "volume") v->volume = value;
             if (op == "muted" || op == "volume" || op == "play") syncSound(*v);
@@ -8017,6 +8023,7 @@ public:
                 if (page->forms.pressed != pressed_on) node_->stateChanged();
             }
             if (down) g_last_activation = std::chrono::steady_clock::now();   // (what lets a video play with sound)
+            if (down && page) page->activated = true;
             if (down && page && page->script) {
                 // A press a script cancels moves no focus.
                 const bool go_on = page->script->pointerPressed(node_->nodeAt(x, y), true, x, y);
@@ -8154,6 +8161,7 @@ public:
             else if (key == "Tab") code = 9;
             else if (key.starts_with("Arrow")) code = key == "ArrowLeft" ? 37 : key == "ArrowUp" ? 38 : key == "ArrowRight" ? 39 : 40;
             if (down) g_last_activation = std::chrono::steady_clock::now();
+            if (down) page->activated = true;
             const bool go_on = page->script->key(field ? const_cast<web::Node*>(field) : page->live_in ? page->doc->body() : nullptr, down, key, code, event.modifiers_);
             if (dirtied(page)) changed();
             if (!go_on && field) return true;
@@ -8320,6 +8328,7 @@ private:
         }
         // Pressed.
         g_last_activation = std::chrono::steady_clock::now();
+        hit->page->activated = true;
         frame_press_ = {hit->page, hit->iframe, hit->link};
         bool go_on = true;
         if (child.script) {
