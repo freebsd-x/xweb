@@ -1236,6 +1236,50 @@ TEST(Js, InnerFunctionsTakeOnlyWhatIsNotTheirs) {
 0,1,2,,,4:9,in,414,4,4,4,4,4,function,4outerY)X");
 }
 
+// Strings read, measured and let go of by the machine code, and an array read past its end.
+TEST(Js, MachineCodeReadsStrings) {
+    EXPECT_EQ(run(R"X((function () {
+  const w = 'outer 한글 text'.repeat(3), out = [];
+  let g = 'global';
+  function f(s, t) {
+    let h = 0, u = s, a = ['p', t], n = 0;
+    for (let i = 0; i < 400; i++) {
+      h = (h * 31 + w.charCodeAt(i % w.length)) | 0;            // from outside
+      h = (h + u.length + a.length + (s + i).length) | 0;       // the last holder of a string
+      const c = u.charCodeAt(i % 5 - 1);                        // before the start: NaN
+      if (c === c) h = (h ^ c) | 0; else n++;
+      if (i % 3 === 0) u = w.slice(i % 9, 30); else if (i % 3 === 1) u = u.slice(1); else u = g;   // parts, each let go of
+      if (i % 50 === 0) { g = g + i; a[a.length] = u; }
+      t = t.length; t = 'back' + t;                              // a string's place taken by a number
+    }
+    return [h, n, u, g.length, a.length, t, 'x'.charCodeAt(1.5), 'xy'.charCodeAt(1.5), 'x'.charCodeAt()].join();
+  }
+  for (let k = 0; k < 6; k++) out.push(f('start' + k, 'tee'));
+  const past = [];
+  const read = (a, i) => a[i];
+  for (let i = 0; i < 300; i++) past[i >>> 2] |= i;
+  for (let i = 0; i < 300; i++) read([1, , 3], i % 5);
+  out.push(past.length + ' ' + past[74] + ' ' + read([1, , 3], 1) + read([], 0));
+  Array.prototype[1] = 'inherited'; Object.prototype[7] = 'far';
+  out.push(read([1, , 3], 1) + read([], 7) + read([], 6)); delete Array.prototype[1]; delete Object.prototype[7];
+  const own = String.prototype.charCodeAt;
+  String.prototype.charCodeAt = function () { return 1; };
+  out.push(f('s', 't')); String.prototype.charCodeAt = own;
+  out.push(encodeURIComponent('a é한😀/'));
+  return out.join('\n');
+})())X"),
+              R"X(1651798863,80,er 한글 textouter 한글 textoute,27,10,back5,NaN,121,120
+-1621378064,80,er 한글 textouter 한글 textoute,48,10,back5,NaN,121,120
+-1108633747,80,er 한글 textouter 한글 textoute,69,10,back5,NaN,121,120
+1166786390,80,er 한글 textouter 한글 textoute,90,10,back5,NaN,121,120
+-1335897837,80,er 한글 textouter 한글 textoute,111,10,back5,NaN,121,120
+-487156108,80,er 한글 textouter 한글 textoute,132,10,back5,NaN,121,120
+75 299 undefinedundefined
+inheritedfarundefined
+1861975517,0,er 한글 textouter 한글 textoute,153,10,back5,1,1,1
+a%20%C3%A9%ED%95%9C%F0%9F%98%80%2F)X");
+}
+
 // Numbers kept in machine registers from one instruction to the next (jit.cc's Known): a
 // hash as pages have it, a register's kind changing under it, and elements added to arrays.
 TEST(Js, MachineCodeKeepsNumbersInRegisters) {

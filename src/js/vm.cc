@@ -2358,6 +2358,13 @@ const jit::Helpers& jitHelpers();
 }  // namespace
 
 // Object's own fields, for the machine code (a friend of it).
+JSString::Places JSString::places() noexcept {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Winvalid-offsetof"
+    static_assert(offsetof(Rep, refs) == 0);
+    return {offsetof(Rep, s), offsetof(Rep, base), offsetof(Rep, off), offsetof(Rep, len)};
+#pragma clang diagnostic pop
+}
 struct ObjectLayout {
     static void fill(jit::Layout& x) {
 #pragma clang diagnostic push
@@ -2374,6 +2381,24 @@ struct ObjectLayout {
 namespace {
 
 // Where machine code finds an array's elements and a variable's value.
+void textLayout(jit::Layout& x) {
+    const JSString::Places at = JSString::places();
+    x.text = at.text;
+    x.text_base = at.base;
+    x.text_off = at.off;
+    x.text_len = at.len;
+    // (A u16string as the machine code reads it: short, twice its length in the first byte
+    // and the characters from the third; long, the first bit set, then its length, then
+    // where they are.)
+    const std::u16string near = u"abc", far(40, u'x');
+    static_assert(sizeof near == 24);
+    unsigned char s[24];
+    uint64_t l[3];
+    std::memcpy(s, static_cast<const void*>(&near), sizeof s);
+    std::memcpy(l, static_cast<const void*>(&far), sizeof l);
+    x.strings = x.known && !std::getenv("XWEB_JIT_NO_STRINGS") && s[0] == 6 && static_cast<const void*>(near.data()) == reinterpret_cast<const char*>(&near) + 2 &&
+                (l[0] & 1) == 1 && l[1] == 40 && l[2] == reinterpret_cast<uint64_t>(far.data());
+}
 const jit::Layout& jitLayout() {
     static const jit::Layout l = [] {
         jit::Layout x;
@@ -2412,9 +2437,28 @@ const jit::Layout& jitLayout() {
         x.calls = x.known && first == data.get() && !std::getenv("XWEB_JIT_NO_INLINE");
         static_assert(sizeof(Property) == 32 && sizeof(VmCode::PropCache::depth) == 4 && sizeof(VmCode::PropCache::slot) == 4);
         x.props = x.known && !std::getenv("XWEB_JIT_NO_PROPS");
+        textLayout(x);
         return x;
     }();
     return l;
+}
+
+// A function's property caches for its machine code, and what their names say.
+jit::Caches jitCaches(const VmCode& code) {
+    jit::Caches c{code.get_cache.data(), code.get_cache.size()};
+    c.lengths.resize(code.get_cache.size());
+    uint32_t reg = kNone;   // the last register a charCodeAt was read into
+    for (const uint32_t pc : code.starts) {
+        const uint32_t* o = code.ops.data() + pc;
+        if (o[0] == OpGetNamed) {
+            const std::u16string& name = code.nodes[o[3]]->str;
+            if (o[3] < c.lengths.size()) c.lengths[o[3]] = name == u"length";
+            if (name == u"charCodeAt") reg = o[1];
+        } else if (o[0] == OpCall && o[2] == reg) {
+            c.char_code_at.push_back(pc);
+        }
+    }
+    return c;
 }
 
 // Warmer by so much; compiled to machine code once hot enough (the code, if any).
@@ -2443,12 +2487,12 @@ const jit::Code* compileJit(VmCode& code) {
         if (cc->places.empty()) cc->places.resize(cc->free_nodes.first + cc->free_nodes.count);
         if (cc->get_cache.size() < cc->gets) cc->get_cache.resize(cc->gets);   // (never again: they stay put)
         in.places = cc->places.data();
-        in.caches = {cc->get_cache.data(), cc->get_cache.size()};
+        in.caches = jitCaches(*cc);
         in.arrow = info->arrow;
     }
     if (code.get_cache.size() < code.gets) code.get_cache.resize(code.gets);
     code.jit = jit::compile(code.ops, code.starts, bits, jitHelpers(), jitLayout(), code.places.data(), code.jit_avoid, inlines,
-                             jit::Caches{code.get_cache.data(), code.get_cache.size()});
+                             jitCaches(code));
     code.inline_notes = jitLayout().calls ? kInlineNotes : 0;
     code.light = code.jit && code.jit->whole() && !code.needs_env && code.nregs <= kStackRegs;
     code.pure = code.light && code.jit->pure() && code.nregs <= kPureRegs;
@@ -3001,11 +3045,28 @@ struct JitHelpers {
         }
         return lookUp(r, o);
     }
+    // Whether an array has nothing at d, past its end or in a hole, nor anything it inherits
+    // from an index of any kind: undefined, without making the index a key and looking for
+    // it. (`words[i >>> 2] |= x` filling an array read past its end each fourth turn.)
+    static bool noElement(const Object* a, double d) noexcept {
+        if (a->cls != ObjectClass::Array || !(d >= 0 && d < 4294967295.0) || d != std::floor(d)) return false;
+        if (d < static_cast<double>(a->elements.size()) && !a->elements[static_cast<size_t>(d)].isEmpty()) return false;
+        int depth = 0;
+        for (const Object* cur = a; cur; cur = cur->prototype) {
+            if (++depth > 8 || !cur->shape() || cur->shape()->digitKeys() || (cur != a && !cur->elements.empty())) return false;
+            if (cur->cls != ObjectClass::Array && cur->cls != ObjectClass::Ordinary) return false;
+        }
+        return true;
+    }
     // o[k] by the walk up the chain (past an array's end, a hole, an object's key): what
     // Runtime::get finds, where that calls nothing.
     static bool lookUp(Value* r, const uint32_t* o) noexcept {
         const Value& base = r[o[2]];
         if (!base.isObject()) return false;
+        if (r[o[3]].isNumber() && noElement(base.asObject(), r[o[3]].asNumber())) {
+            r[o[1]] = Value::undefined();
+            return true;
+        }
         PropertyKey key;
         if (!plainKey(r[o[3]], key)) return false;
         Value got;
@@ -3493,6 +3554,14 @@ struct JitHelpers {
     }
 };
 
+// Where the machine code finds a string's methods.
+void stringsFor(jit::Frame& f, const Runtime& rt) {
+    f.string_proto = rt.string_prototype;
+    if (!rt.string_char_code_at) return;
+    const Value v = Value::object(rt.string_char_code_at);
+    std::memcpy(&f.char_code_at, static_cast<const void*>(&v), sizeof f.char_code_at);
+}
+
 // runVm's machine code state, made when it's first gone into.
 struct JitState {
     jit::Frame f;
@@ -3541,6 +3610,7 @@ uint32_t JitEntry::enter(const JitEntry& e, uint32_t pc) {
         st->f.ctx = &st->c;
         st->f.closure = e.closure;
         st->f.places = &e.in->rt_.place_gen;
+        stringsFor(st->f, e.in->rt_);
     }
     jit::Frame& jf = st->f;
     jf.site = kNone;
@@ -3634,6 +3704,7 @@ Value Interpreter::runLight(Object* f, VmCode& code, const Value& this_in, const
     st.f.ctx = &st.c;
     st.f.closure = closure;
     st.f.places = &rt_.place_gen;
+    stringsFor(st.f, rt_);
     st.c.in = this;
     st.c.rt = &rt_;
     st.c.code = &code;

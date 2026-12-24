@@ -84,7 +84,7 @@ namespace {
 // a reference held) from kCounted up.
 constexpr uint64_t kTagBase = 0xFFF8ull << 48;
 constexpr uint64_t kCounted = 0xFFFEull << 48;
-constexpr uint32_t kTagObject = 0xFFFC;
+constexpr uint32_t kTagObject = 0xFFFC, kTagString = 0xFFFE;
 constexpr uint64_t kUndefined = 0xFFF8ull << 48, kNull = 0xFFF9ull << 48, kFalse = 0xFFFAull << 48, kTrue = kFalse | 1,
                    kEmpty = 0xFFFBull << 48;
 constexpr uint64_t kNaN = 0x7FF8000000000000ull;
@@ -104,9 +104,11 @@ enum Cc : int { O = 0, B = 2, AE = 3, E = 4, NE = 5, BE = 6, A = 7, S = 8, P = 0
 constexpr int XMM0 = 0, XMM1 = 1;
 
 // Frame's fields (jit.h).
-constexpr int32_t kFrameR = 0, kFrameSteps = 8, kFrameBudget = 16, kFrameSite = 24, kFrameFuel = 28, kFrameCtx = 32, kFrameClosure = 40, kFramePlaces = 48;
+constexpr int32_t kFrameR = 0, kFrameSteps = 8, kFrameBudget = 16, kFrameSite = 24, kFrameFuel = 28, kFrameCtx = 32, kFrameClosure = 40, kFramePlaces = 48,
+                  kFrameStringProto = 56, kFrameCharCodeAt = 64;
 static_assert(offsetof(Frame, fuel) == kFrameFuel && offsetof(Frame, ctx) == kFrameCtx && offsetof(Frame, site) == kFrameSite &&
-              offsetof(Frame, closure) == kFrameClosure && offsetof(Frame, places) == kFramePlaces);
+              offsetof(Frame, closure) == kFrameClosure && offsetof(Frame, places) == kFramePlaces &&
+              offsetof(Frame, string_proto) == kFrameStringProto && offsetof(Frame, char_code_at) == kFrameCharCodeAt);
 
 struct Asm {
     std::vector<uint8_t> b;
@@ -156,6 +158,10 @@ struct Asm {
     void testByte(int base, int32_t disp, uint8_t imm) { rex(false, 0, base); u8(0xF6); mem(0, base, disp); u8(imm); }
     void testImm32(int r, uint32_t imm) { rex(false, 0, r); u8(0xF7); modrr(0, r); u32(imm); }
     void subMem32Imm8(int base, int32_t disp, int8_t imm) { rex(false, 0, base); u8(0x83); mem(5, base, disp); u8(static_cast<uint8_t>(imm)); }
+    void addMem32Imm8(int base, int32_t disp, int8_t imm) { rex(false, 0, base); u8(0x83); mem(0, base, disp); u8(static_cast<uint8_t>(imm)); }
+    void cmpMem32Imm8(int base, int32_t disp, int8_t imm) { rex(false, 0, base); u8(0x83); mem(7, base, disp); u8(static_cast<uint8_t>(imm)); }
+    // The 16 bits at [base + index * 2] (none of them past rdi)
+    void load16At(int dst, int base, int index) { u8(0x0F); u8(0xB7); u8(static_cast<uint8_t>(0x04 | (dst << 3))); u8(static_cast<uint8_t>(0x40 | (index << 3) | base)); }
     void cmpByte(int base, int32_t disp, uint8_t imm) { rex(false, 0, base); u8(0x80); mem(7, base, disp); u8(imm); }
     void cmp32Imm(int r, uint32_t imm) { rex(false, 0, r); u8(0x81); modrr(7, r); u32(imm); }
     void sub64(int dst, int src) { rex(true, src, dst); u8(0x29); modrr(src, dst); }
@@ -770,6 +776,16 @@ private:
         a_.shift64Imm(5, RAX, 16);
         a_.cmpByte(RAX, layout_.cls, layout_.array);
         slow.push_back(a_.jcc(NE));
+        wholeIndex(key, slow);
+        a_.load(RSI, RAX, layout_.elements);
+        a_.load(RDX, RAX, layout_.elements + 8);
+        a_.sub64(RDX, RSI);
+        a_.shift64Imm(5, RDX, 3);
+        a_.cmp(RCX, RDX);   // (unsigned: a negative one is past the end too)
+        slow.push_back(a_.jcc(AE));
+    }
+    // rcx = register key, a whole number.
+    void wholeIndex(uint32_t key, std::vector<size_t>& slow) {
         const Known* k = known(key);
         if (k && k->bits != 0) {
             a_.mov(RCX, k->g);
@@ -792,12 +808,123 @@ private:
             slow.push_back(a_.jcc(P));
             slow.push_back(a_.jcc(NE));
         }
-        a_.load(RSI, RAX, layout_.elements);
-        a_.load(RDX, RAX, layout_.elements + 8);
-        a_.sub64(RDX, RSI);
-        a_.shift64Imm(5, RDX, 3);
-        a_.cmp(RCX, RDX);   // (unsigned: a negative one is past the end too)
+    }
+    void payload(int g) {
+        a_.shift64Imm(4, g, 16);
+        a_.shift64Imm(5, g, 16);
+    }
+    // Register d about to be written: the string it holds, if any, let go of (rdx used).
+    // Its last holder: the helper's, to free it. The last thing that may be `slow`. (In
+    // place, a callee's registers hold no strings: see inlineCall.)
+    void dropRegister(uint32_t d, std::vector<size_t>& slow) {
+        if (in_place_ || !layout_.strings) return plainRegister(d, slow);
+        if (isPlain(d)) return;
+        a_.load(RDX, RBX, reg(d));
+        a_.cmp(RDX, R14);
+        const size_t plain = a_.jcc(B);
+        payload(RDX);
+        a_.test64(RDX, RDX);
+        const size_t none = a_.jcc(E);
+        a_.cmpMem32Imm8(RDX, 0, 1);
+        slow.push_back(a_.jcc(E));
+        a_.subMem32Imm8(RDX, 0, 1);
+        a_.bind(plain, a_.pos());
+        a_.bind(none, a_.pos());
+    }
+    // rax, any value, into register d: a string's holders counted.
+    void putValue(uint32_t d, std::vector<size_t>& slow) {
+        if (in_place_ || !layout_.strings) {
+            a_.cmp(RAX, R14);
+            slow.push_back(a_.jcc(AE));
+            plainRegister(d, slow);
+            a_.store(RBX, reg(d), RAX);
+            forget(d);
+            return;
+        }
+        a_.cmpMem(RAX, RBX, reg(d));   // (there already, as it is each time round a loop)
+        const size_t same = a_.jcc(E);
+        dropRegister(d, slow);
+        a_.cmp(RAX, R14);
+        const size_t plain = a_.jcc(B);
+        a_.mov(RDX, RAX);
+        payload(RDX);
+        a_.test64(RDX, RDX);
+        const size_t none = a_.jcc(E);
+        a_.addMem32Imm8(RDX, 0, 1);
+        a_.bind(plain, a_.pos());
+        a_.bind(none, a_.pos());
+        a_.store(RBX, reg(d), RAX);
+        a_.bind(same, a_.pos());
+        forget(d);
+    }
+    // rcx, a count, into register d.
+    void putCount(uint32_t d, std::vector<size_t>& slow) {
+        dropRegister(d, slow);
+        a_.xorpd(XMM0, XMM0);
+        a_.cvtsi2sd64(XMM0, RCX);
+        a_.storeX(RBX, reg(d), XMM0);
+        forget(d);
+    }
+    // rcx = how long the string rax points to is. (rax kept.)
+    void textLength(std::vector<size_t>& slow) {
+        a_.test64(RAX, RAX);
+        slow.push_back(a_.jcc(E));
+        a_.load(RCX, RAX, layout_.text_base);
+        a_.test64(RCX, RCX);
+        const size_t part = a_.jcc(NE);
+        a_.testByte(RAX, layout_.text, 1);   // (a u16string's first bit: its characters elsewhere)
+        const size_t far = a_.jcc(NE);
+        a_.load32(RCX, RAX, layout_.text);
+        a_.alu32Imm(4, RCX, 0xFE);
+        a_.shiftImm(5, RCX, 1);
+        const size_t near = a_.jmp();
+        a_.bind(far, a_.pos());
+        a_.load(RCX, RAX, layout_.text + 8);
+        const size_t done = a_.jmp();
+        a_.bind(part, a_.pos());
+        a_.load32(RCX, RAX, layout_.text_len);
+        a_.bind(near, a_.pos());
+        a_.bind(done, a_.pos());
+    }
+    // rsi = where the characters of the string rax points to are. (rax lost.)
+    void textStart() {
+        a_.load(RSI, RAX, layout_.text_base);
+        a_.xor64(RDX, RDX);
+        a_.test64(RSI, RSI);
+        const size_t whole = a_.jcc(E);
+        a_.load32(RDX, RAX, layout_.text_off);
+        a_.mov(RAX, RSI);
+        a_.bind(whole, a_.pos());
+        a_.lea(RSI, RAX, layout_.text + 2);
+        a_.testByte(RAX, layout_.text, 1);
+        const size_t near = a_.jcc(E);
+        a_.load(RSI, RAX, layout_.text + 16);
+        a_.bind(near, a_.pos());
+        a_.add64(RSI, RDX);
+        a_.add64(RSI, RDX);
+    }
+    // s.charCodeAt(i), its own, at a whole number within the string (OpCall).
+    bool charCodeAt(const uint32_t* o, uint32_t pc) {
+        std::vector<size_t> slow;
+        a_.load(RAX, RBX, reg(o[2]));
+        a_.cmpMem(RAX, R12, kFrameCharCodeAt);
+        slow.push_back(a_.jcc(NE));
+        wholeIndex(o[4], slow);
+        a_.mov(RDX, RCX);
+        a_.load(RAX, RBX, reg(o[3]));
+        a_.mov(RCX, RAX);
+        a_.shift64Imm(5, RCX, 48);
+        a_.cmp32Imm(RCX, kTagString);
+        slow.push_back(a_.jcc(NE));
+        payload(RAX);
+        textLength(slow);
+        a_.cmp(RDX, RCX);   // (unsigned: a negative one too)
         slow.push_back(a_.jcc(AE));
+        a_.mov(RCX, RDX);
+        textStart();
+        a_.load16At(RCX, RSI, RCX);
+        putCount(o[1], slow);
+        return orOut(slow, helpers_.call, pc);
     }
     // Register g mustn't hold a string or a hole. (`by`: a register to use.)
     void plainElement(int g, int by, std::vector<size_t>& slow) {
@@ -979,17 +1106,19 @@ private:
         a_.cmpByte(RSI, layout_.initialized, 0);
         slow.push_back(a_.jcc(E));
         a_.load(RAX, RSI, layout_.value);
-        a_.cmp(RAX, R14);
-        slow.push_back(a_.jcc(AE));
-        plainRegister(d, slow);
         if (self) {
+            a_.cmp(RAX, R14);
+            slow.push_back(a_.jcc(AE));
+            plainRegister(d, slow);
             plainRegister(*self, slow);
             a_.movImm(RCX, kUndefined);
+            a_.store(RBX, reg(d), RAX);
+            a_.store(RBX, reg(*self), RCX);
+            forget(d);
+            forget(*self);
+        } else {
+            putValue(d, slow);
         }
-        a_.store(RBX, reg(d), RAX);
-        if (self) a_.store(RBX, reg(*self), RCX);
-        forget(d);
-        if (self) forget(*self);
         if (in_place_) {
             keeps_ = true;
             exits_here_.insert(exits_here_.end(), slow.begin(), slow.end());
@@ -1003,14 +1132,46 @@ private:
         const bool known = layout_.props && caches_.get && o[3] < caches_.gets;
         if (!known) return in_place_ ? false : callOut(helpers_.get_named, pc);
         if (!in_place_ && !helpers_.get_named) return false;
-        std::vector<size_t> slow;
+        std::vector<size_t> slow, done;
+        const bool length = o[3] < caches_.lengths.size() && caches_.lengths[o[3]];
         a_.load(RAX, RBX, reg(o[2]));
         a_.mov(RCX, RAX);
         a_.shift64Imm(5, RCX, 48);
         a_.cmp32Imm(RCX, kTagObject);
-        slow.push_back(a_.jcc(NE));
-        a_.shift64Imm(4, RAX, 16);
-        a_.shift64Imm(5, RAX, 16);
+        if (layout_.strings) {
+            const size_t object = a_.jcc(E);
+            a_.cmp32Imm(RCX, kTagString);
+            slow.push_back(a_.jcc(NE));
+            size_t have = 0;
+            if (length) {
+                payload(RAX);
+                textLength(slow);
+                putCount(o[1], slow);
+                done.push_back(a_.jmp());
+            } else {   // (a method: String.prototype's, by the cache as an object's)
+                a_.load(RAX, R12, kFrameStringProto);
+                a_.test64(RAX, RAX);
+                slow.push_back(a_.jcc(E));
+                have = a_.jmp();
+            }
+            a_.bind(object, a_.pos());
+            payload(RAX);
+            if (!length) a_.bind(have, a_.pos());
+        } else {
+            slow.push_back(a_.jcc(NE));
+            payload(RAX);
+        }
+        if (length) {   // (an array's is never a property)
+            a_.cmpByte(RAX, layout_.cls, layout_.array);
+            const size_t other = a_.jcc(NE);
+            a_.load(RCX, RAX, layout_.elements + 8);
+            a_.load(RSI, RAX, layout_.elements);
+            a_.sub64(RCX, RSI);
+            a_.shift64Imm(5, RCX, 3);
+            putCount(o[1], slow);
+            done.push_back(a_.jmp());
+            a_.bind(other, a_.pos());
+        }
         a_.movImm(RSI, reinterpret_cast<uint64_t>(static_cast<const char*>(caches_.get) + static_cast<size_t>(o[3]) * static_cast<size_t>(layout_.cache_size)));
         // Its shape, and nothing to be made later.
         const auto sameShape = [&](int32_t cache_field) {
@@ -1042,7 +1203,7 @@ private:
         sameShape(layout_.cache_up2);
         a_.bind(own, a_.pos());
         a_.bind(first, a_.pos());
-        // Its value at the slot: not an accessor's, nor a string (a count to take).
+        // Its value at the slot: not an accessor's.
         a_.load32(RCX, RSI, layout_.cache_slot);
         a_.shift64Imm(4, RCX, 5);
         a_.load(RDX, RAX, layout_.obj_values);
@@ -1050,11 +1211,8 @@ private:
         a_.testByte(RDX, static_cast<int32_t>(offsetof(Property, flags)), kAccessor);
         slow.push_back(a_.jcc(NE));
         a_.load(RAX, RDX, static_cast<int32_t>(offsetof(Property, value)));
-        a_.cmp(RAX, R14);
-        slow.push_back(a_.jcc(AE));
-        plainRegister(o[1], slow);
-        a_.store(RBX, reg(o[1]), RAX);
-        forget(o[1]);
+        putValue(o[1], slow);
+        for (const size_t j : done) a_.bind(j, a_.pos());
         if (in_place_) {
             keeps_ = true;
             exits_here_.insert(exits_here_.end(), slow.begin(), slow.end());
@@ -1249,6 +1407,9 @@ private:
                     exits_here_.clear();
                     releases_here_.clear();
                 }
+                if (!in_place_ && layout_.strings && helpers_.call && o[5] == 1 &&
+                    std::binary_search(caches_.char_code_at.begin(), caches_.char_code_at.end(), pc))
+                    return charCodeAt(o, pc);
                 return callOut(helpers_.call, pc);
             }
             case OpNew: return callOut(helpers_.make, pc);

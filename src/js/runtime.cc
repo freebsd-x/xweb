@@ -248,6 +248,7 @@ Shape* Shape::with(const PropertyKey& key, size_t hash, bool prototype) {
     (void)Object::keyHash(s->key_);
     s->count_ = count_ + 1;
     s->symbol_keys_ = symbol_keys_ || key.symbol != nullptr;
+    s->digit_keys_ = digit_keys_ || (!key.isSymbol() && !key.name.empty() && key.name[0] >= u'0' && key.name[0] <= u'9');
     next_.emplace_back(hash, std::move(s));
     // Many ways on: found by hash, not one by one.
     if (next_.size() > 16 && next_idx_.size() < next_.size() * 2) {

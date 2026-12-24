@@ -36,6 +36,8 @@ struct Frame {
     void* ctx = nullptr;              // what the helpers work with (vm.cc's)
     const void* closure = nullptr;    // the running function's scopes
     const uint64_t* places = nullptr; // Runtime::place_gen
+    const void* string_proto = nullptr;            // String.prototype
+    uint64_t char_code_at = 0xFFFBull << 48;       // its charCodeAt as made, a Value's bits (none: a hole's)
 };
 
 // Instructions done by a call out (vm.cc): each the interpreter's fast path alone, for an
@@ -84,6 +86,10 @@ struct Layout {
     bool props = false;
     int32_t obj_shape = 0, obj_values = 0, obj_later = 0, obj_proto = 0;   // in an Object
     int32_t obj_html_dda = -1;   // its byte saying it's document.all (false as a boolean), if known
+    // A string's characters, in what its Value points to (its count of holders first): a
+    // u16string's (`text`), or part of another's (`base`, if any). `strings`: known.
+    bool strings = false;
+    int32_t text = 0, text_base = 0, text_off = 0, text_len = 0;
     int32_t cache_shape = 0, cache_up1 = 0, cache_up2 = 0, cache_depth = 0, cache_slot = 0, cache_size = 0;
 };
 
@@ -92,6 +98,8 @@ struct Layout {
 struct Caches {
     const void* get = nullptr;
     size_t gets = 0;
+    std::vector<uint8_t> lengths = {};             // per property read: it's of `length`
+    std::vector<uint32_t> char_code_at = {};       // the OpCalls of a method so named, in order
 };
 
 // A call whose function has always been the same small one that works on its registers

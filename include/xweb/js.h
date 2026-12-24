@@ -78,6 +78,13 @@ public:
     bool operator==(const JSString& o) const noexcept { return r_ == o.r_; }
     bool operator!=(const JSString& o) const noexcept { return r_ != o.r_; }
 
+    // Where the machine code finds a string's characters (jit.cc), from its Rep on: the count
+    // of its holders is first.
+    struct Places {
+        int32_t text, base, off, len;
+    };
+    static Places places() noexcept;
+
 private:
     friend class Value;
     struct Rep {
@@ -328,6 +335,9 @@ public:
     // Whether any of its keys is a symbol (the collector marks those; when none is, it
     // needn't list the keys at all).
     [[nodiscard]] bool symbolKeys() const noexcept { return symbol_keys_; }
+    // Whether any may be an index (it begins with a digit): when none is, an array's end
+    // or hole needn't be looked for in what the array inherits.
+    [[nodiscard]] bool digitKeys() const noexcept { return digit_keys_; }
     // (A page's big prototypes and the like have hundreds: past this many keys an object
     // holds its own, and no lookup on it or through it is remembered.)
     static constexpr uint32_t kMaxKeys = 1024;
@@ -339,7 +349,7 @@ private:
     Shape* parent_ = nullptr;
     PropertyKey key_;     // the last added
     uint32_t count_ = 0;
-    bool symbol_keys_ = false;
+    bool symbol_keys_ = false, digit_keys_ = false;
     // Its keys in order, and an index of them when there are many: made when first asked.
     // Shared along a line of shapes, each one more key: each shape's are the first
     // count_, and the one at the line's end adds its own to it (an object with n keys,

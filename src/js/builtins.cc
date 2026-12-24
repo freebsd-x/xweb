@@ -713,20 +713,26 @@ std::u16string uriEncode(Runtime& rt, const std::u16string& s, const char* keep)
             if (i + 1 >= s.size() || s[i + 1] < 0xDC00 || s[i + 1] > 0xDFFF) rt.throwError("URIError", "malformed URI sequence");
             cp = 0x10000 + ((c - 0xD800) << 10) + (s[++i] - 0xDC00);
         }
-        const std::string bytes = utf8(std::u16string(1, static_cast<char16_t>(0)).empty() ? u"" : u"");
-        std::u16string one;
-        if (cp >= 0x10000) {
-            one += static_cast<char16_t>(0xD800 + ((cp - 0x10000) >> 10));
-            one += static_cast<char16_t>(0xDC00 + ((cp - 0x10000) & 0x3FF));
-        } else {
-            one += static_cast<char16_t>(cp);
-        }
-        (void)bytes;
-        for (unsigned char b : utf8(one)) {
+        const auto byte = [&](char32_t b) {
             out += u'%';
-            out += static_cast<char16_t>(hex[b >> 4]);
+            out += static_cast<char16_t>(hex[(b >> 4) & 15]);
             out += static_cast<char16_t>(hex[b & 15]);
+        };
+        if (cp < 0x80) {
+            byte(cp);
+            continue;
         }
+        if (cp < 0x800) {
+            byte(0xC0 | (cp >> 6));
+        } else if (cp < 0x10000) {
+            byte(0xE0 | (cp >> 12));
+            byte(0x80 | ((cp >> 6) & 0x3F));
+        } else {
+            byte(0xF0 | (cp >> 18));
+            byte(0x80 | ((cp >> 12) & 0x3F));
+            byte(0x80 | ((cp >> 6) & 0x3F));
+        }
+        byte(0x80 | (cp & 0x3F));
     }
     return out;
 }
