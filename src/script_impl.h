@@ -1328,8 +1328,62 @@ struct PageScript::Impl {
     std::function<std::optional<std::string>(const std::string&)> source;
     std::vector<const Node*> ran;   // each script runs once
 
-    // `scope`: a blank frame's window, for a script in its document.
-    void runScript(Node* s, Object* scope = nullptr) {
+    // Scripts a script added with `async = false`: fetched at once, run in the order they
+    // were added, each document's its own (RequireJS sets it so for Naver search, whose
+    // shared.js needs what the far bigger ui.js before it defines). One that fails has its
+    // error event in its turn.
+    struct OrderedScript {
+        Node* s;
+        std::string url;
+        const Node* root;   // a blank frame's document; null: the page's
+        bool here = false;
+        std::optional<std::string> body;
+    };
+    std::deque<std::shared_ptr<OrderedScript>> ordered;
+    std::unordered_set<const Node*> running_ordered;   // the documents runOrdered is at
+    static const Node* topOf(const Node* n) {
+        while (n->parent) n = n->parent;
+        return n;
+    }
+    bool isOrdered(const Node* s) const { return !s->attr("async") && in_order.count(s); }
+    bool orderedWaiting(const Node* root) const {
+        return std::any_of(ordered.begin(), ordered.end(), [&](const auto& o) { return o->root == root; });
+    }
+
+    // Those of a document whose turn has come.
+    void runOrdered(const Node* root) {
+        if (!running_ordered.insert(root).second) return;   // (from one of them: the loop below goes on to it)
+        for (;;) {
+            const auto it = std::find_if(ordered.begin(), ordered.end(), [&](const auto& o) { return o->root == root; });
+            if (it == ordered.end() || !(*it)->here) break;
+            const std::shared_ptr<OrderedScript> o = *it;
+            ordered.erase(it);
+            runFetched(o->s, std::move(o->body), o->url, root);
+        }
+        running_ordered.erase(root);
+    }
+
+    // A script that's been fetched on its own (none: it failed). `root`: a blank frame's
+    // document, if it's in one.
+    void runFetched(Node* s, std::optional<std::string> body, const std::string& url, const Node* root) {
+        rt.setStepBudget(kTaskBudget);
+        Object* scope = root ? frameScopeOf(root) : nullptr;
+        if (!body || (root && !scope)) {
+            task([&] { fire(s, u"error", false, false); });
+        } else if (scope) {
+            runScriptCode(s, std::move(*body), url, scope);
+        } else {
+            const bool was = std::exchange(late_script, true);
+            runScriptCode(s, std::move(*body), url);
+            late_script = was;
+        }
+        drainMicrotasks();   // (what it changed, it's said so itself)
+        if (!root) load_scripts.erase(s);
+    }
+
+    // `scope`: a blank frame's window, for a script in its document. `added`: a script put
+    // it in the page, it didn't come with it.
+    void runScript(Node* s, Object* scope = nullptr, bool added = false) {
         if (std::find(ran.begin(), ran.end(), s) != ran.end() || !runnable(s)) {
             load_scripts.erase(s);
             return;
@@ -1338,8 +1392,9 @@ struct PageScript::Impl {
         if (scope && isModule(s)) return;   // (not in frames yet)
         if (const std::string* src = s->attr("src")) {
             const std::string url = resolveUrl(host.base, *src);
+            const bool in_turn = added && isOrdered(s);
             if (scope) {
-                fetchFrameScript(s, url, {});
+                fetchFrameScript(s, url, {}, in_turn);
                 return;
             }
             if (const auto w = waited.find(url); w != waited.end()) {
@@ -1350,6 +1405,10 @@ struct PageScript::Impl {
                 return;
             }
             std::optional<std::string> got = source ? source(url) : std::nullopt;
+            if (got && in_turn && orderedWaiting(nullptr)) {
+                ordered.push_back(std::make_shared<OrderedScript>(OrderedScript{s, url, nullptr, true, std::move(got)}));
+                return;
+            }
             if (got) {
                 load_scripts.erase(s);
                 runScriptCode(s, std::move(*got), url);
@@ -1360,18 +1419,11 @@ struct PageScript::Impl {
             if (host.fetch_script && pending_script_fetches < kMaxPendingScriptFetches) {
                 ++pending_script_fetches;
                 const std::string* cs = s->attr("charset");
-                host.fetch_script(url, isModule(s) ? std::string("utf-8") : cs ? *cs : std::string{}, isModule(s), [this, s, url](std::optional<std::string> body) {
+                const auto turn = in_turn ? std::make_shared<OrderedScript>(OrderedScript{s, url, nullptr, false, {}}) : nullptr;
+                if (turn) ordered.push_back(turn);
+                host.fetch_script(url, isModule(s) ? std::string("utf-8") : cs ? *cs : std::string{}, isModule(s), [this, s, url, turn](std::optional<std::string> body) {
                     --pending_script_fetches;
-                    rt.setStepBudget(kTaskBudget);
-                    if (!body) {
-                        task([&] { fire(s, u"error", false, false); });
-                    } else {
-                        const bool was = std::exchange(late_script, true);
-                        runScriptCode(s, std::move(*body), url);
-                        late_script = was;
-                    }
-                    drainMicrotasks();   // (what it changed, it's said so itself)
-                    load_scripts.erase(s);
+                    fetched(s, std::move(body), url, nullptr, turn);
                 });
                 return;
             }
@@ -1382,28 +1434,36 @@ struct PageScript::Impl {
         runScriptCode(s, s->textContent(), scope ? "inline script (frame)" : "inline script", scope);
     }
 
+    // One's here: run now, or in its turn.
+    void fetched(Node* s, std::optional<std::string> body, const std::string& url, const Node* root, const std::shared_ptr<OrderedScript>& turn) {
+        if (!turn) {
+            runFetched(s, std::move(body), url, root);
+            return;
+        }
+        turn->here = true;
+        turn->body = std::move(body);
+        runOrdered(root);
+    }
+
     static constexpr int kMaxPendingScriptFetches = 64;
     int pending_script_fetches = 0;
 
     // A blank frame's external script: fetched, run if its document still has a window by
     // then, and then `then`.
-    void fetchFrameScript(Node* s, const std::string& url, std::function<void()> then) {
+    void fetchFrameScript(Node* s, const std::string& url, std::function<void()> then, bool in_turn = false) {
         if (!host.fetch_script || pending_script_fetches >= kMaxPendingScriptFetches) {
             fire(s, u"error", false, false);
             if (then) then();
             return;
         }
         ++pending_script_fetches;
-        const Node* root = s;
-        while (root->parent) root = root->parent;
+        const Node* root = topOf(s);
+        const auto turn = in_turn ? std::make_shared<OrderedScript>(OrderedScript{s, url, root, false, {}}) : nullptr;
+        if (turn) ordered.push_back(turn);
         const std::string* cs = s->attr("charset");
-        host.fetch_script(url, cs ? *cs : std::string{}, false, [this, s, url, root, then = std::move(then)](std::optional<std::string> body) {
+        host.fetch_script(url, cs ? *cs : std::string{}, false, [this, s, url, root, turn, then = std::move(then)](std::optional<std::string> body) {
             --pending_script_fetches;
-            rt.setStepBudget(kTaskBudget);
-            Object* scope = frameScopeOf(root);
-            if (!body || !scope) task([&] { fire(s, u"error", false, false); });
-            else runScriptCode(s, std::move(*body), url, scope);
-            drainMicrotasks();
+            fetched(s, std::move(body), url, root, turn);
             if (then) then();
         });
     }
@@ -1494,7 +1554,7 @@ struct PageScript::Impl {
             runFrameScripts(std::make_shared<const std::vector<Node*>>(std::move(found)), 0, top);
             return;
         }
-        for (Node* s : found) runScript(s, scope);
+        for (Node* s : found) runScript(s, scope, true);
     }
     // A stylesheet's <link> (or a style's preload) put in the page for a sheet that's
     // here already: its "load" as a task, as from a cache (React waits on it).

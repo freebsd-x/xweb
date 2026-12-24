@@ -927,6 +927,60 @@ TEST(Script, InsertedScriptsAreFetchedAndRun) {
     EXPECT_EQ(p.console, "log:inserted\nlog:chunk ran number\nlog:load true\nlog:error event\n");
 }
 
+// Added with async = false, they run in the order they were added, whichever comes first,
+// and one that fails doesn't hold up the rest; others run as they come. (Naver search: none
+// of its results' scripts started, shared.js having run before the ui.js it needs.)
+TEST(Script, AddedScriptsRunInOrderWhenAskedTo) {
+    for (const bool framed : {false, true}) {
+        auto doc = parseHtml(std::string("<body><iframe></iframe><script>const d = ") + (framed ? "document.querySelector('iframe').contentDocument" : "document") + R"(;
+            window.add = (name, order) => {
+              const s = d.createElement('script');
+              s.async = true;
+              if (order === 'attr') { s.async = false; s.setAttribute('async', ''); }
+              else if (order) s.async = false;
+              s.src = name + '.js';
+              s.onload = () => console.log('load ' + name);
+              s.onerror = () => console.log('error ' + name);
+              d.body.appendChild(s);
+            };
+            add('a', true); add('bad', true); add('b', true); add('free', false); add('attr', 'attr');</script>)");
+        std::string console;
+        std::vector<std::pair<std::string, std::function<void(std::optional<std::string>)>>> asked;
+        PageScript::Host host;
+        host.url = host.base = "https://example.org/";
+        host.console = [&](std::string_view, const std::string& text) { console += text + "|"; };
+        host.fetch_script = [&](const std::string& url, const std::string&, bool, std::function<void(std::optional<std::string>)> done) {
+            asked.emplace_back(url.substr(20), std::move(done));
+        };
+        PageScript script(*doc, host);
+        script.run([](const std::string&) { return std::nullopt; });
+        const auto come = [&](const std::string& name) {
+            for (size_t i = 0; i < asked.size(); ++i) {
+                if (asked[i].first != name + ".js") continue;
+                const auto done = std::move(asked[i].second);
+                asked.erase(asked.begin() + i);
+                // (b adds one more, which has its turn after it.)
+                done(name == "bad" ? std::nullopt : std::optional<std::string>("top.console.log('" + name + "');" + (name == "b" ? "top.add('c', true);" : "")));
+                return;
+            }
+            ADD_FAILURE() << name << " wasn't asked for";
+        };
+        EXPECT_EQ(asked.size(), 5u);   // all at once
+        come("b");
+        come("bad");
+        EXPECT_EQ(console, "") << framed;
+        come("free");
+        come("attr");
+        EXPECT_EQ(console, "free|load free|attr|load attr|") << framed;
+        console.clear();
+        come("a");
+        EXPECT_EQ(console, "a|load a|error bad|b|load b|") << framed;
+        console.clear();
+        come("c");
+        EXPECT_EQ(console, "c|load c|") << framed;
+    }
+}
+
 TEST(Script, NodesCompareByWhatTheyAre) {
     Page p(R"(<body><div id=a class=x title=t><b>hi</b></div><div title=t class=x><b>hi</b></div><div class=x><b>ho</b></div><script>
         const [a, b, c] = document.querySelectorAll('body > div');
