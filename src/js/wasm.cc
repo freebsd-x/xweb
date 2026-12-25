@@ -399,12 +399,17 @@ int64_t Memory::grow(uint64_t delta) {
     const uint64_t old = pages();
     const uint64_t limit = std::min(max.value_or(kMaxPages), kMaxPages);
     if (delta > limit || old + delta > limit) return -1;
-    if (delta) {
-        try {
-            data->bytes.resize((old + delta) * kPage, 0);
-        } catch (...) {
-            return -1;
-        }
+    try {
+        // (The buffer there was is detached, even when nothing's added: by that, code that
+        // kept a view of it knows to make another. wasm-bindgen's, in Rapier.)
+        auto next = std::make_shared<BufferData>();
+        if (delta) data->bytes.resize((old + delta) * kPage, 0);
+        next->bytes = std::move(data->bytes);
+        data->bytes = {};
+        data->detached = true;
+        data = std::move(next);
+    } catch (...) {
+        return -1;
     }
     return static_cast<int64_t>(old);
 }

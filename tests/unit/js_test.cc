@@ -1051,6 +1051,11 @@ TEST(Js, WebAssemblyObjects) {
     EXPECT_EQ(run("const m = new WebAssembly.Memory({ initial: 1, maximum: 3 }); const b = m.buffer;"
                   "[b.byteLength, m.grow(1), m.buffer.byteLength, m.buffer === b, m.buffer === m.buffer].join()"),
               "65536,1,131072,false,true");
+    // Grown, by nothing too, the buffer there was is detached, and so are views of it.
+    EXPECT_EQ(run("const m = new WebAssembly.Memory({ initial: 1, maximum: 3 }); const u = new Uint8Array(m.buffer), b = m.buffer; u[5] = 7; m.grow(1);"
+                  "const v = new Uint8Array(m.buffer), c = m.buffer; const at = [u.byteLength, b.byteLength, v[5], v.length]; m.grow(0);"
+                  "at.concat(v.length, c === m.buffer, new Uint8Array(m.buffer)[5]).join()"),
+              "0,0,7,131072,0,false,7");
     EXPECT_EQ(run("const m = new WebAssembly.Memory({ initial: 1, maximum: 1 }); let r; try { m.grow(1); } catch (e) { r = e.name; } r"), "RangeError");
     EXPECT_EQ(run("const g = new WebAssembly.Global({ value: 'i64', mutable: true }, 5n); g.value = 7n;"
                   "const f = new WebAssembly.Global({ value: 'f32' }, 1.1);"

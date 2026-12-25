@@ -251,6 +251,21 @@ void PageScript::Impl::runWorker(std::shared_ptr<Inbox> parent, std::shared_ptr<
         }
     };
     // Text on its canvases: drawn by the page's thread, which has the fonts.
+    // (And pictures' files, by the page's decoders.)
+    h.decode_image = [toParent, own, parent](const std::string& bytes, const std::string& type) -> std::shared_ptr<const Raster> {
+        auto answer = std::make_shared<std::promise<std::shared_ptr<const Raster>>>();
+        auto got = answer->get_future();
+        toParent([=](Impl& p) { answer->set_value(p.host.decode_image ? p.host.decode_image(bytes, type) : nullptr); });
+        while (got.wait_for(std::chrono::milliseconds(50)) != std::future_status::ready) {
+            if (own->stop) throw js::Terminated{"the worker was terminated"};
+            if (parent->stop) return nullptr;
+        }
+        try {
+            return got.get();
+        } catch (...) {
+            return nullptr;   // (its page went first)
+        }
+    };
     h.canvas_text = [toParent, own, parent](const std::string& text, const std::string& font, float scale, bool render) -> std::optional<Host::CanvasText> {
         auto answer = std::make_shared<std::promise<std::optional<Host::CanvasText>>>();
         auto got = answer->get_future();

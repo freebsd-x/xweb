@@ -31,7 +31,6 @@ struct WasmObject {
     std::shared_ptr<std::unordered_map<uint32_t, Object*>> funcs;
     Object* holder = nullptr;
     // A memory's: the size its current buffer was made for.
-    size_t buffer_size = SIZE_MAX;
 };
 
 WasmObject* wasmOf(const Value& v, WasmObject::Kind kind) {
@@ -507,15 +506,14 @@ void Runtime::installWebAssembly() {
         if (!w) rt.throwError("TypeError", "not a WebAssembly.Memory");
         return w;
     };
-    // Its bytes as an ArrayBuffer: the same one until it grows (then a new one; the old
-    // still sees the memory, as code that kept it expects to).
+    // Its bytes as an ArrayBuffer: the same one until it grows (then a new one, the old
+    // detached).
     getter(rt, memory_proto, u"buffer", [memoryArg](Runtime& rt, const Value& t, Args) {
         WasmObject* w = memoryArg(rt, t);
         Object* o = t.asObject();
-        if (o->slots.empty() || w->buffer_size != w->memory->data->bytes.size()) {
+        if (o->slots.empty() || o->slots[0].asObject()->rare().buffer != w->memory->data) {
             Object* b = rt.newArrayBuffer({});
             b->rare().buffer = w->memory->data;
-            w->buffer_size = w->memory->data->bytes.size();
             if (o->slots.empty()) o->slots.push_back(Value::object(b));
             else o->slots[0] = Value::object(b);
         }
