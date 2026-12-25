@@ -803,13 +803,19 @@ void PageScript::Impl::installDom() {
     // (The rest of HTMLMediaElement is the prelude's, on these.)
     // __xwebMedia(element, op, value): asks the browser; false if there's none to ask.
     // Full screen (the prelude's): ("ask"), ("leave"), ("show", element or null) and
-    // ("tell", element, event).
+    // ("tell", element or null for the document, event). The pointer held: ("lock"), ("unlock")
+    // and ("lockTo", element or null).
     method(rt.global(), u"__xwebFull", 3, [self](Runtime& rt, const Value&, Args a) {
         const std::string what = js::utf8(rt.toStringValue(arg(a, 0)));
         if (what == "ask" || what == "leave") return Value::boolean(self->host.full_screen && self->host.full_screen(what == "ask"));
         if (what == "may") return Value::boolean(static_cast<bool>(self->host.full_screen));
+        if (what == "lock" || what == "unlock") return Value::boolean(self->host.pointer_lock && self->host.pointer_lock(what == "lock"));
+        if (what == "lockTo") {
+            self->pointer.locked = arg(a, 1).isObject() ? self->thisElement(arg(a, 1)) : nullptr;
+            return Value::undefined();
+        }
         if (what == "tell") {
-            self->fire(self->thisElement(arg(a, 1)), *rt.toString(arg(a, 2)), true, false);
+            self->fire(arg(a, 1).isNull() ? self->doc.root() : self->thisElement(arg(a, 1)), *rt.toString(arg(a, 2)), true, false);
             return Value::undefined();
         }
         for (Node* n : self->full) n->full_screen = 0;

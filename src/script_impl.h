@@ -1415,6 +1415,7 @@ struct PageScript::Impl {
         bool placed = false;
         float x = 0, y = 0;            // in the window
         float moved_x = 0, moved_y = 0;
+        Node* locked = nullptr;        // requestPointerLock's: hears of everything
         Node* wanted = nullptr;        // setPointerCapture's
         Node* captured = nullptr;      // told that it has it
         bool aside = false;            // moves went elsewhere than to what's under it, since it was over `left`

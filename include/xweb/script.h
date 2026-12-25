@@ -202,6 +202,9 @@ public:
         // The page asks for the whole screen (requestFullscreen), or gives it back. False:
         // it may not have it (nobody has just clicked). Answered by fullScreenChanged().
         std::function<bool(bool on)> full_screen;
+        // The page asks to hold the pointer (requestPointerLock), or lets it go. As above,
+        // answered by pointerLockChanged(); then pointerMotion() tells how it moves.
+        std::function<bool(bool on)> pointer_lock;
     };
 
     PageScript(Document& doc, Host host);
@@ -255,6 +258,8 @@ public:
     void scrolled();
     // The window covers the screen now, or no longer does (its asking, or the user's Esc).
     void fullScreenChanged(bool on);
+    void pointerLockChanged(bool on);
+    void pointerMotion(float dx, float dy);
     // A frame's page asks for the whole screen: its <iframe> is what's to be on it.
     void frameFullScreen(Node* iframe);
     // Opens or closes a <details>, as clicking its summary does, and says so with "toggle".

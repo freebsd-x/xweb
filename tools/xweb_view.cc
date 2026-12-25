@@ -6003,6 +6003,34 @@ public:
         XApplication::windowSize(w, h);
         if (w > 0 && h > 0) windowResized(w, h);
     }
+    // The pointer's held for a page (or a frame's) that asked, or not any more; and how it moves.
+    void pointerHeld(bool on, bool by_page) {
+        const std::shared_ptr<Page> page = pointer_page_.lock();
+        if (!on) {
+            pointer_page_.reset();
+            if (!by_page) g_last_activation = {};   // (Esc: not held again before a click)
+        }
+        if (page && page->script) {
+            page->script->pointerLockChanged(on);
+            pageChanged(page);
+        } else if (on) {
+            XApplication::holdPointer(false);
+        }
+    }
+    void pointerMoved(float dx, float dy) {
+        const std::shared_ptr<Page> page = pointer_page_.lock();
+        if (!page || !page->script) return;
+        page->script->pointerMotion(dx / g_zoom, dy / g_zoom);
+        pageChanged(page);
+    }
+    void pageChanged(const std::shared_ptr<Page>& page) {
+        if (!dirtied(page)) return;
+        if (page.get() == node_->page()) node_->scriptChanged();
+        else node_->frameChanged();
+    }
+    std::weak_ptr<Page> pointer_page_;   // whose the held pointer is, or will be
+    bool let_go_ = false;                // it's the page letting go, not Esc
+
     // Whose page is shown ("youtube.com").
     [[nodiscard]] std::string siteShown() const {
         const std::shared_ptr<Page> page = node_->sharedPage();
@@ -6561,6 +6589,23 @@ private:
         host.forms = &page->forms;
         host.breathe = [] { XApplication::breathe(); };
         if (!frame && XApplication::isFullscreen()) XApplication::setFullscreen(false);   // (it was the last page's)
+        if (!frame) let_go_ = false;
+        if (!frame && XApplication::isPointerHeld()) XApplication::holdPointer(false);
+        // The pointer held: as the whole screen, but a page that let go of it itself may
+        // have it again without a click.
+        host.pointer_lock = [this, weak = std::weak_ptr<Page>(page), sandbox = frame ? frame->attr("sandbox") : nullptr](bool on) {
+            if (!on) {
+                let_go_ = true;
+                XApplication::post([] { XApplication::holdPointer(false); });
+                return true;
+            }
+            if (hidden_ || !pointer_page_.expired() || (sandbox && sandbox->find("allow-pointer-lock") == std::string::npos)) return false;
+            if (!let_go_ && std::chrono::steady_clock::now() - g_last_activation > std::chrono::seconds(5)) return false;
+            let_go_ = false;
+            pointer_page_ = weak;
+            XApplication::post([] { XApplication::holdPointer(true); });
+            return true;
+        };
         // The whole screen, for something on the page: only just after a click or a key, and
         // from a frame only when the page it's in lets it. (Esc always leaves: setOnShortcut.)
         host.full_screen = [this, weak = std::weak_ptr<Page>(page)](bool on) {
@@ -9599,7 +9644,7 @@ int webViewMain(int argc, char** argv) {
     static std::shared_ptr<TextWidget> full_text;
     static std::shared_ptr<FlexRow> full_box;
     static std::chrono::steady_clock::time_point full_until;
-    full_text = std::make_shared<TextWidget>("", 15);
+    full_text = std::make_shared<TextWidget>("", textSize(TextRole::Body));
     full_box = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{full_text});
     full_box->setPadding(14);
     full_box->setBorderRadius(radius::card);
@@ -9656,6 +9701,19 @@ int webViewMain(int argc, char** argv) {
     XApplication::setDrawNeeded([] { return browser.drawNeeded(); });
     XApplication::setOnShown([](bool shown) { browser.setShown(shown); });
     XApplication::setOnResize([](int w, int h) { browser.windowResized(w, h); });
+    static std::chrono::steady_clock::time_point pointer_let_go{};
+    XApplication::setOnPointerHeld([](bool on) {
+        const bool by_page = browser.let_go_;
+        browser.pointerHeld(on, by_page);
+        if (!on && !by_page) pointer_let_go = std::chrono::steady_clock::now();
+        if (on) {
+            const std::string site = browser.siteShown();
+            full_text->setText((site.empty() ? "" : site + " \u00b7 ") + fbx::xkit::tr("Esc shows the pointer again"));
+            full_until = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+            XApplication::wakeIn(4050);
+        }
+        full_box->setVisibility(on);
+    }, [](float dx, float dy) { browser.pointerMoved(dx, dy); });
     XApplication::setOnFullscreen([tab_row, toolbar, close_find](bool on) {
         if (on && find_box->isVisible()) close_find();
         tab_row->setVisibility(!on);
@@ -9674,6 +9732,11 @@ int webViewMain(int argc, char** argv) {
         // The whole screen a page has: Esc gives it back, whatever the page makes of its keys.
         if (key.value_a_ == kEsc && XApplication::isFullscreen()) {
             XApplication::setFullscreen(false);
+            return true;
+        }
+        // (The Esc the pointer was let go by: the desktop's, not the page's.)
+        if (key.value_a_ == kEsc && std::chrono::steady_clock::now() - pointer_let_go < std::chrono::milliseconds(500)) {
+            pointer_let_go = {};
             return true;
         }
         // Find on the page: Ctrl+F opens it (or goes back to it); in it, Enter is the next

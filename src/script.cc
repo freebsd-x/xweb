@@ -2500,11 +2500,15 @@ void PageScript::setModifiers(uint32_t modifiers) { impl_->pointer.modifiers = m
 bool PageScript::pointerHeld() const { return impl_->pointer.buttons != 0; }
 
 bool PageScript::click(Node* target, float page_x, float page_y) {
+    // (While the pointer's held it isn't over anything: nothing there is clicked by it.)
+    const bool held = impl_->pointer.locked != nullptr;
+    if (held) target = impl_->pointer.locked;
     if (!target) return true;
-    return impl_->firePointer(target, u"click", true, page_x, page_y, impl_->pointer.buttons, nullptr, true);
+    return impl_->firePointer(target, u"click", true, page_x, page_y, impl_->pointer.buttons, nullptr, true) && !held;
 }
 
 bool PageScript::auxClick(Node* target, float page_x, float page_y) {
+    if (impl_->pointer.locked) target = impl_->pointer.locked;
     if (!target) return true;
     impl_->pointer_button = 1;
     const bool go_on = impl_->firePointer(target, u"auxclick", true, page_x, page_y, impl_->pointer.buttons, nullptr, true);
@@ -2513,6 +2517,7 @@ bool PageScript::auxClick(Node* target, float page_x, float page_y) {
 }
 
 bool PageScript::contextMenu(Node* target, float page_x, float page_y) {
+    if (impl_->pointer.locked) target = impl_->pointer.locked;
     if (!target) return true;
     impl_->pointer_button = 2;
     const bool go_on = impl_->firePointer(target, u"contextmenu", true, page_x, page_y, impl_->pointer.buttons, nullptr, true);
@@ -2522,6 +2527,7 @@ bool PageScript::contextMenu(Node* target, float page_x, float page_y) {
 
 bool PageScript::wheel(Node* target, float page_x, float page_y, float dx, float dy) {
     Impl& s = *impl_;
+    if (s.pointer.locked) target = s.pointer.locked;
     if (!target) return true;
     const float sy = s.scrolledAt(target);
     return s.fire(target, u"wheel", true, true, [&](Object* e) {
@@ -2594,6 +2600,8 @@ bool PageScript::pointerPressed(Node* target, bool down, float page_x, float pag
     const int bit = button == 1 ? 4 : button == 2 ? 2 : 1;
     const bool held = p.buttons & bit;
     p.buttons = down ? p.buttons | bit : p.buttons & ~bit;
+    const bool locked = p.locked != nullptr;
+    if (locked) target = p.locked;
     s.settleCapture(page_x, page_y);
     // Let go outside the page: whoever heard of the press hears of this.
     if (!down && (p.captured || (!target && held))) target = p.captured ? p.captured : s.doc.documentElement();
@@ -2606,6 +2614,7 @@ bool PageScript::pointerPressed(Node* target, bool down, float page_x, float pag
     }
     if (!p.buttons) p.wanted = nullptr;
     s.settleCapture(page_x, page_y);
+    if (locked) return false;   // (no text selected by it, nor anything focused)
     return go_on;
 }
 
@@ -2778,6 +2787,25 @@ void PageScript::fullScreenChanged(bool on) {
     Impl& s = *impl_;
     s.task([&] { s.callGlobal(u"__xwebFullChanged", {Value::boolean(on)}); });
     s.drainMicrotasks();
+}
+
+void PageScript::pointerLockChanged(bool on) {
+    Impl& s = *impl_;
+    s.task([&] { s.callGlobal(u"__xwebLockChanged", {Value::boolean(on)}); });
+    s.drainMicrotasks();
+}
+
+void PageScript::pointerMotion(float dx, float dy) {
+    Impl& s = *impl_;
+    Impl::Pointer& p = s.pointer;
+    if (!s.stillThere(p.locked)) return;
+    p.moved_x = dx;
+    p.moved_y = dy;
+    const float page_y = p.y + s.scrolledAt(p.locked);
+    s.pointer_button = -1;
+    for (const char16_t* t : {u"pointermove", u"mousemove"})
+        if (s.stillThere(p.locked)) s.firePointer(p.locked, t, true, p.x, page_y, p.buttons, nullptr, true);
+    s.pointer_button = 0;
 }
 
 void PageScript::frameFullScreen(Node* iframe) {
@@ -2958,6 +2986,7 @@ void PageScript::tick(bool draw) {
     }
     // What's on the full screen was taken out of the page.
     if (!s.full.empty() && !s.inDocument(s.full.front())) s.task([&] { s.callGlobal(u"__xwebFullGone", {}); });
+    if (s.pointer.locked && !s.inDocument(s.pointer.locked)) s.task([&] { s.callGlobal(u"__xwebLockGone", {}); });
     // XWEB_DEBUG_PERF: a timer or frame callback that held the page up, by its name and text.
     // (When it ended: by the page clock, and by the system one, "mono", to line it up
     // with an outside profiler's samples.)

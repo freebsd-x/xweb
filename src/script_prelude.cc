@@ -7817,6 +7817,44 @@ const char* const kScriptPrelude = R"JS(
           webkitExitFullscreen() { leave().catch(() => {}); }, webkitExitFullScreen() { leave().catch(() => {}); },
         });
       }
+
+      // The pointer held (looking around in 3D): asked for and given as the full screen is.
+      let locked = null, wanting = null;
+      const deny = (no, name, why) => queueMicrotask(() => { full('tell', null, 'pointerlockerror'); no(new DOMException(why, name)); });
+      const lockTo = (el) => { locked = el; full('lockTo', el); full('tell', null, 'pointerlockchange'); };
+      methodsOn(Element.prototype, {
+        requestPointerLock(options) {
+          return new Promise((ok, no) => {
+            if (!this.isConnected) return deny(no, 'WrongDocumentError', 'The root document of this element is not valid for pointer lock.');
+            if (locked) { if (locked !== this) lockTo(this); return ok(); }
+            if (wanting) return deny(no, 'InUseAttributeError', 'Another request is waiting.');
+            wanting = { el: this, ok, no };
+            if (full('lock')) return;
+            wanting = null;
+            deny(no, 'NotAllowedError', 'A user gesture is required to request Pointer Lock.');
+          });
+        },
+      });
+      methodsOn(D, { exitPointerLock() { if (locked) full('unlock'); } });
+      define(D, 'pointerLockElement', function () {
+        for (let el = locked; el; ) {
+          const root = el.getRootNode();
+          if (root === this) return el;
+          el = root instanceof ShadowRoot ? root.host : null;
+        }
+        return null;
+      });
+      for (const t of ['pointerlockchange', 'pointerlockerror'])
+        Object.defineProperty(D, 'on' + t, { value: null, writable: true, configurable: true, enumerable: true });
+      internal('__xwebLockChanged', (on) => {
+        const asked = wanting;
+        wanting = null;
+        if (on && asked && asked.el.isConnected) { lockTo(asked.el); asked.ok(); return; }
+        if (on) { if (!locked) full('unlock'); return; }
+        if (asked) deny(asked.no, 'NotAllowedError', 'The pointer could not be held.');
+        if (locked) lockTo(null);
+      });
+      internal('__xwebLockGone', () => { lockTo(null); full('unlock'); });
     }
     for (const k of ['fullscreenEnabled', 'fullscreen', 'pictureInPictureEnabled', 'wasDiscarded', 'prerendering']) on(k, function () { return false; });
     for (const k of ['fullscreenElement', 'pointerLockElement', 'pictureInPictureElement']) on(k, function () { return null; });
