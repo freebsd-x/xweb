@@ -9518,6 +9518,8 @@ int webViewMain(int argc, char** argv) {
             const auto note = [&](const std::string& text) {
                 auto t = std::make_shared<TextWidget>(text, textSize(TextRole::Body));
                 t->setColor(c.dim);
+                t->setWrap(true);   // (the longest was cut at the panel's edge)
+                t->setFixedSize(kLibraryWidth - 20, 0);
                 library_rows->addChild(t);
             };
             const auto small = [&](const std::string& text, float w, std::function<void()> act) {
