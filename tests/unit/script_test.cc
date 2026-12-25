@@ -1263,9 +1263,10 @@ TEST(Script, TimersDueBeforeAMessageRunBeforeIt) {
         let asked = false, draws = 0;
         const ask = (n) => { got.push(n); if (!asked) { asked = true; c.port1.postMessage(0); } };
         c.port2.onmessage = () => { asked = false; got.push('draw'); if (++draws === 2) console.log(got.join()); };
-        for (let n = 1; n <= 8; n++) setTimeout(() => ask(n), n);
+        // (Long enough off that the message is posted first, on a busy machine too.)
+        for (let n = 1; n <= 8; n++) setTimeout(() => ask(n), 100 + n);
         c.port1.postMessage(0);
-        spin(30);
+        spin(150);
         </script>)");
     for (int i = 0; i < 100 && p.script->busy(); ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
