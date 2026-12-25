@@ -1184,6 +1184,7 @@ public:
                 hit.node = const_cast<web::Node*>(b->node);
                 break;
             }
+        if (!hit.node) hit.node = f.page->doc->documentElement();   // (as in nodeAt)
         for (auto l = f.links.rbegin(); l != f.links.rend(); ++l)
             if (hit.x >= l->x && hit.x < l->x + l->w && hit.y >= l->y && hit.y < l->y + l->h) {
                 hit.link = web::resolveUrl(f.page->base, l->href);
@@ -1215,7 +1216,7 @@ public:
                     if (const web::ComputedStyle* st = f->styles->styleOf(b->node); st && (st->hidden || st->pointer_events_none)) continue;
                 return const_cast<web::Node*>(b->node);
             }
-        return nullptr;
+        return p->doc && x >= 0 && y >= 0 && x < f->w && y < f->h ? p->doc->documentElement() : nullptr;   // (as in nodeAt)
     }
     [[nodiscard]] std::shared_ptr<const std::unordered_map<std::string, std::string>> frameComputedStyle(const Page* p, const web::Node* n) const {
         const Frame* f = frameFor(p);
@@ -1758,6 +1759,9 @@ public:
                 todo.insert(todo.end(), n->children.rbegin(), n->children.rend());
             }
         }
+        // Where there's nothing (under a short page's end), the root element: a page that
+        // listens for clicks anywhere hears them there too.
+        if (!hit && page_ && page_->doc && page_x >= 0 && page_y >= 0 && page_x < laid_out_width_) return page_->doc->documentElement();
         return const_cast<web::Node*>(hit);
     }
 
