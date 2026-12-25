@@ -1066,16 +1066,23 @@ struct PageScript::Impl {
 
     // ── Events ──
 
+    // An event's fields are its own here, not its prototype's accessors as in browsers. A page
+    // may still give an event its own (React-like frameworks do, for currentTarget:
+    // daum.net's stopped at it), so they can be redefined; and what it put there stays.
+    void setEvent(Object* event, const char16_t* key, Value v) {
+        const js::Property* p = event->own(PropertyKey(key));
+        if (!p || p->flags == js::kDefaultFlags) rt.put(event, key, std::move(v), js::kDefaultFlags);
+    }
     Object* makeEvent(const std::u16string& type, bool bubbles, bool cancelable) {
         Object* e = rt.newObject(proto_event);
-        rt.put(e, u"type", Value::string(type), js::kEnumerable);
-        rt.put(e, u"bubbles", Value::boolean(bubbles), js::kEnumerable);
-        rt.put(e, u"cancelable", Value::boolean(cancelable), js::kEnumerable);
-        rt.put(e, u"defaultPrevented", Value::boolean(false), js::kEnumerable | js::kWritable);
-        rt.put(e, u"target", Value::null(), js::kEnumerable | js::kWritable);
-        rt.put(e, u"currentTarget", Value::null(), js::kEnumerable | js::kWritable);
-        rt.put(e, u"eventPhase", Value::number(0), js::kEnumerable | js::kWritable);
-        rt.put(e, u"timeStamp", Value::number(now()), js::kEnumerable);
+        rt.put(e, u"type", Value::string(type), js::kEnumerable | js::kConfigurable);
+        rt.put(e, u"bubbles", Value::boolean(bubbles), js::kEnumerable | js::kConfigurable);
+        rt.put(e, u"cancelable", Value::boolean(cancelable), js::kEnumerable | js::kConfigurable);
+        rt.put(e, u"defaultPrevented", Value::boolean(false), js::kDefaultFlags);
+        rt.put(e, u"target", Value::null(), js::kDefaultFlags);
+        rt.put(e, u"currentTarget", Value::null(), js::kDefaultFlags);
+        rt.put(e, u"eventPhase", Value::number(0), js::kDefaultFlags);
+        rt.put(e, u"timeStamp", Value::number(now()), js::kEnumerable | js::kConfigurable);
         rt.put(e, u"isTrusted", Value::boolean(true), js::kEnumerable);
         return e;
     }
@@ -1139,8 +1146,8 @@ struct PageScript::Impl {
             CurrentEvent(const CurrentEvent&) = delete;
             CurrentEvent& operator=(const CurrentEvent&) = delete;
         } current(rt, event);
-        rt.put(event, u"currentTarget", Value::object(target), js::kEnumerable | js::kWritable);
-        rt.put(event, u"eventPhase", Value::number(phase), js::kEnumerable | js::kWritable);
+        setEvent(event, u"currentTarget", Value::object(target));
+        setEvent(event, u"eventPhase", Value::number(phase));
         if (Object* l = listenerList(target, false)) {
             // A copy, as the list was when dispatch reached here: rooted, since a listener
             // removed meanwhile is held by nothing else (a collection mid-dispatch freed
@@ -1226,7 +1233,7 @@ struct PageScript::Impl {
     }
 
     void preventDefault(Object* event) {
-        if (rt.toBoolean(rt.get(Value::object(event), u"cancelable"))) rt.put(event, u"defaultPrevented", Value::boolean(true), js::kEnumerable | js::kWritable);
+        if (rt.toBoolean(rt.get(Value::object(event), u"cancelable"))) setEvent(event, u"defaultPrevented", Value::boolean(true));
     }
 
     // Dispatches through the target's ancestors and the window; true unless cancelled.
@@ -1239,9 +1246,9 @@ struct PageScript::Impl {
         struct Unroot { Runtime& rt; ~Unroot() { rt.temp_lists.pop_back(); } } unroot{rt};
         const std::u16string type = rt.toStringValue(rt.get(Value::object(event), u"type"));
         const bool bubbles = rt.toBoolean(rt.get(Value::object(event), u"bubbles"));
-        rt.put(event, u"target", Value::object(target_obj), js::kEnumerable | js::kWritable);
+        setEvent(event, u"target", Value::object(target_obj));
         // The window's load says the document is its target (the legacy target override).
-        if (target_obj == rt.global() && type == u"load") rt.put(event, u"target", wrap(doc.root()), js::kEnumerable | js::kWritable);
+        if (target_obj == rt.global() && type == u"load") setEvent(event, u"target", wrap(doc.root()));
         event->remove(PropertyKey(stop_flag));
         event->remove(PropertyKey(stop_now_flag));
         std::vector<Object*> path;   // from the target outward
@@ -1261,8 +1268,8 @@ struct PageScript::Impl {
         if (!stopped()) invoke(path[0], event, type, 2);
         if (bubbles)
             for (size_t i = 1; i < path.size() && !stopped(); ++i) invoke(path[i], event, type, 3);
-        rt.put(event, u"currentTarget", Value::null(), js::kEnumerable | js::kWritable);
-        rt.put(event, u"eventPhase", Value::number(0), js::kEnumerable | js::kWritable);
+        setEvent(event, u"currentTarget", Value::null());
+        setEvent(event, u"eventPhase", Value::number(0));
         drainMicrotasks();
         return !rt.toBoolean(rt.get(Value::object(event), u"defaultPrevented"));
     }

@@ -1603,6 +1603,33 @@ TEST(Script, BlankFramesRunTheirScripts) {
     EXPECT_EQ(p.console, "log:6 page:6:own:false 12 undefined functionnumber undefined true false global frame\n");
 }
 
+// A page may give an event fields of its own, and they stay as it goes on up (daum.net's
+// framework does, for each it handles: its script stopped there).
+TEST(Script, AnEventsFieldsCanBeRedefined) {
+    Page p(R"(<body><div id=a><p id=b></p></div><script>
+        const a = document.getElementById('a'), b = document.getElementById('b'), said = [];
+        a.addEventListener('click', e => {
+          said.push(e.currentTarget.id, e.target.id);
+          Object.defineProperty(e, 'currentTarget', { configurable: true, get() { return b; } });
+          Object.defineProperty(e, 'target', { configurable: true, value: a });
+          said.push(e.currentTarget.id, e.target.id);
+        });
+        document.body.addEventListener('click', e => said.push(e.currentTarget.id, e.target.id, e.eventPhase));
+        b.addEventListener('click', e => { said.push(e.currentTarget.id); e.preventDefault(); });
+        let last;
+        b.addEventListener('click', e => { last = e; });
+        b.click();
+        said.push(last.currentTarget.id, last.eventPhase, last.defaultPrevented);
+        const plain = new MouseEvent('click', { bubbles: true, clientX: 5 });
+        Object.defineProperty(plain, 'clientX', { value: 7 });
+        b.dispatchEvent(plain);
+        said.push(plain.clientX);
+        console.log(said.join(' '));
+    </script>)");
+    // (Both clicks: at b, at a before and after its own fields, at the body with those still.)
+    EXPECT_EQ(p.console, "log:b a b b a b a 3 b 0 true b a b b a b a 3 7\n");
+}
+
 // An event fired by the browser outlives the collections its handlers' microtasks start.
 // (Read when freed, it's only sure to be seen with AddressSanitizer.)
 TEST(Script, AnEventIsKeptThroughItsMicrotasks) {
