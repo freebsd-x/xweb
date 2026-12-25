@@ -8826,7 +8826,7 @@ int webViewMain(int argc, char** argv) {
 
     auto address = std::make_shared<TextInputWidget>();
     address->setPlaceholder(fbx::xkit::tr("Address"));
-    address->setFontSize(14);
+    address->setFontSize(textSize(TextRole::Body));
     address->setPadding(6);
     address->setOnSubmit([](const std::string& text) {
         const int picked = browser.suggestion();
@@ -8855,7 +8855,7 @@ int webViewMain(int argc, char** argv) {
     // puts it back to 100%.
     static auto zoom_badge = std::make_shared<ButtonWidget>("100%", [] { browser.zoomReset(); });
     zoom_badge->setFixedSize(56, 24);
-    zoom_badge->setFontSize(12);
+    zoom_badge->setFontSize(textSize(TextRole::Body));
     zoom_badge->setStackAnchor(StackAnchor::TopRight);
     zoom_badge->setMargin(3, 3 + 28 + 2, 0, 0);
     zoom_badge->setVisibility(false);
@@ -8865,7 +8865,7 @@ int webViewMain(int argc, char** argv) {
     // The star: this page kept as a favourite or not (Ctrl+D), as in Edge.
     static auto star = std::make_shared<ButtonWidget>("☆", [] { browser.toggleBookmark(); });
     star->setFixedSize(28, 24);
-    star->setFontSize(15);
+    star->setFontSize(textSize(TextRole::Subtitle));
     star->setStackAnchor(StackAnchor::TopRight);
     star->setMargin(3, 3, 0, 0);
     star->setAccessibilityLabel(fbx::xkit::tr("Add this page to favourites"));
@@ -8945,11 +8945,11 @@ int webViewMain(int argc, char** argv) {
     // for, which match of how many, the one before, the next, and close.
     auto find_field = std::make_shared<TextInputWidget>();
     find_field->setPlaceholder(fbx::xkit::tr("Find on page"));
-    find_field->setFontSize(14);
+    find_field->setFontSize(textSize(TextRole::Body));
     find_field->setPadding(6);
     find_field->setFixedSize(220, 30);
     find_field->setOnChanged([](const std::string& text) { browser.find(text); });
-    auto find_count = std::make_shared<TextWidget>("", 13.0f);
+    auto find_count = std::make_shared<TextWidget>("", textSize(TextRole::Body));
     auto find_count_box = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{find_count});
     find_count_box->setFixedSize(64, 30);
     find_count_box->setCrossAxisAlignment(CrossAxisAlignment::Center);
@@ -8958,7 +8958,7 @@ int webViewMain(int argc, char** argv) {
     auto find_row = std::make_shared<FlexRow>();
     find_row->setPadding(6);
     find_row->setGap(4);
-    find_row->setBorderRadius(8);
+    find_row->setBorderRadius(radius::card);
     find_row->setCrossAxisAlignment(CrossAxisAlignment::Center);
     find_row->addChild(find_field);
     find_row->addChild(find_count_box);
@@ -8977,7 +8977,7 @@ int webViewMain(int argc, char** argv) {
     }
     find_box = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{find_row});
     find_box->setPadding(1);
-    find_box->setBorderRadius(9);
+    find_box->setBorderRadius(radius::card + 1.0f);   // (round the card, a line wide)
     find_box->setStackAnchor(StackAnchor::TopRight);
     find_box->setMargin(8, 24, 0, 0);
     find_box->setVisibility(false);
@@ -8996,7 +8996,7 @@ int webViewMain(int argc, char** argv) {
     constexpr float kDownloadsWidth = 380;
     auto downloads_rows = std::make_shared<FlexColumn>();
     downloads_rows->setGap(8);
-    auto downloads_title = std::make_shared<TextWidget>(fbx::xkit::tr("Downloads"), 15.0f);
+    auto downloads_title = std::make_shared<TextWidget>(fbx::xkit::tr("Downloads"), textSize(TextRole::Subtitle));
     downloads_title->setFlexGrow(1.0f);
     auto downloads_head = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{downloads_title});
     downloads_head->setCrossAxisAlignment(CrossAxisAlignment::Center);
@@ -9014,11 +9014,11 @@ int webViewMain(int argc, char** argv) {
     downloads_panel = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{downloads_head, downloads_rows});
     downloads_panel->setPadding(10);
     downloads_panel->setGap(10);
-    downloads_panel->setBorderRadius(8);
+    downloads_panel->setBorderRadius(radius::card);
     downloads_panel->setFixedSize(kDownloadsWidth, 0);
     downloads_box = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{downloads_panel});
     downloads_box->setPadding(1);
-    downloads_box->setBorderRadius(9);
+    downloads_box->setBorderRadius(radius::card + 1.0f);
     downloads_box->setStackAnchor(StackAnchor::TopRight);
     downloads_box->setMargin(8, 24, 0, 0);
     downloads_box->setVisibility(false);
@@ -9039,7 +9039,7 @@ int webViewMain(int argc, char** argv) {
         };
         const auto& list = browser.downloads();
         if (list.empty()) {
-            auto none = std::make_shared<TextWidget>(fbx::xkit::tr("Nothing downloaded yet"), 13.0f);
+            auto none = std::make_shared<TextWidget>(fbx::xkit::tr("Nothing downloaded yet"), textSize(TextRole::Body));
             none->setColor(c.dim);
             downloads_rows->addChild(none);
         }
@@ -9047,7 +9047,7 @@ int webViewMain(int argc, char** argv) {
         for (size_t i = 0; i < list.size() && i < kShown; ++i) {
             const fbx::xkit::DownloadInfo& d = list[i];
             using St = fbx::shared::DownloadState;
-            auto name = std::make_shared<TextWidget>(d.name, 14.0f);
+            auto name = std::make_shared<TextWidget>(d.name, textSize(TextRole::Body));
             name->setColor(d.state == St::Failed || d.state == St::Cancelled ? c.dim : c.text);
             std::string said;
             switch (d.state) {
@@ -9060,24 +9060,24 @@ int webViewMain(int argc, char** argv) {
                 case St::Failed: said = fbx::xkit::tr("Failed"); break;
                 case St::Cancelled: said = fbx::xkit::tr("Cancelled"); break;
             }
-            auto status = std::make_shared<TextWidget>(said, 12.0f);
+            auto status = std::make_shared<TextWidget>(said, textSize(TextRole::Body));
             status->setColor(c.dim);
             auto row = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{name, status});
             row->setGap(4);
             row->setPadding(8);
-            row->setBorderRadius(6);
+            row->setBorderRadius(radius::control);
             row->setBackgroundColor(c.strip);
             row->setFixedSize(kDownloadsWidth - 20, 0);   // every row the panel's width (not only one with a bar)
             constexpr float kInner = kDownloadsWidth - 20 - 16;
             if (d.state == St::Active) {
                 auto bar = std::make_shared<FlexRow>();
                 bar->setFixedSize(kInner, 4);
-                bar->setBorderRadius(2);
+                bar->setBorderRadius(radius::pill(4.0f));
                 bar->setBackgroundColor(c.line);
                 if (d.total) {
                     auto done = std::make_shared<FlexRow>();
                     done->setFixedSize(std::max(2.0f, kInner * static_cast<float>(std::min(d.received, d.total)) / static_cast<float>(d.total)), 4);
-                    done->setBorderRadius(2);
+                    done->setBorderRadius(radius::pill(4.0f));
                     done->setBackgroundColor(c.accent);
                     bar->addChild(done);
                 }
@@ -9089,7 +9089,7 @@ int webViewMain(int argc, char** argv) {
             const auto act = [&actions](const char* label, float width, std::function<void()> f) {
                 auto b = std::make_shared<ButtonWidget>(fbx::xkit::tr(label), std::move(f));
                 b->setFixedSize(width, 26);
-                b->setFontSize(12);
+                b->setFontSize(textSize(TextRole::Body));
                 actions->addChild(b);
             };
             if (d.state == St::Active) {
@@ -9141,13 +9141,13 @@ int webViewMain(int argc, char** argv) {
     }
     static auto history_search = std::make_shared<TextInputWidget>();
     history_search->setPlaceholder(fbx::xkit::tr("Search history"));
-    history_search->setFontSize(13);
+    history_search->setFontSize(textSize(TextRole::Body));
     history_search->setPadding(5);
     history_search->setFlexGrow(1.0f);
     history_search->setOnChanged([](const std::string& words) { browser.searchHistory(words); });
     auto clear_history = std::make_shared<ButtonWidget>(fbx::xkit::tr("Clear all"), [] { browser.forgetPage({}); });
     clear_history->setFixedSize(76, 28);
-    clear_history->setFontSize(12);
+    clear_history->setFontSize(textSize(TextRole::Body));
     static auto history_tools = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{history_search, clear_history});
     history_tools->setGap(6);
     history_tools->setCrossAxisAlignment(CrossAxisAlignment::Center);
@@ -9155,11 +9155,11 @@ int webViewMain(int argc, char** argv) {
     library_panel = std::make_shared<FlexColumn>();
     library_panel->setPadding(10);
     library_panel->setGap(10);
-    library_panel->setBorderRadius(8);
+    library_panel->setBorderRadius(radius::card);
     library_panel->setFixedSize(kLibraryWidth, 0);
     library_box = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{library_panel});
     library_box->setPadding(1);
-    library_box->setBorderRadius(9);
+    library_box->setBorderRadius(radius::card + 1.0f);
     library_box->setStackAnchor(StackAnchor::TopRight);
     library_box->setMargin(8, 24, 0, 0);
     library_box->setVisibility(false);
@@ -9188,21 +9188,21 @@ int webViewMain(int argc, char** argv) {
         if (which == Library::Settings) {
             // As Edge's: the zoom for pages, where downloads go, clearing what's kept.
             const auto heading = [&](const char* text) {
-                auto t = std::make_shared<TextWidget>(fbx::xkit::tr(text), 14.0f);
+                auto t = std::make_shared<TextWidget>(fbx::xkit::tr(text), textSize(TextRole::Subtitle));
                 t->setColor(c.text);
                 t->setFontWeight(600);
                 t->setMargin(6, 0, 0, 0);
                 library_rows->addChild(t);
             };
             const auto note = [&](const std::string& text) {
-                auto t = std::make_shared<TextWidget>(text, 12.0f);
+                auto t = std::make_shared<TextWidget>(text, textSize(TextRole::Body));
                 t->setColor(c.dim);
                 library_rows->addChild(t);
             };
             const auto small = [&](const std::string& text, float w, std::function<void()> act) {
                 auto b = std::make_shared<ButtonWidget>(text, std::move(act));
                 b->setFixedSize(w, 28);
-                b->setFontSize(13);
+                b->setFontSize(textSize(TextRole::Body));
                 b->setBackgroundColor(c.strip);
                 return b;
             };
@@ -9254,7 +9254,7 @@ int webViewMain(int argc, char** argv) {
         const auto& list = which == Library::Favourites ? browser.bookmarkList() : browser.historyShown();
         if (list.empty()) {
             auto none = std::make_shared<TextWidget>(fbx::xkit::tr(which == Library::Favourites ? "No favourites yet: ☆ in the address field, or Ctrl+D"
-                                                                                  : "Nothing in history"), 13.0f);
+                                                                                  : "Nothing in history"), textSize(TextRole::Body));
             none->setColor(c.dim);
             library_rows->addChild(none);
         }
@@ -9272,7 +9272,7 @@ int webViewMain(int argc, char** argv) {
                 else browser.forgetPage(url);
             });
             remove->setFixedSize(26, 26);
-            remove->setFontSize(12);
+            remove->setFontSize(textSize(TextRole::Body));
             remove->setAccessibilityLabel(fbx::xkit::tr(which == Library::Favourites ? "Remove from favourites" : "Remove from history"));
             auto row = std::make_shared<ListTileWidget>();
             row->setTitle(title).setSubtitle(where).setTrailing(remove).setOnTap([url] {
@@ -9291,10 +9291,10 @@ int webViewMain(int argc, char** argv) {
     suggest_rows = std::make_shared<FlexColumn>();
     suggest_rows->setPadding(4);
     suggest_rows->setGap(0);
-    suggest_rows->setBorderRadius(6);
+    suggest_rows->setBorderRadius(radius::control);
     suggest_box = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{suggest_rows});
     suggest_box->setPadding(1);
-    suggest_box->setBorderRadius(7);
+    suggest_box->setBorderRadius(radius::control + 1.0f);
     suggest_box->setStackAnchor(StackAnchor::TopLeft);
     suggest_box->setVisibility(false);
     browser.on_suggestions = [fit, bare] {
@@ -9312,12 +9312,12 @@ int webViewMain(int argc, char** argv) {
         suggest_box->setMargin(-2, 0, 0, left);
         for (size_t i = 0; i < list.size(); ++i) {
             const auto& p = list[i];
-            auto mark = std::make_shared<TextWidget>(p.bookmark ? "★" : "↺", 13.0f);
+            auto mark = std::make_shared<TextWidget>(p.bookmark ? "★" : "↺", textSize(TextRole::Body));
             mark->setColor(c.dim);
             mark->setFixedSize(18, 0);
-            auto where = std::make_shared<TextWidget>(fit(bare(p.url), 70), 14.0f);
+            auto where = std::make_shared<TextWidget>(fit(bare(p.url), 70), textSize(TextRole::Body));
             where->setColor(c.text);
-            auto title = std::make_shared<TextWidget>(p.title.empty() ? std::string{} : "  –  " + fit(p.title, 60), 13.0f);
+            auto title = std::make_shared<TextWidget>(p.title.empty() ? std::string{} : "  –  " + fit(p.title, 60), textSize(TextRole::Body));
             title->setColor(c.dim);
             auto line = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{mark, where, title});
             line->setCrossAxisAlignment(CrossAxisAlignment::Center);
@@ -9325,7 +9325,7 @@ int webViewMain(int argc, char** argv) {
             auto row = std::make_shared<ListTileWidget>();
             row->setTitle(line).setOnTap([url] { browser.go(url); });
             row->setFixedSize(width - 10, 40);
-            row->setBorderRadius(4);
+            row->setBorderRadius(radius::control);
             if (static_cast<int>(i) == browser.suggestion()) row->setBackgroundColor(Color{c.accent.r, c.accent.g, c.accent.b, 0.35f});
             suggest_rows->addChild(row);
         }
