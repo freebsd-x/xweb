@@ -516,6 +516,14 @@ const char* const kScriptPrelude = R"JS(
     get size() { return this[bytes].length; }
     slice(start, end, type) { const b = new Blob([], { type }); b[bytes] = this[bytes].slice(start, end); return b; }
     text() { return Promise.resolve(new TextDecoder().decode(this[bytes])); }
+    stream() {
+      const b = this[bytes];
+      let at = 0;
+      return new ReadableStream({ pull(c) {
+        if (at < b.length) c.enqueue(b.slice(at, at += 65536));
+        if (at >= b.length) c.close();
+      } });
+    }
     arrayBuffer() { return Promise.resolve(this[bytes].slice().buffer); }
     bytes() { return Promise.resolve(this[bytes].slice()); }
     get [Symbol.toStringTag]() { return 'Blob'; }
@@ -615,8 +623,9 @@ const char* const kScriptPrelude = R"JS(
     // The body as a stream (Next.js reads its responses with body.getReader()): all of it in
     // one chunk, the body used once it's read.
     get body() {
+      if (this._stream) return this._stream;
       if (this[bodyData] === null || this[bodyData] === undefined) return null;
-      if (!this._stream) {
+      {
         const self = this;
         this._stream = new ReadableStream({
           pull(c) {
@@ -631,8 +640,24 @@ const char* const kScriptPrelude = R"JS(
     }
     _take() {
       if (this._used) return Promise.reject(new TypeError('the body has already been read'));
+      const own = this[bodyData] === undefined ? this._stream : null;   // (made of a stream: read to its end)
+      if (own && own.locked) return Promise.reject(new TypeError('the body\'s stream is locked'));
       this._used = true;
-      return Promise.resolve(this[bodyData] || new Uint8Array(0));
+      if (!own) return Promise.resolve(this[bodyData] || new Uint8Array(0));
+      const reader = own.getReader(), parts = [];
+      let length = 0;
+      const step = () => reader.read().then(({ value, done }) => {
+        if (!done) {
+          if (!(value instanceof Uint8Array)) throw new TypeError('the body\'s stream gave something other than bytes');
+          parts.push(value); length += value.length;
+          return step();
+        }
+        const all = new Uint8Array(length);
+        let at = 0;
+        for (const part of parts) { all.set(part, at); at += part.length; }
+        return all;
+      });
+      return step();
     }
     arrayBuffer() { return this._take().then(b => b.slice().buffer); }
     bytes() { return this._take().then(b => b.slice()); }
@@ -674,13 +699,19 @@ const char* const kScriptPrelude = R"JS(
       this._status = status;
       this._statusText = init.statusText !== undefined ? String(init.statusText) : '';
       this._headers = new Headers(init.headers);
-      const [b, type] = extractBody(body);
-      if (type && !this.headers.has('content-type')) this.headers.set('content-type', type);
-      this[bodyData] = b === null ? null : toBytes(b);
+      if (body instanceof global.ReadableStream) {   // (new Response(file.stream().pipeThrough(…)).arrayBuffer())
+        if (body.locked) throw new TypeError('the stream is locked');
+        this._stream = body;
+        this[bodyData] = undefined;
+      } else {
+        const [b, type] = extractBody(body);
+        if (type && !this.headers.has('content-type')) this.headers.set('content-type', type);
+        this[bodyData] = b === null ? null : toBytes(b);
+      }
       this._url = ''; this._redirected = false; this._type = 'default';
     }
     get ok() { return this._status >= 200 && this.status < 300; }
-    clone() { if (this._used) throw new TypeError('the body has already been read'); const r = new Response(null, this); r[bodyData] = this[bodyData]; r._url = this.url; r._type = this.type; r._redirected = this.redirected; return r; }
+    clone() { if (this._used) throw new TypeError('the body has already been read'); const r = new Response(null, this); r[bodyData] = this[bodyData]; if (this[bodyData] === undefined) [this._stream, r._stream] = this._stream.tee(); r._url = this.url; r._type = this.type; r._redirected = this.redirected; return r; }
     static json(data, init = {}) { const h = new Headers(init.headers); if (!h.has('content-type')) h.set('content-type', 'application/json'); return new Response(JSON.stringify(data), { ...init, headers: h }); }
     static error() { const r = new Response(null, { status: 200 }); r._status = 0; r._type = 'error'; return r; }
     static redirect(url, status = 302) { return new Response(null, { status, headers: { location: new URL(url, baseURL()).href } }); }
@@ -1459,9 +1490,11 @@ const char* const kScriptPrelude = R"JS(
           get desiredSize() { return rc.desiredSize; },
         };
         if (transformer.start) transformer.start.call(transformer, controller);
+        // What goes wrong in it is told at its other end too, or who reads there waits for good.
+        const failing = (f) => new Promise(done => done(f())).catch(e => { try { rc.error(e); } catch (x) {} throw e; });
         this.writable = new WritableStream({
-          write: (chunk) => (transformer.transform ? transformer.transform.call(transformer, chunk, controller) : controller.enqueue(chunk)),
-          close: () => Promise.resolve(transformer.flush ? transformer.flush.call(transformer, controller) : undefined).then(() => { try { rc.close(); } catch (e) {} }),
+          write: (chunk) => failing(() => (transformer.transform ? transformer.transform.call(transformer, chunk, controller) : controller.enqueue(chunk))),
+          close: () => failing(() => (transformer.flush ? transformer.flush.call(transformer, controller) : undefined)).then(() => { try { rc.close(); } catch (e) {} }),
           abort: (r) => rc.error(r),
         });
       }
@@ -1505,10 +1538,35 @@ const char* const kScriptPrelude = R"JS(
       get fatal() { return this._decoder.fatal; }
       get ignoreBOM() { return this._decoder.ignoreBOM; }
     }
+    // Bytes packed and unpacked (gzip, deflate) as they pass: 3D pages unpack their models
+    // and map tiles by it.
+    const zip = global.__xwebZip;
+    const zipper = (format, unpack) => {
+      const step = zip(String(format), unpack);
+      if (!step) throw new TypeError(`Unsupported compression format: '${format}'`);
+      const pass = (c, data, last) => {
+        for (;;) {
+          const out = step(data, last);
+          if (!out) throw new TypeError(unpack ? 'The compressed data was not valid.' : 'The data could not be compressed.');
+          if (!out.byteLength) return;
+          c.enqueue(new Uint8Array(out));
+          data = undefined;
+        }
+      };
+      return {
+        transform(chunk, c) {
+          if (!(chunk instanceof ArrayBuffer) && !ArrayBuffer.isView(chunk)) throw new TypeError('The chunk is not a BufferSource');
+          pass(c, chunk, false);
+        },
+        flush(c) { pass(c, undefined, true); },
+      };
+    };
+    class CompressionStream extends TransformStream { constructor(format) { super(zipper(format, false)); } }
+    class DecompressionStream extends TransformStream { constructor(format) { super(zipper(format, true)); } }
     class CountQueuingStrategy { constructor({ highWaterMark }) { this.highWaterMark = highWaterMark; } size() { return 1; } }
     class ByteLengthQueuingStrategy { constructor({ highWaterMark }) { this.highWaterMark = highWaterMark; } size(c) { return c.byteLength; } }
     for (const C of [ReadableStream, ReadableStreamDefaultReader, ReadableStreamDefaultController, WritableStream, TransformStream,
-                     TextEncoderStream, TextDecoderStream, CountQueuingStrategy, ByteLengthQueuingStrategy])
+                     TextEncoderStream, TextDecoderStream, CompressionStream, DecompressionStream, CountQueuingStrategy, ByteLengthQueuingStrategy])
       Object.defineProperty(global, C.name, { value: C, writable: true, configurable: true });
   }
 

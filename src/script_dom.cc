@@ -7,6 +7,8 @@
 #include "xweb/picture.h"
 #include "xweb/web_crypto.h"
 
+#include <zlib.h>
+
 #include <stdlib.h>
 
 namespace fbx::xweb {
@@ -1058,6 +1060,53 @@ void PageScript::Impl::installDom() {
         else if (op == "ecdh") out = web_crypto::ecdh(name, key, data);
         if (!out) return Value::null();
         return Value::object(rt.newArrayBuffer(*out));
+    });
+
+    // __xwebZip(format, unpack): what CompressionStream and DecompressionStream work by, or
+    // null for a format there isn't. A function (bytes or undefined, last) for the next piece
+    // of what comes out: an ArrayBuffer, empty when it wants more; null when they're no such
+    // data (the last of them missing, or something after them, too).
+    method(rt.global(), u"__xwebZip", 2, [](Runtime& rt, const Value&, Args a) {
+        struct Zip {
+            z_stream z{};
+            std::string in;
+            bool unpack = false, ended = false, bad = false;
+            ~Zip() { unpack ? inflateEnd(&z) : deflateEnd(&z); }
+        };
+        const std::string format = js::utf8(rt.toStringValue(arg(a, 0)));
+        const int bits = format == "gzip" ? 15 + 16 : format == "deflate" ? 15 : format == "deflate-raw" ? -15 : 0;
+        if (!bits) return Value::null();
+        auto zip = std::make_shared<Zip>();
+        zip->unpack = rt.toBoolean(arg(a, 1));
+        if ((zip->unpack ? inflateInit2(&zip->z, bits) : deflateInit2(&zip->z, Z_DEFAULT_COMPRESSION, Z_DEFLATED, bits, 8, Z_DEFAULT_STRATEGY)) != Z_OK) return Value::null();
+        return Value::object(rt.newFunction(u"", 2, [zip](Runtime& rt, const Value&, Args a) {
+            Zip& s = *zip;
+            if (!arg(a, 0).isUndefined()) {
+                std::string more;
+                if (!rt.bufferBytes(arg(a, 0), more)) return Value::null();
+                if (s.ended && !more.empty()) s.bad = true;
+                s.in.erase(0, s.in.size() - s.z.avail_in);   // (what's left of the last)
+                s.in += more;
+                s.z.next_in = reinterpret_cast<Bytef*>(s.in.data());
+                s.z.avail_in = static_cast<uInt>(std::min<size_t>(s.in.size(), UINT32_MAX));
+                if (s.z.avail_in != s.in.size()) s.bad = true;
+            }
+            if (s.bad) return Value::null();
+            const bool last = rt.toBoolean(arg(a, 1));
+            std::string out;
+            if (!s.ended) {
+                out.resize(256 * 1024);
+                s.z.next_out = reinterpret_cast<Bytef*>(out.data());
+                s.z.avail_out = static_cast<uInt>(out.size());
+                const int r = s.unpack ? inflate(&s.z, Z_NO_FLUSH) : deflate(&s.z, last ? Z_FINISH : Z_NO_FLUSH);
+                out.resize(out.size() - s.z.avail_out);
+                s.ended = r == Z_STREAM_END;
+                if ((r != Z_OK && r != Z_STREAM_END && r != Z_BUF_ERROR) || (s.ended && s.z.avail_in)) s.bad = true;
+            }
+            if (last && out.empty() && !s.ended) s.bad = true;
+            if (s.bad && out.empty()) return Value::null();   // (what was good first, then the news)
+            return Value::object(rt.newArrayBuffer(out));
+        }));
     });
 
     // crypto: random values from the system (arc4random, which the sandbox allows).

@@ -2041,6 +2041,41 @@ TEST(Script, ReadableStreamsRead) {
     EXPECT_EQ(p.console, "log:1,2,10,20,30,11,21,31,x false function\n") << p.console;
 }
 
+TEST(Script, StreamsPackAndUnpack) {
+    Page p(R"(<body><script>
+        const of = (bytes, size) => new ReadableStream({ start(c) { for (let i = 0; i < bytes.length; i += size) c.enqueue(bytes.slice(i, i + size)); c.close(); } });
+        const all = async s => new Uint8Array(await new Response(s).arrayBuffer());
+        const why = async f => { try { await f(); return 'fine'; } catch (e) { return e.name; } };
+        const un = (bytes, format, size = 1e9) => all(of(bytes, size).pipeThrough(new DecompressionStream(format)));
+        (async () => {
+          const out = [];
+          // Longer than a piece of what comes out, both ways, and a byte at a time.
+          const long = new Uint8Array(300000).map((_, i) => (i * i >> 7) & 255);
+          for (const format of ['gzip', 'deflate', 'deflate-raw']) {
+            const packed = await all(of(long, 70000).pipeThrough(new CompressionStream(format)));
+            const back = await un(packed, format, 5000);
+            out.push(packed.length < long.length, back.length === long.length && back.every((b, i) => b === long[i]));
+          }
+          const hello = new Uint8Array([120,156,203,72,205,201,201,7,0,6,44,2,21]);   // zlib's own
+          out.push(new TextDecoder().decode(await un(hello, 'deflate', 1)));
+          const none = await all(of(new Uint8Array(0), 1).pipeThrough(new CompressionStream('gzip')));
+          out.push((await un(none, 'gzip')).length);
+          // Not such data, cut short, something after it, not bytes, no such format.
+          out.push(await why(() => un(new Uint8Array(50).fill(7), 'gzip')), await why(() => un(hello.slice(0, 8), 'deflate')),
+                   await why(() => un(new Uint8Array([...hello, 1]), 'deflate')), await why(() => un(new Uint8Array([...hello, 1]), 'deflate', 1)),
+                   await why(() => un(new Uint8Array(0), 'gzip')),
+                   await why(() => all(new ReadableStream({ start(c) { c.enqueue('text'); c.close(); } }).pipeThrough(new CompressionStream('gzip')))),
+                   await why(() => new DecompressionStream('zip')));
+          // A response made of a stream: once, and its copy.
+          const r = new Response(new Blob(['text']).stream()), copy = r.clone();
+          out.push(await r.text(), r.bodyUsed, await copy.text(), await why(() => r.text()), await why(() => new Response(new ReadableStream({ start(c) { c.enqueue(5); } })).text()));
+          console.log(out.join(' '));
+        })();
+        </script>)");
+    for (int i = 0; i < 40 && p.console.empty(); ++i) p.script->tick();
+    EXPECT_EQ(p.console, "log:true true true true true true hello 0 TypeError TypeError TypeError TypeError TypeError TypeError TypeError text true text TypeError TypeError\n") << p.console;
+}
+
 TEST(Script, TextStreamsEncodeAndDecode) {
     // React Router's single fetch: new ReadableStream(...).pipeThrough(new TextEncoderStream()).
     Page p(R"(<body><script>
