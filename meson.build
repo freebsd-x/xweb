@@ -96,7 +96,9 @@ if gtest_dep.found()
     test('xweb ' + unit[0],
       executable('xweb_' + unit[0] + '_test', 'tests/unit' / unit[1], dependencies : [xweb_dep, gtest_dep]),
       suite : 'unit',
-      timeout : 120,   # (js: about 20 s, more on a busy machine)
+      # (js: about 40 s optimised, ~120 s at -O0 in a folder made before -O1 became the
+      # default, 2026-12-18: there, more time, or it times out on a busy machine)
+      timeout : unit[0] == 'js' and get_option('buildtype') == 'debug' ? 480 : 120,
     )
   endforeach
 endif
