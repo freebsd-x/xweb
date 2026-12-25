@@ -7731,7 +7731,7 @@ struct TabStrip {
     bool hover_close = false;   // ... its close sign
     int pressed = -1;
     float reserve = 0;          // at the right: the window's buttons and room to drag by
-    std::function<void(size_t)> select, close;
+    std::function<void(size_t)> close;
     std::function<void()> add;
     std::function<void(size_t from, size_t to)> move;   // a tab dragged along the row
     bool dragged = false;                               // (the press became a drag: no click)
@@ -7957,9 +7957,9 @@ public:
             if (button == kLeftButton && s_->add) s_->add();
         } else if (button == kMiddleButton || (button == kLeftButton && on_close)) {
             if (s_->close) s_->close(static_cast<size_t>(tab));
-        } else if (button == kLeftButton && s_->select) {
-            s_->select(static_cast<size_t>(tab));
         }
+        // (A click on a tab shows it: the desktop does that, so that a page that's busy
+        // can be left.)
         return true;
     }
 
@@ -8918,9 +8918,6 @@ int webViewMain(int argc, char** argv) {
         });
     };
     g_tabs_changed = [] { refresh_tabs(); };
-    tabs->select = [](size_t i) {
-        if (i != tabs->shown) fbx::xkit::showTab(static_cast<uint32_t>(i), tabsChanged);
-    };
     tabs->close = [](size_t i) {
         // The desktop does it, whichever it is and whatever its page is doing (and shows the
         // next first): this process is told to end when it's this one's. The only tab: the
@@ -9496,23 +9493,13 @@ int webViewMain(int argc, char** argv) {
             address->selectAll();
             return true;
         }
-        // Tabs: Ctrl+T, Ctrl+W, Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+1..9.
-        constexpr int kT = 20, kW = 17, kTab = 15, k1 = 2, k9 = 10;
+        // Tabs: Ctrl+T and Ctrl+Shift+T. (Ctrl+W, Ctrl+Tab and Ctrl+1..9 are the desktop's:
+        // they work whatever the page is doing.)
+        constexpr int kT = 20;
         constexpr uint32_t kShift = 1;
         if (key.modifiers_ & kCtrl) {
-            const size_t n = tabs->titles.size();
             if (key.value_a_ == kT && (key.modifiers_ & kShift)) { browser.reopenClosedTab(); return true; }
             if (key.value_a_ == kT) { browser.newTab(); return true; }
-            if (key.value_a_ == kTab && n > 1) {
-                tabs->select((key.modifiers_ & kShift) ? (tabs->shown + n - 1) % n : (tabs->shown + 1) % n);
-                return true;
-            }
-            if (key.value_a_ >= k1 && key.value_a_ <= k9) {
-                const size_t i = key.value_a_ == k9 ? n - 1 : static_cast<size_t>(key.value_a_ - k1);
-                if (i < n) tabs->select(i);
-                return true;
-            }
-            if (key.value_a_ == kW) { tabs->close(tabs->shown); return true; }
         }
         if (key.modifiers_ & kAlt) {
             if (key.value_a_ == kLeft) { browser.back(); return true; }
