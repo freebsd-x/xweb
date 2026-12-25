@@ -56,6 +56,8 @@ public:
         // changed without loading (a single-page site's: YouTube's next video). The browser's
         // address field, its title and Back follow it.
         std::function<void(const std::string& url, bool push)> address_changed;
+        // Scrolled to what this fragment names (location.hash = "#there").
+        std::function<void(const std::string& fragment)> to_fragment;
         // window.open(url): a new tab with it, if the browser lets this one (just after a
         // click, as a browser blocks windows not asked for). Unset: none.
         std::function<void(const std::string& url)> open_window;
@@ -245,6 +247,8 @@ public:
     // visibilityState say so, "visibilitychange" fires, and while hidden its timers run at
     // most once a second and its animation frames wait.
     void setHidden(bool hidden);
+    // The user followed a link to elsewhere on the page: hashchange.
+    void fragmentChanged(const std::string& url);
     void scrolled();
     // Opens or closes a <details>, as clicking its summary does, and says so with "toggle".
     void toggle(Node* details);

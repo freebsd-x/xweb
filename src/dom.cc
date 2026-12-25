@@ -96,6 +96,12 @@ void assignedNodes(const Node* slot, std::vector<const Node*>& out) {
     }
 }
 
+Node* assignedSlot(const Node* child) {
+    const Node* root = child->parent ? child->parent->shadow_root : nullptr;
+    if (!root || (child->type != NodeType::Text && !child->isElement())) return nullptr;
+    return const_cast<Node*>(firstSlotNamed(root, child->isElement() ? slotName(child) : std::string{}));
+}
+
 void composedChildren(const Node* n, std::vector<const Node*>& out) {
     out.clear();
     if (n->shadow_root) {

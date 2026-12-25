@@ -1204,6 +1204,19 @@ const char* const kScriptPrelude = R"JS(
                    'reset', 'resize', 'scroll', 'select', 'submit', 'toggle', 'wheel', 'beforeunload', 'hashchange', 'message', 'offline',
                    'online', 'pagehide', 'pageshow', 'popstate', 'storage', 'unload', 'unhandledrejection', 'animationend', 'transitionend'])
     if (!(('on' + t) in global)) global['on' + t] = null;
+  // And an element's and the document's: which events there are is asked by them (Google Maps
+  // zoomed by the wheel only with 'onwheel' in a <div>). Set, one is the element's own.
+  for (const C of [HTMLElement, global.SVGElement, Document])
+    if (typeof C === 'function')
+      for (const t of ['abort', 'animationcancel', 'animationend', 'animationiteration', 'animationstart', 'auxclick', 'blur', 'cancel', 'canplay',
+                       'canplaythrough', 'change', 'click', 'close', 'contextmenu', 'dblclick', 'drag', 'dragend', 'dragenter', 'dragleave', 'dragover',
+                       'dragstart', 'drop', 'durationchange', 'emptied', 'ended', 'error', 'focus', 'gotpointercapture', 'input', 'invalid', 'keydown',
+                       'keypress', 'keyup', 'load', 'loadeddata', 'loadedmetadata', 'loadstart', 'lostpointercapture', 'mousedown', 'mouseenter',
+                       'mouseleave', 'mousemove', 'mouseout', 'mouseover', 'mouseup', 'pause', 'play', 'playing', 'pointercancel', 'pointerdown',
+                       'pointerenter', 'pointerleave', 'pointermove', 'pointerout', 'pointerover', 'pointerup', 'progress', 'ratechange', 'reset',
+                       'resize', 'scroll', 'seeked', 'seeking', 'select', 'submit', 'timeupdate', 'toggle', 'transitioncancel', 'transitionend',
+                       'transitionrun', 'transitionstart', 'volumechange', 'waiting', 'wheel'])
+        if (!(('on' + t) in C.prototype)) Object.defineProperty(C.prototype, 'on' + t, { value: null, writable: true, configurable: true, enumerable: true });
 
   // A body's onload, onresize and so on are its window's.
   for (const t of ['load', 'resize', 'scroll', 'focus', 'blur', 'error', 'unload', 'beforeunload', 'hashchange', 'popstate', 'message',
@@ -7001,7 +7014,8 @@ const char* const kScriptPrelude = R"JS(
                           pageX() { return this.clientX + (global.scrollX || 0); }, pageY() { return this.clientY + (global.scrollY || 0); },
                           x() { return this.clientX; }, y() { return this.clientY; }, movementX: 0, movementY: 0,
                           offsetX() { return inTarget(this, 'left', this.clientX); }, offsetY() { return inTarget(this, 'top', this.clientY); },
-                          layerX() { return this.pageX; }, layerY() { return this.pageY; }, which() { return this.button + 1; },
+                          layerX() { return this.pageX; }, layerY() { return this.pageY; },
+                          which() { return this.type === 'mousemove' && !this.buttons ? 0 : this.button + 1; },
                           fromElement() { return /(over|enter)$/.test(this.type) ? this.relatedTarget : this.target; },
                           toElement() { return /(out|leave)$/.test(this.type) ? this.relatedTarget : this.target; } });
     methodsOn(MouseEvent.prototype, { getModifierState });
@@ -7019,8 +7033,8 @@ const char* const kScriptPrelude = R"JS(
     slots('PointerEvent', { pointerId: 0, width: 1, height: 1, pressure: 0, tangentialPressure: 0, tiltX: 0, tiltY: 0, twist: 0,
                             altitudeAngle: Math.PI / 2, azimuthAngle: 0, pointerType: '', isPrimary: false });
     methodsOn(PointerEvent.prototype, { getCoalescedEvents() { return this.isTrusted ? [this] : []; }, getPredictedEvents() { return []; } });
-    slots('WheelEvent', { deltaX: 0, deltaY: 0, deltaZ: 0, deltaMode: 0, wheelDeltaX() { return -this.deltaX; }, wheelDeltaY() { return -this.deltaY; },
-                          wheelDelta() { return -(this.deltaY || this.deltaX); } });
+    slots('WheelEvent', { deltaX: 0, deltaY: 0, deltaZ: 0, deltaMode: 0, wheelDeltaX() { return Math.round(-1.2 * this.deltaX) || 0; },
+                          wheelDeltaY() { return Math.round(-1.2 * this.deltaY) || 0; }, wheelDelta() { return this.wheelDeltaY || this.wheelDeltaX; } });
     constants('WheelEvent', { DOM_DELTA_PIXEL: 0, DOM_DELTA_LINE: 1, DOM_DELTA_PAGE: 2 });
     slots('DragEvent', { dataTransfer: null });
     slots('KeyboardEvent', { key: '', code: '', location: 0, ...modifiers, repeat: false, isComposing: false, charCode: 0, keyCode: 0,

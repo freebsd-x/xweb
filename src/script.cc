@@ -1646,7 +1646,7 @@ void PageScript::Impl::installWindow() {
         return [self, f](Runtime&, const Value&, Args) { return str(f(parseUrl(self->host.url))); };
     };
     accessor(loc, u"href", part([](const Url& u) { return u.toString(); }), [self](Runtime& rt, const Value&, Args a) {
-        if (self->host.navigate) self->host.navigate(resolveUrl(self->host.base, js::utf8(rt.toStringValue(arg(a, 0)))));
+        self->goTo(resolveUrl(self->host.base, js::utf8(rt.toStringValue(arg(a, 0)))), false);
         return Value::undefined();
     });
     accessor(loc, u"protocol", part([](const Url& u) { return u.scheme + ":"; }));
@@ -1655,19 +1655,26 @@ void PageScript::Impl::installWindow() {
     accessor(loc, u"port", part([](const Url& u) { const size_t c = u.authority.find(':'); return c == std::string::npos ? std::string{} : u.authority.substr(c + 1); }));
     accessor(loc, u"pathname", part([](const Url& u) { return u.path.empty() ? std::string("/") : u.path; }));
     accessor(loc, u"search", part([](const Url& u) { return u.has_query && !u.query.empty() ? "?" + u.query : std::string{}; }));
-    accessor(loc, u"hash", part([](const Url& u) { return u.has_fragment && !u.fragment.empty() ? "#" + u.fragment : std::string{}; }));
+    accessor(loc, u"hash", part([](const Url& u) { return u.has_fragment && !u.fragment.empty() ? "#" + u.fragment : std::string{}; }), [self](Runtime& rt, const Value&, Args a) {
+        std::string to = js::utf8(rt.toStringValue(arg(a, 0)));
+        if (!to.starts_with("#")) to.insert(0, "#");
+        if (to != "#" || parseUrl(self->host.url).has_fragment) self->goTo(resolveUrl(self->host.url, to), false);
+        return Value::undefined();
+    });
     // (A worker made of a blob: URL is at that URL, and has the origin it was made in.)
     accessor(loc, u"origin", part([](const Url& u) -> std::string {
         if (u.scheme != "blob") return u.scheme + "://" + u.authority;
         const Url inner = parseUrl(u.path);
         return inner.scheme == "http" || inner.scheme == "https" ? inner.scheme + "://" + inner.authority : "null";
     }));
-    const auto go = [self](Runtime& rt, const Value&, Args a) {
-        if (self->host.navigate) self->host.navigate(resolveUrl(self->host.base, js::utf8(rt.toStringValue(arg(a, 0)))));
-        return Value::undefined();
+    const auto go = [self](bool replace) {
+        return [self, replace](Runtime& rt, const Value&, Args a) {
+            self->goTo(resolveUrl(self->host.base, js::utf8(rt.toStringValue(arg(a, 0)))), replace);
+            return Value::undefined();
+        };
     };
-    method(loc, u"assign", 1, go);
-    method(loc, u"replace", 1, go);
+    method(loc, u"assign", 1, go(false));
+    method(loc, u"replace", 1, go(true));
     method(loc, u"reload", 0, [self](Runtime&, const Value&, Args) {
         if (self->host.navigate) self->host.navigate(self->host.url);
         return Value::undefined();
@@ -1691,7 +1698,7 @@ void PageScript::Impl::installWindow() {
         rt.put(loc, u"ancestorOrigins", Value::object(list));
     }
     accessor(g, u"location", [loc](Runtime&, const Value&, Args) { return Value::object(loc); }, [self](Runtime& rt, const Value&, Args a) {
-        if (self->host.navigate) self->host.navigate(resolveUrl(self->host.base, js::utf8(rt.toStringValue(arg(a, 0)))));
+        self->goTo(resolveUrl(self->host.base, js::utf8(rt.toStringValue(arg(a, 0)))), false);
         return Value::undefined();
     });
     // Only the page's own document has this location; one a script made (DOMParser,
@@ -1699,8 +1706,7 @@ void PageScript::Impl::installWindow() {
     accessor(proto_document, u"location", [self, loc](Runtime&, const Value& t, Args) {
         return self->node(t) == self->doc.root() ? Value::object(loc) : Value::null();
     }, [self](Runtime& rt, const Value& t, Args a) {
-        if (self->node(t) == self->doc.root() && self->host.navigate)
-            self->host.navigate(resolveUrl(self->host.base, js::utf8(rt.toStringValue(arg(a, 0)))));
+        if (self->node(t) == self->doc.root()) self->goTo(resolveUrl(self->host.base, js::utf8(rt.toStringValue(arg(a, 0)))), false);
         return Value::undefined();
     });
 
@@ -1710,6 +1716,7 @@ void PageScript::Impl::installWindow() {
     // threw, and its page's times never came).
     Object* history = rt.newObject();
     history->slots = {Value::null()};
+    history_object = history;
     const auto push = [self, history](bool add) {
         return [self, add, history](Runtime& rt, const Value&, Args a) {
             Value state = arg(a, 0);
@@ -2090,7 +2097,20 @@ void PageScript::Impl::installWindow() {
         if (t.isObject()) t.asObject()->define(PropertyKey(self->stop_now_flag), {Value::boolean(true)});
         return Value::undefined();
     });
-    method(proto_event, u"composedPath", 0, [](Runtime& rt, const Value&, Args) { return Value::object(rt.newArray()); });
+    // What it goes through, while it does (closed shadow trees only seen from inside).
+    method(proto_event, u"composedPath", 0, [self](Runtime& rt, const Value& t, Args) {
+        std::vector<Value> out;
+        const auto it = std::find_if(self->dispatching.rbegin(), self->dispatching.rend(), [&](const auto* p) { return t.isObject() && p->event == t.asObject(); });
+        if (it == self->dispatching.rend()) return Value::object(rt.newArray());
+        const Node* from = (*it)->steps[(*it)->at].node;
+        for (const auto& step : (*it)->steps) {
+            bool hidden = false;
+            for (const Node* r = step.node ? step.node->containingShadowRoot() : nullptr; r && !hidden; r = r->shadow_host->containingShadowRoot())
+                hidden = !r->shadow_open && !isOrHolds(r, from);
+            if (!hidden) out.push_back(Value::object(step.object));
+        }
+        return Value::object(rt.newArray(std::move(out)));
+    });
     // Each type of event has a prototype of its own, on the one it's a kind of (a click isn't
     // `instanceof KeyboardEvent`, and MouseEvent.prototype has clientX). What's on them is
     // the prelude's.
@@ -2702,6 +2722,38 @@ bool PageScript::key(Node* target, bool down, const std::string& given, int key_
         s.rt.put(e, u"metaKey", Value::boolean(modifiers & 8), js::kEnumerable | js::kConfigurable);
         s.rt.put(e, u"repeat", Value::boolean(repeat), js::kEnumerable | js::kConfigurable);
     });
+}
+
+// Somewhere else on the same page (a link to "#there", location.hash): its address, and
+// the page told, as a task of its own.
+void PageScript::Impl::fragmentChanged(const std::string& url, bool replace) {
+    const std::string from = std::exchange(host.url, url);
+    if (from == url) return;
+    if (!replace) ++history_length;
+    if (history_object) history_object->slots[0] = Value::null();
+    if (tasks.size() >= kMaxTimers) return;
+    tasks.push_back({Value::object(rt.newFunction(u"", 0, [this, from, url](Runtime&, const Value&, Args) {
+                         fire(nullptr, u"hashchange", false, false, [&](Object* e) {
+                             rt.put(e, u"oldURL", str(from), js::kEnumerable | js::kConfigurable);
+                             rt.put(e, u"newURL", str(url), js::kEnumerable | js::kConfigurable);
+                         });
+                         return Value::undefined();
+                     })),
+                     now()});
+}
+void PageScript::fragmentChanged(const std::string& url) { impl_->fragmentChanged(url, false); }
+
+// A script going somewhere: on this page, or to another.
+void PageScript::Impl::goTo(const std::string& url, bool replace) {
+    const Url to = parseUrl(url);
+    if (!to.has_fragment || to.withoutFragment() != parseUrl(host.url).withoutFragment()) {
+        if (host.navigate) host.navigate(url);
+        return;
+    }
+    const bool other = url != host.url;
+    fragmentChanged(url, replace);
+    if (other && host.address_changed) host.address_changed(url, !replace);
+    if (host.to_fragment) host.to_fragment(to.fragment);
 }
 
 void PageScript::setHidden(bool hidden) {

@@ -1186,8 +1186,13 @@ public:
         const Frame& f = it->second;
         FrameHit hit{iframe, f.page, page_x - f.x, page_y - f.y, nullptr, {}};
         if (hit.x < 0 || hit.y < 0 || hit.x >= f.w || hit.y >= f.h) return std::nullopt;
+        Cuts kept;
         for (auto b = f.boxes.rbegin(); b != f.boxes.rend(); ++b)
             if (hit.x >= b->x && hit.x < b->x + b->w && hit.y >= b->y && hit.y < b->y + b->h) {
+                if (f.styles) {
+                    if (const web::ComputedStyle* s = f.styles->styleOf(b->node); s && (s->hidden || s->pointer_events_none)) continue;
+                    if (cutOff(b->node, *f.styles, f.boxes, hit.x, hit.y, [](int) { return 0.0f; }, kept)) continue;
+                }
                 hit.node = const_cast<web::Node*>(b->node);
                 break;
             }
@@ -1724,48 +1729,78 @@ public:
 
     // ── Form controls ──
 
+    // Whether what's at a point is cut off there by what it's in: a card past the end of its
+    // row, under the map beside it, took the map's clicks (map.naver.com). `kept`: what has
+    // been found of the boxes that cut, for the next at the same point.
+    using Cuts = std::vector<std::pair<const web::Node*, bool>>;
+    [[nodiscard]] static bool cutOff(const web::Node* node, const web::StyledDocument& styles, const std::vector<web::ElementBox>& boxes, float x, float y,
+                                     const std::function<float(int)>& pin_shift, Cuts& kept) {
+        using web::Position;
+        const web::ComputedStyle* s = styles.styleOf(node);
+        Position by = s ? s->position : Position::Static;
+        for (const web::Node* n = node->parent ? node->parent : node->shadow_host; n; n = n->parent ? n->parent : n->shadow_host) {
+            const web::ComputedStyle* a = n->isElement() ? styles.styleOf(n) : nullptr;
+            if (!a) continue;
+            // (Out of the flow, it's in the box it's positioned in; what's between doesn't cut it.)
+            const bool transformed = a->linearlyTransformed() || a->transform_list;
+            if (by == Position::Fixed && !transformed) continue;
+            if (by == Position::Absolute && a->position == Position::Static && !transformed) continue;
+            by = a->position;
+            // (The root's and the body's are the window's.)
+            if (!a->overflow_clip || n->isHtml("body") || n->isHtml("html")) continue;
+            auto it = std::ranges::find(kept, n, &Cuts::value_type::first);
+            if (it == kept.end()) {
+                bool cuts = false;
+                for (const web::ElementBox& b : boxes)
+                    if (b.node == n) {
+                        const float top = b.y + pin_shift(b.pin);
+                        cuts = x < b.x || x >= b.x + b.w || y < top || y >= top + b.h;
+                        break;
+                    }
+                it = kept.insert(kept.end(), {n, cuts});
+            }
+            if (it->second) return true;
+        }
+        return false;
+    }
+    // The innermost box at a point: not what's hidden there, cut off, or lets the pointer
+    // through (chosun.com's closed side menu, visibility: hidden over the whole page, took
+    // every click).
+    [[nodiscard]] const web::Node* boxAt(float page_x, float page_y) const {
+        const web::StyledDocument* styles = restyled_ ? restyled_.get() : styles_.get();
+        const auto shift = [this](int pin) { return pinShift(pin); };
+        Cuts kept;
+        for (auto it = layout_.boxes.rbegin(); it != layout_.boxes.rend(); ++it) {
+            const float top = it->y + pinShift(it->pin);
+            if (page_x < it->x || page_x >= it->x + it->w || page_y < top || page_y >= top + it->h) continue;
+            if (styles) {
+                if (const web::ComputedStyle* s = styles->styleOf(it->node); s && (s->hidden || s->pointer_events_none)) continue;
+                if (cutOff(it->node, *styles, layout_.boxes, page_x, page_y, shift, kept)) continue;
+            }
+            return it->node;
+        }
+        return nullptr;
+    }
+
     // The control at a point: one that's there, or what a label there labels.
     [[nodiscard]] const web::Node* controlAt(float page_x, float page_y) const {
-        for (auto it = layout_.boxes.rbegin(); it != layout_.boxes.rend(); ++it) {
-            const float y = it->y + pinShift(it->pin);
-            if (page_x < it->x || page_x >= it->x + it->w || page_y < y || page_y >= y + it->h) continue;
-            for (const web::Node* n = it->node; n; n = n->parent) {
-                const web::ControlKind k = web::controlKind(n);
-                if (k != web::ControlKind::None && k != web::ControlKind::Hidden) return web::isDisabled(n) ? nullptr : n;
-                if (n->isHtml("label")) {
-                    const web::Node* c = web::labelledControl(n);
-                    return c && !web::isDisabled(c) ? c : nullptr;
-                }
-                if (n->isHtml("a")) return nullptr;   // a link's own
+        for (const web::Node* n = boxAt(page_x, page_y); n; n = n->parent) {
+            const web::ControlKind k = web::controlKind(n);
+            if (k != web::ControlKind::None && k != web::ControlKind::Hidden) return web::isDisabled(n) ? nullptr : n;
+            if (n->isHtml("label")) {
+                const web::Node* c = web::labelledControl(n);
+                return c && !web::isDisabled(c) ? c : nullptr;
             }
-            return nullptr;
+            if (n->isHtml("a")) return nullptr;   // a link's own
         }
         return nullptr;
     }
 
     // The element a click at this point is on: the innermost box, or the link inside it.
     [[nodiscard]] web::Node* nodeAt(float page_x, float page_y) const {
-        const web::Node* hit = nullptr;
-        // Not what's hidden, or lets the pointer through (chosun.com's closed side menu,
-        // visibility: hidden over the whole page, took every click).
-        const web::StyledDocument* styles = restyled_ ? restyled_.get() : styles_.get();
-        for (auto it = layout_.boxes.rbegin(); it != layout_.boxes.rend(); ++it)
-            if (page_x >= it->x && page_x < it->x + it->w && page_y >= it->y + pinShift(it->pin) && page_y < it->y + pinShift(it->pin) + it->h) {
-                if (styles)
-                    if (const web::ComputedStyle* s = styles->styleOf(it->node); s && (s->hidden || s->pointer_events_none)) continue;
-                hit = it->node;
-                break;
-            }
-        if (const std::string* href = linkAt(page_x, page_y); href && hit) {
-            std::vector<const web::Node*> todo{hit};
-            while (!todo.empty()) {
-                const web::Node* n = todo.back();
-                todo.pop_back();
-                if (n->isHtml("a"))
-                    if (const std::string* h = n->attr("href"); h && *h == *href) return const_cast<web::Node*>(n);
-                todo.insert(todo.end(), n->children.rbegin(), n->children.rend());
-            }
-        }
+        const web::Node* hit = boxAt(page_x, page_y);
+        if (hit)
+            if (const web::Node* a = linkIn(hit, linkAreaAt(page_x, page_y))) return const_cast<web::Node*>(a);
         // Where there's nothing (under a short page's end), the root element: a page that
         // listens for clicks anywhere hears them there too.
         if (!hit && page_ && page_->doc && page_x >= 0 && page_y >= 0 && page_x < laid_out_width_) return page_->doc->documentElement();
@@ -2413,7 +2448,31 @@ public:
     }
     [[nodiscard]] int popupHighlight() const { return popup_highlight_; }
 
+    // The link at a point: what's on top there is in it, or it in that. (Not one cut off
+    // there, or under something else.)
     [[nodiscard]] const std::string* linkAt(float page_x, float page_y) const {
+        const std::string* href = linkAreaAt(page_x, page_y);
+        if (!href) return nullptr;
+        const web::Node* hit = boxAt(page_x, page_y);
+        if (!hit) return href;
+        for (const web::Node* n = hit; n; n = n->parent ? n->parent : n->shadow_host)
+            if (const std::string* h = n->isElement() && n->name == "a" ? n->attr("href") : nullptr) return h;
+        return linkIn(hit, href) ? href : nullptr;
+    }
+    // The <a> to there inside `hit`: an inline one has no box of its own.
+    [[nodiscard]] static const web::Node* linkIn(const web::Node* hit, const std::string* href) {
+        if (!href) return nullptr;
+        std::vector<const web::Node*> todo{hit};
+        while (!todo.empty()) {
+            const web::Node* n = todo.back();
+            todo.pop_back();
+            if (n->isElement() && n->name == "a")
+                if (const std::string* h = n->attr("href"); h && *h == *href) return n;
+            todo.insert(todo.end(), n->children.rbegin(), n->children.rend());
+        }
+        return nullptr;
+    }
+    [[nodiscard]] const std::string* linkAreaAt(float page_x, float page_y) const {
         // Later areas are on top.
         for (auto it = layout_.links.rbegin(); it != layout_.links.rend(); ++it)
             if (page_x >= it->x && page_x < it->x + it->w && page_y >= it->y + pinShift(it->pin) && page_y < it->y + pinShift(it->pin) + it->h) return &it->href;
@@ -5698,6 +5757,8 @@ public:
             pushHistory(url);
             showAddress(url);
             scrollToFragment(target.fragment);
+            if (page->script) page->script->fragmentChanged(url);
+            XApplication::requestFrame();
             return;
         }
         if (target.scheme != "http" && target.scheme != "https" && target.scheme != "file") return;   // mailto:, javascript:
@@ -6486,6 +6547,11 @@ private:
                 if (generation_.load() == mine) sameDocument(url, push);
             });
         };
+        host.to_fragment = [this, mine = generation_.load()](const std::string& fragment) {
+            XApplication::post([this, fragment, mine] {
+                if (generation_.load() == mine) scrollToFragment(fragment);
+            });
+        };
         // A page's window.open: a tab, but only just after a click (pop-ups not asked for
         // are blocked, as every browser does).
         host.open_window = [this](const std::string& url) {
@@ -7100,6 +7166,7 @@ private:
             host.console = [](std::string_view level, const std::string& text) { std::cerr << "[frame " << level << "] " << text << "\n"; };
             host.navigate = nullptr;
             host.address_changed = nullptr;
+            host.to_fragment = nullptr;
             // Where things are and their styles: as the frame was last laid out (what its
             // script has changed since is laid out with the page's next layout).
             // (what its script has changed since laid out first).

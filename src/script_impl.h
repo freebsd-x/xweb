@@ -1168,7 +1168,8 @@ struct PageScript::Impl {
         } current(rt, event);
         setEvent(event, u"currentTarget", Value::object(target));
         setEvent(event, u"eventPhase", Value::number(phase));
-        if (Object* l = listenerList(target, false)) {
+        const auto listen = [&](Object* l, const std::u16string& type) {
+            bool found = false;
             // A copy, as the list was when dispatch reached here: rooted, since a listener
             // removed meanwhile is held by nothing else (a collection mid-dispatch freed
             // it, and the next turn of the loop read freed memory: tistory.com).
@@ -1180,6 +1181,7 @@ struct PageScript::Impl {
                 const bool capture = rt.toBoolean(rt.get(e, u"capture"));
                 if ((phase == 1 && !capture) || (phase == 3 && capture)) continue;
                 if (rt.toBoolean(rt.get(e, u"once"))) std::erase_if(l->elements, [&](const Value& x) { return Runtime::strictEquals(x, e); });
+                found = true;
                 const Value fn = rt.get(e, u"fn");
                 const Value ev = Value::object(event);
                 const bool was_passive = std::exchange(in_passive, rt.toBoolean(rt.get(e, u"passive")));
@@ -1188,9 +1190,24 @@ struct PageScript::Impl {
                     if (rt.isCallable(fn)) rt.call(fn, Value::object(target), std::span<const Value>(&ev, 1));
                     else if (fn.isObject()) rt.call(rt.get(fn, u"handleEvent"), fn, std::span<const Value>(&ev, 1));
                 });
-                if (event->own(PropertyKey(stop_now_flag))) return;
+                if (event->own(PropertyKey(stop_now_flag))) break;
+            }
+            return found;
+        };
+        if (Object* l = listenerList(target, false); l && !listen(l, type)) {
+            // Nobody there for a browser's own event: by its older name, as browsers do
+            // (Google Maps listens for mousewheel).
+            static const std::unordered_map<std::u16string, std::u16string> kOlder = {
+                {u"wheel", u"mousewheel"}, {u"animationstart", u"webkitAnimationStart"}, {u"animationend", u"webkitAnimationEnd"},
+                {u"animationiteration", u"webkitAnimationIteration"}, {u"transitionend", u"webkitTransitionEnd"}};
+            const auto old = kOlder.find(type);
+            if (js::Property* name = event->own(PropertyKey(u"type")); name && old != kOlder.end() && rt.toBoolean(rt.get(Value::object(event), u"isTrusted"))) {
+                name->value = Value::string(old->second);
+                (void)listen(l, old->second);
+                if (js::Property* again = event->own(PropertyKey(u"type"))) again->value = Value::string(type);
             }
         }
+        if (event->own(PropertyKey(stop_now_flag))) return;
         // on<type>: a property set by script, or an attribute in the page.
         if (phase != 1) {
             const std::u16string on = u"on" + type;
@@ -1260,6 +1277,20 @@ struct PageScript::Impl {
         if (rt.toBoolean(rt.get(Value::object(event), u"cancelable"))) setEvent(event, u"defaultPrevented", Value::boolean(true));
     }
 
+    // Where an event being dispatched goes, from its target outward.
+    struct EventPath {
+        struct Step {
+            const Node* node;       // (null: a window, or another object)
+            Object* object;
+            Object* target = nullptr;   // event.target there
+        };
+        Object* event;
+        std::vector<Step> steps;
+        std::vector<Value> held;    // (for the collector)
+        size_t at = 0;
+    };
+    std::vector<EventPath*> dispatching;   // the innermost last
+
     // Dispatches through the target's ancestors and the window; true unless cancelled.
     bool dispatch(Object* target_obj, Object* event) {
         // Held until it's over: this may be on the browser's stack, which a collection
@@ -1270,28 +1301,69 @@ struct PageScript::Impl {
         struct Unroot { Runtime& rt; ~Unroot() { rt.temp_lists.pop_back(); } } unroot{rt};
         const std::u16string type = rt.toStringValue(rt.get(Value::object(event), u"type"));
         const bool bubbles = rt.toBoolean(rt.get(Value::object(event), u"bubbles"));
-        setEvent(event, u"target", Value::object(target_obj));
-        // The window's load says the document is its target (the legacy target override).
-        if (target_obj == rt.global() && type == u"load") setEvent(event, u"target", wrap(doc.root()));
         event->remove(PropertyKey(stop_flag));
         event->remove(PropertyKey(stop_now_flag));
-        std::vector<Object*> path;   // from the target outward
-        path.push_back(target_obj);
+        // From the target outward: each with the target as it's seen from there (from outside
+        // a shadow tree, its host).
+        EventPath path{event, {}, {}};
+        path.steps.push_back({nullptr, target_obj});
         if (target_obj->host_kind == kNodeWrapper) {
             const Node* n = static_cast<Node*>(target_obj->host);
-            // Up through shadow roots to their hosts: events from inside a shadow tree
-            // reach the page around it.
-            for (const Node* p = n->parent; p; p = p->parent ? p->parent : p->shadow_host) path.push_back(wrap(p).asObject());
-            if (type != u"load") {
-                if (inDocument(n)) path.push_back(rt.global());
-                else if (const FrameScope* f = frameHolding(n)) path.push_back(f->events);
+            path.steps[0].node = n;
+            const Node* own_root = n->containingShadowRoot();
+            const bool composed = own_root && rt.toBoolean(rt.get(Value::object(event), u"composed"));
+            bool inside = false;   // it ends at the shadow tree it's in
+            // Up through slots to the shadow trees they're in, and through those to their
+            // hosts: a component's inner button hears a click on the text given to it.
+            for (const Node* p = n; !inside;) {
+                const Node* next = assignedSlot(p);
+                if (!next) next = p->parent;
+                if (!next) {
+                    inside = p == own_root && !composed;
+                    next = p->shadow_host;
+                }
+                if (!next || inside) break;
+                p = next;
+                const Node* seen = n;
+                for (const Node* r; (r = seen->containingShadowRoot()) && !isOrHolds(r, p);) seen = r->shadow_host;
+                path.steps.push_back({p, wrap(p).asObject(), seen == n ? target_obj : wrap(seen).asObject()});
+            }
+            if (type != u"load" && !inside) {
+                const Node* seen = n;
+                while (const Node* r = seen->containingShadowRoot()) seen = r->shadow_host;
+                Object* const target = seen == n ? target_obj : wrap(seen).asObject();
+                if (inDocument(n)) path.steps.push_back({nullptr, rt.global(), target});
+                else if (const FrameScope* f = frameHolding(n)) path.steps.push_back({nullptr, f->events, target});
             }
         }
+        // The window's load says the document is its target (the legacy target override).
+        path.steps[0].target = target_obj == rt.global() && type == u"load" ? wrap(doc.root()).asObject() : target_obj;
+        for (const EventPath::Step& s : path.steps) {
+            path.held.push_back(Value::object(s.object));
+            path.held.push_back(Value::object(s.target));
+        }
+        rt.temp_lists.push_back(&path.held);
+        dispatching.push_back(&path);
+        // (Set only as it changes: a page may have given the event a target of its own.)
+        Object* told = nullptr;
+        const auto aim = [&](Object* target) {
+            if (std::exchange(told, target) != target) setEvent(event, u"target", Value::object(target));
+        };
+        const auto at = [&](size_t i, int phase) {
+            aim(path.steps[i].target);
+            path.at = i;
+            invoke(path.steps[i].object, event, type, phase);
+        };
+        // (A host hears what's in its shadow tree as its own, bubbling or not.)
+        const auto host = [&](size_t i) { return path.steps[i].target == path.steps[i].object; };
         const auto stopped = [&] { return event->own(PropertyKey(stop_flag)) || event->own(PropertyKey(stop_now_flag)); };
-        for (size_t i = path.size(); i-- > 1 && !stopped();) invoke(path[i], event, type, 1);
-        if (!stopped()) invoke(path[0], event, type, 2);
-        if (bubbles)
-            for (size_t i = 1; i < path.size() && !stopped(); ++i) invoke(path[i], event, type, 3);
+        for (size_t i = path.steps.size(); i-- > 1 && !stopped();) at(i, 1);
+        if (!stopped()) at(0, 2);
+        for (size_t i = 1; i < path.steps.size() && !stopped(); ++i)
+            if (bubbles || host(i)) at(i, 3);
+        aim(path.steps.back().target);
+        dispatching.pop_back();
+        rt.temp_lists.pop_back();
         setEvent(event, u"currentTarget", Value::null());
         setEvent(event, u"eventPhase", Value::number(0));
         drainMicrotasks();
@@ -1320,6 +1392,14 @@ struct PageScript::Impl {
               const std::function<void(Object*)>& more = nullptr) {
         Object* e = makeEvent(type, bubbles, cancelable);
         if (const auto it = event_protos.find(eventInterface(type, target)); it != event_protos.end()) e->prototype = it->second;
+        // What the user does is told out of shadow trees too, and is the window's.
+        static const std::unordered_set<std::u16string> kNotComposed = {u"pointerenter", u"pointerleave", u"mouseenter", u"mouseleave", u"submit", u"toggle", u"beforetoggle"};
+        const std::u16string_view kind = eventInterface(type, target);
+        if (kind == u"PointerEvent" || kind == u"MouseEvent" || kind == u"WheelEvent" || kind == u"KeyboardEvent" || kind == u"TouchEvent" ||
+            kind == u"FocusEvent" || kind == u"InputEvent") {
+            if (!kNotComposed.contains(type)) rt.put(e, u"composed", Value::boolean(true), js::kEnumerable | js::kConfigurable);
+            rt.put(e, u"view", Value::object(rt.global()), js::kEnumerable | js::kConfigurable);
+        }
         if (more) more(e);
         return dispatch(target ? wrap(target).asObject() : rt.global(), e);
     }
@@ -1342,6 +1422,9 @@ struct PageScript::Impl {
     // (Kept as a Node*: one that's gone, or out of the page, has no pointer.)
     [[nodiscard]] bool stillThere(const Node* n) const { return n && wrappers.contains(n) && connected(n); }
     void settleCapture(float page_x, float page_y);
+    Object* history_object = nullptr;   // (the global's)
+    void fragmentChanged(const std::string& url, bool replace);
+    void goTo(const std::string& url, bool replace);
 
     // ── Scripts ──
 

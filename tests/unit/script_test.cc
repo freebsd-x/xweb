@@ -2111,7 +2111,7 @@ TEST(Script, DragsAndWheelsAreToldAsTheyAre) {
     next();
     p.script->setModifiers(2);
     EXPECT_TRUE(p.script->wheel(other, 5, 6, 0, 100));
-    EXPECT_EQ(said(), "log:0 100 0 -100 true true\n");
+    EXPECT_EQ(said(), "log:0 100 0 -120 true true\n");
     next();
     EXPECT_TRUE(p.script->wheel(other, 5, 6, 0, 100));
     next();
@@ -2135,6 +2135,73 @@ TEST(Script, KeysAreNamedByWhereTheyAre) {
     EXPECT_EQ(p.console, "log:keydown w KeyW 87 0 false\nlog:keydown w KeyW 87 0 true\nlog:keyup w KeyW 87 0 false\nlog:keydown \xE3\x85\x88 KeyW 87 0 false\n"
                          "log:keyup \xE3\x85\x88 KeyW 87 0 false\nlog:keydown   Space 32 0 false\nlog:keydown Shift ShiftRight 16 2 false\n"
                          "log:keydown ! Digit1 49 0 false\nlog:keydown ArrowLeft ArrowLeft 37 0 false\nlog:keydown x KeyX 88 0 false\n") << p.console;
+}
+
+TEST(Script, EventsGoThroughShadowTrees) {
+    Page p(R"(<body><x-b id="host"><i id="light">text</i></x-b><script>
+        const root = host.attachShadow({mode: 'open'});
+        root.innerHTML = '<button id="inner"><slot></slot></button>';
+        const inner = root.getElementById('inner');
+        const name = n => n === window ? 'window' : n === document ? 'document' : n === root ? 'root' : n.id || n.localName;
+        const log = (at) => e => console.log(at, name(e.target), e.composedPath().map(name).join());
+        inner.addEventListener('click', log('inner'));
+        host.addEventListener('click', log('host'));
+        document.addEventListener('click', log('document'));
+        host.addEventListener('focus', log('host focus'));
+        host.addEventListener('made', log('host made'));
+        inner.addEventListener('made', log('inner made'));
+        let kept; document.addEventListener('click', e => kept = e, {once: true});
+        inner.click();
+        console.log('after', name(kept.target), kept.composedPath().length);
+        light.click();
+        inner.dispatchEvent(new Event('made', {bubbles: true}));
+        inner.dispatchEvent(new Event('made', {bubbles: false, composed: true}));
+        inner.dispatchEvent(new FocusEvent('focus', {composed: true}));
+        const shut = document.createElement('div'); shut.id = 'shut'; document.body.append(shut);
+        const closed = shut.attachShadow({mode: 'closed'}); closed.innerHTML = '<b id="b"></b>';
+        shut.addEventListener('click', log('shut'));
+        closed.firstChild.addEventListener('click', e => console.log('b', e.composedPath().length));
+        closed.firstChild.click();
+        </script>)");
+    EXPECT_EQ(p.console, "log:inner inner inner,root,host,body,html,document,window\nlog:host host inner,root,host,body,html,document,window\n"
+                         "log:document host inner,root,host,body,html,document,window\nlog:after host 0\n"
+                         "log:inner light light,slot,inner,root,host,body,html,document,window\nlog:host light light,slot,inner,root,host,body,html,document,window\n"
+                         "log:document light light,slot,inner,root,host,body,html,document,window\n"
+                         "log:inner made inner inner,root\n"
+                         "log:inner made inner inner,root,host,body,html,document,window\nlog:host made host inner,root,host,body,html,document,window\n"
+                         "log:host focus host inner,root,host,body,html,document,window\n"
+                         "log:b 7\nlog:shut shut shut,body,html,document,window\nlog:document shut shut,body,html,document,window\n") << p.console;
+}
+
+TEST(Script, OlderNamesHearWhatNobodyElseDoes) {
+    Page p(R"(<body><p id=a>x</p><script>
+        const a = document.getElementById('a'), say = e => console.log(e.type, e.currentTarget.nodeName, e.wheelDelta);
+        a.addEventListener('mousewheel', say);
+        document.body.addEventListener('wheel', say);
+        document.body.addEventListener('mousewheel', say);
+        a.dispatchEvent(new WheelEvent('wheel'));   // (a page's own has the name it has)
+        console.log('onwheel' in a, 'onwheel' in document, a.onwheel, 'ontouchstart' in a);
+        </script>)");
+    EXPECT_EQ(std::exchange(p.console, ""), "log:true true null false\n");
+    p.script->wheel(byId(p, "a"), 5, 5, 0, 100);
+    EXPECT_EQ(p.console, "log:mousewheel P -120\nlog:wheel BODY -120\n") << p.console;
+}
+
+TEST(Script, GoingElsewhereOnThePageIsHashchange) {
+    Page p(R"(<body><script>
+        const at = location.href;
+        addEventListener('hashchange', e => console.log(e instanceof HashChangeEvent, e.oldURL === at + '#one', location.hash, e.newURL === location.href));
+        location.hash = 'one';
+        console.log(location.hash, history.length);
+        location.hash = '#one';
+        location.replace('#two');
+        console.log(location.href === at + '#two', history.length);
+        </script>)");
+    p.script->tick(false);
+    p.script->fragmentChanged("http://example.com/#three");
+    p.script->tick(false);
+    EXPECT_EQ(p.navigated, "");
+    EXPECT_EQ(p.console, "log:#one 2\nlog:true 2\nlog:true false #two false\nlog:true true #two true\nlog:true false #three true\n");
 }
 
 TEST(Script, WhatMapsAndGamesAskFor) {
