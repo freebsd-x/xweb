@@ -1075,6 +1075,7 @@ void Runtime::installTypedArrays() {
         else if (label == "windows-1252" || label == "latin1" || label == "iso-8859-1" || label == "ascii" || label == "us-ascii" || label == "l1" || label == "cp1252")
             enc = u"windows-1252";
         else if (isEucKrLabel(label)) enc = u"euc-kr";
+        else if (label == "x-user-defined") enc = u"x-user-defined";   // bytes as text: Google Maps' tiles, by XMLHttpRequest
         else rt.throwError("RangeError", "the encoding '" + label + "' isn't supported");
         const Value p = rt.get(Value::object(nt), u"prototype");
         Object* d = rt.newObject(p.isObject() ? p.asObject() : td_proto);
@@ -1107,6 +1108,11 @@ void Runtime::installTypedArrays() {
             return Value::string(utf16(text));
         }
         std::u16string out;
+        if (enc == u"x-user-defined") {
+            out.reserve(n);
+            for (size_t i = 0; i < n; ++i) out += static_cast<char16_t>(p[i] < 0x80 ? p[i] : 0xF700 + p[i]);
+            return Value::string(out);
+        }
         if (enc == u"windows-1252") {
             static const char16_t k80[32] = {0x20AC, 0x81, 0x201A, 0x192, 0x201E, 0x2026, 0x2020, 0x2021, 0x2C6, 0x2030, 0x160, 0x2039, 0x152, 0x8D, 0x17D, 0x8F,
                                              0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x2DC, 0x2122, 0x161, 0x203A, 0x153, 0x9D, 0x17E, 0x178};

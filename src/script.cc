@@ -2446,7 +2446,7 @@ bool PageScript::Impl::firePointer(Node* target, const std::u16string& type, boo
         for (auto [k, v] : std::initializer_list<std::pair<const char16_t*, double>>{
                  {u"clientX", page_x}, {u"clientY", page_y - sy}, {u"x", page_x}, {u"y", page_y - sy}, {u"pageX", page_x}, {u"pageY", page_y},
                  {u"screenX", page_x}, {u"screenY", page_y - sy}, {u"movementX", moves ? pointer.moved_x : 0}, {u"movementY", moves ? pointer.moved_y : 0},
-                 {u"button", static_cast<double>(pointer_button)}, {u"buttons", static_cast<double>(buttons)}, {u"detail", type == u"click" || type == u"mousedown" || type == u"mouseup" ? 1 : 0}})
+                 {u"button", static_cast<double>(pointer_button < 0 && type.starts_with(u"mouse") ? 0 : pointer_button)}, {u"buttons", static_cast<double>(buttons)}, {u"detail", type == u"click" || type == u"mousedown" || type == u"mouseup" ? 1 : 0}})
             rt.put(e, k, Value::number(v), js::kEnumerable | js::kConfigurable);
         for (auto [k, bit] : std::initializer_list<std::pair<const char16_t*, uint32_t>>{{u"shiftKey", 1}, {u"ctrlKey", 2}, {u"altKey", 4}, {u"metaKey", 8}})
             rt.put(e, k, Value::boolean(pointer.modifiers & bit), js::kEnumerable | js::kConfigurable);

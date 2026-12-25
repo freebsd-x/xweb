@@ -2137,6 +2137,22 @@ TEST(Script, KeysAreNamedByWhereTheyAre) {
                          "log:keydown ! Digit1 49 0 false\nlog:keydown ArrowLeft ArrowLeft 37 0 false\nlog:keydown x KeyX 88 0 false\n") << p.console;
 }
 
+TEST(Script, WhatMapsAndGamesAskFor) {
+    Page p(R"(<head><style>a{color:red}@media print{b{}}</style></head><body><script>
+        const s = new TextDecoder('x-user-defined').decode(new Uint8Array([0, 65, 127, 128, 255]));
+        console.log([...s].map(c => c.charCodeAt(0) & 255).join(), s.charCodeAt(4).toString(16));
+        console.log(navigator.getGamepads().length, navigator.getGamepads()[0]);
+        const [style, media] = document.styleSheets[0].cssRules;
+        console.log(style instanceof CSSStyleRule, style instanceof CSSRule, media instanceof CSSStyleRule, media instanceof CSSMediaRule, {} instanceof CSSRule);
+        const table = [];
+        table[3] = 'near'; table[2 ** 30 + 5] = 'far'; table[70000000] = 'mid';
+        console.log(table[2 ** 30 + 5], table[70000000], table[3], table[2 ** 30], Object.keys(table).length);
+        table[2 ** 30 + 5] += '!'; delete table[70000000];
+        console.log(table[2 ** 30 + 5], 70000000 in table);
+        </script>)");
+    EXPECT_EQ(p.console, "log:0,65,127,128,255 f7ff\nlog:4 null\nlog:true true false true false\nlog:far mid near undefined 3\nlog:far! false\n") << p.console;
+}
+
 TEST(Script, ListenersEndWithTheirSignal) {
     Page p(R"(<body><script>
         const c = new AbortController(); let n = 0;

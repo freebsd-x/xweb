@@ -1173,6 +1173,12 @@ public:
         web::Node* node = nullptr;
         std::string link;
     };
+    // Where that is in a frame, in it or not (a drag that has left it).
+    [[nodiscard]] std::optional<std::pair<float, float>> inFrame(const web::Node* iframe, float page_x, float page_y) const {
+        const auto it = frames_.find(iframe);
+        if (it == frames_.end()) return std::nullopt;
+        return std::pair{page_x - it->second.x, page_y - it->second.y};
+    }
     [[nodiscard]] std::optional<FrameHit> frameAt(const web::Node* iframe, float page_x, float page_y) const {
         const auto it = frames_.find(iframe);
         if (it == frames_.end() || !it->second.page || !it->second.page->doc) return std::nullopt;
@@ -7991,8 +7997,20 @@ public:
         const float x = (static_cast<float>(event.value_a_) - at.x_) / g_zoom;   // (in the page's pixels)
         const float y = (static_cast<float>(event.value_b_) - at.y_) / g_zoom;
         Page* page = node_->page();
+        // The wheel, and a pinch: the page's scripts first (a map zooms by them). What they
+        // cancel is theirs; else it scrolls, or zooms the page.
+        if (event.type_ == InputEventType::GesturePinchBegin || event.type_ == InputEventType::GesturePinchEnd) {
+            pinched_ = 1;
+            return false;
+        }
+        if (event.type_ == InputEventType::GesturePinchUpdate) {
+            const float scale = static_cast<float>(event.modifiers_) / 1000.0f;
+            if (scale <= 0) return false;
+            return wheelToPage(-100 * std::log(scale / std::exchange(pinched_, scale)), 2);
+        }
         // Ctrl+wheel: zoom, a step a notch (a touchpad's small moves added up to one).
         if (event.type_ == InputEventType::MouseWheel) {
+            if (wheelToPage(static_cast<float>(event.value_b_) * 100 / fbx::shared::kWheelNotch / g_zoom, event.modifiers_)) return true;
             if (!(event.modifiers_ & 2) || !browser_) return false;
             wheel_zoom_ += event.value_b_;
             while (std::abs(wheel_zoom_) >= fbx::shared::kWheelNotch) {
@@ -8005,7 +8023,15 @@ public:
         // The right button: the page's menu, on letting go (as in Windows). It isn't a click.
         constexpr uint32_t kRightButton = 273;
         if (event.type_ == InputEventType::MouseButton && (event.modifiers_ >> 16) == kRightButton) {
-            if (event.char_value_ == 0) contextMenu(static_cast<float>(event.value_a_), static_cast<float>(event.value_b_), x, y);
+            // (Its scripts hear of the button too: a map turns by dragging with it.)
+            const bool down = event.char_value_ != 0;
+            if (page && page->script && !node_->openPopup()) {
+                if (down) XApplication::capturePointer(shared_from_this());
+                const PressedIn to = down ? pressedAt(x, y) : right_press_;
+                right_press_ = down ? to : PressedIn{};
+                tellPress(to, down, x, y, 2, event.modifiers_);
+            }
+            if (!down) contextMenu(static_cast<float>(event.value_a_), static_cast<float>(event.value_b_), x, y);
             return true;
         }
         if ((event.type_ == InputEventType::MouseMove || event.type_ == InputEventType::MouseButton) && page && !node_->openPopup())
@@ -8031,6 +8057,7 @@ public:
                     node_->stateChanged();
                 }
                 if (page->script) {
+                    page->script->setModifiers(event.modifiers_);
                     page->script->pointerMoved(over, from, x, y);
                     if (dirtied(page)) changed();
                 }
@@ -8055,6 +8082,11 @@ public:
                 changed();
                 return true;
             }
+            // While it's held the moves come here, wherever it goes: a drag doesn't end at
+            // the window's edge.
+            if (down && page) XApplication::capturePointer(shared_from_this());
+            const int button = (event.modifiers_ >> 16) == 274 ? 1 : 0;
+            if (page && page->script) page->script->setModifiers(event.modifiers_);
             const web::Node* control = page ? node_->controlAt(x, y) : nullptr;
             const web::ControlKind kind = web::controlKind(control);
             web::Node* pressed_on = page ? const_cast<web::Node*>(page->forms.pressed) : nullptr;
@@ -8067,7 +8099,7 @@ public:
             if (down && page) page->activated = true;
             if (down && page && page->script) {
                 // A press a script cancels moves no focus.
-                const bool go_on = page->script->pointerPressed(node_->nodeAt(x, y), true, x, y);
+                const bool go_on = page->script->pointerPressed(node_->nodeAt(x, y), true, x, y, button);
                 if (dirtied(page)) changed();
                 if (!go_on) {
                     pressed_control_ = control;
@@ -8079,9 +8111,9 @@ public:
                 // Scripts hear the click first, and may cancel what it would do. It's at what
                 // both the press and the letting go were on.
                 web::Node* target = node_->nodeAt(x, y);
-                (void)page->script->pointerPressed(target, false, x, y);
+                (void)page->script->pointerPressed(target, false, x, y, button);
                 while (pressed_on && target && !web::isOrHolds(target, pressed_on)) target = target->parent ? target->parent : target->shadow_host;
-                const bool go_on = page->script->click(target, x, y);
+                const bool go_on = button == 1 ? page->script->auxClick(target, x, y) : page->script->click(target, x, y);
                 if (dirtied(page)) changed();
                 if (!go_on) {
                     pressed_control_ = nullptr;
@@ -8203,7 +8235,7 @@ public:
             else if (key.starts_with("Arrow")) code = key == "ArrowLeft" ? 37 : key == "ArrowUp" ? 38 : key == "ArrowRight" ? 39 : 40;
             if (down) g_last_activation = std::chrono::steady_clock::now();
             if (down) page->activated = true;
-            const bool go_on = page->script->key(field ? const_cast<web::Node*>(field) : page->live_in ? page->doc->body() : nullptr, down, key, code, event.modifiers_);
+            const bool go_on = page->script->key(field ? const_cast<web::Node*>(field) : page->live_in ? page->doc->body() : nullptr, down, key, code, event.modifiers_, event.value_a_);
             if (dirtied(page)) changed();
             if (!go_on && field) return true;
         }
@@ -8285,13 +8317,17 @@ public:
     }
 
 private:
-    // The pointer over a frame, or pressed in one: the frame's script hears it, at where it
-    // is in the frame; a click on a link there follows it. False: not a frame's.
-    bool handleFramePointer(const fbx::shared::InputMessage& event, float x, float y) {
-        using fbx::shared::InputEventType;
-        Page* page = node_->page();
-        web::Node* over = node_->nodeAt(x, y);
-        // (Pressed in a frame: its letting go is the frame's too, wherever it is.)
+    // Where the pointer was pressed: in a frame, or (with none) in the page itself.
+    struct PressedIn {
+        std::weak_ptr<Page> frame;
+        const web::Node* iframe = nullptr;
+    };
+    PressedIn right_press_;
+    float pinched_ = 1;   // how far apart a pinch's fingers are, of where they began
+
+    // The innermost frame there, if it's on one.
+    [[nodiscard]] std::optional<RenderWebPage::FrameHit> frameUnder(float x, float y) const {
+        const web::Node* over = node_->nodeAt(x, y);
         std::optional<RenderWebPage::FrameHit> hit;
         if (over && over->isHtml("iframe")) hit = node_->frameAt(over, x, y);
         for (int depth = 0; hit && hit->node && hit->node->isHtml("iframe") && depth < 3; ++depth) {
@@ -8299,7 +8335,78 @@ private:
             if (!deeper) break;
             hit = std::move(deeper);
         }
+        return hit;
+    }
+    [[nodiscard]] PressedIn pressedAt(float x, float y) const {
+        const auto hit = frameUnder(x, y);
+        return hit ? PressedIn{hit->page, hit->iframe} : PressedIn{};
+    }
+    // A button pressed or let go, told to the scripts of where it was pressed.
+    void tellPress(const PressedIn& in, bool down, float x, float y, int button, uint32_t modifiers) {
+        if (!in.iframe) {
+            Page* page = node_->page();
+            if (!page || !page->script) return;
+            page->script->setModifiers(modifiers);
+            (void)page->script->pointerPressed(node_->nodeAt(x, y), down, x, y, button);
+            if (dirtied(page)) changed();
+        } else if (const auto child = in.frame.lock(); child && child->script) {
+            const auto hit = node_->frameAt(in.iframe, x, y);
+            const auto at = node_->inFrame(in.iframe, x, y).value_or(std::pair{0.0f, 0.0f});
+            child->script->setModifiers(modifiers);
+            (void)child->script->pointerPressed(hit && hit->page == child ? hit->node : nullptr, down, at.first, at.second, button);
+            if (dirtied(child)) node_->frameChanged();
+        }
+    }
+    // The wheel turned `dy` pixels' worth (down: more than 0) where the pointer is. True:
+    // the page's scripts, or its frame's, used it.
+    bool wheelToPage(float dy, uint32_t modifiers) {
+        Page* page = node_->page();
+        if (!page || node_->openPopup()) return false;
+        float cx = 0, cy = 0;
+        XApplication::cursorPosition(cx, cy);
+        for (auto p = node_->parent(); p; p = p->parent()) {   // (not what's scrolled under the bars)
+            const Offset at = p->getAbsoluteOffset();
+            const Size size = p->getSize();
+            if (cx < at.x_ || cy < at.y_ || cx >= at.x_ + size.width_ || cy >= at.y_ + size.height_) return false;
+        }
+        const Offset at = node_->getAbsoluteOffset();
+        const float x = (cx - at.x_) / g_zoom, y = (cy - at.y_) / g_zoom;
+        if (const auto hit = frameUnder(x, y); hit && hit->page && hit->page->script) {
+            hit->page->script->setModifiers(modifiers);
+            const bool go_on = hit->page->script->wheel(hit->node, hit->x, hit->y, 0, dy);
+            if (dirtied(hit->page)) node_->frameChanged();
+            return !go_on;
+        }
+        if (!page->script) return false;
+        page->script->setModifiers(modifiers);
+        const bool go_on = page->script->wheel(node_->nodeAt(x, y), x, y, 0, dy);
+        if (dirtied(page)) changed();
+        return !go_on;
+    }
+
+    // The pointer over a frame, or pressed in one: the frame's script hears it, at where it
+    // is in the frame; a click on a link there follows it. False: not a frame's.
+    bool handleFramePointer(const fbx::shared::InputMessage& event, float x, float y) {
+        using fbx::shared::InputEventType;
+        Page* page = node_->page();
+        web::Node* over = node_->nodeAt(x, y);
+        // (Pressed in a frame: its letting go is the frame's too, wherever it is.)
+        std::optional<RenderWebPage::FrameHit> hit = frameUnder(x, y);
+        const int button = (event.modifiers_ >> 16) == 274 ? 1 : 0;
+        // A drag begun in a frame, now out of it: it's still the frame's.
+        const auto dragged = frame_press_.page.lock() ? PressedIn{frame_press_.page, frame_press_.iframe} : right_press_;
+        if (const auto child = dragged.frame.lock(); child && event.type_ == InputEventType::MouseMove && (!hit || hit->page != child)) {
+            if (const auto place = node_->inFrame(dragged.iframe, x, y); place && child->script) {
+                child->script->setModifiers(event.modifiers_);
+                child->script->pointerMoved(nullptr, frame_over_.lock() == child ? frame_over_node_ : nullptr, place->first, place->second);
+                if (dirtied(child)) node_->frameChanged();
+            }
+            return true;
+        }
         const bool up = event.type_ == InputEventType::MouseButton && event.char_value_ == 0;
+        // And one begun in the page is the page's, over a frame too.
+        if (!frame_press_.page.lock() && !right_press_.iframe && page && page->script && page->script->pointerHeld()) return false;
+        if (up && !frame_press_.page.lock()) return false;
         if (up && frame_press_.page.lock()) {
             std::shared_ptr<Page> child = frame_press_.page.lock();
             const FramePress press = std::move(frame_press_);
@@ -8308,8 +8415,10 @@ private:
             web::Node* target = hit && hit->page == child ? hit->node : nullptr;
             bool go_on = true;
             if (child->script) {
-                (void)child->script->pointerPressed(target, false, hit ? hit->x : 0, hit ? hit->y : 0);
-                if (target) go_on = child->script->click(target, hit->x, hit->y);
+                const auto place = node_->inFrame(press.iframe, x, y).value_or(std::pair{0.0f, 0.0f});
+                child->script->setModifiers(event.modifiers_);
+                (void)child->script->pointerPressed(target, false, place.first, place.second, button);
+                if (target) go_on = button == 1 ? child->script->auxClick(target, hit->x, hit->y) : child->script->click(target, hit->x, hit->y);
                 if (dirtied(child)) node_->frameChanged();
             }
             if (go_on && press.control && target && web::isOrHolds(press.control, target) && !web::isTypedInto(web::controlKind(press.control)) &&
@@ -8360,6 +8469,7 @@ private:
             node_->setCursor(!hit->link.empty() ? CursorShape::Pointer : CursorShape::Default);
             web::Node* from = frame_over_.lock() == hit->page ? frame_over_node_ : nullptr;
             if (child.script) {
+                child.script->setModifiers(event.modifiers_);
                 child.script->pointerMoved(hit->node, from, hit->x, hit->y);
                 if (dirtied(&child)) node_->frameChanged();
             }
@@ -8371,9 +8481,11 @@ private:
         g_last_activation = std::chrono::steady_clock::now();
         hit->page->activated = true;
         frame_press_ = {hit->page, hit->iframe, hit->link};
+        XApplication::capturePointer(shared_from_this());   // (as in the page: a drag goes on outside)
         bool go_on = true;
         if (child.script) {
-            go_on = child.script->pointerPressed(hit->node, true, hit->x, hit->y);
+            child.script->setModifiers(event.modifiers_);
+            go_on = child.script->pointerPressed(hit->node, true, hit->x, hit->y, button);
             if (dirtied(&child)) node_->frameChanged();
         }
         keysTo(hit->page);
@@ -8904,6 +9016,7 @@ int webViewMain(int argc, char** argv) {
 
     auto page = std::make_shared<WebPageWidget>(node, &browser);
     auto scroll = std::make_shared<ScrollViewWidget>(page);
+    scroll->setWheelInside(true);   // (the page's scripts may take it)
 
     // The tabs: the group's titles from the compositor, asked for again every second and
     // after each change (it tells no one yet).

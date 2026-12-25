@@ -2245,6 +2245,18 @@ const char* const kScriptPrelude = R"JS(
 
   // navigator.javaEnabled(): there's no Java (analytics still ask: Danawa).
   if (typeof navigator === 'object' && typeof navigator.javaEnabled !== 'function')
+    // Game controllers: none told of yet, but there to ask (a game asked in each frame, and
+    // stopped there).
+    if (!('getGamepads' in navigator))
+      Object.defineProperty(navigator, 'getGamepads', { value: { getGamepads() { return [null, null, null, null]; } }.getGamepads, writable: true, configurable: true });
+    // What a sheet's rules are, for `instanceof` (they're plain objects, by their type).
+    for (const [name, type] of [['CSSRule', 0], ['CSSStyleRule', 1], ['CSSImportRule', 3], ['CSSMediaRule', 4], ['CSSFontFaceRule', 5], ['CSSPageRule', 6],
+                                ['CSSKeyframesRule', 7], ['CSSNamespaceRule', 10], ['CSSSupportsRule', 12]]) {
+      if (typeof global[name] === 'function') continue;
+      const rule = { [name]: class { constructor() { throw new TypeError('Illegal constructor'); }
+        static [Symbol.hasInstance](o) { return typeof o === 'object' && o !== null && typeof o.cssText === 'string' && typeof o.type === 'number' && (!type || o.type === type); } } }[name];
+      Object.defineProperty(global, name, { value: rule, writable: true, configurable: true });
+    }
     Object.defineProperty(navigator, 'javaEnabled', { value: function javaEnabled() { return false; }, writable: true, configurable: true });
 
   // navigator.serviceWorker: there, but no worker is ever registered or in control.

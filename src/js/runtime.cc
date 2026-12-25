@@ -817,6 +817,16 @@ bool Runtime::set(Object* o, const PropertyKey& key, const Value& v, const Value
             // A frozen array's elements are read-only (its dense part has no flags of its own).
             if (!o->extensible && !o->elements[static_cast<size_t>(i)].isEmpty() && o->own(u"__frozen")) return false;
             if (static_cast<size_t>(i) >= o->elements.size()) {
+                // Far past its end, it's used as a table by number (Cesium's shaders by
+                // their flags): that one's kept by itself, not with all the nothing before
+                // it. (Its length doesn't count it.)
+                if (static_cast<size_t>(i) >= o->elements.size() + 10'000'000) {
+                    Property far;
+                    far.value = v;
+                    far.flags = kDefaultFlags;
+                    o->define(key, far);
+                    return true;
+                }
                 if (i > 100'000'000) throwError("RangeError", "array too long");
                 o->elements.resize(static_cast<size_t>(i) + 1, Value::empty());
             }
