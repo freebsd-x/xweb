@@ -3633,6 +3633,69 @@ TEST(Script, WorkersCanBeModules) {
     EXPECT_TRUE(console.ends_with("log:TypeError; classic 8; failed; module 42,inner,more,undefined,function\n")) << console;
 }
 
+// OffscreenCanvas: drawn on by itself, taken from a page's canvas (what's drawn is on the
+// page), and sent to a worker, whose frames come back; pictures go both ways.
+TEST(Script, OffscreenCanvasesDrawHereAndInWorkers) {
+    auto doc = parseHtml(R"(<body><canvas id=a width=4 height=2></canvas><canvas id=b width=3 height=3></canvas><canvas id=c width=2 height=2></canvas><script>
+        const say = (...x) => console.log(...x), px = (c, x, y) => c.getContext('2d').getImageData(x, y, 1, 1).data.join();
+        const tried = (f) => { try { f(); return 'ok'; } catch (e) { return e.name; } };
+        const o = new OffscreenCanvas(5, 4), x = o.getContext('2d');
+        x.fillStyle = 'red'; x.fillRect(0, 0, 5, 4);
+        say(o instanceof OffscreenCanvas, o instanceof EventTarget, o instanceof HTMLCanvasElement, String(o), o.width, o.height, x.canvas === o,
+            x instanceof OffscreenCanvasRenderingContext2D, px(o, 1, 1));
+        const bm = o.transferToImageBitmap();
+        say(bm.width, bm.height, px(o, 1, 1));
+        c.getContext('2d').drawImage(bm, 0, 0); say(px(c, 0, 0));
+        const r = document.createElement('canvas'); r.width = 2; r.height = 2;
+        r.getContext('bitmaprenderer').transferFromImageBitmap(bm);
+        say(bm.width, r.getContext('2d'), r.toDataURL().length > 40);
+        // The page's canvas by its OffscreenCanvas: the same pixels.
+        const t = a.transferControlToOffscreen();
+        t.getContext('2d').fillStyle = 'blue'; t.getContext('2d').fillRect(0, 0, 4, 2);
+        c.getContext('2d').drawImage(a, 0, 0); say(px(c, 1, 1), t.width, tried(() => a.getContext('2d')), tried(() => a.transferControlToOffscreen()), tried(() => { a.width = 9; }));
+        say(tried(() => c.transferControlToOffscreen()), tried(() => postMessage(o, '*')), tried(() => structuredClone(new OffscreenCanvas(1, 1))));
+        o.convertToBlob().then(async (blob) => { const b = new Uint8Array(await blob.arrayBuffer()); say(blob.type, String.fromCharCode(...b.slice(1, 4)), b[19], b[23]); });
+        // In a worker.
+        const src = `onmessage = async (e) => {
+            const { canvas, picture, data } = e.data;
+            const c = canvas.getContext('2d');
+            const own = new OffscreenCanvas(1, 1); own.getContext('2d').drawImage(picture, 0, 0);
+            postMessage([canvas instanceof OffscreenCanvas, canvas.width, e.ports.length, own.getContext('2d').getImageData(0, 0, 1, 1).data.join(), data.data.join(), typeof document, typeof requestAnimationFrame]);
+            let n = 0;
+            const frame = (now) => { canvas.width = 6; c.fillStyle = n % 2 ? 'lime' : 'yellow'; c.fillRect(0, 0, 6, 3); if (++n < 4) requestAnimationFrame(frame);
+                                     else postMessage(own.transferToImageBitmap()); };
+            requestAnimationFrame(frame);
+          };`;
+        const w = new Worker(URL.createObjectURL(new Blob([src])));
+        const canvas = b.transferControlToOffscreen();
+        const g = new OffscreenCanvas(1, 1).getContext('2d'); g.fillStyle = '#010203'; g.fillRect(0, 0, 1, 1);
+        const picture = g.canvas.transferToImageBitmap();
+        w.postMessage({ canvas, picture, data: new ImageData(new Uint8ClampedArray([9, 8, 7, 255]), 1, 1) }, [canvas, picture]);
+        say(picture.width, canvas.width, tried(() => canvas.getContext('2d')));
+        w.onmessage = (e) => {
+          if (Array.isArray(e.data)) return say('worker', e.data.join(' '));
+          say('back', e.data instanceof ImageBitmap);
+          const look = () => { c.getContext('2d').drawImage(b, 0, 0); const at = px(c, 1, 1); if (at === '0,255,0,255') say('shown', b.width, b.height); else setTimeout(look, 5); };
+          look();
+        };
+        </script>)");
+    std::string console;
+    PageScript::Host host;
+    host.url = "https://example.org/page.html";
+    host.base = host.url;
+    host.console = [&console](std::string_view level, const std::string& text) { console += std::string(level) + ":" + text + "\n"; };
+    auto script = std::make_unique<PageScript>(*doc, host);
+    script->run([](const std::string&) { return std::nullopt; });
+    for (int i = 0; i < 4000 && console.find("shown") == std::string::npos; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        script->tick();
+    }
+    EXPECT_EQ(console, "log:true true false [object OffscreenCanvas] 5 4 true true 255,0,0,255\nlog:5 4 0,0,0,0\nlog:255,0,0,255\nlog:0 null true\n"
+                       "log:0,0,255,255 4 InvalidStateError InvalidStateError InvalidStateError\nlog:InvalidStateError DataCloneError DataCloneError\n"
+                       "log:0 0 InvalidStateError\nlog:image/png PNG 5 4\n"
+                       "log:worker true 3 0 1,2,3,255 9,8,7,255 undefined function\nlog:back true\nlog:shown 6 3\n");
+}
+
 // A page and a frame in it, each its own engine: postMessage both ways (the browser's
 // part, which checks the target origin, played here). The frame's parent is its page's
 // window, not its own; a message's source is the window it came from.

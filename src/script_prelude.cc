@@ -886,6 +886,13 @@ const char* const kScriptPrelude = R"JS(
       if (typeof v === 'function') fail('A function');
       if (seen.has(v)) return seen.get(v);
       let out;
+      if (offscreen.is(v)) {
+        if (!ports.canvases || !ports.canvases.includes(v)) fail('An OffscreenCanvas');
+        seen.set(v, v);
+        return v;   // (it stays in this engine: the same one)
+      }
+      if (offscreen.isBitmap(v)) { out = offscreen.bitmapFrom(...offscreen.bitmap(v)); seen.set(v, out); if (ports.bitmaps && ports.bitmaps.includes(v)) v.close(); return out; }
+      if (typeof ImageData === 'function' && v instanceof ImageData) { out = new ImageData(new Uint8ClampedArray(v.data), v.width, v.height); seen.set(v, out); return out; }
       if (Array.isArray(v)) { out = new Array(v.length); seen.set(v, out); for (let i = 0; i < v.length; i++) if (i in v) out[i] = clone(v[i]); return out; }
       if (v instanceof Date) out = new Date(v.getTime());
       else if (v instanceof RegExp) out = new RegExp(v.source, v.flags);
@@ -4083,10 +4090,15 @@ const char* const kScriptPrelude = R"JS(
   const bindPort = (p, id) => { portIds.set(p, id); portsById.set(id, p); return p; };
   const takePort = (id) => bindPort(new MessagePort(portKey), id);
   // The ports in a transfer list (or an options object's).
+  // (Filled in with the canvases, below.)
+  const offscreen = { is: () => false, isBitmap: () => false };
   const portsOf = (transfer) => {
     const list = Array.isArray(transfer) ? transfer : transfer && typeof transfer === 'object' && Array.isArray(transfer.transfer) ? transfer.transfer : [];
     const ports = list.filter((p) => p instanceof MessagePort);
     if (new Set(ports).size !== ports.length || ports.some((p) => sentPorts.has(p))) throw domException('A port could not be sent twice.', 'DataCloneError');
+    const canvases = list.filter((v) => offscreen.is(v)), bitmaps = list.filter((v) => offscreen.isBitmap(v));
+    if (canvases.length) ports.canvases = canvases;
+    if (bitmaps.length) ports.bitmaps = bitmaps;
     return ports;
   };
   const leavePort = (p) => { sentPorts.add(p); p._closed = true; p._other = null; p._queue = []; };
@@ -4159,6 +4171,11 @@ const char* const kScriptPrelude = R"JS(
   if (global.__xwebCanvas2d && typeof HTMLCanvasElement === 'function') {
     const N = global.__xwebCanvas2d;
     delete global.__xwebCanvas2d;
+    // (A worker's document goes from its scope, but there is one.)
+    const ownDocument = document;
+    const newCanvas = () => ownDocument.createElement('canvas');
+    // OffscreenCanvas (below): a canvas by another class.
+    const isCanvas = (v) => v instanceof HTMLCanvasElement || (v instanceof OffscreenCanvas && isLive(v));
     // What was read of a canvas; nothing, when another site's picture is on it.
     const readable = got => {
       if (got === null) throw new DOMException('The canvas has been tainted by cross-origin data.', 'SecurityError');
@@ -4602,9 +4619,9 @@ const char* const kScriptPrelude = R"JS(
       drawImage(src, ...a) {
         const isVideo = typeof HTMLVideoElement === 'function' && src instanceof HTMLVideoElement;
         const isImage = isVideo || (typeof HTMLImageElement === 'function' && src instanceof HTMLImageElement);
-        const isBitmap = src && src._xwebBitmapOf instanceof HTMLCanvasElement;
+        const isBitmap = src && isCanvas(src._xwebBitmapOf);
         if (isBitmap) src = src._xwebBitmapOf;
-        if (!(src instanceof HTMLCanvasElement) && !isImage) {
+        if (!isCanvas(src) && !isImage) {
           if (src && src instanceof SVGElement) return;
           throw new TypeError('drawImage needs an image, a video or a canvas');
         }
@@ -4682,7 +4699,12 @@ const char* const kScriptPrelude = R"JS(
     const contexts = new WeakMap();
     const P = HTMLCanvasElement.prototype;
     P.getContext = function getContext(type) {
-      if (type !== '2d') return null;
+      if (type === 'bitmaprenderer') {
+        let r = renderers.get(this);
+        if (!r && !contexts.has(this)) renderers.set(this, r = new ImageBitmapRenderingContext(ctxKey, this));
+        return r || null;
+      }
+      if (type !== '2d' || renderers.has(this)) return null;
       let c = contexts.get(this);
       if (!c) { c = new CanvasRenderingContext2D(this, ctxKey); contexts.set(this, c); }
       return c;
@@ -4691,6 +4713,7 @@ const char* const kScriptPrelude = R"JS(
       Object.defineProperty(P, dim, {
         get() { const v = parseInt(this.getAttribute(dim), 10); return v >= 0 ? v : fallback; },
         set(v) {
+          if (placeholders.has(this)) throw new DOMException(`Failed to set the '${dim}' property on 'HTMLCanvasElement': Cannot resize canvas after call to transferControlToOffscreen().`, 'InvalidStateError');
           this.setAttribute(dim, String(Math.max(0, v >>> 0)));
           const c = contexts.get(this);
           if (c) { c._s = fresh(); c._stack = []; c._path = new Builder(); }
@@ -4714,7 +4737,7 @@ const char* const kScriptPrelude = R"JS(
       }
       get width() { return this._xwebBitmapOf ? this._xwebBitmapOf.width : 0; }
       get height() { return this._xwebBitmapOf ? this._xwebBitmapOf.height : 0; }
-      close() { this._xwebBitmapOf = null; }
+      close() { const c = this._xwebBitmapOf; this._xwebBitmapOf = null; if (c) N.release(c); }
       get [Symbol.toStringTag]() { return 'ImageBitmap'; }
     }
     const bitmapOf = (canvas, sx, sy, sw, sh, opts) => {
@@ -4726,7 +4749,7 @@ const char* const kScriptPrelude = R"JS(
       const h = opts.resizeHeight > 0 ? opts.resizeHeight >>> 0 : opts.resizeWidth > 0 ? Math.round(rh * opts.resizeWidth / rw) : rh;
       const flip = opts.imageOrientation === 'flipY';
       if (!crop && w === w0 && h === h0 && !flip) return new ImageBitmap(bitmapKey, canvas);
-      const out = document.createElement('canvas');
+      const out = newCanvas();
       out.width = w; out.height = h;
       const x = out.getContext('2d');
       if (flip) { x.translate(0, h); x.scale(1, -1); }
@@ -4737,7 +4760,7 @@ const char* const kScriptPrelude = R"JS(
       const opts = a.length === 1 || a.length === 5 ? (a.pop() || {}) : {};
       const [sx, sy, sw, sh] = a;
       return new Promise((resolve, reject) => {
-        const canvas = document.createElement('canvas');
+        const canvas = newCanvas();
         // (With premultiplyAlpha 'none', pixels given straight are kept so, for WebGL.)
         const done = (straight) => {
           try {
@@ -4778,7 +4801,7 @@ const char* const kScriptPrelude = R"JS(
         }
         const isVideo = typeof HTMLVideoElement === 'function' && src instanceof HTMLVideoElement;
         const isImage = typeof HTMLImageElement === 'function' && src instanceof HTMLImageElement;
-        if (!isVideo && !isImage && !(src instanceof HTMLCanvasElement))
+        if (!isVideo && !isImage && !isCanvas(src))
           return reject(new TypeError('createImageBitmap: not an image, video, canvas, Blob or ImageData'));
         const w = isVideo ? src.videoWidth : isImage ? src.naturalWidth : src.width;
         const h = isVideo ? src.videoHeight : isImage ? src.naturalHeight : src.height;
@@ -4788,6 +4811,175 @@ const char* const kScriptPrelude = R"JS(
         done(straight);
       });
     };
+    // A canvas's picture as an ImageBitmap of its own.
+    const pictureOf = (canvas) => {
+      const out = newCanvas(), w = canvas.width, h = canvas.height;
+      out.width = w; out.height = h;
+      if (w && h) out.getContext('2d').drawImage(canvas, 0, 0);
+      return new ImageBitmap(bitmapKey, out);
+    };
+    const renderers = new WeakMap();
+    class ImageBitmapRenderingContext {
+      constructor(key, canvas) {
+        if (key !== ctxKey) throw new TypeError('Illegal constructor');
+        Object.defineProperty(this, 'canvas', { value: canvas, enumerable: true });
+      }
+      transferFromImageBitmap(bitmap) {
+        const c = this.canvas, w = c.width, h = c.height;
+        N.reset(c);
+        if (bitmap == null) return;
+        if (!(bitmap instanceof ImageBitmap)) throw new TypeError("Failed to execute 'transferFromImageBitmap' on 'ImageBitmapRenderingContext': parameter 1 is not of type 'ImageBitmap'.");
+        const from = bitmap._xwebBitmapOf;
+        if (!from) throw new DOMException('The input ImageBitmap has been detached', 'InvalidStateError');
+        N.drawCanvas(c, from, new Float32Array([w / from.width, 0, 0, h / from.height, 0, 0]), 1);
+        bitmap.close();
+      }
+    }
+
+    // OffscreenCanvas: a canvas that isn't in the page, there in workers too. It's a <canvas>
+    // underneath, so everything that draws on one draws on it. One a page's canvas gives
+    // (transferControlToOffscreen) is that canvas: drawn on here, it's on the page at once;
+    // sent to a worker, the worker's is one of its own, whose frames come back to be shown.
+    const getAttribute = Element.prototype.getAttribute, setAttribute = Element.prototype.setAttribute;
+    const placeholders = new WeakMap();     // a page's canvas: the OffscreenCanvas it gave
+    const sizes = new WeakSet(), sentAway = new WeakSet(), givenBy = new WeakMap();
+    const isLive = (v) => sizes.has(v) && !sentAway.has(v);
+    const mine = (v, what) => {
+      if (!sizes.has(v)) throw new TypeError('Illegal invocation');
+      if (sentAway.has(v)) throw new DOMException(`Failed to execute '${what}' on 'OffscreenCanvas': Cannot be used after its control was transferred.`, 'InvalidStateError');
+    };
+    class OffscreenCanvas extends EventTarget {
+      constructor(width, height) {
+        if (arguments.length < 2) throw new TypeError(`Failed to construct 'OffscreenCanvas': 2 arguments required, but only ${arguments.length} present.`);
+        const c = Object.setPrototypeOf(newCanvas(), new.target.prototype);
+        sizes.add(c);
+        c.width = width;
+        c.height = height;
+        return c;
+      }
+      get width() { return sentAway.has(this) ? 0 : parseInt(getAttribute.call(this, 'width'), 10) || 0; }
+      set width(v) { resize(this, 'width', v); }
+      get height() { return sentAway.has(this) ? 0 : parseInt(getAttribute.call(this, 'height'), 10) || 0; }
+      set height(v) { resize(this, 'height', v); }
+      getContext(type, attrs) {
+        mine(this, 'getContext');
+        type = String(type);
+        if (!['2d', 'webgl', 'webgl2', 'bitmaprenderer', 'webgpu'].includes(type))
+          throw new TypeError(`Failed to execute 'getContext' on 'OffscreenCanvas': The provided value '${type}' is not a valid enum value of type OffscreenRenderingContextType.`);
+        const c = P.getContext.call(this, type, attrs);
+        if (c && type === '2d' && c instanceof CanvasRenderingContext2D) Object.setPrototypeOf(c, OffscreenCanvasRenderingContext2D.prototype);
+        return c;
+      }
+      convertToBlob(options) {
+        try { mine(this, 'convertToBlob'); if (!this.width || !this.height) throw new DOMException('The canvas has no size.', 'IndexSizeError'); }
+        catch (e) { return Promise.reject(e); }
+        return new Promise((resolve) => resolve(new Blob([readable(N.png(this))], { type: 'image/png' })));
+      }
+      transferToImageBitmap() {
+        mine(this, 'transferToImageBitmap');
+        if (!contexts.has(this) && !isGl(this))
+          throw new DOMException("Failed to execute 'transferToImageBitmap' on 'OffscreenCanvas': Cannot transfer an ImageBitmap from an OffscreenCanvas with no context", 'InvalidStateError');
+        const b = pictureOf(this);
+        if (contexts.has(this)) clearAll(contexts.get(this));
+        return b;
+      }
+    }
+    // (All of it clear, its state as it was.)
+    const clearAll = (x) => { x.save(); x.setTransform(1, 0, 0, 1, 0, 0); x._s.clips = []; x.clearRect(0, 0, x.canvas.width, x.canvas.height); x.restore(); };
+    let isGl = () => false;
+    const resize = (c, dim, v) => {
+      if (!sizes.has(c)) throw new TypeError('Illegal invocation');
+      if (sentAway.has(c)) return;
+      setAttribute.call(c, dim, String(Math.max(0, v >>> 0)));
+      const x = contexts.get(c);
+      if (x) { x._s = fresh(); x._stack = []; x._path = new Builder(); }
+      N.reset(c);
+    };
+    class OffscreenCanvasRenderingContext2D extends CanvasRenderingContext2D {}
+    for (const k of Reflect.ownKeys(CanvasRenderingContext2D.prototype))
+      if (k !== 'constructor' && !Object.hasOwn(OffscreenCanvasRenderingContext2D.prototype, k))
+        Object.defineProperty(OffscreenCanvasRenderingContext2D.prototype, k, Object.getOwnPropertyDescriptor(CanvasRenderingContext2D.prototype, k));
+    P.transferControlToOffscreen = function transferControlToOffscreen() {
+      if (!(this instanceof HTMLCanvasElement)) throw new TypeError('Illegal invocation');
+      if (placeholders.has(this) || contexts.has(this) || renderers.has(this) || isGl(this))
+        throw new DOMException("Failed to execute 'transferControlToOffscreen' on 'HTMLCanvasElement': Cannot transfer control from a canvas " +
+                               (placeholders.has(this) ? 'for more than one time.' : 'that has a rendering context.'), 'InvalidStateError');
+      const w = this.width, h = this.height, c = N.twin(this, OffscreenCanvas.prototype);
+      sizes.add(c);
+      setAttribute.call(c, 'width', String(w));
+      setAttribute.call(c, 'height', String(h));
+      placeholders.set(this, c);
+      givenBy.set(c, this);
+      return c;
+    };
+    // To a worker (or back): the size, and a port its frames come by, if it's a page's.
+    offscreen.is = (v) => sizes.has(v);
+    offscreen.send = (c) => {
+      if (sentAway.has(c)) throw domException('An OffscreenCanvas could not be cloned because it was detached.', 'DataCloneError');
+      if (contexts.has(c) || renderers.has(c) || isGl(c)) throw domException('An OffscreenCanvas could not be cloned because it had a rendering context.', 'InvalidStateError');
+      const w = c.width, h = c.height;
+      let port = commits.get(c) || null;     // (a worker's, sent on)
+      const page = givenBy.get(c);
+      if (page) {
+        const both = new MessageChannel();
+        both.port1.onmessage = (e) => {
+          const [fw, fh, px] = e.data;
+          if (page.width !== fw) setAttribute.call(page, 'width', String(fw));
+          if (page.height !== fh) setAttribute.call(page, 'height', String(fh));
+          N.reset(page);
+          N.write(page, new Uint8Array(px), fw, fh, 0, 0);
+          // The next when this one's been shown.
+          requestAnimationFrame(() => both.port1.postMessage(0));
+        };
+        port = both.port2;
+      }
+      commits.delete(c);
+      sentAway.add(c);
+      return [w, h, port];
+    };
+    offscreen.receive = (w, h, port) => {
+      const c = new OffscreenCanvas(w, h);
+      if (port) {
+        commits.set(c, port);
+        const link = { c, port, seen: N.version(c), busy: false };
+        links.push(link);
+        port.onmessage = () => { link.busy = false; commit(); };
+      }
+      return c;
+    };
+    const commits = new Map(), links = [];
+    const commit = () => {
+      for (const l of links) {
+        const at = N.version(l.c);
+        if (l.busy || at === l.seen || !commits.has(l.c)) continue;
+        const f = N.frame(l.c);
+        l.seen = at;
+        if (!f) continue;
+        l.busy = true;
+        l.port.postMessage(f, [f[2]]);
+      }
+    };
+    Object.defineProperty(global, '__xwebCommit', { value: commit, configurable: true });
+    offscreen.bitmap = (b) => {
+      const c = b._xwebBitmapOf, f = c && N.frame(c);
+      if (!f) throw domException('An ImageBitmap could not be cloned because it ' + (c ? 'has another site\'s picture.' : 'is detached.'), 'DataCloneError');
+      return [f[0], f[1], b._xwebRaw ? b._xwebRaw.slice().buffer : f[2], !!b._xwebNone];
+    };
+    offscreen.isBitmap = (v) => v instanceof ImageBitmap;
+    offscreen.bitmapFrom = (w, h, px, none) => {
+      const c = newCanvas();
+      c.width = w; c.height = h;
+      const bits = new Uint8Array(px);
+      N.write(c, bits, w, h, 0, 0);
+      const b = new ImageBitmap(bitmapKey, c);
+      if (none) { Object.defineProperty(b, '_xwebNone', { value: true, configurable: true }); Object.defineProperty(b, '_xwebRaw', { value: bits, configurable: true }); }
+      return b;
+    };
+    for (const [name, value] of [['OffscreenCanvas', OffscreenCanvas], ['OffscreenCanvasRenderingContext2D', OffscreenCanvasRenderingContext2D],
+                                 ['ImageBitmapRenderingContext', ImageBitmapRenderingContext]]) {
+      Object.defineProperty(global, name, { value, writable: true, configurable: true, enumerable: false });
+      Object.defineProperty(value.prototype, Symbol.toStringTag, { value: name, configurable: true });
+    }
     Object.defineProperty(global, 'ImageBitmap', { value: ImageBitmap, writable: true, configurable: true, enumerable: false });
     Object.defineProperty(global, 'createImageBitmap', { value: createImageBitmap, writable: true, configurable: true, enumerable: true });
     for (const [name, value] of [['CanvasRenderingContext2D', CanvasRenderingContext2D], ['Path2D', Path2D], ['CanvasGradient', CanvasGradient],
@@ -5198,7 +5390,7 @@ const char* const kScriptPrelude = R"JS(
             if (put(kind, a, b, c) === null) throw new DOMException('The image is cross-origin, and its server does not let the page read it.', 'SecurityError');
           };
           if (src == null) throw new TypeError('no source for the texture');
-          if (src._xwebBitmapOf instanceof HTMLCanvasElement) {
+          if (isCanvas(src._xwebBitmapOf)) {
             const flip = this._flipY, premultiply = this._premultiply, raw = src._xwebRaw;
             if (flip) G.pixelStorei(this._id, 0x9240, 0);
             const straight = !!(raw || src._xwebNone);
@@ -5217,7 +5409,7 @@ const char* const kScriptPrelude = R"JS(
             if (url) send(0, url, 0, 0);
             return;
           }
-          if (src instanceof HTMLCanvasElement) return send(1, src, 0, 0);
+          if (isCanvas(src)) return send(1, src, 0, 0);
           if (src instanceof ImageData || (src.data instanceof Uint8ClampedArray && src.width >= 0))
             return send(2, src.data, src.width, src.height);
           if (typeof HTMLVideoElement === 'function' && src instanceof HTMLVideoElement)
@@ -5717,12 +5909,15 @@ const char* const kScriptPrelude = R"JS(
       Object.defineProperty(Context2, 'TIMEOUT_IGNORED', { value: -1, enumerable: true });
 
       const get2d = P.getContext;
+      isGl = (c) => glContexts.has(c);
       P.getContext = function getContext(type, attrs) {
         type = String(type);
+        if (placeholders.has(this))
+          throw new DOMException("Failed to execute 'getContext' on 'HTMLCanvasElement': Cannot get context from a canvas that has transferred its control to offscreen.", 'InvalidStateError');
         const had = glContexts.get(this);
         if (type === 'webgl' || type === 'experimental-webgl' || type === 'webgl2') {
           if (had) return !!had._webgl2 === (type === 'webgl2') ? had : null;
-          if (contexts.has(this)) return null;
+          if (contexts.has(this) || renderers.has(this)) return null;
           const a = Object.assign({ alpha: true, depth: true, stencil: false, antialias: true, premultipliedAlpha: true,
                                     preserveDrawingBuffer: false, powerPreference: 'default', failIfMajorPerformanceCaveat: false,
                                     desynchronized: false, xrCompatible: false }, attrs && typeof attrs === 'object' ? attrs : {});
@@ -5907,7 +6102,17 @@ const char* const kScriptPrelude = R"JS(
         if (v instanceof MessagePort && ports.includes(v)) { out.push('T', ports.indexOf(v)); return; }
         if (refs.has(v)) { out.push('X', refs.get(v)); return; }
         refs.set(v, refs.size);
-        if (Array.isArray(v)) {
+        if (offscreen.is(v)) {
+          if (!ports.canvases || !ports.canvases.includes(v)) fail('An OffscreenCanvas');
+          const [w, h, port] = offscreen.send(v);
+          out.push('C', w, h, port ? ports.push(port) - 1 : -1);
+        } else if (offscreen.isBitmap(v)) {
+          const [w, h, px, none] = offscreen.bitmap(v);
+          out.push('J', w, h, px, none);
+        } else if (typeof ImageData === 'function' && v instanceof ImageData) {
+          out.push('I', v.width, v.height);
+          put(v.data);
+        } else if (Array.isArray(v)) {
           const keys = Object.keys(v);
           out.push('A', v.length, keys.length);
           for (const k of keys) { out.push(k); put(v[k]); }
@@ -5934,10 +6139,11 @@ const char* const kScriptPrelude = R"JS(
         }
       };
       put(value);
+      for (const b of ports.bitmaps || []) b.close();
       return out;
     };
     const decode = (items, ports = []) => {
-      let i = 0;
+      let i = 0, hidden = Infinity;
       const refs = [];
       const take = () => {
         const tag = items[i++];
@@ -5986,10 +6192,25 @@ const char* const kScriptPrelude = R"JS(
             return refs[slot] = name === null ? new Blob([b], { type }) : new File([b], name, { type, lastModified: modified });
           }
           case 'W': { const w = Object(items[i++]); refs.push(w); return w; }
+          case 'C': {
+            const w = items[i++], h = items[i++], at = items[i++];
+            if (at >= 0) hidden = Math.min(hidden, at);
+            const c = offscreen.receive(w, h, at >= 0 ? ports[at] : null);
+            refs.push(c);
+            return c;
+          }
+          case 'J': { const b = offscreen.bitmapFrom(items[i++], items[i++], items[i++], items[i++]); refs.push(b); return b; }
+          case 'I': {
+            const w = items[i++], h = items[i++], slot = refs.length;
+            refs.push(null);
+            return refs[slot] = new ImageData(take(), w, h);
+          }
           default: fail('A message');
         }
       };
-      return take();
+      const value = take();
+      if (hidden < ports.length) ports.length = hidden;   // (a canvas's own, not the message's)
+      return value;
     };
     return { encode, decode, portsOf, sendPort, takePort };
   })();

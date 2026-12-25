@@ -500,6 +500,35 @@ void PageScript::Impl::installCanvas() {
         if (self->host.image_pixels) image = self->host.image_pixels(js::utf8(r.toStringValue(arg(a, 0))));
         return Value::object(r.newArray({Value::number(image ? image->width : 0), Value::number(image ? image->height : 0)}));
     });
+    // For OffscreenCanvas (the prelude's). twin(canvas, prototype): another object that's
+    // this canvas, so what's drawn by it is on the page.
+    rt.method(n, u"twin", 2, [self, canvasArg](Runtime& r, const Value&, Args a) {
+        Node* c = canvasArg(r, a);
+        if (!arg(a, 1).isObject()) r.throwError("TypeError", "no prototype");
+        (void)self->wrap(c);   // (kept as long as the canvas's own)
+        Object* w = r.allocate<Object>(arg(a, 1).asObject());
+        w->host = c;
+        w->host_kind = kNodeWrapper;
+        return Value::object(w);
+    });
+    // version(canvas): changes as it's drawn on; 0: never. frame(canvas): [width, height,
+    // its pixels] as they'd be shown, whichever its context; null: not to be read.
+    rt.method(n, u"version", 1, [self, canvasArg](Runtime& r, const Value&, Args a) {
+        const auto it = self->canvases.find(canvasArg(r, a));
+        return Value::number(it == self->canvases.end() ? 0 : static_cast<double>(it->second->version));
+    });
+    rt.method(n, u"frame", 1, [self, canvasArg](Runtime& r, const Value&, Args a) {
+        const std::shared_ptr<const Raster> got = self->canvasPixels(canvasArg(r, a));
+        if (!got || got->tainted) return Value::null();
+        return Value::object(r.newArray({Value::number(got->width), Value::number(got->height),
+                                         Value::object(r.newArrayBuffer(std::string_view(reinterpret_cast<const char*>(got->rgba.data()), got->rgba.size())))}));
+    });
+    // release(canvas): its pixels let go, when it's an ImageBitmap closed or sent away.
+    rt.method(n, u"release", 1, [self, canvasArg](Runtime& r, const Value&, Args a) {
+        const auto it = self->canvases.find(canvasArg(r, a));
+        if (it != self->canvases.end() && !it->second->gl) self->canvases.erase(it);
+        return Value::undefined();
+    });
     rt.method(n, u"png", 1, [self, canvasArg](Runtime& r, const Value&, Args a) {
         const std::shared_ptr<const Raster> pixels = self->canvasPixels(canvasArg(r, a));
         if (pixels->tainted) return Value::null();

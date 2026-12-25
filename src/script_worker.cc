@@ -100,7 +100,7 @@ constexpr const char* kWorkerScope = R"JS(
                    'alert', 'confirm', 'prompt', 'print', 'open', 'history', 'customElements', 'visualViewport', 'screen', 'History', 'Screen',
                    'ScreenOrientation', 'VisualViewport',
                    'innerWidth', 'innerHeight', 'outerWidth', 'outerHeight', 'devicePixelRatio', 'scrollX', 'scrollY',
-                   'pageXOffset', 'pageYOffset', 'requestAnimationFrame', 'cancelAnimationFrame'])
+                   'pageXOffset', 'pageYOffset'])
     try { delete global[k]; } catch (e) {}
   const define = (k, value) => Object.defineProperty(global, k, { value, writable: true, configurable: true, enumerable: true });
   class WorkerGlobalScope extends EventTarget {
@@ -123,6 +123,24 @@ constexpr const char* kWorkerScope = R"JS(
     toParent(wire.encode(message, ports), list, ports.map(wire.sendPort));
   });
   define('close', function close() { closeNative(); });
+  // (Sixty times a second, each time's callbacks together.)
+  const waiting = new Map();
+  let frame = 0, timer = 0;
+  define('requestAnimationFrame', function requestAnimationFrame(callback) {
+    if (typeof callback !== 'function') throw new TypeError('requestAnimationFrame needs a function');
+    waiting.set(++frame, callback);
+    if (!timer) timer = setTimeout(() => {
+      timer = 0;
+      const now = performance.now(), due = [...waiting.keys()];
+      for (const id of due) {
+        const f = waiting.get(id);
+        if (!waiting.delete(id)) continue;
+        try { f(now); } catch (e) { reportError(e); }
+      }
+    }, 1000 / 60 - performance.now() % (1000 / 60));
+    return frame;
+  });
+  define('cancelAnimationFrame', function cancelAnimationFrame(id) { waiting.delete(Number(id)); });
   define('importScripts', function importScripts(...urls) {
     for (const u of urls) {
       const href = new URL(String(u), location.href).href;
@@ -232,6 +250,21 @@ void PageScript::Impl::runWorker(std::shared_ptr<Inbox> parent, std::shared_ptr<
             return std::nullopt;   // (its page went first)
         }
     };
+    // Text on its canvases: drawn by the page's thread, which has the fonts.
+    h.canvas_text = [toParent, own, parent](const std::string& text, const std::string& font, float scale, bool render) -> std::optional<Host::CanvasText> {
+        auto answer = std::make_shared<std::promise<std::optional<Host::CanvasText>>>();
+        auto got = answer->get_future();
+        toParent([=](Impl& p) { answer->set_value(p.host.canvas_text ? p.host.canvas_text(text, font, scale, render) : std::nullopt); });
+        while (got.wait_for(std::chrono::milliseconds(50)) != std::future_status::ready) {
+            if (own->stop) throw js::Terminated{"the worker was terminated"};
+            if (parent->stop) return std::nullopt;
+        }
+        try {
+            return got.get();
+        } catch (...) {
+            return std::nullopt;   // (its page went first)
+        }
+    };
     // Modules (its own script's imports, and import()), by its page's way.
     // (Who waits for each stays here: what's this engine's is only touched on its thread.)
     struct Waiting {
@@ -300,6 +333,8 @@ void PageScript::Impl::runWorker(std::shared_ptr<Inbox> parent, std::shared_ptr<
     while (!own->stop && !s.worker_closing) {
         script.tick(false);
         if (s.worker_closing) break;
+        // What it drew on canvases of the page's (transferControlToOffscreen), shown there.
+        if (std::exchange(s.canvas_drawn, false)) s.task([&] { s.callGlobal(u"__xwebCommit", {}); });
         std::unique_lock<std::mutex> lock(own->mu);
         const auto ready = [&] { return own->stop || own->count.load() > 0; };
         if (ready()) continue;
