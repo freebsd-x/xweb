@@ -844,8 +844,8 @@ private:
                     continue;
                 }
                 // A modal dialog's ::backdrop: the viewport under it (nature.com's cookie choice).
-
-                if (c->dialog_modal && cs->display != Display::None)
+                // And what's on the full screen's.
+                if ((c->dialog_modal || (c->full_screen == 1 && c->parent && c->parent->isElement())) && cs->display != Display::None)
                     if (const ComputedStyle* backdrop = styles_.backdropOf(c)) box.kids.push_back(pseudoBox(*backdrop));
                 auto kid = kept(c, *box.style);
                 if (!kid) kid = build(c, *cs, depth + 1);

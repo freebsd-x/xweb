@@ -53,8 +53,14 @@ public:
     // record of it is. (Another's mark is just another's: worked out again.)
     mutable uint32_t style_mark = 0, style_slot = 0;
     bool dialog_modal = false;   // a <dialog> opened by showModal(): in the top layer, with a ::backdrop
+    uint8_t full_screen = 0;     // 1: shown by itself on the whole screen (requestFullscreen), 2: holds the one that is
     bool popover_open = false;   // a [popover] element shown (showPopover, a popovertarget button)
     std::shared_ptr<const XmlName> xml;   // an element of an XML document
+    // What selectors see of it that isn't in its attributes (:defined, :modal,
+    // :popover-open, :fullscreen): in the prints styles and layouts are kept by.
+    [[nodiscard]] uint64_t state() const noexcept {
+        return custom_state | uint64_t{full_screen} << 8 | uint64_t{dialog_modal} << 16 | uint64_t{popover_open} << 17;
+    }
 
     [[nodiscard]] bool isElement() const noexcept { return type == NodeType::Element; }
     [[nodiscard]] bool isHtml(std::string_view tag) const noexcept {

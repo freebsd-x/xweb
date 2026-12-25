@@ -802,6 +802,27 @@ void PageScript::Impl::installDom() {
     // Media, canvas and images: as far as a page needs them not to fail.
     // (The rest of HTMLMediaElement is the prelude's, on these.)
     // __xwebMedia(element, op, value): asks the browser; false if there's none to ask.
+    // Full screen (the prelude's): ("ask"), ("leave"), ("show", element or null) and
+    // ("tell", element, event).
+    method(rt.global(), u"__xwebFull", 3, [self](Runtime& rt, const Value&, Args a) {
+        const std::string what = js::utf8(rt.toStringValue(arg(a, 0)));
+        if (what == "ask" || what == "leave") return Value::boolean(self->host.full_screen && self->host.full_screen(what == "ask"));
+        if (what == "may") return Value::boolean(static_cast<bool>(self->host.full_screen));
+        if (what == "tell") {
+            self->fire(self->thisElement(arg(a, 1)), *rt.toString(arg(a, 2)), true, false);
+            return Value::undefined();
+        }
+        for (Node* n : self->full) n->full_screen = 0;
+        self->full.clear();
+        if (arg(a, 1).isObject())
+            for (Node* n = self->thisElement(arg(a, 1)); n; n = n->parent ? n->parent : n->shadow_host) {
+                if (!n->isElement()) continue;
+                n->full_screen = self->full.empty() ? 1 : 2;
+                self->full.push_back(n);
+            }
+        self->dirty = true;   // (as a popover's)
+        return Value::undefined();
+    });
     method(rt.global(), u"__xwebMedia", 3, [self](Runtime& rt, const Value&, Args a) {
         if (!self->host.media_control || !arg(a, 0).isObject()) return Value::boolean(false);
         const Node* n = self->thisElement(arg(a, 0));

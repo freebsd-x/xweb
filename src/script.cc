@@ -2774,6 +2774,18 @@ void PageScript::setHidden(bool hidden) {
     s.drainMicrotasks();
 }
 
+void PageScript::fullScreenChanged(bool on) {
+    Impl& s = *impl_;
+    s.task([&] { s.callGlobal(u"__xwebFullChanged", {Value::boolean(on)}); });
+    s.drainMicrotasks();
+}
+
+void PageScript::frameFullScreen(Node* iframe) {
+    Impl& s = *impl_;
+    s.task([&] { s.callGlobal(u"__xwebFullFrame", {s.wrap(iframe)}); });
+    s.drainMicrotasks();
+}
+
 void PageScript::resized(float w, float h) {
     Impl& s = *impl_;
     if (s.host.viewport_w == w && s.host.viewport_h == h) return;
@@ -2944,6 +2956,8 @@ void PageScript::tick(bool draw) {
             std::fprintf(stderr, "[page log] probe: %s\n", text.c_str());
         }
     }
+    // What's on the full screen was taken out of the page.
+    if (!s.full.empty() && !s.inDocument(s.full.front())) s.task([&] { s.callGlobal(u"__xwebFullGone", {}); });
     // XWEB_DEBUG_PERF: a timer or frame callback that held the page up, by its name and text.
     // (When it ended: by the page clock, and by the system one, "mono", to line it up
     // with an outside profiler's samples.)

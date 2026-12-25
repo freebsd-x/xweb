@@ -7722,6 +7722,102 @@ const char* const kScriptPrelude = R"JS(
     on('designMode', function () { return 'off'; }, function () {});
     for (const [name, what] of [['embeds', 'embed'], ['plugins', 'embed'], ['anchors', 'a[name]'], ['applets', '']])
       on(name, function () { const d = this; return liveList(d, name, () => (what ? Array.from(d.querySelectorAll(what)) : [])); });
+    // Full screen: an element by itself on the whole of it. The window's asked for that
+    // first (only just after a click: the host says), and the element shown so once it is.
+    // One in a frame: its <iframe> is, in the page it's in.
+    if (global.__xwebFull) {
+      const full = global.__xwebFull, stack = [];
+      let asked = [], leaving = [];
+      delete global.__xwebFull;
+      const internal = (name, value) => Object.defineProperty(global, name, { value, configurable: true, enumerable: false });
+      const top = () => stack[stack.length - 1] || null;
+      const tell = (el, type) => full('tell', el.isConnected ? el : document.documentElement, type);
+      const refuse = (el, no, why) => queueMicrotask(() => { tell(el, 'fullscreenerror'); no(new TypeError(why)); });
+      const put = (el) => {
+        const at = stack.indexOf(el);
+        if (at >= 0) stack.splice(at, 1);
+        stack.push(el);
+        full('show', el);
+        tell(el, 'fullscreenchange');
+      };
+      const request = (el) => new Promise((ok, no) => {
+        if (!el.isConnected || el.localName === 'dialog') return refuse(el, no, "Failed to execute 'requestFullscreen' on 'Element': it can't be shown on the full screen");
+        if (el === top()) return ok();
+        const one = { el, ok, no };
+        asked.push(one);
+        if (!full('ask')) { asked = asked.filter((a) => a !== one); return refuse(el, no, "Failed to execute 'requestFullscreen' on 'Element': API can only be initiated by a user gesture."); }
+        setTimeout(() => { if (asked.includes(one)) { asked = asked.filter((a) => a !== one); refuse(el, no, 'Fullscreen request denied'); } }, 5000);
+      });
+      const leave = () => new Promise((ok, no) => {
+        if (!stack.length) return no(new TypeError("Failed to execute 'exitFullscreen' on 'Document': Document not active"));
+        if (stack.length > 1) {
+          const was = stack.pop();
+          full('show', top());
+          tell(was, 'fullscreenchange');
+          return ok();
+        }
+        leaving.push(ok);
+        full('leave');
+      });
+      const off = () => {
+        const was = top(), told = leaving, refused = asked;
+        stack.length = 0;
+        leaving = [];
+        asked = [];
+        for (const a of refused) refuse(a.el, a.no, 'Fullscreen request denied');
+        if (was) { full('show', null); tell(was, 'fullscreenchange'); }
+        for (const ok of told) ok();
+      };
+      internal('__xwebFullChanged', (on) => {
+        if (!on) return off();
+        const now = asked;
+        asked = [];
+        for (const a of now) {
+          if (!a.el.isConnected) { refuse(a.el, a.no, 'Fullscreen request denied'); continue; }
+          put(a.el);
+          a.ok();
+        }
+        if (now.length && !stack.length) full('leave');   // (none asked: it's another frame's)
+      });
+      internal('__xwebFullFrame', (el) => { if (el !== top()) asked.push({ el, ok() {}, no() {} }); });
+      internal('__xwebFullGone', () => {
+        const was = top();
+        while (stack.length && !stack[stack.length - 1].isConnected) stack.pop();
+        full('show', top());
+        if (was !== top()) tell(document.documentElement, 'fullscreenchange');
+        if (!stack.length) full('leave');
+      });
+      // What a document, or a shadow root, may know of it: the element, or the host it's in.
+      const seenFrom = (scope) => {
+        for (let el = top(); el; ) {
+          const root = el.getRootNode();
+          if (root === scope) return el;
+          el = root instanceof ShadowRoot ? root.host : null;
+        }
+        return null;
+      };
+      methodsOn(Element.prototype, {
+        requestFullscreen(options) { return request(this); }, webkitRequestFullscreen() { request(this).catch(() => {}); }, webkitRequestFullScreen() { request(this).catch(() => {}); },
+      });
+      methodsOn(D, {
+        exitFullscreen() { return leave(); }, webkitExitFullscreen() { leave().catch(() => {}); }, webkitCancelFullScreen() { leave().catch(() => {}); },
+      });
+      for (const k of ['fullscreenElement', 'webkitFullscreenElement', 'webkitCurrentFullScreenElement']) define(D, k, function () { return seenFrom(this); });
+      if (typeof ShadowRoot === 'function') define(ShadowRoot.prototype, 'fullscreenElement', function () { return seenFrom(this); });
+      for (const k of ['fullscreenEnabled', 'webkitFullscreenEnabled']) define(D, k, () => full('may'));
+      for (const k of ['fullscreen', 'webkitIsFullScreen']) define(D, k, () => stack.length > 0);
+      for (const C of [Element, Document])
+        for (const t of ['fullscreenchange', 'fullscreenerror', 'webkitfullscreenchange', 'webkitfullscreenerror'])
+          Object.defineProperty(C.prototype, 'on' + t, { value: null, writable: true, configurable: true, enumerable: true });
+      if (typeof HTMLVideoElement === 'function') {
+        define(HTMLVideoElement.prototype, 'webkitSupportsFullscreen', () => full('may'));
+        define(HTMLVideoElement.prototype, 'webkitDisplayingFullscreen', function () { return this === top(); });
+        methodsOn(HTMLVideoElement.prototype, {
+          webkitEnterFullscreen() { request(this).catch(() => {}); }, webkitEnterFullScreen() { request(this).catch(() => {}); },
+          webkitExitFullscreen() { leave().catch(() => {}); }, webkitExitFullScreen() { leave().catch(() => {}); },
+        });
+      }
+    }
     for (const k of ['fullscreenEnabled', 'fullscreen', 'pictureInPictureEnabled', 'wasDiscarded', 'prerendering']) on(k, function () { return false; });
     for (const k of ['fullscreenElement', 'pointerLockElement', 'pictureInPictureElement']) on(k, function () { return null; });
     // Editing commands: none are done here, and they say so (a copy button can try something else).

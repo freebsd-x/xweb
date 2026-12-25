@@ -85,6 +85,8 @@ constexpr float kOffscreenMargin = 256;     // painted past the window, for smoo
 constexpr float kMaxWindowHeight = 8192;
 constexpr float kTabRowHeight = 40;   // the tabs: the window's title bar, over the toolbar
 constexpr float kToolbarHeight = 44 + kTabRowHeight;
+// What's of them over the page: nothing, while the page has the whole screen.
+float g_bars = kToolbarHeight;
 // The page's zoom (Ctrl+plus, Ctrl+minus, Ctrl+0): a CSS pixel is this many of the
 // window's. The page is laid out as if the window were 1/zoom its size and drawn zoom
 // times as large, so text stays sharp and wraps to the window. One per tab (a process
@@ -100,7 +102,7 @@ std::pair<float, float> pageWindowSize() {
 // The page's viewport, as media queries and scripts see it.
 std::pair<float, float> pageViewport() {
     const auto [w, h] = pageWindowSize();
-    return {w > 0 ? w : 1000.0f, h > 0 ? h - kToolbarHeight / g_zoom : 800.0f};
+    return {w > 0 ? w : 1000.0f, h > 0 ? h - g_bars / g_zoom : 800.0f};
 }
 // The tab row asked for again, at once: after a tab is opened, shown, moved, or this
 // process has taken one over (set in webViewMain; it's asked for every second anyway).
@@ -1393,7 +1395,7 @@ public:
         const float width = (c.max_width_ < 1e6f ? c.max_width_ : 1000.0f) / g_zoom;
         int window_w = 0, window_h = 0;
         XApplication::windowSize(window_w, window_h);
-        const float shown_h = window_h > 0 ? static_cast<float>(window_h) - kToolbarHeight : 800.0f;
+        const float shown_h = window_h > 0 ? static_cast<float>(window_h) - g_bars : 800.0f;
         const float height = shown_h / g_zoom;
         // The scroll view shows the window's worth, not the page's height: it would be
         // nothing to scroll otherwise.
@@ -2413,7 +2415,7 @@ public:
         const Offset at = getAbsoluteOffset();
         const web::ElementBox* b = boxOf(control);
         const web::ComputedStyle* st = styles_ ? styles_->styleOf(control) : nullptr;
-        if (!b || !st) return {at.x_, kToolbarHeight, 16.0f};
+        if (!b || !st) return {at.x_, g_bars, 16.0f};
         const std::string_view line = std::string_view(value).substr(0, std::min(caret, value.find('\n')));
         const float x = b->x + st->border_width[web::Left] + st->padding[web::Left].resolve(0) + measurer_.width(line, fontFor(*st));
         return {at.x_ + std::min(x, b->x + b->w) * g_zoom, at.y_ + b->y * g_zoom, b->h * g_zoom};
@@ -3154,7 +3156,7 @@ private:
         }
     }
 
-    [[nodiscard]] float viewportTop() const { return kToolbarHeight / g_zoom; }   // (in the page's pixels)
+    [[nodiscard]] float viewportTop() const { return g_bars / g_zoom; }   // (in the page's pixels)
 
     RenderNode* parentNode() const { return parent_.lock().get(); }
 
@@ -3272,7 +3274,7 @@ private:
                     mix(f, std::hash<std::string>{}(a.value));
                 }
                 for (const web::SheetText& css : n->adopted_css) mix(f, std::hash<web::SheetText>{}(css));
-                mix(f, n->custom_state);
+                mix(f, n->state());
             }
             common(n->children.size());
             todo.insert(todo.end(), n->children.rbegin(), n->children.rend());
@@ -5972,6 +5974,7 @@ public:
     // This tab in front again, or behind another: its page's scripts told (and its frames').
     void setShown(bool shown) {
         hidden_ = !shown;
+        if (hidden_ && XApplication::isFullscreen()) XApplication::setFullscreen(false);   // (another tab, with its bars)
         const std::shared_ptr<Page> page = node_->sharedPage();
         if (!page || !page->script) return;
         page->script->setHidden(hidden_);
@@ -5981,9 +5984,36 @@ public:
         if (shown) tabsChanged();
     }
 
+    // A page has the whole screen now, or not any more: the bars go, and it's told (and
+    // its frames: the one that asked).
+    void fullScreenChanged(bool on) {
+        g_bars = on ? 0.0f : kToolbarHeight;
+        if (!on) g_last_activation = {};   // (not again by the click it was asked for with)
+        const std::shared_ptr<Page> page = node_->sharedPage();
+        if (page && page->script) {
+            page->script->fullScreenChanged(on);
+            for (const auto& [iframe, child] : node_->framePages())
+                if (child->script && !child->live_in) {
+                    child->script->fullScreenChanged(on);
+                    if (dirtied(child)) node_->frameChanged();
+                }
+            node_->scriptChanged();
+        }
+        int w = 0, h = 0;
+        XApplication::windowSize(w, h);
+        if (w > 0 && h > 0) windowResized(w, h);
+    }
+    // Whose page is shown ("youtube.com").
+    [[nodiscard]] std::string siteShown() const {
+        const std::shared_ptr<Page> page = node_->sharedPage();
+        const std::string from = page ? webOrigin(page->url) : std::string{};
+        const size_t at = from.find("://");
+        return at == std::string::npos ? std::string{} : from.substr(at + 3);
+    }
+
     // The window's been resized: the page is laid out for it, and its scripts told.
     void windowResized(int w, int h) {
-        const float width = static_cast<float>(w) / g_zoom, height = std::max(1.0f, static_cast<float>(h) - kToolbarHeight) / g_zoom;
+        const float width = static_cast<float>(w) / g_zoom, height = std::max(1.0f, static_cast<float>(h) - g_bars) / g_zoom;
         node_->resizeTo(width, height);
         // (Kept while its scripts run.)
         const std::shared_ptr<Page> page = node_->sharedPage();
@@ -6530,6 +6560,32 @@ private:
         }
         host.forms = &page->forms;
         host.breathe = [] { XApplication::breathe(); };
+        if (!frame && XApplication::isFullscreen()) XApplication::setFullscreen(false);   // (it was the last page's)
+        // The whole screen, for something on the page: only just after a click or a key, and
+        // from a frame only when the page it's in lets it. (Esc always leaves: setOnShortcut.)
+        host.full_screen = [this, weak = std::weak_ptr<Page>(page)](bool on) {
+            if (!on) {
+                XApplication::post([] { XApplication::setFullscreen(false); });
+                return true;
+            }
+            if (hidden_ || std::chrono::steady_clock::now() - g_last_activation > std::chrono::seconds(5)) return false;
+            std::vector<std::pair<std::weak_ptr<Page>, const web::Node*>> frames;   // (outermost last)
+            for (std::shared_ptr<Page> p = weak.lock(); p && p.get() != node_->page();) {
+                const web::Node* iframe = node_->frameOf(p.get());
+                const std::string* allow = iframe ? iframe->attr("allow") : nullptr;
+                if (!iframe || (!iframe->attr("allowfullscreen") && !(allow && allow->find("fullscreen") != std::string::npos))) return false;
+                p = node_->parentOf(p.get());
+                if (!p || frames.size() > 8) return false;
+                frames.emplace_back(p, iframe);
+            }
+            XApplication::post([this, frames = std::move(frames)] {
+                for (const auto& [in, iframe] : frames)
+                    if (const std::shared_ptr<Page> p = in.lock(); p && p->script) p->script->frameFullScreen(const_cast<web::Node*>(iframe));
+                if (XApplication::isFullscreen()) fullScreenChanged(true);
+                else XApplication::setFullscreen(true);
+            });
+            return true;
+        };
         host.wake = [] { XApplication::post([] {}); };
         host.console = [](std::string_view level, const std::string& text) { std::cerr << "[page " << level << "] " << text << "\n"; };
         // (Not once something else is being gone to: a page's own redirect, its script's
@@ -9539,7 +9595,19 @@ int webViewMain(int argc, char** argv) {
         XApplication::requestFrame();
     };
 
-    auto page_area = std::make_shared<StackWidget>(std::vector<std::shared_ptr<Widget>>{scroll, find_box, downloads_box, library_box, suggest_box});
+    // Said when a page takes the whole screen: whose it is, and how to leave.
+    static std::shared_ptr<TextWidget> full_text;
+    static std::shared_ptr<FlexRow> full_box;
+    static std::chrono::steady_clock::time_point full_until;
+    full_text = std::make_shared<TextWidget>("", 15);
+    full_box = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{full_text});
+    full_box->setPadding(14);
+    full_box->setBorderRadius(radius::card);
+    full_box->setStackAnchor(StackAnchor::TopCenter);
+    full_box->setMargin(24, 0, 0, 0);
+    full_box->setVisibility(false);
+
+    auto page_area = std::make_shared<StackWidget>(std::vector<std::shared_ptr<Widget>>{scroll, find_box, downloads_box, library_box, suggest_box, full_box});
 
     auto root = std::make_shared<FlexColumn>();
     root->addChild(tab_row);
@@ -9554,6 +9622,9 @@ int webViewMain(int argc, char** argv) {
         address->setBackgroundColor(c.strip);
         find_box->setBackgroundColor(c.line);
         find_row->setBackgroundColor(c.shown);
+        full_box->setBackgroundColor(c.strip);
+        full_text->setColor(c.text);
+        if (full_box->isVisible() && std::chrono::steady_clock::now() >= full_until) full_box->setVisibility(false);
         find_field->setBackgroundColor(c.strip);
         const bool zoomed = Browser::zoom() != browser.defaultZoom();   // (as Edge: off the default)
         if (zoomed) {
@@ -9585,10 +9656,26 @@ int webViewMain(int argc, char** argv) {
     XApplication::setDrawNeeded([] { return browser.drawNeeded(); });
     XApplication::setOnShown([](bool shown) { browser.setShown(shown); });
     XApplication::setOnResize([](int w, int h) { browser.windowResized(w, h); });
+    XApplication::setOnFullscreen([tab_row, toolbar, close_find](bool on) {
+        if (on && find_box->isVisible()) close_find();
+        tab_row->setVisibility(!on);
+        toolbar->setVisibility(!on);
+        const std::string site = browser.siteShown();
+        full_text->setText((site.empty() ? "" : site + " \u00b7 ") + fbx::xkit::tr("Esc leaves full screen"));
+        full_box->setVisibility(on);
+        full_until = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+        if (on) XApplication::wakeIn(4050);
+        browser.fullScreenChanged(on);
+    });
     XApplication::setOnShortcut([address, find_field, open_find, close_find](const fbx::shared::InputMessage& key) {
         constexpr int kF5 = 63, kL = 38, kR = 19, kLeft = 105, kRight = 106;
         constexpr int kF = 33, kF3 = 61, kEnter = 28, kEsc = 1;
         constexpr uint32_t kCtrl = 2, kAlt = 4;
+        // The whole screen a page has: Esc gives it back, whatever the page makes of its keys.
+        if (key.value_a_ == kEsc && XApplication::isFullscreen()) {
+            XApplication::setFullscreen(false);
+            return true;
+        }
         // Find on the page: Ctrl+F opens it (or goes back to it); in it, Enter is the next
         // match and Shift+Enter the one before, as F3 and Shift+F3 are anywhere; Esc closes it.
         if (key.value_a_ == kF && (key.modifiers_ & kCtrl)) {

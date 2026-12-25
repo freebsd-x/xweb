@@ -24,6 +24,14 @@ dialog { position: absolute; inset-inline: 0; width: fit-content; height: fit-co
          color: black; background-color: white; }
 dialog:modal { position: fixed; inset-block: 0; max-width: calc(100% - 6px - 2em); max-height: calc(100% - 6px - 2em);
                overflow: auto; z-index: 2147483647; }
+:fullscreen:not(:root) { position: fixed !important; inset: 0 !important; margin: 0 !important; box-sizing: border-box !important;
+    min-width: 0 !important; max-width: none !important; min-height: 0 !important; max-height: none !important; width: 100% !important;
+    height: 100% !important; transform: none !important; object-fit: contain; }
+iframe:fullscreen { border: none !important; padding: 0 !important; }
+:-webkit-full-screen-ancestor:not(:root) { opacity: 1 !important; transform: none !important; translate: none !important;
+    rotate: none !important; scale: none !important; filter: none !important; backdrop-filter: none !important; perspective: none !important;
+    clip-path: none !important; mask: none !important; contain: none !important; container-type: normal !important; will-change: auto !important;
+    content-visibility: visible !important; mix-blend-mode: normal !important; animation: none !important; transition: none !important; }
 [popover]:not(:popover-open) { display: none; }
 [popover] { position: fixed; inset: 0; width: fit-content; height: fit-content; margin: auto; border: solid; padding: 0.25em;
             overflow: auto; color: black; background-color: white; }

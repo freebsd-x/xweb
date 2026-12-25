@@ -210,6 +210,7 @@ private:
         if (n == "enabled") return (el->isHtml("input") || el->isHtml("button") || el->isHtml("select") || el->isHtml("textarea")) && !el->attr("disabled");
         if (n == "popover-open") return el->popover_open;
         if (n == "modal") return el->dialog_modal;
+        if (n == "fullscreen" || n == "-webkit-full-screen") return el->full_screen == 1;
         return false;
     }
 

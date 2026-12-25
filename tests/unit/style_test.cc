@@ -47,6 +47,30 @@ constexpr Color kRed{255, 0, 0, 255}, kBlue{0, 0, 255, 255};
 
 }  // namespace
 
+// What's on the full screen covers it whatever it's in: nothing of what holds it moves,
+// fades or clips it, and the page's own rules don't count.
+TEST(Cascade, FullScreenElement) {
+    const auto page = [](bool on) {
+        Styled s;
+        s.doc = parseHtml("<!doctype html><style>#in{transform:scale(.5);opacity:.5;z-index:3 !important;position:relative}"
+                          "#box{width:10px;margin:5px !important;position:static}</style><div id=in><div id=box></div></div>");
+        if (on) {
+            const_cast<Node*>(s.byId("box"))->full_screen = 1;
+            for (Node* n = s.byId("box")->parent; n && n->isElement(); n = n->parent) n->full_screen = 2;
+        }
+        s.styles = std::make_unique<StyledDocument>(*s.doc, css::MediaContext{800, 600}, StyledDocument::SheetLoader{});
+        return s;
+    };
+    EXPECT_EQ(page(false).of("box").position, Position::Static);
+    const auto s = page(true);
+    EXPECT_EQ(s.of("box").position, Position::Fixed);
+    EXPECT_EQ(s.of("box").z_index, 2147483647);   // (over ::backdrop)
+    EXPECT_EQ(s.of("box").margin[0].px, 0);
+    EXPECT_EQ(s.of("in").opacity, 1);
+    EXPECT_EQ(s.of("in").z_index, 2147483647);
+    EXPECT_FALSE(s.of("in").linearlyTransformed());
+}
+
 TEST(Cascade, SpecificityThenOrder) {
     const auto s = style("<style>#a{color:red} .b{color:blue} div{color:green} .c{color:red} .c{color:blue}</style>"
                          "<div id=a class=b></div><div id=d class=b></div><div id=e class=c></div>");

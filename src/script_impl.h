@@ -444,6 +444,7 @@ struct PageScript::Impl {
     // The window's "load", once the scripts have run: waits for the pictures on their way
     // (by URL), until a time when it comes anyway.
     bool load_waits = false, load_said = false;
+    std::vector<Node*> full;    // the element on the full screen, then what it's in
     bool hidden = false;        // its tab is behind another (setHidden)
     double hidden_timers_at = 0;   // while hidden: when its timers may run next
     double load_by = 0;
@@ -1199,7 +1200,8 @@ struct PageScript::Impl {
             // (Google Maps listens for mousewheel).
             static const std::unordered_map<std::u16string, std::u16string> kOlder = {
                 {u"wheel", u"mousewheel"}, {u"animationstart", u"webkitAnimationStart"}, {u"animationend", u"webkitAnimationEnd"},
-                {u"animationiteration", u"webkitAnimationIteration"}, {u"transitionend", u"webkitTransitionEnd"}};
+                {u"animationiteration", u"webkitAnimationIteration"}, {u"transitionend", u"webkitTransitionEnd"},
+                {u"fullscreenchange", u"webkitfullscreenchange"}, {u"fullscreenerror", u"webkitfullscreenerror"}};
             const auto old = kOlder.find(type);
             if (js::Property* name = event->own(PropertyKey(u"type")); name && old != kOlder.end() && rt.toBoolean(rt.get(Value::object(event), u"isTrusted"))) {
                 name->value = Value::string(old->second);

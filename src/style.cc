@@ -2785,7 +2785,7 @@ public:
         if (doc.scripting) addSheet("noscript { display: none }", Origin::UserAgent, 0);
         addSheet("::placeholder { color: #757575 }", Origin::UserAgent, 0);
         // A modal dialog's backdrop: the viewport, just under it in the top layer.
-        addSheet("::backdrop { display: block; position: fixed; inset: 0; z-index: 2147483647 } dialog::backdrop { background: rgba(0, 0, 0, 0.1) }", Origin::UserAgent, 0);
+        addSheet("::backdrop { display: block; position: fixed; inset: 0; z-index: 2147483647 } dialog::backdrop { background: rgba(0, 0, 0, 0.1) } :fullscreen::backdrop { background: black }", Origin::UserAgent, 0);
         to_ua_ = false;
         collectSheets(doc_.root());
         for (const auto& css : doc_.root()->adopted_css) addSheet(css, Origin::Author);   // document.adoptedStyleSheets
@@ -4195,6 +4195,8 @@ private:
         }
         if (n == "popover-open") return el->popover_open;
         if (n == "modal") return el->dialog_modal;
+        if (n == "fullscreen" || n == "-webkit-full-screen") return el->full_screen == 1;
+        if (n == "-webkit-full-screen-ancestor") return el->full_screen == 2;
         if (n == "defined") {
             // Custom element names aren't defined until upgraded.
             return !(el->ns == Namespace::Html && el->name.find('-') != std::string::npos && el->custom_state != 2);
@@ -6942,7 +6944,7 @@ private:
         applyMatched(el, parent, s, matched);
         // The top layer is over everything, whatever z-index says (nature.com's cookie
         // dialog has 99999, under its own ::backdrop otherwise).
-        if (el->dialog_modal) {
+        if (el->dialog_modal || el->full_screen) {
             s.z_index = std::numeric_limits<int>::max();
             s.z_set = true;
         }
@@ -7392,7 +7394,7 @@ private:
         uint64_t h = 1469598103934665603ull;
         h = mixText(h, el->name);
         h = mix(h, static_cast<uint64_t>(el->ns));
-        h = mix(h, static_cast<uint64_t>(el->custom_state));
+        h = mix(h, el->state());
         // (Not its style attribute, which no selector sees unless one asks for [style]: that's
         // in its key, by styleAttrPrint.)
         // (Nor what no selector asks about and has no look of its own: github.com's
@@ -7448,7 +7450,7 @@ private:
             "multiple", "type", "value", "placeholder", "contenteditable", "popover", "inert", "id"};
         uint64_t h = mix(mix(0x0C41D, reinterpret_cast<uintptr_t>(el)), 0);
         h = mixText(h, el->name);
-        h = mix(h, static_cast<uint64_t>(el->custom_state));
+        h = mix(h, el->state());
         for (const Attribute& a : el->attrs) {
             if (a.name == "style" ? !styleAskedInContext(el) : !attributeMatters(a.name)) continue;
             if (a.name == "class" && !context_class_any_) {
@@ -8353,7 +8355,7 @@ private:
             resolvePseudo(el, s, ua_p_->rules->after, scope->rules->after, scope->host_el, out_.after_);
             if ((el->isHtml("input") || el->isHtml("textarea")) && el->attr("placeholder"))
                 resolvePseudo(el, s, ua_p_->rules->placeholder, scope->rules->placeholder, scope->host_el, out_.placeholder_, false);
-            if (el->dialog_modal)
+            if (el->dialog_modal || el->full_screen == 1)
                 resolvePseudo(el, s, ua_p_->rules->backdrop, scope->rules->backdrop, scope->host_el, out_.backdrop_, false);
             // A list item's ::marker, if a rule styles it (its colour, its content).
             if (s.display == Display::ListItem)

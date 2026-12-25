@@ -199,6 +199,9 @@ public:
         };
         std::function<void(const Node* media, const std::string& op, double value)> media_control;
         std::function<std::optional<MediaState>(const Node* media)> media_state;
+        // The page asks for the whole screen (requestFullscreen), or gives it back. False:
+        // it may not have it (nobody has just clicked). Answered by fullScreenChanged().
+        std::function<bool(bool on)> full_screen;
     };
 
     PageScript(Document& doc, Host host);
@@ -250,6 +253,10 @@ public:
     // The user followed a link to elsewhere on the page: hashchange.
     void fragmentChanged(const std::string& url);
     void scrolled();
+    // The window covers the screen now, or no longer does (its asking, or the user's Esc).
+    void fullScreenChanged(bool on);
+    // A frame's page asks for the whole screen: its <iframe> is what's to be on it.
+    void frameFullScreen(Node* iframe);
     // Opens or closes a <details>, as clicking its summary does, and says so with "toggle".
     void toggle(Node* details);
     // What became of a <video> or <audio> (see Host::media_control): "loadedmetadata"
