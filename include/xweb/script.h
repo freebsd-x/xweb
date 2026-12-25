@@ -218,8 +218,19 @@ public:
     bool contextMenu(Node* target, float page_x, float page_y);
     // The pointer moved over `target` from `from` (what it was over): mousemove, and
     // over/out, enter/leave when they differ. Pressed or let go: mousedown, mouseup.
+    // While an element has the pointer (setPointerCapture), it's told in the target's place;
+    // while a button's held over nothing (a drag out of the window), the page's root is.
     void pointerMoved(Node* target, Node* from, float page_x, float page_y);
-    bool pointerPressed(Node* target, bool down, float page_x, float page_y);
+    bool pointerPressed(Node* target, bool down, float page_x, float page_y, int button = 0);   // 0 left, 1 middle, 2 right
+    // What click tells of the middle button.
+    bool auxClick(Node* target, float page_x, float page_y);
+    // The wheel turned, dx and dy in pixels (a pinch: with kCtrl, as other browsers tell it).
+    // False: the page used it, so it doesn't scroll.
+    bool wheel(Node* target, float page_x, float page_y, float dx, float dy);
+    // The keys held with whatever comes next from the pointer (1 Shift, 2 Ctrl, 4 Alt, 8 Super).
+    void setModifiers(uint32_t modifiers);
+    // Whether a pressed pointer goes on being told to the page wherever it is.
+    [[nodiscard]] bool pointerHeld() const;
     // transitionend, animationstart and the like, at what it's of (pseudo 1 ::before, 2 ::after).
     void animationEvent(Node* target, const std::string& type, const std::string& name, float elapsed, int pseudo);
     // Typing goes to `to` now, from `from` (either null).
@@ -227,7 +238,8 @@ public:
     bool submit(Node* form, Node* submitter);
     void input(Node* control);
     void change(Node* control);
-    bool key(Node* target, bool down, const std::string& key, int key_code, uint32_t modifiers);
+    // `evdev`: which key it is on the keyboard (0: not known), whatever it types.
+    bool key(Node* target, bool down, const std::string& key, int key_code, uint32_t modifiers, int evdev = 0);
     void resized(float w, float h);
     // The page hidden (its tab behind another) or shown: document.hidden and
     // visibilityState say so, "visibilitychange" fires, and while hidden its timers run at

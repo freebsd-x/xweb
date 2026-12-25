@@ -1062,6 +1062,21 @@ void PageScript::Impl::installDom() {
         return Value::object(rt.newArrayBuffer(*out));
     });
 
+    // __xwebCapture(element, take): the pointer's events to this element from the next on, or
+    // no longer; without `take`, whether it has them. (Only while a button's held.)
+    method(rt.global(), u"__xwebCapture", 2, [self](Runtime& rt, const Value&, Args a) {
+        Node* el = self->thisElement(arg(a, 0));
+        auto& p = self->pointer;
+        if (arg(a, 1).isUndefined()) return Value::boolean(p.wanted == el);
+        if (rt.toBoolean(arg(a, 1))) {
+            if (!self->connected(el)) return Value::boolean(false);
+            if (p.buttons) p.wanted = el;
+        } else if (p.wanted == el) {
+            p.wanted = nullptr;
+        }
+        return Value::boolean(true);
+    });
+
     // __xwebZip(format, unpack): what CompressionStream and DecompressionStream work by, or
     // null for a format there isn't. A function (bytes or undefined, last) for the next piece
     // of what comes out: an ArrayBuffer, empty when it wants more; null when they're no such

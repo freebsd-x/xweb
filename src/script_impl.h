@@ -1099,13 +1099,26 @@ struct PageScript::Impl {
     void addListener(Object* target, const Value& type, const Value& fn, const Value& options) {
         if (fn.isNullish()) return;
         bool capture = false, once = false;
+        const std::u16string t = rt.toStringValue(type);
+        // A passive listener can't keep the page from scrolling. What scrolls is, on the
+        // window, the document, <html> and <body>, unless it says it isn't.
+        bool passive = false;
+        if (t == u"wheel" || t == u"mousewheel" || t == u"touchstart" || t == u"touchmove") {
+            const Node* n = target->host_kind == kNodeWrapper ? static_cast<const Node*>(target->host) : nullptr;
+            passive = target == rt.global() || (n && (n == doc.root() || n == doc.body() || n == doc.documentElement()));
+        }
         if (options.isBoolean()) capture = options.asBoolean();
         else if (options.isObject()) {
             capture = rt.toBoolean(rt.get(options, u"capture"));
             once = rt.toBoolean(rt.get(options, u"once"));
+            if (const Value v = rt.get(options, u"passive"); !v.isUndefined()) passive = rt.toBoolean(v);
         }
+        // A listener with a signal goes when that's aborted.
+        const Value signal = options.isObject() ? rt.get(options, u"signal") : Value::undefined();
+        const auto over = [&](const Value& e) { return e.isObject() && ended(e); };
+        if (signal.isObject() && rt.toBoolean(rt.get(signal, u"aborted"))) return;
         Object* l = listenerList(target, true);
-        const std::u16string t = rt.toStringValue(type);
+        std::erase_if(l->elements, over);
         for (const Value& e : l->elements)
             if (e.isObject() && rt.toStringValue(rt.get(e, u"type")) == t && Runtime::strictEquals(rt.get(e, u"fn"), fn) &&
                 rt.toBoolean(rt.get(e, u"capture")) == capture)
@@ -1115,7 +1128,14 @@ struct PageScript::Impl {
         rt.put(entry, u"fn", fn, js::kDefaultFlags);
         rt.put(entry, u"capture", Value::boolean(capture), js::kDefaultFlags);
         rt.put(entry, u"once", Value::boolean(once), js::kDefaultFlags);
+        rt.put(entry, u"passive", Value::boolean(passive), js::kDefaultFlags);
+        if (signal.isObject()) rt.put(entry, u"signal", signal, js::kDefaultFlags);
         if (l->elements.size() < 10'000) l->elements.push_back(Value::object(entry));
+    }
+    // Whether a listener's signal has been aborted.
+    bool ended(const Value& entry) {
+        const Value signal = rt.get(entry, u"signal");
+        return signal.isObject() && rt.toBoolean(rt.get(signal, u"aborted"));
     }
 
     void removeListener(Object* target, const Value& type, const Value& fn, const Value& options) {
@@ -1156,12 +1176,14 @@ struct PageScript::Impl {
             rt.temp_lists.push_back(&snapshot);
             struct Unroot { Runtime& rt; ~Unroot() { rt.temp_lists.pop_back(); } } unroot{rt};
             for (const Value& e : snapshot) {
-                if (!e.isObject() || rt.toStringValue(rt.get(e, u"type")) != type) continue;
+                if (!e.isObject() || rt.toStringValue(rt.get(e, u"type")) != type || ended(e)) continue;
                 const bool capture = rt.toBoolean(rt.get(e, u"capture"));
                 if ((phase == 1 && !capture) || (phase == 3 && capture)) continue;
                 if (rt.toBoolean(rt.get(e, u"once"))) std::erase_if(l->elements, [&](const Value& x) { return Runtime::strictEquals(x, e); });
                 const Value fn = rt.get(e, u"fn");
                 const Value ev = Value::object(event);
+                const bool was_passive = std::exchange(in_passive, rt.toBoolean(rt.get(e, u"passive")));
+                struct Passive { bool& now; bool was; ~Passive() { now = was; } } passive_over{in_passive, was_passive};
                 task([&] {
                     if (rt.isCallable(fn)) rt.call(fn, Value::object(target), std::span<const Value>(&ev, 1));
                     else if (fn.isObject()) rt.call(rt.get(fn, u"handleEvent"), fn, std::span<const Value>(&ev, 1));
@@ -1232,7 +1254,9 @@ struct PageScript::Impl {
         return handler;
     }
 
+    bool in_passive = false;   // a passive listener is running
     void preventDefault(Object* event) {
+        if (in_passive) return;
         if (rt.toBoolean(rt.get(Value::object(event), u"cancelable"))) setEvent(event, u"defaultPrevented", Value::boolean(true));
     }
 
@@ -1302,6 +1326,22 @@ struct PageScript::Impl {
 
     bool firePointer(Node* target, const std::u16string& type, bool bubbles, float page_x, float page_y, int buttons, Node* related, bool cancelable);
     int pointer_button = 0;   // (event.button: 2 for a right click's contextmenu)
+    // The pointer, as it was last told: the keys and buttons held, where, and who has it.
+    struct Pointer {
+        uint32_t modifiers = 0;
+        int buttons = 0;               // event.buttons: 1 left, 2 right, 4 middle
+        bool placed = false;
+        float x = 0, y = 0;            // in the window
+        float moved_x = 0, moved_y = 0;
+        Node* wanted = nullptr;        // setPointerCapture's
+        Node* captured = nullptr;      // told that it has it
+        bool aside = false;            // moves went elsewhere than to what's under it, since it was over `left`
+        Node* left = nullptr;
+    } pointer;
+    std::unordered_map<int, std::pair<std::string, double>> keys_held;   // by evdev: the key it typed, when
+    // (Kept as a Node*: one that's gone, or out of the page, has no pointer.)
+    [[nodiscard]] bool stillThere(const Node* n) const { return n && wrappers.contains(n) && connected(n); }
+    void settleCapture(float page_x, float page_y);
 
     // ── Scripts ──
 

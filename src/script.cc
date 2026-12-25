@@ -2440,38 +2440,107 @@ bool PageScript::runSome(double ms) {
 
 bool PageScript::Impl::firePointer(Node* target, const std::u16string& type, bool bubbles, float page_x, float page_y, int buttons, Node* related, bool cancelable) {
     const float sy = scrolledAt(target);
-    const bool pointer = type.starts_with(u"pointer");
+    const bool is_pointer = type.starts_with(u"pointer") || type == u"gotpointercapture" || type == u"lostpointercapture";
+    const bool moves = type == u"pointermove" || type == u"mousemove";
     return fire(target, type, bubbles, cancelable, [&](Object* e) {
         for (auto [k, v] : std::initializer_list<std::pair<const char16_t*, double>>{
                  {u"clientX", page_x}, {u"clientY", page_y - sy}, {u"x", page_x}, {u"y", page_y - sy}, {u"pageX", page_x}, {u"pageY", page_y},
-                 {u"screenX", page_x}, {u"screenY", page_y - sy}, {u"movementX", 0}, {u"movementY", 0},
+                 {u"screenX", page_x}, {u"screenY", page_y - sy}, {u"movementX", moves ? pointer.moved_x : 0}, {u"movementY", moves ? pointer.moved_y : 0},
                  {u"button", static_cast<double>(pointer_button)}, {u"buttons", static_cast<double>(buttons)}, {u"detail", type == u"click" || type == u"mousedown" || type == u"mouseup" ? 1 : 0}})
             rt.put(e, k, Value::number(v), js::kEnumerable | js::kConfigurable);
-        for (const char16_t* k : {u"ctrlKey", u"shiftKey", u"altKey", u"metaKey"}) rt.put(e, k, Value::boolean(false), js::kEnumerable | js::kConfigurable);
+        for (auto [k, bit] : std::initializer_list<std::pair<const char16_t*, uint32_t>>{{u"shiftKey", 1}, {u"ctrlKey", 2}, {u"altKey", 4}, {u"metaKey", 8}})
+            rt.put(e, k, Value::boolean(pointer.modifiers & bit), js::kEnumerable | js::kConfigurable);
         rt.put(e, u"relatedTarget", related ? wrap(related) : Value::null(), js::kEnumerable | js::kConfigurable);
-        if (pointer) {
+        if (is_pointer) {
             rt.put(e, u"pointerId", Value::number(1), js::kEnumerable | js::kConfigurable);
             rt.put(e, u"pointerType", str("mouse"), js::kEnumerable | js::kConfigurable);
             rt.put(e, u"isPrimary", Value::boolean(true), js::kEnumerable | js::kConfigurable);
+            rt.put(e, u"pressure", Value::number(buttons ? 0.5 : 0), js::kEnumerable | js::kConfigurable);
         }
     });
 }
 
+// Who has the pointer now, and told of it, before the next of its events.
+void PageScript::Impl::settleCapture(float page_x, float page_y) {
+    for (int i = 0; i < 4 && (pointer.captured != pointer.wanted || (pointer.captured && !stillThere(pointer.captured))); ++i) {
+        if (pointer.wanted && !stillThere(pointer.wanted)) pointer.wanted = nullptr;
+        if (Node* had = std::exchange(pointer.captured, nullptr)) {
+            if (!stillThere(had)) had = doc.documentElement();
+            firePointer(had, u"lostpointercapture", true, page_x, page_y, pointer.buttons, nullptr, false);
+        }
+        if (pointer.wanted && stillThere(pointer.wanted)) {
+            pointer.captured = pointer.wanted;
+            firePointer(pointer.captured, u"gotpointercapture", true, page_x, page_y, pointer.buttons, nullptr, false);
+        }
+    }
+}
+
+void PageScript::setModifiers(uint32_t modifiers) { impl_->pointer.modifiers = modifiers & 15; }
+bool PageScript::pointerHeld() const { return impl_->pointer.buttons != 0; }
+
 bool PageScript::click(Node* target, float page_x, float page_y) {
     if (!target) return true;
-    return impl_->firePointer(target, u"click", true, page_x, page_y, 0, nullptr, true);
+    return impl_->firePointer(target, u"click", true, page_x, page_y, impl_->pointer.buttons, nullptr, true);
+}
+
+bool PageScript::auxClick(Node* target, float page_x, float page_y) {
+    if (!target) return true;
+    impl_->pointer_button = 1;
+    const bool go_on = impl_->firePointer(target, u"auxclick", true, page_x, page_y, impl_->pointer.buttons, nullptr, true);
+    impl_->pointer_button = 0;
+    return go_on;
 }
 
 bool PageScript::contextMenu(Node* target, float page_x, float page_y) {
     if (!target) return true;
     impl_->pointer_button = 2;
-    const bool go_on = impl_->firePointer(target, u"contextmenu", true, page_x, page_y, 2, nullptr, true);
+    const bool go_on = impl_->firePointer(target, u"contextmenu", true, page_x, page_y, impl_->pointer.buttons, nullptr, true);
     impl_->pointer_button = 0;
     return go_on;
 }
 
+bool PageScript::wheel(Node* target, float page_x, float page_y, float dx, float dy) {
+    Impl& s = *impl_;
+    if (!target) return true;
+    const float sy = s.scrolledAt(target);
+    return s.fire(target, u"wheel", true, true, [&](Object* e) {
+        for (auto [k, v] : std::initializer_list<std::pair<const char16_t*, double>>{
+                 {u"clientX", page_x}, {u"clientY", page_y - sy}, {u"x", page_x}, {u"y", page_y - sy}, {u"pageX", page_x}, {u"pageY", page_y},
+                 {u"screenX", page_x}, {u"screenY", page_y - sy}, {u"buttons", s.pointer.buttons}, {u"deltaX", dx}, {u"deltaY", dy}, {u"deltaMode", 0}})
+            s.rt.put(e, k, Value::number(v), js::kEnumerable | js::kConfigurable);
+        for (auto [k, bit] : std::initializer_list<std::pair<const char16_t*, uint32_t>>{{u"shiftKey", 1}, {u"ctrlKey", 2}, {u"altKey", 4}, {u"metaKey", 8}})
+            s.rt.put(e, k, Value::boolean(s.pointer.modifiers & bit), js::kEnumerable | js::kConfigurable);
+    });
+}
+
 void PageScript::pointerMoved(Node* target, Node* from, float page_x, float page_y) {
     Impl& s = *impl_;
+    Impl::Pointer& p = s.pointer;
+    s.pointer_button = -1;   // (none changed)
+    struct Back { int& b; ~Back() { b = 0; } } back{s.pointer_button};
+    if (target || p.buttons) {
+        const float x = page_x, y = page_y - s.scrolledAt(target);
+        p.moved_x = p.placed ? x - p.x : 0;
+        p.moved_y = p.placed ? y - p.y : 0;
+        p.x = x;
+        p.y = y;
+        p.placed = true;
+    } else {
+        p.placed = false;   // gone out of the page: where it comes in isn't a move
+    }
+    s.settleCapture(page_x, page_y);
+    // Told elsewhere than to what it's over: that hears of its coming when it's let go.
+    Node* const aim = p.captured ? p.captured : !target && p.buttons ? s.doc.documentElement() : nullptr;
+    if (aim) {
+        if (!std::exchange(p.aside, true)) p.left = from;
+        for (const char16_t* t : {u"pointermove", u"mousemove"})
+            if (s.stillThere(aim) || aim == s.doc.documentElement()) s.firePointer(aim, t, true, page_x, page_y, p.buttons, nullptr, true);
+        return;
+    }
+    if (std::exchange(p.aside, false)) {
+        from = s.stillThere(p.left) ? p.left : nullptr;
+        p.left = nullptr;
+    }
     if (target != from) {
         const auto chain = [](Node* n) {
             std::vector<Node*> out;
@@ -2482,26 +2551,41 @@ void PageScript::pointerMoved(Node* target, Node* from, float page_x, float page
         const std::vector<Node*> left = chain(from), entered = chain(target);
         const auto in = [](const std::vector<Node*>& v, Node* n) { return std::find(v.begin(), v.end(), n) != v.end(); };
         if (from) {
-            for (const char16_t* t : {u"pointerout", u"mouseout"}) s.firePointer(from, t, true, page_x, page_y, 0, target, true);
+            for (const char16_t* t : {u"pointerout", u"mouseout"}) s.firePointer(from, t, true, page_x, page_y, p.buttons, target, true);
             for (Node* n : left)
                 if (!in(entered, n))
-                    for (const char16_t* t : {u"pointerleave", u"mouseleave"}) s.firePointer(n, t, false, page_x, page_y, 0, target, false);
+                    for (const char16_t* t : {u"pointerleave", u"mouseleave"}) s.firePointer(n, t, false, page_x, page_y, p.buttons, target, false);
         }
         if (target) {
-            for (const char16_t* t : {u"pointerover", u"mouseover"}) s.firePointer(target, t, true, page_x, page_y, 0, from, true);
+            for (const char16_t* t : {u"pointerover", u"mouseover"}) s.firePointer(target, t, true, page_x, page_y, p.buttons, from, true);
             for (auto it = entered.rbegin(); it != entered.rend(); ++it)
                 if (!in(left, *it))
-                    for (const char16_t* t : {u"pointerenter", u"mouseenter"}) s.firePointer(*it, t, false, page_x, page_y, 0, from, false);
+                    for (const char16_t* t : {u"pointerenter", u"mouseenter"}) s.firePointer(*it, t, false, page_x, page_y, p.buttons, from, false);
         }
     }
     if (target)
-        for (const char16_t* t : {u"pointermove", u"mousemove"}) s.firePointer(target, t, true, page_x, page_y, 0, nullptr, true);
+        for (const char16_t* t : {u"pointermove", u"mousemove"}) s.firePointer(target, t, true, page_x, page_y, p.buttons, nullptr, true);
 }
 
-bool PageScript::pointerPressed(Node* target, bool down, float page_x, float page_y) {
-    if (!target) return true;
-    impl_->firePointer(target, down ? u"pointerdown" : u"pointerup", true, page_x, page_y, down ? 1 : 0, nullptr, true);
-    return impl_->firePointer(target, down ? u"mousedown" : u"mouseup", true, page_x, page_y, down ? 1 : 0, nullptr, true);
+bool PageScript::pointerPressed(Node* target, bool down, float page_x, float page_y, int button) {
+    Impl& s = *impl_;
+    Impl::Pointer& p = s.pointer;
+    const int bit = button == 1 ? 4 : button == 2 ? 2 : 1;
+    const bool held = p.buttons & bit;
+    p.buttons = down ? p.buttons | bit : p.buttons & ~bit;
+    s.settleCapture(page_x, page_y);
+    // Let go outside the page: whoever heard of the press hears of this.
+    if (!down && (p.captured || (!target && held))) target = p.captured ? p.captured : s.doc.documentElement();
+    bool go_on = true;
+    if (target) {
+        s.pointer_button = button;
+        s.firePointer(target, down ? u"pointerdown" : u"pointerup", true, page_x, page_y, p.buttons, nullptr, true);
+        go_on = s.firePointer(target, down ? u"mousedown" : u"mouseup", true, page_x, page_y, p.buttons, nullptr, true);
+        s.pointer_button = 0;
+    }
+    if (!p.buttons) p.wanted = nullptr;
+    s.settleCapture(page_x, page_y);
+    return go_on;
 }
 
 void PageScript::animationEvent(Node* target, const std::string& type, const std::string& name, float elapsed, int pseudo) {
@@ -2537,19 +2621,86 @@ bool PageScript::submit(Node* form, Node* submitter) {
 void PageScript::input(Node* control) { impl_->fire(control, u"input", true, false); }
 void PageScript::change(Node* control) { impl_->fire(control, u"change", true, false); }
 
-bool PageScript::key(Node* target, bool down, const std::string& key, int key_code, uint32_t modifiers) {
+namespace {
+
+// A key by where it is on the keyboard (evdev's number): event.code, event.keyCode, and
+// event.key for one that types nothing.
+struct KeyName {
+    const char* code = nullptr;
+    int key_code = 0;
+    const char* key = nullptr;
+};
+KeyName keyName(int evdev) {
+    static const std::unordered_map<int, KeyName> names = [] {
+        std::unordered_map<int, KeyName> m = {
+            {1, {"Escape", 27, "Escape"}}, {12, {"Minus", 189}}, {13, {"Equal", 187}}, {14, {"Backspace", 8, "Backspace"}}, {15, {"Tab", 9, "Tab"}},
+            {26, {"BracketLeft", 219}}, {27, {"BracketRight", 221}}, {28, {"Enter", 13, "Enter"}}, {29, {"ControlLeft", 17, "Control"}},
+            {39, {"Semicolon", 186}}, {40, {"Quote", 222}}, {41, {"Backquote", 192}}, {42, {"ShiftLeft", 16, "Shift"}}, {43, {"Backslash", 220}},
+            {51, {"Comma", 188}}, {52, {"Period", 190}}, {53, {"Slash", 191}}, {54, {"ShiftRight", 16, "Shift"}}, {55, {"NumpadMultiply", 106}},
+            {56, {"AltLeft", 18, "Alt"}}, {57, {"Space", 32, " "}}, {58, {"CapsLock", 20, "CapsLock"}}, {69, {"NumLock", 144, "NumLock"}},
+            {70, {"ScrollLock", 145, "ScrollLock"}}, {71, {"Numpad7", 103}}, {72, {"Numpad8", 104}}, {73, {"Numpad9", 105}}, {74, {"NumpadSubtract", 109}},
+            {75, {"Numpad4", 100}}, {76, {"Numpad5", 101}}, {77, {"Numpad6", 102}}, {78, {"NumpadAdd", 107}}, {79, {"Numpad1", 97}}, {80, {"Numpad2", 98}},
+            {81, {"Numpad3", 99}}, {82, {"Numpad0", 96}}, {83, {"NumpadDecimal", 110}}, {86, {"IntlBackslash", 226}}, {87, {"F11", 122, "F11"}},
+            {88, {"F12", 123, "F12"}}, {96, {"NumpadEnter", 13, "Enter"}}, {97, {"ControlRight", 17, "Control"}}, {98, {"NumpadDivide", 111}},
+            {99, {"PrintScreen", 44, "PrintScreen"}}, {100, {"AltRight", 18, "Alt"}}, {102, {"Home", 36, "Home"}}, {103, {"ArrowUp", 38, "ArrowUp"}},
+            {104, {"PageUp", 33, "PageUp"}}, {105, {"ArrowLeft", 37, "ArrowLeft"}}, {106, {"ArrowRight", 39, "ArrowRight"}}, {107, {"End", 35, "End"}},
+            {108, {"ArrowDown", 40, "ArrowDown"}}, {109, {"PageDown", 34, "PageDown"}}, {110, {"Insert", 45, "Insert"}}, {111, {"Delete", 46, "Delete"}},
+            {125, {"MetaLeft", 91, "Meta"}}, {126, {"MetaRight", 92, "Meta"}}, {127, {"ContextMenu", 93, "ContextMenu"}}};
+        static const char* const digits[] = {"Digit1", "Digit2", "Digit3", "Digit4", "Digit5", "Digit6", "Digit7", "Digit8", "Digit9", "Digit0"};
+        for (int i = 0; i < 10; ++i) m[2 + i] = {digits[i], i == 9 ? 48 : 49 + i};
+        static const char* const letters[] = {"KeyA", "KeyB", "KeyC", "KeyD", "KeyE", "KeyF", "KeyG", "KeyH", "KeyI", "KeyJ", "KeyK", "KeyL", "KeyM",
+                                              "KeyN", "KeyO", "KeyP", "KeyQ", "KeyR", "KeyS", "KeyT", "KeyU", "KeyV", "KeyW", "KeyX", "KeyY", "KeyZ"};
+        const auto row = [&](int first, const char* keys) {
+            for (; *keys; ++keys) m[first++] = {letters[*keys - 'A'], *keys};
+        };
+        row(16, "QWERTYUIOP");
+        row(30, "ASDFGHJKL");
+        row(44, "ZXCVBNM");
+        static const char* const functions[] = {"F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10"};
+        for (int i = 0; i < 10; ++i) m[59 + i] = {functions[i], 112 + i, functions[i]};
+        return m;
+    }();
+    const auto it = names.find(evdev);
+    return it != names.end() ? it->second : KeyName{};
+}
+
+}  // namespace
+
+bool PageScript::key(Node* target, bool down, const std::string& given, int key_code, uint32_t modifiers, int evdev) {
     Impl& s = *impl_;
     if (!target) target = s.doc.body() ? s.doc.body() : s.doc.root();
+    const KeyName name = keyName(evdev);
+    std::string key = given;
+    bool repeat = false;
+    if (evdev) {
+        const auto held = s.keys_held.find(evdev);
+        const double now = s.now();
+        // Let go, it's the key it was when pressed, whatever it would type now (or nothing:
+        // a game would go on walking).
+        if (!down && held != s.keys_held.end()) key = held->second.first;
+        else if (key == "Unidentified" && name.key) key = name.key;
+        if (down) {
+            // (Held for longer than a repeat takes, its letting go was missed.)
+            repeat = held != s.keys_held.end() && now - held->second.second < 1500;
+            s.keys_held[evdev] = {key, now};
+        } else if (held != s.keys_held.end()) {
+            s.keys_held.erase(held);
+        }
+    }
+    const std::string code = name.code ? name.code : key.size() == 1 && std::isalpha(static_cast<unsigned char>(key[0])) ? "Key" + upper(key) : key;
+    const int location = code.ends_with("Left") && !code.starts_with("A") && !code.starts_with("B") ? 1 : code.ends_with("Right") && !code.starts_with("A") && !code.starts_with("B") ? 2
+                         : code == "AltLeft" ? 1 : code == "AltRight" ? 2 : code.starts_with("Numpad") ? 3 : 0;
     return s.fire(target, down ? u"keydown" : u"keyup", true, true, [&](Object* e) {
         s.rt.put(e, u"key", str(key), js::kEnumerable | js::kConfigurable);
-        s.rt.put(e, u"code", str(key.size() == 1 && std::isalpha(static_cast<unsigned char>(key[0])) ? "Key" + upper(key) : key), js::kEnumerable | js::kConfigurable);
-        s.rt.put(e, u"keyCode", Value::number(key_code), js::kEnumerable | js::kConfigurable);
-        s.rt.put(e, u"which", Value::number(key_code), js::kEnumerable | js::kConfigurable);
+        s.rt.put(e, u"code", str(code), js::kEnumerable | js::kConfigurable);
+        s.rt.put(e, u"keyCode", Value::number(name.key_code ? name.key_code : key_code), js::kEnumerable | js::kConfigurable);
+        s.rt.put(e, u"which", Value::number(name.key_code ? name.key_code : key_code), js::kEnumerable | js::kConfigurable);
+        s.rt.put(e, u"location", Value::number(location), js::kEnumerable | js::kConfigurable);
         s.rt.put(e, u"shiftKey", Value::boolean(modifiers & 1), js::kEnumerable | js::kConfigurable);
         s.rt.put(e, u"ctrlKey", Value::boolean(modifiers & 2), js::kEnumerable | js::kConfigurable);
         s.rt.put(e, u"altKey", Value::boolean(modifiers & 4), js::kEnumerable | js::kConfigurable);
         s.rt.put(e, u"metaKey", Value::boolean(modifiers & 8), js::kEnumerable | js::kConfigurable);
-        s.rt.put(e, u"repeat", Value::boolean(false), js::kEnumerable | js::kConfigurable);
+        s.rt.put(e, u"repeat", Value::boolean(repeat), js::kEnumerable | js::kConfigurable);
     });
 }
 

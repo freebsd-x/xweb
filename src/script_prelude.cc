@@ -6993,6 +6993,17 @@ const char* const kScriptPrelude = R"JS(
                           fromElement() { return /(over|enter)$/.test(this.type) ? this.relatedTarget : this.target; },
                           toElement() { return /(out|leave)$/.test(this.type) ? this.relatedTarget : this.target; } });
     methodsOn(MouseEvent.prototype, { getModifierState });
+    // A drag goes on being told to the element it began on (three.js's and the maps' controls).
+    const capture = global.__xwebCapture;
+    const mouse = (id, what) => { if (Number(id) !== 1) throw domException(`Failed to execute '${what}' on 'Element': No active pointer with the given id is found.`, 'NotFoundError'); };
+    methodsOn(Element.prototype, {
+      setPointerCapture(pointerId) {
+        mouse(pointerId, 'setPointerCapture');
+        if (!capture(this, true)) throw domException("Failed to execute 'setPointerCapture' on 'Element': InvalidStateError", 'InvalidStateError');
+      },
+      releasePointerCapture(pointerId) { mouse(pointerId, 'releasePointerCapture'); capture(this, false); },
+      hasPointerCapture(pointerId) { return Number(pointerId) === 1 && capture(this); },
+    });
     slots('PointerEvent', { pointerId: 0, width: 1, height: 1, pressure: 0, tangentialPressure: 0, tiltX: 0, tiltY: 0, twist: 0,
                             altitudeAngle: Math.PI / 2, azimuthAngle: 0, pointerType: '', isPrimary: false });
     methodsOn(PointerEvent.prototype, { getCoalescedEvents() { return this.isTrusted ? [this] : []; }, getPredictedEvents() { return []; } });

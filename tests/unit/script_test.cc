@@ -2041,6 +2041,113 @@ TEST(Script, ReadableStreamsRead) {
     EXPECT_EQ(p.console, "log:1,2,10,20,30,11,21,31,x false function\n") << p.console;
 }
 
+static Node* byId(Page& p, const std::string& id) {
+    const std::function<Node*(Node*)> in = [&](Node* n) -> Node* {
+        if (const std::string* a = n->attr("id"); a && *a == id) return n;
+        for (Node* c : n->children)
+            if (Node* found = in(c)) return found;
+        return nullptr;
+    };
+    return in(p.doc->root());
+}
+
+TEST(Script, DragsAndWheelsAreToldAsTheyAre) {
+    Page p(R"(<body><div id=map style="width:100px;height:100px"><b id=pin>x</b></div><p id=other>y</p><script>
+        const map = document.getElementById('map'), other = document.getElementById('other');
+        const say = e => console.log(e.type, e.target.id || e.target.nodeName, e.button, e.buttons, e.movementX, e.movementY, (e.shiftKey ? 'S' : '') + (e.ctrlKey ? 'C' : ''));
+        for (const t of ['pointerdown', 'pointermove', 'pointerup', 'gotpointercapture', 'lostpointercapture', 'pointerleave']) map.addEventListener(t, say);
+        other.addEventListener('pointerenter', say);
+        document.documentElement.addEventListener('pointermove', e => { if (e.target === document.documentElement) say(e); });
+        let take = true;
+        map.addEventListener('pointerdown', e => { if (take) map.setPointerCapture(e.pointerId); });
+        const steps = [
+            () => { take = false; },
+            () => { take = true; },
+            () => { map.remove(); console.log(map.hasPointerCapture(1)); },
+            () => { try { map.setPointerCapture(1); } catch (e) { console.log(e.name); } try { other.setPointerCapture(7); } catch (e) { console.log(e.name); }other.setPointerCapture(1); console.log(other.hasPointerCapture(1)); },
+            () => { other.onwheel = e => { console.log(e.deltaX, e.deltaY, e.deltaMode, e.wheelDelta, e.ctrlKey, e instanceof WheelEvent); } },
+            () => { other.onwheel = null; addEventListener('wheel', e => e.preventDefault()); },
+            () => { document.addEventListener('wheel', e => e.preventDefault(), { passive: false }); },
+        ];
+        other.addEventListener('input', () => steps.shift()());
+        </script>)");
+    Node* map = byId(p, "map"); Node* pin = byId(p, "pin"); Node* other = byId(p, "other");
+    const auto next = [&] { p.script->input(other); };
+    auto said = [&] { return std::exchange(p.console, ""); };
+    p.script->pointerMoved(pin, nullptr, 10, 10);
+    EXPECT_EQ(said(), "log:pointermove pin -1 0 0 0 \n");
+    p.script->setModifiers(1);
+    p.script->pointerPressed(pin, true, 10, 10);
+    EXPECT_TRUE(p.script->pointerHeld());
+    // Over something else, and out of the window: the map's all the same, and nothing's entered.
+    p.script->pointerMoved(other, pin, 15, 130);
+    p.script->pointerMoved(nullptr, other, -40, 130);
+    EXPECT_EQ(said(), "log:pointerdown pin 0 1 0 0 S\nlog:gotpointercapture map 0 1 0 0 S\nlog:pointermove map -1 1 5 120 S\nlog:pointermove map -1 1 -55 0 S\n");
+    p.script->pointerPressed(nullptr, false, -40, 130);
+    EXPECT_EQ(said(), "log:pointerup map 0 0 0 0 S\nlog:lostpointercapture map 0 0 0 0 S\n");
+    // Let go: what it was over when that began is left now.
+    p.script->setModifiers(0);
+    p.script->pointerMoved(other, nullptr, 20, 130);
+    EXPECT_EQ(said(), "log:pointerleave map -1 0 0 0 \nlog:pointerenter other -1 0 0 0 \n");
+    // Not taken: the page's root hears of a drag that leaves the window.
+    next();
+    p.script->pointerPressed(other, true, 20, 130, 2);
+    p.script->pointerMoved(nullptr, other, 20, 700);
+    EXPECT_EQ(said(), "log:pointermove HTML -1 2 0 570 \n");
+    p.script->pointerPressed(nullptr, false, 20, 700, 2);
+    EXPECT_FALSE(p.script->pointerHeld());
+    // Taken out of the page with the pointer: nobody has it.
+    next();
+    p.script->pointerPressed(map, true, 20, 20);
+    next();
+    said();
+    p.script->pointerMoved(other, map, 25, 130);
+    p.script->pointerPressed(other, false, 25, 130);
+    next();   // (no button held: nothing to take)
+    EXPECT_TRUE(p.console.ends_with("log:InvalidStateError\nlog:NotFoundError\nlog:false\n")) << p.console;
+    said();
+
+    // The wheel: kept by a listener that cancels it; not by one on the window, unless it says so.
+    next();
+    p.script->setModifiers(2);
+    EXPECT_TRUE(p.script->wheel(other, 5, 6, 0, 100));
+    EXPECT_EQ(said(), "log:0 100 0 -100 true true\n");
+    next();
+    EXPECT_TRUE(p.script->wheel(other, 5, 6, 0, 100));
+    next();
+    EXPECT_FALSE(p.script->wheel(other, 5, 6, 0, 100));
+}
+
+TEST(Script, KeysAreNamedByWhereTheyAre) {
+    Page p(R"(<body><script>
+        for (const t of ['keydown', 'keyup']) addEventListener(t, e => console.log(t, e.key, e.code, e.keyCode, e.location, e.repeat));
+        </script>)");
+    p.script->key(nullptr, true, "w", 'W', 0, 17);
+    p.script->key(nullptr, true, "w", 'W', 0, 17);
+    p.script->key(nullptr, false, "Unidentified", 0, 0, 17);
+    p.script->key(nullptr, true, "\xE3\x85\x88", 0, 0, 17);   // ㅈ, the same key
+    p.script->key(nullptr, false, "", 0, 0, 17);
+    p.script->key(nullptr, true, " ", ' ', 0, 57);
+    p.script->key(nullptr, true, "Unidentified", 0, 1, 54);
+    p.script->key(nullptr, true, "!", '!', 1, 2);
+    p.script->key(nullptr, true, "ArrowLeft", 37, 0, 105);
+    p.script->key(nullptr, true, "x", 'X', 0);
+    EXPECT_EQ(p.console, "log:keydown w KeyW 87 0 false\nlog:keydown w KeyW 87 0 true\nlog:keyup w KeyW 87 0 false\nlog:keydown \xE3\x85\x88 KeyW 87 0 false\n"
+                         "log:keyup \xE3\x85\x88 KeyW 87 0 false\nlog:keydown   Space 32 0 false\nlog:keydown Shift ShiftRight 16 2 false\n"
+                         "log:keydown ! Digit1 49 0 false\nlog:keydown ArrowLeft ArrowLeft 37 0 false\nlog:keydown x KeyX 88 0 false\n") << p.console;
+}
+
+TEST(Script, ListenersEndWithTheirSignal) {
+    Page p(R"(<body><script>
+        const c = new AbortController(); let n = 0;
+        addEventListener('x', () => ++n, { signal: c.signal });
+        dispatchEvent(new Event('x')); c.abort(); dispatchEvent(new Event('x'));
+        addEventListener('x', () => ++n, { signal: c.signal }); dispatchEvent(new Event('x'));
+        console.log(n);
+        </script>)");
+    EXPECT_EQ(p.console, "log:1\n");
+}
+
 TEST(Script, StreamsPackAndUnpack) {
     Page p(R"(<body><script>
         const of = (bytes, size) => new ReadableStream({ start(c) { for (let i = 0; i < bytes.length; i += size) c.enqueue(bytes.slice(i, i + size)); c.close(); } });
