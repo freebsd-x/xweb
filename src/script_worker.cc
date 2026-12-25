@@ -187,7 +187,7 @@ void PageScript::Impl::drainInbox() {
 // A worker's life: made, its script run, then its inbox and timers until it's closed or
 // terminated. All on its own thread, the PageScript too.
 void PageScript::Impl::runWorker(std::shared_ptr<Inbox> parent, std::shared_ptr<Inbox> own, int id, std::string url, std::string source,
-                                 std::string name) {
+                                 std::string name, bool module) {
     const auto toParent = [parent, own](std::function<void(Impl&)> job) {
         if (!own->stop) parent->post(std::move(job));
     };
@@ -232,6 +232,28 @@ void PageScript::Impl::runWorker(std::shared_ptr<Inbox> parent, std::shared_ptr<
             return std::nullopt;   // (its page went first)
         }
     };
+    // Modules (its own script's imports, and import()), by its page's way.
+    // (Who waits for each stays here: what's this engine's is only touched on its thread.)
+    struct Waiting {
+        std::map<int, std::function<void(std::optional<std::string>)>> by_id;
+        int last = 0;
+    };
+    const auto waiting = std::make_shared<Waiting>();
+    struct Forget { Waiting& w; ~Forget() { w.by_id.clear(); } } forget{*waiting};
+    h.fetch_script = [toParent, own, waiting](const std::string& from, const std::string& charset, bool is_module, std::function<void(std::optional<std::string>)> done) {
+        const int ask = ++waiting->last;
+        waiting->by_id[ask] = std::move(done);
+        toParent([from, charset, is_module, own, waiting, ask](Impl& p) {
+            const auto answer = [own, waiting, ask](std::optional<std::string> got) {
+                own->post([waiting, ask, got = std::move(got)](Impl&) {
+                    if (auto who = waiting->by_id.extract(ask)) who.mapped()(got);
+                });
+            };
+            if (from.starts_with("blob:")) answer(p.blobText(from));   // (one the page made)
+            else if (p.host.fetch_script) p.host.fetch_script(from, charset, is_module, answer);
+            else answer(std::nullopt);
+        });
+    };
     PageScript script(*doc, std::move(h));
     Impl& s = *script.impl_;
     s.inbox = own;
@@ -261,6 +283,16 @@ void PageScript::Impl::runWorker(std::shared_ptr<Inbox> parent, std::shared_ptr<
     });
     // Its script, then what came for it meanwhile.
     s.task([&] {
+        if (module) {
+            // (What's sent to it waits till its imports have come and it has run.)
+            s.worker_loading = true;
+            s.rt.evaluateModule(source, url, [&s](Runtime::Result r) {
+                if (!r.ok) s.report("Uncaught " + r.error + r.where);
+                s.worker_loading = false;
+                for (auto& m : std::exchange(s.worker_waiting, {})) toWorker(*s.inbox, std::move(m));
+            });
+            return;
+        }
         const Runtime::Result r = s.rt.evaluate(source, url, false);
         if (!r.ok) s.report("Uncaught " + r.error + r.where);   // (the Worker's "error": see h.console)
     });
@@ -401,6 +433,10 @@ void PageScript::receiveSiblingMessage(std::shared_ptr<const CrossMessage> messa
 // A page's message, to its worker: the ports in it the worker's from then on.
 void PageScript::Impl::toWorker(Inbox& to, std::shared_ptr<const CrossMessage> m) {
     to.post([m = std::move(m)](Impl& s) {
+        if (s.worker_loading) {
+            s.worker_waiting.push_back(m);
+            return;
+        }
         PortHub::get().claim(*m, s.inbox);
         s.callGlobal(u"__xwebWorkerReceive", {wireTo(s.rt, m->items), idsTo(s.rt, m->ports)});
     });
@@ -496,14 +532,14 @@ void PageScript::Impl::installWorkers() {
         self->host.post_to_sibling(js::utf8(rt.toStringValue(arg(a, 0))), std::move(m), js::utf8(rt.toStringValue(arg(a, 2))));
         return Value::undefined();
     });
-    // __xwebWorkerStart(id, url, source, name)
-    method(rt.global(), u"__xwebWorkerStart", 4, [self](Runtime& rt, const Value&, Args a) {
+    // __xwebWorkerStart(id, url, source, name, module)
+    method(rt.global(), u"__xwebWorkerStart", 5, [self](Runtime& rt, const Value&, Args a) {
         const int id = static_cast<int>(rt.toNumber(arg(a, 0)));
         if (self->workers.size() >= 64) rt.throwError("Error", "too many workers");
         auto w = std::make_unique<WorkerThread>();
         w->inbox = std::make_shared<Inbox>();
         w->thread = std::thread(&Impl::runWorker, self->inbox, w->inbox, id, js::utf8(rt.toStringValue(arg(a, 1))),
-                                js::utf8(rt.toStringValue(arg(a, 2))), js::utf8(rt.toStringValue(arg(a, 3))));
+                                js::utf8(rt.toStringValue(arg(a, 2))), js::utf8(rt.toStringValue(arg(a, 3))), rt.toBoolean(arg(a, 4)));
         if (auto early = self->worker_early.extract(id))
             for (auto& m : early.mapped()) toWorker(*w->inbox, std::move(m));
         self->workers[id] = std::move(w);

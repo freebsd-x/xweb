@@ -1984,11 +1984,14 @@ struct PageScript::Impl {
     };
     std::shared_ptr<Inbox> parent;   // a worker's: its page's
     int worker_id = 0;
+    bool worker_loading = false;   // a module worker's imports are on their way
+    std::vector<std::shared_ptr<const CrossMessage>> worker_waiting;   // what was sent to it meanwhile
+    std::optional<std::string> blobText(const std::string& url);
     bool worker_closing = false;      // a worker's: it called close()
     void installWorkers();
     void drainInbox();
     void callGlobal(const char16_t* name, std::vector<Value> args);
-    static void runWorker(std::shared_ptr<Inbox> parent, std::shared_ptr<Inbox> own, int id, std::string url, std::string source, std::string name);
+    static void runWorker(std::shared_ptr<Inbox> parent, std::shared_ptr<Inbox> own, int id, std::string url, std::string source, std::string name, bool module);
     static void toWorker(Inbox& to, std::shared_ptr<const CrossMessage> m);
     std::map<int, std::vector<std::shared_ptr<const CrossMessage>>> worker_early;   // messages to workers not started yet
     // Last, so the first to go: its workers end before what they might ask of it.

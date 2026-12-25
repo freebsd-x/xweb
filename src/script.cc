@@ -2279,14 +2279,15 @@ void PageScript::Impl::install() {
         // polyfill rewrites each module into one).
         if (url.starts_with("blob:")) {
             js::ModuleSource src;
-            if (rt.isCallable(blob_lookup)) {
-                const Value url_value = Value::string(js::utf16(url));
-                const Value got = rt.call(blob_lookup, Value::undefined(), std::span<const Value>(&url_value, 1));
-                if (got.isObject() && rt.bufferBytes(rt.get(got, PropertyKey(u"0")), src.source)) src.ok = true;
+            if (std::optional<std::string> text = blobText(url)) {
+                src.ok = true;
+                src.source = std::move(*text);
             }
-            if (!src.ok) src.error = "no such blob";
-            done(std::move(src));
-            return;
+            if (src.ok || !host.worker) {   // (a worker's: its page may have made it)
+                if (!src.ok) src.error = "no such blob";
+                done(std::move(src));
+                return;
+            }
         }
         if (!host.fetch_script) {
             done(js::ModuleSource{false, {}, "couldn't fetch it"});
@@ -2740,6 +2741,14 @@ void PageScript::Impl::fragmentChanged(const std::string& url, bool replace) {
                          return Value::undefined();
                      })),
                      now()});
+}
+std::optional<std::string> PageScript::Impl::blobText(const std::string& url) {
+    if (!rt.isCallable(blob_lookup)) return std::nullopt;
+    const Value url_value = Value::string(js::utf16(url));
+    const Value got = rt.call(blob_lookup, Value::undefined(), std::span<const Value>(&url_value, 1));
+    std::string text;
+    if (!got.isObject() || !rt.bufferBytes(rt.get(got, PropertyKey(u"0")), text)) return std::nullopt;
+    return text;
 }
 void PageScript::fragmentChanged(const std::string& url) { impl_->fragmentChanged(url, false); }
 

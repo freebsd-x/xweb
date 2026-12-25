@@ -6089,9 +6089,12 @@ const char* const kScriptPrelude = R"JS(
         live.set(id, this);
         this.onmessage = null; this.onerror = null; this.onmessageerror = null;
         const name = options && options.name !== undefined ? String(options.name) : '';
+        const type = options && options.type !== undefined ? String(options.type) : 'classic';
+        if (type !== 'classic' && type !== 'module')
+          throw new TypeError(`Failed to construct 'Worker': Failed to read the 'type' property from 'WorkerOptions': The provided value '${type}' is not a valid enum value of type WorkerType.`);
         const begin = (source) => {
           if (w.ended) return;
-          start(id, href, source, name);
+          start(id, href, source, name, type === 'module');
         };
         const failed = () => {
           if (w.ended) return;

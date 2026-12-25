@@ -3587,6 +3587,52 @@ TEST(Script, WorkersTakePorts) {
     EXPECT_EQ(console, "log:got fetched back hi; fetched heard early true; fetched heard late true; made back hi; made heard early true; made heard late true; refused DataCloneError\n");
 }
 
+// new Worker(url, {type: 'module'}): its imports by the page's way, a blob the page made too;
+// what's sent to it meanwhile waits. One that can't load is the Worker's error; import() in
+// a classic one works as well.
+TEST(Script, WorkersCanBeModules) {
+    auto doc = parseHtml(R"(<body><script>
+        const out = [];
+        const add = (s) => { out.push(s); if (out.length === 4) console.log(out.sort().join('; ')); };
+        const blob = (s) => URL.createObjectURL(new Blob([s], { type: 'text/javascript' }));
+        const inner = blob('export const word = "inner";');
+        const w = new Worker(blob(`import { twice } from 'https://example.org/lib/twice.js'; import { word } from '${inner}';
+            const more = await import('https://example.org/lib/more.js');
+            onmessage = (e) => postMessage([twice(e.data), word, more.default, typeof this, typeof importScripts].join());`), { type: 'module' });
+        w.postMessage(21);
+        w.onmessage = (e) => add('module ' + e.data);
+        const bad = new Worker(blob(`import 'https://example.org/lib/gone.js';`), { type: 'module' });
+        bad.onerror = () => add('failed');
+        const old = new Worker(blob(`onmessage = async (e) => postMessage((await import('https://example.org/lib/twice.js')).twice(e.data));`));
+        old.postMessage(4);
+        old.onmessage = (e) => add('classic ' + e.data);
+        try { new Worker(inner, { type: 'other' }); } catch (e) { add(e.name); }
+        </script>)");
+    std::string console;
+    PageScript::Host host;
+    host.url = "https://example.org/page.html";
+    host.base = host.url;
+    host.console = [&console](std::string_view level, const std::string& text) { console += std::string(level) + ":" + text + "\n"; };
+    std::vector<std::function<void()>> later;
+    host.fetch_script = [&](const std::string& url, const std::string&, bool module, std::function<void(std::optional<std::string>)> done) {
+        later.push_back([=] {
+            EXPECT_TRUE(module);
+            if (url.ends_with("/twice.js")) done("import { two } from './two.js'; export const twice = (n) => n * two;");
+            else if (url.ends_with("/two.js")) done("export const two = 2;");
+            else if (url.ends_with("/more.js")) done("export default 'more';");
+            else done(std::nullopt);
+        });
+    };
+    auto script = std::make_unique<PageScript>(*doc, host);
+    script->run([](const std::string&) { return std::nullopt; });
+    for (int i = 0; i < 4000 && console.find("log:") == std::string::npos; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        for (auto& f : std::exchange(later, {})) f();
+        script->tick();
+    }
+    EXPECT_TRUE(console.ends_with("log:TypeError; classic 8; failed; module 42,inner,more,undefined,function\n")) << console;
+}
+
 // A page and a frame in it, each its own engine: postMessage both ways (the browser's
 // part, which checks the target origin, played here). The frame's parent is its page's
 // window, not its own; a message's source is the window it came from.
