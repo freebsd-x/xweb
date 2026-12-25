@@ -5402,6 +5402,7 @@ private:
         else if (p == "white-space") to.white_space = from.white_space;
         else if (p == "text-overflow") to.text_overflow_ellipsis = from.text_overflow_ellipsis;
         else if (p == "pointer-events") to.pointer_events_none = from.pointer_events_none;
+        else if (p == "cursor") to.cursor = from.cursor;
         else if (p == "-webkit-line-clamp" || p == "line-clamp") to.line_clamp = from.line_clamp;
         else if (p == "-webkit-box-orient" || p == "box-orient") to.box_orient_vertical = from.box_orient_vertical;
         else if (p == "list-style-type" || p == "list-style") to.list_style = from.list_style;
@@ -6693,6 +6694,18 @@ private:
             else if (kw == "capitalize") s.text_transform = TextTransform::Capitalize;
             return;
         }
+        if (p == "cursor") {
+            // Pictures (url(...) 4 12, ...) aren't shown: the shape named last, for want of them.
+            std::string shape;
+            for (const auto& t : v)
+                if (t.type == TokenType::Ident) shape = lower(t.text);
+            if (shape == "-webkit-grab" || shape == "-moz-grab") shape = "grab";
+            else if (shape == "-webkit-grabbing" || shape == "-moz-grabbing") shape = "grabbing";
+            else if (shape == "hand") shape = "pointer";
+            for (size_t i = 0; i < std::size(kCursorNames); ++i)
+                if (shape == kCursorNames[i]) s.cursor = static_cast<uint8_t>(i);
+            return;
+        }
         if (p == "pointer-events") {
             if (!kw.empty()) s.pointer_events_none = kw == "none";
             return;
@@ -6806,6 +6819,7 @@ private:
         s.balance = parent.balance;
         s.hidden = parent.hidden;
         s.pointer_events_none = parent.pointer_events_none;
+        s.cursor = parent.cursor;
         s.custom = parent.custom;
         s.border_spacing = parent.border_spacing;
         s.border_collapse = parent.border_collapse;

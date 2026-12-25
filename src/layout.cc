@@ -633,6 +633,7 @@ private:
         s.letter_spacing = parent.letter_spacing;
         s.font_keyword = parent.font_keyword;
         s.pointer_events_none = parent.pointer_events_none;
+        s.cursor = parent.cursor;
         s.text_transform = parent.text_transform;
         s.white_space = parent.white_space;
         s.list_style = parent.list_style;

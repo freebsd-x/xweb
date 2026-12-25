@@ -47,6 +47,17 @@ constexpr Color kRed{255, 0, 0, 255}, kBlue{0, 0, 255, 255};
 
 }  // namespace
 
+// cursor: inherited, but not by links and controls (theirs is by what they are); a picture's
+// fallback; what isn't a shape changes nothing.
+TEST(Cascade, Cursor) {
+    const auto s = style("<div id=a style='cursor:grab'><b id=b>x</b><a id=l href=x>l</a><input id=i><a id=m href=x style='cursor:wait'><i id=n>x</i></a></div>"
+                         "<p id=c style='cursor:url(x.png) 4 12, url(y.png), crosshair'></p><p id=d style='cursor:none;cursor:bogus'></p>"
+                         "<p id=e style='cursor:-webkit-grabbing'></p>");
+    const auto of = [&](const char* id) { return std::string(kCursorNames[s.of(id).cursor]); };
+    EXPECT_EQ(of("a") + " " + of("b") + " " + of("l") + " " + of("i") + " " + of("m") + " " + of("n"), "grab grab auto auto wait wait");
+    EXPECT_EQ(of("c") + " " + of("d") + " " + of("e"), "crosshair none grabbing");
+}
+
 // What's on the full screen covers it whatever it's in: nothing of what holds it moves,
 // fades or clips it, and the page's own rules don't count.
 TEST(Cascade, FullScreenElement) {

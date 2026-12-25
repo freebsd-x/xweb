@@ -1221,6 +1221,16 @@ public:
                 if (node == n && out.size() < 1000) out.push_back(r);
         return out;
     }
+    // The pointer's shape its style gives (cursor), over an element of the page or of a frame's.
+    [[nodiscard]] uint8_t cursorOf(const web::Node* n) const {
+        const web::ComputedStyle* st = n && styles_ ? styles_->styleOf(n) : nullptr;
+        return st ? st->cursor : uint8_t{0};
+    }
+    [[nodiscard]] uint8_t frameCursorOf(const Page* p, const web::Node* n) const {
+        const Frame* f = frameFor(p);
+        const web::ComputedStyle* st = n && f && f->styles ? f->styles->styleOf(n) : nullptr;
+        return st ? st->cursor : uint8_t{0};
+    }
     [[nodiscard]] web::Node* frameElementAt(const Page* p, float x, float y) const {
         const Frame* f = frameFor(p);
         if (!f) return nullptr;
@@ -2124,6 +2134,7 @@ public:
         if (want("animation-iteration-count"))
             out["animation-iteration-count"] = joined(as, [](const auto& a) { return std::isinf(a.iterations) ? std::string("infinite") : std::to_string(static_cast<int>(a.iterations)); });
         if (want("visibility")) out["visibility"] = s->hidden ? "hidden" : "visible";
+        if (want("cursor")) out["cursor"] = web::kCursorNames[s->cursor];
         if (want("pointer-events")) out["pointer-events"] = s->pointer_events_none ? "none" : "auto";
         static const char* kPosition[] = {"static", "relative", "absolute", "fixed"};
         if (want("position")) out["position"] = s->sticky ? "sticky" : kPosition[static_cast<size_t>(s->position)];
@@ -8223,7 +8234,8 @@ public:
                     changed();
                 }
             }
-            node_->setCursor(web::isTypedInto(k) ? CursorShape::Text : (c || node_->linkAt(x, y)) ? CursorShape::Pointer
+            const uint8_t shape = node_->cursorOf(node_->nodeAt(x, y));
+            node_->setCursor(shape ? static_cast<CursorShape>(shape) : web::isTypedInto(k) ? CursorShape::Text : (c || node_->linkAt(x, y)) ? CursorShape::Pointer
                              : node_->onText(x, y) ? CursorShape::Text : CursorShape::Default);
             if (page && !node_->openPopup()) {
                 web::Node* over = node_->nodeAt(x, y);
@@ -8642,7 +8654,8 @@ private:
         }
         Page& child = *hit->page;
         if (event.type_ == InputEventType::MouseMove) {
-            node_->setCursor(!hit->link.empty() ? CursorShape::Pointer : CursorShape::Default);
+            const uint8_t shape = node_->frameCursorOf(hit->page.get(), hit->node);
+            node_->setCursor(shape ? static_cast<CursorShape>(shape) : !hit->link.empty() ? CursorShape::Pointer : CursorShape::Default);
             web::Node* from = frame_over_.lock() == hit->page ? frame_over_node_ : nullptr;
             if (child.script) {
                 child.script->setModifiers(event.modifiers_);

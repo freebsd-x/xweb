@@ -288,6 +288,15 @@ enum class BlendMode : uint8_t {
 };
 [[nodiscard]] std::optional<BlendMode> blendModeNamed(std::string_view name);
 
+// The pointer's shapes, numbered as the desktop does (xkit's CursorShape); none: not shown.
+inline constexpr const char* kCursorNames[] = {
+    "auto", "default", "context-menu", "help", "pointer", "progress", "wait", "cell",
+    "crosshair", "text", "vertical-text", "alias", "copy", "move", "no-drop", "not-allowed",
+    "grab", "grabbing", "e-resize", "n-resize", "ne-resize", "nw-resize", "s-resize", "se-resize",
+    "sw-resize", "w-resize", "ew-resize", "ns-resize", "nesw-resize", "nwse-resize", "col-resize", "row-resize",
+    "all-scroll", "zoom-in", "zoom-out", "none",
+};
+
 struct ComputedStyle {
     Display display = Display::Inline;
     Position position = Position::Static;
@@ -425,6 +434,7 @@ struct ComputedStyle {
     bool native_look = true;   // a form control the page hasn't given a border, background or appearance: drawn as Chromium's
     Clear clear = Clear::None;
     bool text_overflow_ellipsis = false;
+    uint8_t cursor = 0;                 // cursor (inherited): kCursorNames' index; 0: by what's under the pointer
     bool pointer_events_none = false;   // pointer-events: none (inherited): clicks go through it
     // -webkit-line-clamp: so many lines, the last ending in an ellipsis; only in a
     // display: -webkit-box (or -inline-box) with -webkit-box-orient: vertical, as Chrome.

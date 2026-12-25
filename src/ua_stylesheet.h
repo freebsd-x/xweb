@@ -73,6 +73,7 @@ img { vertical-align: baseline; }
 s, strike, del { text-decoration: line-through; }
 u, ins { text-decoration: underline; }
 a:link { color: #0000EE; text-decoration: underline; }
+a:link, area, input, textarea, select, button, summary { cursor: auto; }
 mark { background-color: yellow; color: black; }
 nobr { white-space: nowrap; }
 img, video, canvas, iframe, embed, object, svg { display: inline-block; }
