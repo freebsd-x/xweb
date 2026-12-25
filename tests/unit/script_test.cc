@@ -1490,6 +1490,29 @@ TEST(Script, WebGLDrawsAndChecks) {
     EXPECT_EQ(p.console, "log:[object WebGLRenderingContext] 1282 1282 255,0,0,255 0,0,255,255 1282 9,8,7,6 0 16 null null true\n") << p.console;
 }
 
+// A uniform's place by its whole name, as three.js asks for its lights' (they were all dark:
+// an index over ten digits was looked for in all that follows the bracket).
+TEST(Script, WebGLFindsUniformsInArraysOfStructs) {
+    Page p(R"(<body><canvas id=c width=4 height=4></canvas><script>
+        const gl = document.getElementById('c').getContext('webgl2');
+        if (!gl) console.log('none');
+        else {
+          const sh = (t, s) => { const x = gl.createShader(t); gl.shaderSource(x, s); gl.compileShader(x); return x; };
+          const p = gl.createProgram();
+          gl.attachShader(p, sh(gl.VERTEX_SHADER, '#version 300 es\nin vec4 a; void main() { gl_Position = a; }'));
+          gl.attachShader(p, sh(gl.FRAGMENT_SHADER, '#version 300 es\nprecision highp float; struct Light { vec3 direction; vec3 color; float k[2]; };' +
+              'uniform Light directionalLights[2]; out vec4 o; void main() { o = vec4(directionalLights[0].direction * directionalLights[1].color * directionalLights[1].k[1], 1); }'));
+          gl.linkProgram(p); gl.useProgram(p);
+          const at = (n) => gl.getUniformLocation(p, n);
+          gl.uniform3f(at('directionalLights[0].direction'), 1, 2, 3);
+          console.log(gl.getUniform(p, at('directionalLights[0].direction')).join(), !!at('directionalLights[1].k[1]'),
+                      at('directionalLights[1].k[00000000001]'), at('directionalLights[00000000000].color'), at('directionalLights[7].color'), gl.getError());
+        }
+        </script>)");
+    if (p.console == "log:none\n") GTEST_SKIP() << "no WebGL here (no EGL driver)";
+    EXPECT_EQ(p.console, "log:1,2,3 true null null null 0\n") << p.console;
+}
+
 TEST(Script, BlankFramesDocumentsAreShown) {
     Page p(R"(<body><iframe id=a></iframe><iframe id=b></iframe><iframe id=c src="https://x.example/"></iframe><script>
         const a = document.getElementById('a'), b = document.getElementById('b'), c = document.getElementById('c');

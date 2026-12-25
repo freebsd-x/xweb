@@ -2380,7 +2380,9 @@ void PageScript::Impl::installWebGL() {
             if (c->bad_programs.contains(toUint(v[1]))) return c->fail(GL_INVALID_OPERATION), Value::number(-1);
             if (reservedName(name)) return Value::number(-1);
             // (An index no array has; the driver would take only its low bits.)
-            if (const size_t open = name.rfind('['); open != std::string::npos && name.size() - open > 11) return Value::number(-1);
+            // The index alone: "lights[0].direction" is a member's name after it.
+            for (size_t open = name.find('['); open != std::string::npos; open = name.find('[', open + 1))
+                if (const size_t close = name.find(']', open); close != std::string::npos && close - open > 10) return Value::number(-1);
             return Value::number(uniform ? gl.glGetUniformLocation(toUint(v[1]), name.c_str()) : gl.glGetAttribLocation(toUint(v[1]), name.c_str()));
         });
     };
