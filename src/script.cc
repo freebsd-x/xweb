@@ -2804,7 +2804,10 @@ void PageScript::mediaEvent(Node* media, const std::string& type) {
     s.drainMicrotasks();
 }
 
-void PageScript::scrolled() { impl_->fire(nullptr, u"scroll", false, false); }
+void PageScript::scrolled() {
+    Impl& s = *impl_;
+    s.fire(s.doc.root(), u"scroll", true, false);   // (at the document, and up to the window)
+}
 
 std::shared_ptr<MediaSourceStreams> PageScript::mediaSourceOf(const Node* element) const {
     const auto it = impl_->media_source_elements.find(element);

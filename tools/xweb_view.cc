@@ -534,6 +534,7 @@ struct Page {
     // The user has clicked or typed in it (a browser's "sticky activation"): its videos may
     // be heard from then on, played or unmuted by its own controls a while later.
     bool activated = false;
+    float told_scroll = 0;   // where its scripts last heard it was scrolled to
     // Those still to be fetched, and how many threads are at it.
     struct ImageJob {
         std::string url;
@@ -5963,6 +5964,13 @@ public:
                     page->script->animationEvent(const_cast<web::Node*>(e.node), e.type, e.name, e.elapsed, e.pseudo);
                 if (dirtied(page)) node_->scriptChanged();
             }
+        // Scrolled since the last frame: told once, before its frame's work.
+        if (Page* page = node_->page(); page && page->script)
+            if (const float y = node_->scrollY(); y != page->told_scroll) {
+                page->told_scroll = y;
+                page->script->scrolled();
+                if (dirtied(page)) node_->scriptChanged();
+            }
         // Frames' scripts: some more of those starting, and the timers of the rest.
         for (const auto& [iframe, child] : node_->framePages()) {
             if (!child->script || child->live_in) continue;   // (a live one's scripts are its page's)
@@ -8026,7 +8034,7 @@ public:
             // (Its scripts hear of the button too: a map turns by dragging with it.)
             const bool down = event.char_value_ != 0;
             if (page && page->script && !node_->openPopup()) {
-                if (down) XApplication::capturePointer(shared_from_this());
+                if (down) XApplication::capturePointerBeyond(shared_from_this());
                 const PressedIn to = down ? pressedAt(x, y) : right_press_;
                 right_press_ = down ? to : PressedIn{};
                 tellPress(to, down, x, y, 2, event.modifiers_);
@@ -8084,7 +8092,7 @@ public:
             }
             // While it's held the moves come here, wherever it goes: a drag doesn't end at
             // the window's edge.
-            if (down && page) XApplication::capturePointer(shared_from_this());
+            if (down && page) XApplication::capturePointerBeyond(shared_from_this());
             const int button = (event.modifiers_ >> 16) == 274 ? 1 : 0;
             if (page && page->script) page->script->setModifiers(event.modifiers_);
             const web::Node* control = page ? node_->controlAt(x, y) : nullptr;
@@ -8481,7 +8489,7 @@ private:
         g_last_activation = std::chrono::steady_clock::now();
         hit->page->activated = true;
         frame_press_ = {hit->page, hit->iframe, hit->link};
-        XApplication::capturePointer(shared_from_this());   // (as in the page: a drag goes on outside)
+        XApplication::capturePointerBeyond(shared_from_this());   // (as in the page: a drag goes on outside)
         bool go_on = true;
         if (child.script) {
             child.script->setModifiers(event.modifiers_);
@@ -8870,11 +8878,15 @@ private:
     float last_press_x_ = 0, last_press_y_ = 0;
 };
 
+static std::weak_ptr<Element> g_page_element;   // the page in the window, for the keyboard
+
 class WebPageWidget : public Widget {
 public:
     WebPageWidget(std::shared_ptr<RenderWebPage> node, Browser* browser) : node_(std::move(node)), browser_(browser) {}
     [[nodiscard]] std::shared_ptr<Element> createElement() noexcept override {
-        return std::make_shared<WebPageElement>(shared_from_this(), node_, browser_);
+        auto made = std::make_shared<WebPageElement>(shared_from_this(), node_, browser_);
+        g_page_element = made;
+        return made;
     }
 
 private:
@@ -9622,6 +9634,10 @@ int webViewMain(int argc, char** argv) {
             if (key.value_a_ == kLeft) { browser.back(); return true; }
             if (key.value_a_ == kRight) { browser.forward(); return true; }
         }
+        // Nothing has the keyboard: the page does. (A field takes letters when nobody else is
+        // asked: they went into the address, and a game's W, A, S and D with them.)
+        if (!focused)
+            if (const auto page = g_page_element.lock()) XApplication::requestFocus(page);
         return false;
     });
 
