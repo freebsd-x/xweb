@@ -636,7 +636,13 @@ struct PageScript::Impl {
         written_scripts.clear();
     }
     std::deque<Node*> to_run;   // the page's scripts still to run, in order
-    size_t history_length = 1;
+    // The page's own places in the history: which is now, and their addresses. Their states
+    // are history_object's slots: [0] the current one, [1 + entry] each.
+    size_t history_at = 0, history_length = 1;
+    std::vector<std::string> history_urls;
+    static constexpr size_t kMaxHistory = 1000;   // (whose state is kept)
+    void addHistory(const js::Value& state);
+    bool traversed(size_t entry);
 
     struct Timer {
         int id;
@@ -1427,6 +1433,9 @@ struct PageScript::Impl {
     void settleCapture(float page_x, float page_y);
     Object* history_object = nullptr;   // (the global's)
     void fragmentChanged(const std::string& url, bool replace);
+    void laterTask(std::function<void()> what);   // (a task of its own)
+    void firePopState();
+    void fireHashChange(const std::string& from, const std::string& to);
     void goTo(const std::string& url, bool replace);
 
     // ── Scripts ──

@@ -54,8 +54,16 @@ public:
         std::function<void(const std::string& url)> navigate;
         // history.pushState (push) or replaceState with an address: the page's own address
         // changed without loading (a single-page site's: YouTube's next video). The browser's
-        // address field, its title and Back follow it.
-        std::function<void(const std::string& url, bool push)> address_changed;
+        // address field, its title and Back follow it. `entry`: which of this page's own
+        // places in the history it is now (0: as it was loaded), for traversed().
+        std::function<void(const std::string& url, bool push, size_t entry)> address_changed;
+        // location.replace(url) (`asked`), or gone to while still loading: the place of this
+        // page is the next one's, or Back would only bounce. Unset: navigate.
+        std::function<void(const std::string& url, bool asked)> navigate_instead;
+        // history.go(n), back() and forward(); 0: loaded again. Unset: only within the page.
+        std::function<void(int by)> travel;
+        size_t history_before = 0;   // places in the history before this page's
+        size_t history_length = 1;
         // Scrolled to what this fragment names (location.hash = "#there").
         std::function<void(const std::string& fragment)> to_fragment;
         // window.open(url): a new tab with it, if the browser lets this one (just after a
@@ -253,8 +261,13 @@ public:
     // visibilityState say so, "visibilitychange" fires, and while hidden its timers run at
     // most once a second and its animation frames wait.
     void setHidden(bool hidden);
-    // The user followed a link to elsewhere on the page: hashchange.
-    void fragmentChanged(const std::string& url);
+    // The user followed a link to elsewhere on the page: popstate and hashchange. Gives
+    // which of the page's places in the history that is.
+    size_t fragmentChanged(const std::string& url);
+    // Back or forward to a place of this page's own, without loading: its address and
+    // history.state are that one's, and popstate says so. False: it scrolls by itself
+    // (history.scrollRestoration = "manual").
+    bool traversed(size_t entry);
     void scrolled();
     // The window covers the screen now, or no longer does (its asking, or the user's Esc).
     void fullScreenChanged(bool on);

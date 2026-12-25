@@ -537,6 +537,9 @@ struct Page {
     // be heard from then on, played or unmuted by its own controls a while later.
     bool activated = false;
     float told_scroll = 0;   // where its scripts last heard it was scrolled to
+    std::chrono::steady_clock::time_point shown_at{};
+    uint64_t shown_as = 0;   // the browser's generation_ it was shown at
+    [[nodiscard]] bool here(uint64_t now) const { return shown_as != 0 && shown_as == now; }
     // Those still to be fetched, and how many threads are at it.
     struct ImageJob {
         std::string url;
@@ -5766,11 +5769,17 @@ public:
         const std::string url = web::resolveUrl(page ? page->base : std::string{}, href);
         const web::Url target = web::parseUrl(url);
         // In-page links don't load anything.
-        if (page && target.has_fragment && target.withoutFragment() == web::parseUrl(page->url).withoutFragment()) {
-            pushHistory(url);
-            showAddress(url);
+        // (The page's address is what it has made it: a link to "#there" of /next, once it
+        // has gone from /first to that by itself.)
+        const std::string now = currentUrl();
+        if (page && target.has_fragment && target.withoutFragment() == web::parseUrl(page->here(generation_.load()) ? now : page->url).withoutFragment()) {
+            if (url != now) {
+                pushHistory(url);
+                history_[index_].page = generation_.load();
+                if (page->script) history_[index_].at = page->script->fragmentChanged(url);
+                showAddress(url);
+            }
             scrollToFragment(target.fragment);
-            if (page->script) page->script->fragmentChanged(url);
             XApplication::requestFrame();
             return;
         }
@@ -5827,8 +5836,9 @@ public:
     }
     std::map<const web::Node*, web::FormSubmission> frame_posts_;   // frames' forms posted, for their loaders
 
-    void back() { travel(-1); }
-    void forward() { travel(1); }
+    // (After what the page has said of its own places, still to be heard.)
+    void back() { XApplication::post([this] { travel(-1); }); }
+    void forward() { XApplication::post([this] { travel(1); }); }
     [[nodiscard]] bool canGoBack() const { return index_ > 0 && index_ < history_.size(); }
     [[nodiscard]] bool canGoForward() const { return index_ + 1 < history_.size(); }
     std::function<void()> on_find;   // (the find box opened: main() has it)
@@ -6184,7 +6194,12 @@ private:
     struct Entry {
         std::string url;
         float scroll = 0;
+        // The page loaded it's a place of (generation_ then; 0: none now), and which of its
+        // own it is: gone to without loading, while that page is still here.
+        uint64_t page = 0;
+        size_t at = 0;
     };
+    static constexpr size_t kMaxHistory = 900;   // (restore() takes 1000)
 
     // What's typed in the address field: an address, or words to search for with the
     // engine picked in Settings, as Chromium's: "example.com", "localhost:8000/x",
@@ -6328,9 +6343,10 @@ private:
         }).detach();
     }
 
-    void pushHistory(const std::string& url) {
+    void pushHistory(const std::string& url) { pushHistory(url, node_->scrollY()); }
+    void pushHistory(const std::string& url, float scroll) {   // (where this one is scrolled to)
         if (index_ < history_.size()) {
-            history_[index_].scroll = node_->scrollY();
+            history_[index_].scroll = scroll;
             history_.resize(index_ + 1);
             ++index_;
         } else {
@@ -6338,6 +6354,7 @@ private:
             history_.clear();
         }
         history_.push_back({url, 0});
+        if (history_.size() > kMaxHistory) history_.erase(history_.begin()), --index_;
     }
 
     void travel(int delta) {
@@ -6345,7 +6362,23 @@ private:
         if (target < 0 || target >= static_cast<long>(history_.size())) return;
         history_[index_].scroll = node_->scrollY();
         index_ = static_cast<size_t>(target);
-        navigate(history_[index_].url, Mode::History);
+        const Entry to = history_[index_];
+        const std::shared_ptr<Page> page = node_->sharedPage();
+        // Another place of the page that's here: it's told, and shows that itself.
+        if (page && to.page != 0 && to.page == generation_.load()) {
+            showAddress(to.url);
+            if (keepable(to.url)) fbx::xkit::saveTabState(state(history_, index_, bounces_));
+            const bool scroll_back = !page->script || page->script->traversed(to.at);
+            pageChanged(page);
+            // (Once what it shows there is laid out.)
+            if (scroll_back)
+                XApplication::post([this, to] {
+                    if (generation_.load() == to.page && index_ < history_.size() && history_[index_].at == to.at) node_->scrollTo(to.scroll);
+                });
+            XApplication::requestFrame();
+            return;
+        }
+        navigate(to.url, Mode::History);
     }
 
     // (`over_typing`: even over what's being typed in the field, as Esc does. Otherwise
@@ -6363,21 +6396,24 @@ private:
     // The page's address changed without loading (history.pushState/replaceState): a new
     // entry for Back (push) or this one's address. Only within its own origin, as browsers
     // allow it: a page can't make the field show another site.
-    void sameDocument(const std::string& url, bool push) {
+    void sameDocument(const std::string& url, bool push, size_t entry, float scroll) {
         if (index_ >= history_.size() || url.size() > 8192) return;
         const std::string& at = history_[index_].url;
-        if (url == at) return;
+        if (url == at && !push) return;
         if (webOrigin(url) != webOrigin(at) || webOrigin(url) == "null") {
             std::fprintf(stderr, "[nav] an address of another origin dropped: %s\n", url.substr(0, 120).c_str());
             return;
         }
         if (push) {
-            history_[index_].scroll = node_->scrollY();
-            history_.resize(index_ + 1);
-            history_.push_back({url, 0});
-            ++index_;
+            pushHistory(url, scroll);
+            history_[index_].page = generation_.load();
+            history_[index_].at = entry;
         } else {
-            history_[index_].url = url;
+            // (Its place then: Back may have been pressed since.)
+            const auto its = std::ranges::find_if(history_, [&](const Entry& e) { return e.page == generation_.load() && e.at == entry; });
+            if (its == history_.end()) return;
+            its->url = url;
+            if (its != history_.begin() + static_cast<long>(index_)) return;
         }
         showAddress(url);
         if (on_library) on_library();   // (Back's state, the tab's address)
@@ -6561,7 +6597,13 @@ private:
         // navigate): there's the page to look at meanwhile, not a blank one.
         scripts_pending_.reset();
         // Redirected? This is where we are now.
-        if (index_ < history_.size()) history_[index_].url = page->url;
+        if (index_ < history_.size()) {
+            history_[index_].url = page->url;
+            history_[index_].page = generation_.load();
+            history_[index_].at = 0;
+        }
+        page->shown_at = std::chrono::steady_clock::now();
+        page->shown_as = generation_.load();
         showAddress(page->url);
         node_->scrollTo(scroll);
         const web::Url url = web::parseUrl(page->url);
@@ -6654,9 +6696,33 @@ private:
         };
         // Its address changed without loading (history.pushState): the field, the title and
         // Back follow. (A frame's is its own; it's set to nothing below for those.)
-        host.address_changed = [this, mine = generation_.load()](const std::string& url, bool push) {
-            XApplication::post([this, url, push, mine] {
-                if (generation_.load() == mine) sameDocument(url, push);
+        host.address_changed = [this, mine = generation_.load()](const std::string& url, bool push, size_t entry) {
+            // (Scrolled as it is now: what comes next is often a scrollTo(0, 0).)
+            XApplication::post([this, url, push, entry, mine, scroll = node_->scrollY()] {
+                if (generation_.load() == mine) sameDocument(url, push, entry, scroll);
+            });
+        };
+        host.history_before = index_;
+        host.history_length = history_.size();
+        host.travel = [this, mine = generation_.load()](int by) {
+            XApplication::post([this, by, mine] {
+                if (generation_.load() != mine) return;
+                if (by) travel(by);
+                else reload();
+            });
+        };
+        // The next page in this one's place: asked for, or gone to as it loads with nobody
+        // having touched it (Back would only bounce off it).
+        host.navigate_instead = [this, weak = std::weak_ptr<Page>(page), mine = generation_.load()](const std::string& url, bool asked) {
+            XApplication::post([this, url, asked, weak, mine] {
+                if (generation_.load() != mine) return;
+                const std::shared_ptr<Page> from = weak.lock();
+                if (index_ < history_.size() && (asked || (from && g_last_activation < from->shown_at))) {
+                    history_[index_] = {url, 0};
+                    navigate(url, Mode::History);
+                } else {
+                    navigate(url, Mode::New);
+                }
             });
         };
         host.to_fragment = [this, mine = generation_.load()](const std::string& fragment) {
@@ -7278,6 +7344,8 @@ private:
             host.console = [](std::string_view level, const std::string& text) { std::cerr << "[frame " << level << "] " << text << "\n"; };
             host.navigate = nullptr;
             host.address_changed = nullptr;
+            host.navigate_instead = nullptr;
+            host.travel = nullptr;
             host.to_fragment = nullptr;
             // Where things are and their styles: as the frame was last laid out (what its
             // script has changed since is laid out with the page's next layout).

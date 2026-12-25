@@ -1676,7 +1676,8 @@ void PageScript::Impl::installWindow() {
     method(loc, u"assign", 1, go(false));
     method(loc, u"replace", 1, go(true));
     method(loc, u"reload", 0, [self](Runtime&, const Value&, Args) {
-        if (self->host.navigate) self->host.navigate(self->host.url);
+        if (self->host.travel) self->host.travel(0);
+        else if (self->host.navigate) self->host.navigate(self->host.url);
         return Value::undefined();
     });
     method(loc, u"toString", 0, part([](const Url& u) { return u.toString(); }));
@@ -1710,13 +1711,15 @@ void PageScript::Impl::installWindow() {
         return Value::undefined();
     });
 
-    // history: the address changes without loading (single-page sites); back is a no-op.
+    // history: the address changes without loading (single-page sites), and back again.
     // Its state (slots[0]) is a copy of what was pushed, as browsers keep it: a page that
     // replaceState({key}) and reads history.state.key back (daangn.com's scroll restorer
     // threw, and its page's times never came).
     Object* history = rt.newObject();
-    history->slots = {Value::null()};
+    history->slots = {Value::null(), Value::null()};
     history_object = history;
+    history_length = std::max(host.history_length, host.history_before + 1);
+    history_urls = {host.url};
     const auto push = [self, history](bool add) {
         return [self, add, history](Runtime& rt, const Value&, Args a) {
             Value state = arg(a, 0);
@@ -1736,18 +1739,34 @@ void PageScript::Impl::installWindow() {
                     rt.throwError("Error", "SecurityError: history." + std::string(add ? "pushState" : "replaceState") +
                                                " to another origin");
                 self->host.url = to;
-                if (self->host.address_changed) self->host.address_changed(self->host.url, add);
             }
-            if (add) ++self->history_length;
-            history->slots[0] = state;
+            if (add) {
+                self->addHistory(state);
+            } else {
+                history->slots[0] = history->slots[1 + self->history_at] = state;
+                self->history_urls[self->history_at] = self->host.url;
+            }
+            if (self->host.address_changed) self->host.address_changed(self->host.url, add, self->history_at);
             return Value::undefined();
         };
     };
     method(history, u"pushState", 3, push(true));
     method(history, u"replaceState", 3, push(false));
-    method(history, u"back", 0, [](Runtime&, const Value&, Args) { return Value::undefined(); });
-    method(history, u"forward", 0, [](Runtime&, const Value&, Args) { return Value::undefined(); });
-    method(history, u"go", 0, [](Runtime&, const Value&, Args) { return Value::undefined(); });
+    const auto travel = [self](double by) {
+        const int n = std::isfinite(by) ? static_cast<int>(std::clamp(by, -10000.0, 10000.0)) : 0;
+        if (self->host.travel) {
+            self->host.travel(n);
+        } else if (n != 0) {   // (a frame: within its own)
+            self->laterTask([self, n] {
+                const long to = static_cast<long>(self->history_at) + n;
+                if (to >= 0 && to < static_cast<long>(self->history_urls.size())) (void)self->traversed(static_cast<size_t>(to));
+            });
+        }
+        return Value::undefined();
+    };
+    method(history, u"back", 0, [travel](Runtime&, const Value&, Args) { return travel(-1); });
+    method(history, u"forward", 0, [travel](Runtime&, const Value&, Args) { return travel(1); });
+    method(history, u"go", 0, [travel](Runtime& rt, const Value&, Args a) { return travel(arg(a, 0).isUndefined() ? 0 : rt.toNumber(arg(a, 0))); });
     accessor(history, u"length", [self](Runtime&, const Value&, Args) { return Value::number(static_cast<double>(self->history_length)); });
     accessor(history, u"state", [history](Runtime&, const Value&, Args) { return history->slots.empty() ? Value::null() : history->slots[0]; });
     rt.put(g, u"history", Value::object(history));
@@ -2739,17 +2758,57 @@ bool PageScript::key(Node* target, bool down, const std::string& given, int key_
 void PageScript::Impl::fragmentChanged(const std::string& url, bool replace) {
     const std::string from = std::exchange(host.url, url);
     if (from == url) return;
-    if (!replace) ++history_length;
-    if (history_object) history_object->slots[0] = Value::null();
+    if (!replace) {
+        addHistory(Value::null());
+    } else if (history_object) {
+        history_object->slots[0] = history_object->slots[1 + history_at] = Value::null();
+        history_urls[history_at] = url;
+    }
+    laterTask([this, from, url] {
+        firePopState();
+        fireHashChange(from, url);
+    });
+}
+void PageScript::Impl::laterTask(std::function<void()> what) {
     if (tasks.size() >= kMaxTimers) return;
-    tasks.push_back({Value::object(rt.newFunction(u"", 0, [this, from, url](Runtime&, const Value&, Args) {
-                         fire(nullptr, u"hashchange", false, false, [&](Object* e) {
-                             rt.put(e, u"oldURL", str(from), js::kEnumerable | js::kConfigurable);
-                             rt.put(e, u"newURL", str(url), js::kEnumerable | js::kConfigurable);
-                         });
+    tasks.push_back({Value::object(rt.newFunction(u"", 0, [what = std::move(what)](Runtime&, const Value&, Args) {
+                         what();
                          return Value::undefined();
                      })),
                      now()});
+}
+void PageScript::Impl::firePopState() {
+    fire(nullptr, u"popstate", false, false, [&](Object* e) {
+        rt.put(e, u"state", history_object ? history_object->slots[0] : Value::null(), js::kEnumerable | js::kConfigurable);
+    });
+}
+void PageScript::Impl::fireHashChange(const std::string& from, const std::string& to) {
+    fire(nullptr, u"hashchange", false, false, [&](Object* e) {
+        rt.put(e, u"oldURL", str(from), js::kEnumerable | js::kConfigurable);
+        rt.put(e, u"newURL", str(to), js::kEnumerable | js::kConfigurable);
+    });
+}
+// A new place after this one: those that were after it are gone.
+void PageScript::Impl::addHistory(const Value& state) {
+    history_urls.resize(++history_at);
+    history_urls.push_back(host.url);
+    history_length = host.history_before + history_at + 1;
+    if (!history_object) return;
+    std::vector<Value>& slots = history_object->slots;
+    slots.resize(1 + history_at);
+    slots.push_back(state);
+    slots[0] = state;
+    if (history_at > kMaxHistory) slots[history_at - kMaxHistory] = Value::null();
+}
+bool PageScript::Impl::traversed(size_t entry) {
+    if (!history_object || entry >= history_urls.size()) return true;
+    const std::string from = std::exchange(host.url, history_urls[entry]);
+    history_at = entry;
+    history_object->slots[0] = history_object->slots[1 + entry];
+    const std::string to = host.url;
+    firePopState();
+    if (from != to && parseUrl(from).withoutFragment() == parseUrl(to).withoutFragment()) fireHashChange(from, to);
+    return js::utf8(rt.toStringValue(rt.get(Value::object(history_object), u"scrollRestoration"))) != "manual";
 }
 std::optional<std::string> PageScript::Impl::blobText(const std::string& url) {
     if (!rt.isCallable(blob_lookup)) return std::nullopt;
@@ -2759,18 +2818,28 @@ std::optional<std::string> PageScript::Impl::blobText(const std::string& url) {
     if (!got.isObject() || !rt.bufferBytes(rt.get(got, PropertyKey(u"0")), text)) return std::nullopt;
     return text;
 }
-void PageScript::fragmentChanged(const std::string& url) { impl_->fragmentChanged(url, false); }
+size_t PageScript::fragmentChanged(const std::string& url) {
+    impl_->fragmentChanged(url, false);
+    return impl_->history_at;
+}
+bool PageScript::traversed(size_t entry) {
+    bool scroll_back = true;
+    impl_->task([&] { scroll_back = impl_->traversed(entry); });
+    impl_->drainMicrotasks();
+    return scroll_back;
+}
 
 // A script going somewhere: on this page, or to another.
 void PageScript::Impl::goTo(const std::string& url, bool replace) {
     const Url to = parseUrl(url);
     if (!to.has_fragment || to.withoutFragment() != parseUrl(host.url).withoutFragment()) {
-        if (host.navigate) host.navigate(url);
+        if (host.navigate_instead && (replace || ready_state != "complete")) host.navigate_instead(url, replace);
+        else if (host.navigate) host.navigate(url);
         return;
     }
     const bool other = url != host.url;
     fragmentChanged(url, replace);
-    if (other && host.address_changed) host.address_changed(url, !replace);
+    if (other && host.address_changed) host.address_changed(url, !replace, history_at);
     if (host.to_fragment) host.to_fragment(to.fragment);
 }
 

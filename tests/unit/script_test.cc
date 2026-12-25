@@ -2227,6 +2227,44 @@ TEST(Script, GoingElsewhereOnThePageIsHashchange) {
     EXPECT_EQ(p.console, "log:#one 2\nlog:true 2\nlog:true false #two false\nlog:true true #two true\nlog:true false #three true\n");
 }
 
+TEST(Script, BackAndForwardWithinThePage) {
+    Page p(R"(<body><p id=go>x</p><script>
+        const at = location.href, say = (...x) => console.log(...x);
+        addEventListener('popstate', e => say('pop', e instanceof PopStateEvent, JSON.stringify(e.state), JSON.stringify(history.state), location.href.slice(at.length), history.length));
+        addEventListener('hashchange', e => say('hash', e.oldURL.slice(at.length), e.newURL.slice(at.length)));
+        history.replaceState({ n: 0 }, '');
+        history.pushState({ n: 1 }, '', '?one');
+        history.pushState({ n: 2 }, '');
+        location.hash = 'three';
+        say(history.length, location.href.slice(at.length), history.state);
+        const steps = [
+            () => { history.scrollRestoration = 'manual'; history.forward(); },
+            () => { history.go(9); history.go(-9); },
+            () => { history.pushState({ n: 'new' }, '', '?new'); console.log(history.length); },
+        ];
+        go.onclick = () => steps.shift()();
+        </script>)");
+    p.script->tick(false);
+    EXPECT_EQ(std::exchange(p.console, ""), "log:4 ?one#three null\nlog:pop true null null ?one#three 4\nlog:hash ?one ?one#three\n");
+    EXPECT_TRUE(p.script->traversed(2));
+    EXPECT_EQ(std::exchange(p.console, ""), "log:pop true {\"n\":2} {\"n\":2} ?one 4\nlog:hash ?one#three ?one\n");
+    EXPECT_TRUE(p.script->traversed(0));
+    EXPECT_EQ(std::exchange(p.console, ""), "log:pop true {\"n\":0} {\"n\":0}  4\n");
+    // Its own back() and forward(), with no browser to ask; nothing past the ends.
+    p.script->click(byId(p, "go"), 5, 5);
+    p.script->tick(false);
+    EXPECT_EQ(std::exchange(p.console, ""), "log:pop true {\"n\":1} {\"n\":1} ?one 4\n");
+    p.script->click(byId(p, "go"), 5, 5);
+    p.script->tick(false);
+    EXPECT_EQ(p.console, "");
+    // Somewhere new from the middle: what was after it is gone.
+    p.script->click(byId(p, "go"), 5, 5);
+    EXPECT_EQ(std::exchange(p.console, ""), "log:3\n");
+    EXPECT_FALSE(p.script->traversed(1));
+    EXPECT_FALSE(p.script->traversed(2));
+    EXPECT_EQ(p.console, "log:pop true {\"n\":1} {\"n\":1} ?one 3\nlog:pop true {\"n\":\"new\"} {\"n\":\"new\"} ?new 3\n");
+}
+
 TEST(Script, WhatMapsAndGamesAskFor) {
     Page p(R"(<head><style>a{color:red}@media print{b{}}</style></head><body><script>
         const s = new TextDecoder('x-user-defined').decode(new Uint8Array([0, 65, 127, 128, 255]));
