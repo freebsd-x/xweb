@@ -439,6 +439,21 @@ struct LoadedImage {
     bool readable = false;   // a page's scripts may read its pixels (from a canvas it's drawn on)
     std::shared_ptr<const web::Raster> raster;   // a canvas's pixels, shared with it, rather than these
     [[nodiscard]] const std::vector<uint8_t>& shownPixels() const noexcept { return raster ? raster->rgba : pixels; }
+    // Its pixels for a canvas to draw: handed over once (`raster`'s from then on), not
+    // copied. (11st.co.kr's banner draws 20 pictures a frame: each was copied, twice.)
+    std::shared_ptr<const web::Raster> shared() {
+        if (!raster || raster->tainted == readable) {
+            auto r = std::make_shared<web::Raster>();
+            r->width = width;
+            r->height = height;
+            if (raster) r->rgba = raster->rgba;
+            else r->rgba = std::move(pixels);
+            r->tainted = !readable;
+            raster = std::move(r);
+            pixels = {};
+        }
+        return raster;
+    }
 };
 
 // A <video>'s playing: fetched whole, decoded off the UI thread, its frames shown as the
@@ -3919,8 +3934,8 @@ private:
                 auto r = std::make_shared<web::Raster>(img->svg->render(px(nw), px(nh), &svgTexts()));
                 return r->empty() ? nullptr : r;
             }
-            if (img->width == 0 || img->height == 0 || img->pixels.empty()) return nullptr;
-            return std::make_shared<web::Raster>(web::Raster{img->width, img->height, img->pixels});
+            if (img->width == 0 || img->height == 0 || img->shownPixels().empty()) return nullptr;
+            return std::make_shared<web::Raster>(web::Raster{img->width, img->height, img->shownPixels()});
         };
         const web::SvgTextResolver& texts = svgTexts();
         return web::renderSvg(*node, pw, ph, styles, color, nullptr, &external, &pictures, &texts);
@@ -6555,26 +6570,25 @@ private:
         // A loaded image's pixels for a canvas: an SVG drawn at its own size.
         host.image_pixels = [this, raw](const std::string& url) -> std::shared_ptr<const web::Raster> {
             Page* p = raw;   // (the page owns its script: it outlives this)
-            const std::string key = web::resolveUrl(p->base, url);
-            const auto find = [&key](const Page* in) -> const LoadedImage* {
+            const auto find = [](const Page* in, const std::string& key) -> LoadedImage* {
                 const auto it = in->images.find(key);
                 return it == in->images.end() ? nullptr : it->second.get();
             };
-            const LoadedImage* found = find(p);
-            // (A frame's videos' pictures are kept with the page it's in.)
-            if (!found)
-                if (const Page* top = node_->picturesOf(p); top != p) found = find(top);
-            if (!found) return nullptr;
-            const LoadedImage& img = *found;
-            auto r = std::make_shared<web::Raster>();
-            if (img.svg) {
-                const web::SvgSize& z = img.svg->size();
-                *r = img.svg->render(static_cast<uint32_t>(z.width.value_or(300)), static_cast<uint32_t>(z.height.value_or(150)), &svgTexts());
-            } else {
-                r->width = img.width;
-                r->height = img.height;
-                r->rgba = img.pixels;
+            // (Mostly said whole, as currentSrc is: worked out only if it isn't one's name.)
+            LoadedImage* found = find(p, url);
+            if (!found) {
+                const std::string key = web::resolveUrl(p->base, url);
+                found = find(p, key);
+                // (A frame's videos' pictures are kept with the page it's in.)
+                if (!found)
+                    if (const Page* top = node_->picturesOf(p); top != p) found = find(top, key);
             }
+            if (!found) return nullptr;
+            LoadedImage& img = *found;
+            if (!img.svg) return img.shared();
+            auto r = std::make_shared<web::Raster>();
+            const web::SvgSize& z = img.svg->size();
+            *r = img.svg->render(static_cast<uint32_t>(z.width.value_or(300)), static_cast<uint32_t>(z.height.value_or(150)), &svgTexts());
             r->tainted = !img.readable;
             return r;
         };

@@ -1676,7 +1676,8 @@ struct PageScript::Impl {
     struct CanvasSurface {
         std::unique_ptr<Canvas> pixels;
         GlCanvas* gl = nullptr;   // its WebGL context's, when it has one (pixels unused then)
-        std::unique_ptr<Canvas> clip;   // coverage in its alpha; none: no clip
+        std::unique_ptr<Canvas> clip;   // coverage in its alpha; none: whole pixels, `clip_box`'s
+        std::optional<std::array<int, 4>> clip_box;   // all it lets through is in here (x0, y0, x1, y1); none: no clip
         bool tainted = false;   // another site's picture was drawn on it: not to be read
         // Its context's globalCompositeOperation: a Porter-Duff operator, or a blend mode
         // (source over, when it's one of those).

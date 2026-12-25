@@ -107,6 +107,12 @@ public:
     static Canvas coverage(uint32_t width, uint32_t height, const Contours& contours, bool even_odd);
     // A mask from coverage values, one per pixel.
     static Canvas fromAlpha(uint32_t width, uint32_t height, const std::vector<float>& alpha);
+    // The rectangle (x0, y0, x1, y1) all its alpha is in, and whether it's all of it there.
+    struct Covered {
+        std::array<int, 4> box{0, 0, 0, 0};
+        bool whole = true;
+    };
+    [[nodiscard]] Covered covered() const;
     // Pixels set outright (no blending), for a 2D canvas's clearRect and image data;
     // the parts outside the canvas are left out.
     void clearRect(int x, int y, int w, int h);

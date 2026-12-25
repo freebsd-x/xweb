@@ -249,14 +249,20 @@ void PageScript::Impl::installCanvas() {
     // Draws `draw` onto the canvas, through its clip if it has one.
     const auto clipped = [](CanvasSurface& s, const std::function<void(Canvas&)>& draw) {
         const bool plain = s.op == CompositeOp::SourceOver && s.blend == BlendMode::Normal;
+        const auto within = [&s](Canvas& c) {
+            if (const auto& b = s.clip_box) c.setClip(static_cast<float>((*b)[0]), static_cast<float>((*b)[1]), static_cast<float>((*b)[2] - (*b)[0]), static_cast<float>((*b)[3] - (*b)[1]));
+        };
+        within(*s.pixels);
         if (!s.clip && plain) {
             draw(*s.pixels);
-            return;
+        } else {
+            Canvas layer(s.pixels->width(), s.pixels->height());
+            within(layer);
+            draw(layer);
+            if (s.op != CompositeOp::SourceOver) s.pixels->composite(layer, s.op, s.clip.get());
+            else s.pixels->composite(layer, 1, s.clip.get(), s.blend);
         }
-        Canvas layer(s.pixels->width(), s.pixels->height());
-        draw(layer);
-        if (s.op != CompositeOp::SourceOver) s.pixels->composite(layer, s.op, s.clip.get());
-        else s.pixels->composite(layer, 1, s.clip.get(), s.blend);
+        s.pixels->resetClip();
     };
     // composite(canvas, name): the context's globalCompositeOperation; false for one that
     // isn't one (left as it was). (swift.org's hero stroked each swoop and drew its picture
@@ -298,6 +304,7 @@ void PageScript::Impl::installCanvas() {
         }
         it->second->pixels = std::make_unique<Canvas>(std::max(1u, w), std::max(1u, h));
         it->second->clip.reset();
+        it->second->clip_box.reset();
         it->second->tainted = false;
         it->second->op = CompositeOp::SourceOver;
         it->second->blend = BlendMode::Normal;
@@ -342,17 +349,25 @@ void PageScript::Impl::installCanvas() {
     rt.method(n, u"clip", 4, [self, canvasArg](Runtime& r, const Value&, Args a) {
         CanvasSurface& s = self->surfaceOf(canvasArg(r, a));
         Canvas shape = Canvas::coverage(s.pixels->width(), s.pixels->height(), contoursOf(r, arg(a, 1), arg(a, 2)), r.toBoolean(arg(a, 3)));
-        if (s.clip) {
+        if (s.clip_box) {
+            const auto& b = *s.clip_box;
             Canvas both(s.pixels->width(), s.pixels->height());
+            both.setClip(static_cast<float>(b[0]), static_cast<float>(b[1]), static_cast<float>(b[2] - b[0]), static_cast<float>(b[3] - b[1]));
             both.composite(shape, 1, s.clip.get());
-            s.clip = std::make_unique<Canvas>(std::move(both));
-        } else {
-            s.clip = std::make_unique<Canvas>(std::move(shape));
+            both.resetClip();
+            shape = std::move(both);
         }
+        // Whole pixels of a rectangle need no mask, nor a layer for each thing drawn through
+        // it: just that rectangle drawn in. (11st.co.kr's banner clips to all of its canvas.)
+        const Canvas::Covered covered = shape.covered();
+        s.clip_box = covered.box;
+        s.clip = covered.whole ? nullptr : std::make_unique<Canvas>(std::move(shape));
         return Value::undefined();
     });
     rt.method(n, u"unclip", 1, [self, canvasArg](Runtime& r, const Value&, Args a) {
-        self->surfaceOf(canvasArg(r, a)).clip.reset();
+        CanvasSurface& s = self->surfaceOf(canvasArg(r, a));
+        s.clip.reset();
+        s.clip_box.reset();
         return Value::undefined();
     });
     rt.method(n, u"clearRect", 5, [self, canvasArg, changed](Runtime& r, const Value&, Args a) {

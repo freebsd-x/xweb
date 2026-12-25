@@ -3540,7 +3540,7 @@ TEST(Script, AnothersPictureTaintsACanvas) {
         ".map(f => { try { f(); return 'read'; } catch (e) { return e.name; } }).join();"
         "x.drawImage(own, 0, 0); console.log(tries(a));"
         "x.drawImage(other, 0, 0); console.log(tries(a)); y.drawImage(a, 0, 0); console.log(tries(b));"
-        "a.width = 4; console.log(tries(a));"
+        "a.width = 4; console.log(tries(a)); x.globalAlpha = 0; x.drawImage(other, 0, 0); console.log(tries(a));"
         "</script>");
     std::string console, asked;
     PageScript::Host host;
@@ -3556,8 +3556,47 @@ TEST(Script, AnothersPictureTaintsACanvas) {
     };
     PageScript script(*doc, host);
     script.run([](const std::string&) { return std::nullopt; });
-    EXPECT_EQ(console, "read,read,read\nSecurityError,SecurityError,SecurityError\nSecurityError,SecurityError,SecurityError\nread,read,read\n");
+    EXPECT_EQ(console, "read,read,read\nSecurityError,SecurityError,SecurityError\nSecurityError,SecurityError,SecurityError\nread,read,read\nSecurityError,SecurityError,SecurityError\n");
     EXPECT_EQ(asked, "https://example.org/own.png\nhttps://other.example/x.png cors\n");
+}
+
+// A clip that's whole pixels of a rectangle is only that rectangle drawn in: the same as
+// through a mask, whatever the operator, also when nothing's left of it or it's taken back.
+TEST(Script, CanvasClipsToWholePixels) {
+    Page p(R"(<body><canvas id=c width=12 height=12></canvas><script>
+        const x = document.getElementById('c').getContext('2d');
+        const px = (X, Y) => Array.from(x.getImageData(X, Y, 1, 1).data).join('-');
+        const rect = (...r) => { x.beginPath(); x.rect(...r); x.clip(); };
+        const fill = c => { x.fillStyle = c; x.fillRect(0, 0, 12, 12); };
+        const out = [];
+        for (const op of ['source-over', 'copy', 'source-in', 'destination-out', 'xor', 'multiply']) {
+            x.clearRect(0, 0, 12, 12); fill('#f00');
+            x.save(); rect(2, 2, 4, 4); x.globalCompositeOperation = op; fill('#0000ff'); x.restore();
+            out.push(op + ' ' + px(3, 3) + ' ' + px(7, 3) + ' ' + px(1, 1));
+        }
+        x.clearRect(0, 0, 12, 12);
+        x.save(); rect(0, 0, 12, 12); rect(4, 4, 8, 8); rect(0, 0, 6, 6); fill('#0f0'); x.restore();   // 4 to 6 is left
+        out.push('in each other ' + [3, 4, 5, 6].map(i => px(i, i)).join(' '));
+        x.clearRect(0, 0, 12, 12);
+        x.save(); rect(0, 0, 3, 3); rect(6, 6, 3, 3); fill('#0f0'); x.restore();
+        out.push('nothing ' + px(1, 1) + ' ' + px(7, 7));
+        x.save(); rect(2.5, 0, 4, 12); fill('#0f0'); x.restore();
+        out.push('half ' + px(2, 5) + ' ' + px(3, 5) + ' ' + px(6, 5));
+        fill('#0f0');
+        out.push('after ' + px(11, 11));
+        console.log(out.join('\n'));
+        </script>)");
+    EXPECT_EQ(p.console,
+              "log:source-over 0-0-255-255 255-0-0-255 255-0-0-255\n"
+              "copy 0-0-255-255 255-0-0-255 255-0-0-255\n"
+              "source-in 0-0-255-255 255-0-0-255 255-0-0-255\n"
+              "destination-out 0-0-0-0 255-0-0-255 255-0-0-255\n"
+              "xor 0-0-0-0 255-0-0-255 255-0-0-255\n"
+              "multiply 0-0-0-255 255-0-0-255 255-0-0-255\n"
+              "in each other 0-0-0-0 0-255-0-255 0-255-0-255 0-0-0-0\n"
+              "nothing 0-0-0-0 0-0-0-0\n"
+              "half 0-255-0-128 0-255-0-255 0-255-0-128\n"
+              "after 0-255-0-255\n") << p.console;
 }
 
 // The window's "load" comes once the pictures are here, after their own; readyState says so.

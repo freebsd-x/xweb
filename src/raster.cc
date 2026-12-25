@@ -344,7 +344,7 @@ void Canvas::drawRaster(const Raster& image, float x, float y, float w, float h,
 }
 
 void Canvas::drawRaster(const Raster& image, const Matrix& to_canvas, float opacity, const Color* tint) {
-    if (image.empty()) return;
+    if (image.empty() || opacity <= 0 || (tint && tint->a == 0)) return;
     const auto inv = to_canvas.inverse();
     if (!inv) return;
     const float iw = static_cast<float>(image.width), ih = static_cast<float>(image.height);
@@ -379,14 +379,21 @@ void Canvas::drawRaster(const Raster& image, const Matrix& to_canvas, float opac
     }
     // How many image pixels one canvas pixel spans along each image axis: for the edges.
     // (u = a x + c y + e: its gradient is (a, c).)
-    const float su = std::hypot(inv->a, inv->c), sv = std::hypot(inv->b, inv->d);
-    const auto texel = [&](int tx, int ty) {
-        tx = std::clamp(tx, 0, static_cast<int>(image.width) - 1);
-        ty = std::clamp(ty, 0, static_cast<int>(image.height) - 1);
-        const uint8_t* p = image.rgba.data() + (static_cast<size_t>(ty) * image.width + static_cast<size_t>(tx)) * 4;
-        const float a = p[3] / 255.0f;
-        if (tint) return Premul{tint->r / 255.0f * a, tint->g / 255.0f * a, tint->b / 255.0f * a, a};
-        return Premul{p[0] / 255.0f * a, p[1] / 255.0f * a, p[2] / 255.0f * a, a};
+    const float su = std::max(std::hypot(inv->a, inv->c), 1e-6f), sv = std::max(std::hypot(inv->b, inv->d), 1e-6f);
+    // A pixel's four numbers at once.
+    using Four = float __attribute__((vector_size(16)));
+    using Bytes = uint8_t __attribute__((vector_size(4)));
+    const int w = static_cast<int>(image.width), h = static_cast<int>(image.height);
+    const auto at = [&](int tx, int ty) {
+        return image.rgba.data() + (static_cast<size_t>(std::clamp(ty, 0, h - 1)) * image.width + static_cast<size_t>(std::clamp(tx, 0, w - 1))) * 4;
+    };
+    const Four tinted = tint ? Four{tint->r / 255.0f, tint->g / 255.0f, tint->b / 255.0f, 1} : Four{};
+    const auto texel = [&](const uint8_t* p) {
+        Bytes bytes;
+        std::memcpy(&bytes, p, 4);
+        const Four straight = __builtin_convertvector(bytes, Four) / 255.0f;
+        const float a = straight[3];
+        return tint ? tinted * a : straight * Four{a, a, a, 1};
     };
     const float tint_alpha = tint ? tint->a / 255.0f : 1.0f;
     for (int py = y0; py < y1; ++py) {
@@ -394,24 +401,21 @@ void Canvas::drawRaster(const Raster& image, const Matrix& to_canvas, float opac
         for (int px = x0; px < x1; ++px) {
             const Point uv = inv->apply({static_cast<float>(px) + 0.5f, static_cast<float>(py) + 0.5f});
             // Coverage of this pixel by the image's quad, from its distance to the edges.
-            const float cu = std::clamp(std::min(uv.x, iw - uv.x) / std::max(su, 1e-6f) + 0.5f, 0.0f, 1.0f);
-            const float cv = std::clamp(std::min(uv.y, ih - uv.y) / std::max(sv, 1e-6f) + 0.5f, 0.0f, 1.0f);
+            const float cu = std::clamp(std::min(uv.x, iw - uv.x) / su + 0.5f, 0.0f, 1.0f);
+            const float cv = std::clamp(std::min(uv.y, ih - uv.y) / sv + 0.5f, 0.0f, 1.0f);
             if (cu <= 0 || cv <= 0) continue;
             const float u = uv.x - 0.5f, v = uv.y - 0.5f;
             const int tx = floorInt(u), ty = floorInt(v);
+            const uint8_t *a = at(tx, ty), *b = at(tx + 1, ty), *c = at(tx, ty + 1), *d = at(tx + 1, ty + 1);
+            if (!(a[3] | b[3] | c[3] | d[3])) continue;   // (nothing there: it stays as it is)
             const float fx = u - static_cast<float>(tx), fy = v - static_cast<float>(ty);
-            const Premul a = texel(tx, ty), b = texel(tx + 1, ty), c = texel(tx, ty + 1), d = texel(tx + 1, ty + 1);
-            const auto mix = [&](float pa, float pb, float pc, float pd) {
-                return (pa * (1 - fx) + pb * fx) * (1 - fy) + (pc * (1 - fx) + pd * fx) * fy;
-            };
             const float k = cu * cv * opacity * tint_alpha;
-            const float sr = mix(a.r, b.r, c.r, d.r) * k, sg = mix(a.g, b.g, c.g, d.g) * k, sb = mix(a.b, b.b, c.b, d.b) * k,
-                        sa = mix(a.a, b.a, c.a, d.a) * k;
+            const Four src = ((texel(a) * (1 - fx) + texel(b) * fx) * (1 - fy) + (texel(c) * (1 - fx) + texel(d) * fx) * fy) * k;
             float* o = row + static_cast<size_t>(px) * 4;
-            o[0] = sr + o[0] * (1 - sa);
-            o[1] = sg + o[1] * (1 - sa);
-            o[2] = sb + o[2] * (1 - sa);
-            o[3] = sa + o[3] * (1 - sa);
+            Four was;
+            std::memcpy(&was, o, sizeof was);
+            was = src + was * (1 - src[3]);
+            std::memcpy(o, &was, sizeof was);
         }
     }
 }
@@ -694,6 +698,7 @@ void Canvas::composite(const Canvas& layer, float opacity, const Canvas* mask, B
             const size_t i = (static_cast<size_t>(y) * width_ + static_cast<size_t>(x)) * 4;
             const float k = opacity * (mask ? mask->px_[i + 3] : 1.0f);
             if (k <= 0) continue;
+            if (layer.px_[i + 3] <= 0) continue;   // (nothing there)
             const float sa = layer.px_[i + 3] * k;
             const float ab = px_[i + 3];
             if (blend == BlendMode::Normal || sa <= 0 || ab <= 0) {
@@ -837,6 +842,25 @@ void Canvas::colorMatrix(const std::array<float, 20>& m, bool linear) {
         for (int c = 0; c < 3; ++c) px_[i + c] = (linear ? from_linear(out[c]) : out[c]) * out[3];
         px_[i + 3] = out[3];
     }
+}
+
+Canvas::Covered Canvas::covered() const {
+    Covered out;
+    int x0 = static_cast<int>(width_), y0 = static_cast<int>(height_), x1 = 0, y1 = 0;
+    for (int y = 0; y < static_cast<int>(height_); ++y)
+        for (int x = 0; x < static_cast<int>(width_); ++x)
+            if (px_[(static_cast<size_t>(y) * width_ + static_cast<size_t>(x)) * 4 + 3] > 0) {
+                x0 = std::min(x0, x);
+                x1 = std::max(x1, x + 1);
+                y0 = std::min(y0, y);
+                y1 = y + 1;
+            }
+    if (x1 <= x0) return out;   // (nothing)
+    out.box = {x0, y0, x1, y1};
+    // (Added up from slices of each pixel: as good as all of it.)
+    for (int y = y0; y < y1 && out.whole; ++y)
+        for (int x = x0; x < x1 && out.whole; ++x) out.whole = px_[(static_cast<size_t>(y) * width_ + static_cast<size_t>(x)) * 4 + 3] > 0.9999f;
+    return out;
 }
 
 void Canvas::keepWhere(const Canvas& by, bool inside) {
