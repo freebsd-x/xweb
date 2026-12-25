@@ -1353,6 +1353,32 @@ TEST(Script, Canvas2dDrawsPixels) {
     EXPECT_EQ(p.console, "log:255,0,0,255 0,0,255,255 0,0,0,0 1,2,3,255 data:image/png;base64, true false true null true 20 10\n") << p.console;
 }
 
+// A canvas drawn on is no change to any element: the page is drawn again, not laid out.
+TEST(Script, CanvasDrawnChangesNoElement) {
+    Page p(R"(<body><canvas id=c width=20 height=10></canvas><p id=t>text</p><script>
+        const c = document.getElementById('c'), x = c.getContext('2d');
+        const steps = [() => x.fillRect(0, 0, 5, 5), () => { x.fillRect(5, 0, 5, 5); document.getElementById('t').className = 'on'; }, () => { c.width = 30; }, () => {}];
+        const next = () => { steps.shift()(); if (steps.length) requestAnimationFrame(next); };
+        requestAnimationFrame(next);
+        </script>)");
+    std::vector<const Node*> styles, attributes;
+    const auto settle = [&] {
+        (void)p.script->takeDirty();
+        (void)p.script->takeCanvasDrawn();
+        (void)p.script->takeChanges(styles, attributes);
+    };
+    settle();
+    std::string seen;
+    for (int i = 0; i < 40 && p.script->busy(); ++i) {
+        p.script->tick();
+        if (!p.script->dirty()) continue;
+        seen += p.script->changedElements() ? "element" : "none";
+        seen += p.script->takeCanvasDrawn() ? "+canvas " : " ";
+        settle();
+    }
+    EXPECT_TRUE(seen.starts_with("none+canvas element+canvas element")) << seen;   // (its size is an attribute)
+}
+
 // Its PNG is deflated (a few KB, not 4 bytes a pixel) and reads back as the same pixels,
 // whichever filter each row took.
 TEST(Script, CanvasPngDeflatedReadsBack) {

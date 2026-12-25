@@ -2850,6 +2850,11 @@ bool PageScript::inFrame(const Node* n) const { return impl_->frameHolding(n) !=
 
 bool PageScript::takeCanvasDrawn() { return std::exchange(impl_->canvas_drawn, false); }
 
+bool PageScript::changedElements() const {
+    const auto& d = impl_->dirty;
+    return d.other || d.sheets || !d.style_attributes.empty() || !d.attributes.empty();
+}
+
 const std::vector<const Node*>* PageScript::onlyChangedIn() const {
     return impl_->dirty.other || impl_->dirty.sheets || !impl_->dirty.style_attributes.empty() ? nullptr : &impl_->dirty.attributes;
 }

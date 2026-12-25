@@ -1267,6 +1267,17 @@ public:
         paint_only_ = false;
     }
 
+    // The page's scripts have changed something (takeDirty). Only a canvas's pixels: drawn
+    // again, not laid out, as a video's frame is (11st.co.kr's animated banner had its 9000
+    // boxes laid out 15 times a second, to come out the same).
+    void scriptChanged() {
+        // (XWEB_NO_CANVAS_REPAINT=1, for debugging only: laid out for a canvas too.)
+        static const bool off = std::getenv("XWEB_NO_CANVAS_REPAINT") != nullptr;
+        const bool drawn = page_ && page_->script && page_->script->takeCanvasDrawn();
+        if (drawn) repaint();
+        if (off || !drawn || page_->script->changedElements()) invalidate(true);
+    }
+
     // A picture or a frame's page has come, or won't: laid out again, the styles as they
     // are (but what the script says has changed). Each restyled all of chosun.com's 3750
     // elements, to keep them all.
@@ -1452,7 +1463,7 @@ public:
         if (!asking.script || !asking.script->inFrame(n)) return nullptr;
         noteFrames(asking);
         if (&asking == page_.get()) {
-            if (dirtied(&asking)) invalidate(true);
+            if (dirtied(&asking)) scriptChanged();
             const bool changed = takeUnasked();
             if (changed || layoutStale() || stale()) refreshForScript();
         }
@@ -1469,12 +1480,12 @@ public:
     // styling. (Nor with a :has() anchored above one, by which a style can come of what's in it.)
     bool onlyHiddenChanged() {
         static const bool off = std::getenv("XWEB_NO_HIDDEN_SKIP") != nullptr;
-        if (off || styles_other_ || !styles_ || !styles_unbroken_ || fonts_changed_ || page_changed_ || content_came_ || canvas_drawn_ ||
+        if (off || styles_other_ || !styles_ || !styles_unbroken_ || fonts_changed_ || page_changed_ || content_came_ ||
             !page_ || !page_->script || !keepsLayouts() || laid_out_width_ != laid_out_for_w_ || laid_out_height_ != laid_out_for_h_)
             return false;
         // (A canvas drawn on: a change that shows, though in no element's list. Its frames
         // were held to ~10 a second, drawn only when the clock's other changes came.)
-        if (page_->script->takeCanvasDrawn()) shown_changed_ = true;
+        if (page_->script->takeCanvasDrawn()) canvas_drawn_ = true;
         const std::vector<const web::Node*>* changed = page_->script->onlyChangedIn();
         if (shown_changed_ || !changed) return false;
         if (hidden_checked_ > changed->size()) hidden_checked_ = 0;
@@ -1498,7 +1509,7 @@ public:
     }
     // The same, from a frame with only the page's timers to it: not drawn.
     bool changedOnlyHidden() {
-        if (!dirty_ || states_only_ || animate_only_ || paint_only_ || !onlyHiddenChanged()) return false;
+        if (!dirty_ || states_only_ || animate_only_ || paint_only_ || !onlyHiddenChanged() || canvas_drawn_) return false;
         ++perf_.hidden_only;
         dirty_ = false;
         return true;
@@ -5745,7 +5756,7 @@ public:
             return;
         }
         const bool done = page->script->runSome(50);
-        if (dirtied(page)) node_->invalidate(true);
+        if (dirtied(page)) node_->scriptChanged();
         if (!done) {
             XApplication::wakeIn(page->script->waitingForScript() ? 16 : 0);   // (it wakes us when it comes)
             return;
@@ -5879,7 +5890,7 @@ public:
         page->script->setHidden(hidden_);
         for (const auto& [iframe, child] : node_->framePages())
             if (child->script && !child->live_in) child->script->setHidden(hidden_);
-        if (dirtied(page)) node_->invalidate(true);
+        if (dirtied(page)) node_->scriptChanged();
         if (shown) tabsChanged();
     }
 
@@ -5891,7 +5902,7 @@ public:
         const std::shared_ptr<Page> page = node_->sharedPage();
         if (!page || !page->script) return;
         page->script->resized(width, height);
-        if (dirtied(page)) node_->invalidate(true);
+        if (dirtied(page)) node_->scriptChanged();
     }
 
     void onFrame() {
@@ -5925,7 +5936,7 @@ public:
             if (Page* page = node_->page(); page && page->script) {
                 for (const web::Animator::Event& e : events)
                     page->script->animationEvent(const_cast<web::Node*>(e.node), e.type, e.name, e.elapsed, e.pseudo);
-                if (dirtied(page)) node_->invalidate(true);
+                if (dirtied(page)) node_->scriptChanged();
             }
         // Frames' scripts: some more of those starting, and the timers of the rest.
         for (const auto& [iframe, child] : node_->framePages()) {
@@ -5961,7 +5972,7 @@ public:
                     frame_scripts_ms_ = 0.75 * frame_scripts_ms_ + 0.25 * took;
                 }
             }
-            if (dirtied(page)) node_->invalidate(true);
+            if (dirtied(page)) node_->scriptChanged();
             node_->noteFrames(*page);
             if (const auto due = page->script->dueIn())
                 XApplication::wakeIn(std::max(*due, page->script->framesDue() ? std::max(0.0, node_->drawIn() - lead) : 0.0));
@@ -6456,7 +6467,7 @@ private:
                 const std::shared_ptr<Page> in = node_->liveFrameFor(*raw, n);
                 return in ? node_->frameRectOf(in.get(), n) : std::nullopt;
             }
-            if (raw->script && dirtied(raw)) node_->invalidate(true);
+            if (raw->script && dirtied(raw)) node_->scriptChanged();
             const bool changed = node_->takeUnasked();
             if (changed || node_->layoutStale() || node_->stale()) node_->refreshForScript();
             if (const web::ElementBox* b = node_->boxOf(n)) {
@@ -6483,7 +6494,7 @@ private:
                 const std::shared_ptr<Page> in = node_->liveFrameFor(*raw, n);
                 return in ? node_->frameTextRectsOf(in.get(), n) : std::vector<web::ElementRect>{};
             }
-            if (raw->script && dirtied(raw)) node_->invalidate(true);
+            if (raw->script && dirtied(raw)) node_->scriptChanged();
             const bool changed = node_->takeUnasked();
             if (changed || node_->layoutStale() || node_->stale()) node_->refreshForScript();
             node_->paintForScript();
@@ -6495,7 +6506,7 @@ private:
                 return in ? node_->frameComputedStyle(in.get(), n) : nullptr;
             }
             // Styled again, not laid out: styles are all it asks about.
-            if (raw->script && dirtied(raw)) node_->invalidate(true);
+            if (raw->script && dirtied(raw)) node_->scriptChanged();
             const bool changed = node_->takeUnasked();
             if (changed || node_->stale()) node_->restyleForScript();
             return node_->computedStyleShared(n);
@@ -6505,7 +6516,7 @@ private:
                 const std::shared_ptr<Page> in = node_->liveFrameFor(*raw, n);
                 return in ? node_->frameComputedValue(in.get(), n, name) : std::nullopt;
             }
-            if (raw->script && dirtied(raw)) node_->invalidate(true);
+            if (raw->script && dirtied(raw)) node_->scriptChanged();
             const bool changed = node_->takeUnasked();
             return node_->computedValueForScript(n, name, changed);
         };
@@ -6532,7 +6543,7 @@ private:
                 // Here or given up on already: say so now (the loader won't again).
                 if (p->images.count(url) || p->failed_images.count(url)) {
                     p->script->imageLoaded(url, p->images.count(url) > 0);
-                    if (dirtied(p)) node_->invalidate(true);
+                    if (dirtied(p)) node_->scriptChanged();
                     return;
                 }
                 loadImages(p, {url}, generation_.load());
@@ -6647,7 +6658,7 @@ private:
                             if (body) p->scripts[url] = *body;
                             p->coming_scripts.erase(url);
                             done(body);
-                            if (dirtied(p)) node_->invalidate(true);
+                            if (dirtied(p)) node_->scriptChanged();
                         });
                     }).detach();
                     return;
@@ -6672,7 +6683,7 @@ private:
                     if (!p || !p->script) return;   // the page is gone
                     if (body) p->scripts[url] = *body;
                     done(body);
-                    if (dirtied(p)) node_->invalidate(true);
+                    if (dirtied(p)) node_->scriptChanged();
                 });
             }).detach();
         };
@@ -6840,7 +6851,7 @@ private:
                     std::shared_ptr<Page> p = weak.lock();
                     if (!p || !p->script) return;
                     done(r);
-                    if (dirtied(p)) node_->invalidate(true);
+                    if (dirtied(p)) node_->scriptChanged();
                 });
             }).detach();
         };
@@ -6904,7 +6915,7 @@ private:
                     std::shared_ptr<Page> p = weak.lock();
                     if (!p || !p->script) return;
                     event(std::move(e));
-                    if (dirtied(p)) node_->invalidate(true);
+                    if (dirtied(p)) node_->scriptChanged();
                 });
             };
             std::thread([st, url, origin, protocols, deliver, debug] {
@@ -6995,7 +7006,7 @@ private:
                     Page* top = node_->page();
                     if (!top || !top->script || !originAllows(target, top->url)) return;
                     top->script->receiveMessage(m, from, nullptr);
-                    if (dirtied(top)) node_->invalidate(true);
+                    if (dirtied(top)) node_->scriptChanged();
                 });
             };
             host.post_to_parent = [this, weak = std::weak_ptr<Page>(page), from = webOrigin(page->url)](std::shared_ptr<const web::CrossMessage> m, const std::string& target) {
@@ -7009,7 +7020,7 @@ private:
                                      iframe && top && top->script && originAllows(target, top->url) ? "" : ", not delivered");
                     if (!iframe || !top || !top->script || !originAllows(target, top->url)) return;
                     top->script->receiveMessage(m, from, iframe);
-                    if (dirtied(top)) node_->invalidate(true);
+                    if (dirtied(top)) node_->scriptChanged();
                 });
             };
             // Its page's other frames by their names (<iframe name>), and a message to one:
@@ -7091,7 +7102,7 @@ private:
             if (it == raw->scripts.end()) return std::nullopt;
             return it->second;
         });
-        if (dirtied(page)) node_->invalidate(true);
+        if (dirtied(page)) node_->scriptChanged();
     }
 
     // What a <video> plays: its src, or the first <source> of a kind we play.
@@ -7347,7 +7358,7 @@ private:
                 if (asked) p->script->mediaEvent(const_cast<web::Node*>(n), "playing");
                 else if (n->attr("autoplay")) p->script->mediaEvent(const_cast<web::Node*>(n), "autoplay");
             }
-            if (p->script && dirtied(p)) node_->invalidate(true);
+            if (p->script && dirtied(p)) node_->scriptChanged();
         });
     }
 
@@ -7416,13 +7427,13 @@ private:
         }
         if (resized && p->script) {
             p->script->mediaEvent(const_cast<web::Node*>(n), "resize");
-            if (dirtied(p)) node_->invalidate(true);
+            if (dirtied(p)) node_->scriptChanged();
         }
         const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
         if (p->script && v->decoder->playing() && now - v->time_said >= 0.25) {
             v->time_said = now;
             p->script->mediaEvent(const_cast<web::Node*>(n), "timeupdate");
-            if (dirtied(p)) node_->invalidate(true);
+            if (dirtied(p)) node_->scriptChanged();
         }
     }
 

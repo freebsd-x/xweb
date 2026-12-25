@@ -2116,6 +2116,56 @@ TEST(Keep, MovedBoxesInClipsPaintedAlone) {
     }
 }
 
+// What's hidden (visibility: hidden) draws nothing, and slides all the same (11st.co.kr's
+// countdowns, the digits of those not shown rolling too): nothing painted again for it, but
+// where it is now is known. One that shows, sliding with it, is painted.
+TEST(Keep, HiddenBoxesMovedPaintNothing) {
+    auto doc = parseHtml("<!doctype html><style>.roll{display:block;width:20px;will-change:transform} .roll b{display:block;height:40px}</style>"
+                         "<body><p>12 34</p><div style='visibility:hidden'><span class=roll><b>1</b><b>2</b></span></div>"
+                         "<div style='visibility:hidden'><span class=roll><b>1</b><b>2</b></span></div>"
+                         "<div><span class=roll><b>1</b><b>2</b></span></div></body>");
+    std::vector<Node*> rolls;
+    std::vector<Node*> todo{doc->root()};
+    while (!todo.empty()) {
+        Node* n = todo.back();
+        todo.pop_back();
+        if (const std::string* v = n->attr("class"); v && *v == "roll") rolls.push_back(n);
+        for (size_t i = n->children.size(); i-- > 0;) todo.push_back(n->children[i]);
+    }
+    ASSERT_EQ(rolls.size(), 3u);
+    for (Node* r : rolls) r->attrs.push_back({"style", "transform:translateY(0px)"});
+    LayoutState state;
+    FixedText text;
+    auto styles = std::make_unique<StyledDocument>(*doc, css::MediaContext{400, 300}, StyledDocument::SheetLoader{}, StyledDocument::ChMeasure{}, nullptr, nullptr);
+    PageLayout page = layoutPage(*doc, *styles, text, nullptr, 400, 300, nullptr, &state);
+    for (int step = 1; step <= 6; ++step) {
+        const size_t moving = step <= 3 ? 2 : 3;   // (the hidden ones; then the one shown too)
+        std::vector<StyleChange> changed;
+        for (size_t i = 0; i < moving; ++i) {
+            rolls[i]->attrs.back().value = "transform:translateY(-" + std::to_string(step * 6) + "px)";
+            changed.push_back({rolls[i], 0});
+        }
+        auto next = std::make_unique<StyledDocument>(*doc, css::MediaContext{400, 300}, StyledDocument::SheetLoader{}, StyledDocument::ChMeasure{}, nullptr, styles.get());
+        std::optional<PageLayout> a = repaintPage(*doc, *next, text, nullptr, 400, 300, nullptr, state, &page, false, step % 2 ? &changed : nullptr);
+        ASSERT_TRUE(a) << step;
+        EXPECT_TRUE(a->patched) << step;
+        EXPECT_EQ(a->patched_ops.size(), moving - 2) << step;
+        styles = std::move(next);
+        const PageLayout b = layoutPage(*doc, *styles, text, nullptr, 400, 300);
+        ASSERT_EQ(a->ops.size(), b.ops.size()) << step;
+        for (size_t i = 0; i < b.ops.size(); ++i) {
+            EXPECT_EQ(a->ops[i].text, b.ops[i].text) << step << " op " << i;
+            EXPECT_NEAR(a->ops[i].y, b.ops[i].y, 0.01) << step << " op " << i;
+        }
+        ASSERT_EQ(a->boxes.size(), b.boxes.size()) << step;
+        for (size_t i = 0; i < b.boxes.size(); ++i) {
+            EXPECT_EQ(a->boxes[i].node, b.boxes[i].node) << step << " box " << i;
+            EXPECT_NEAR(a->boxes[i].y, b.boxes[i].y, 0.01) << step << " box " << i;
+        }
+        page = std::move(*a);
+    }
+}
+
 // Boxes kept whole aren't gone through again when the page is laid out: what's known of
 // those in them (where each is held, what it's in, its turn in painting) still stands, when
 // boxes come before them and go, and one of them alone is painted again.

@@ -276,8 +276,6 @@ public:
     [[nodiscard]] const std::vector<const Node*>* onlyStyleAttributes() const;
     // The elements changed in since the changes were last taken (their attributes, the text
     // right in them, which elements are in them), when that's all that has changed.
-    // Whether a canvas has been drawn on since this was last asked (not a change in any
-    // element, but one that shows).
     // A blob: URL's bytes and MIME type, if the page made one of a Blob it hasn't revoked
     // (for an <img> of one: its bytes only the page has).
     bool blobBytes(const std::string& url, std::string& bytes, std::string& type);
@@ -289,7 +287,11 @@ public:
     // How many times any of those has been changed; and whether a node is in one.
     [[nodiscard]] uint64_t frameChanges() const;
     [[nodiscard]] bool inFrame(const Node* n) const;
+    // Whether a canvas has been drawn on since this was last asked (not a change in any
+    // element, but one that shows).
     bool takeCanvasDrawn();
+    // Whether anything has changed since the changes were last taken, but what canvases show.
+    [[nodiscard]] bool changedElements() const;
     [[nodiscard]] const std::vector<const Node*>* onlyChangedIn() const;
     // The same, without forgetting it (a script asking where something is now).
     [[nodiscard]] bool dirty() const;

@@ -167,6 +167,7 @@ struct Box {
     mutable float slid_px = 0, slid_py = 0, slid_opacity = 1, slid_parent_w = -1;
     mutable float slid_cb[4] = {0, 0, 0, 0};   // (its containing block: x, y, w, h)
     mutable bool slid = false;
+    mutable bool slid_drew = true;   // (false: it and all in it drew nothing: visibility: hidden)
     // And the clips it was inside, if it's a stacking context (what moves is): what's
     // positioned in it opens them again, painted after the rest.
     mutable std::shared_ptr<const ClipsAround> slid_clips;
@@ -6390,6 +6391,7 @@ private:
             }
         }
         b.slid = !transformed;
+        b.slid_drew = run.ops_n > 0;
         if (!transformed) {
             b.slid_px = parent_x;
             b.slid_py = parent_y;
@@ -7257,6 +7259,7 @@ bool Layouter::patchMoved(PageLayout& page, const std::vector<const Box*>& boxes
         std::vector<ElementBox> places;   // it and what's in it
         size_t places_at = 0;   // (slid: where they are in the page, in order)
         bool slid = false;
+        bool nothing = false;   // (no ops: from and to mean nothing)
     };
     std::vector<Run> runs;
     for (const Box* b : boxes) {
@@ -7305,9 +7308,12 @@ bool Layouter::patchMoved(PageLayout& page, const std::vector<const Box*>& boxes
                 cb_clip_depth_ = around->cb_depth;
                 if (b->tf_inside) transform_clips_.push_back(around->outside);
             }
+            const bool drew = b->slid_drew;
             paint(*b, b->slid_px, b->slid_py, Rect{b->slid_cb[0], b->slid_cb[1], b->slid_cb[2], b->slid_cb[3]}, b->slid_opacity, b->slid_parent_w);
             transformed = b->slid;   // (painted with no transform still)
             b->slid = true;
+            b->slid_drew = drew;     // (what the page has, till this is in it: then the same)
+            r.nothing = !drew && fresh.ops.empty();
         } else {
             const float x = b->tf_x, y = b->tf_y;
             transformed = beginTransform(*b, x, y);
@@ -7361,10 +7367,14 @@ bool Layouter::patchMoved(PageLayout& page, const std::vector<const Box*>& boxes
                     }
                 return found;
             };
-            const std::optional<size_t> ops_at = onePlace(fresh.ops.size(), page.ops.size(), sameOps);
-            if (!ops_at) return no("its ops not found once");
-            r.from = *ops_at;
-            r.to = *ops_at + fresh.ops.size() - 1;
+            // (Nothing drawn, before or now: only where it is has changed. 11st.co.kr's hidden
+            // countdowns had all the page painted again for each frame of their rolling digits.)
+            if (!r.nothing) {
+                const std::optional<size_t> ops_at = onePlace(fresh.ops.size(), page.ops.size(), sameOps);
+                if (!ops_at) return no("its ops not found once");
+                r.from = *ops_at;
+                r.to = *ops_at + fresh.ops.size() - 1;
+            }
             if (!fresh.boxes.empty()) {
                 const std::optional<size_t> boxes_at = onePlace(fresh.boxes.size(), page.boxes.size(), sameBoxes);
                 if (!boxes_at) return no("its places not found once");
@@ -7375,8 +7385,8 @@ bool Layouter::patchMoved(PageLayout& page, const std::vector<const Box*>& boxes
         // each line in, text and all: the whole page was painted again for each of its
         // frames): only if that's the same ops as before, where and how faint aside. Anything
         // else (a positioned box in it painted elsewhere, a picture come) paints the page.
-        const bool holds = slid || !b->kids.empty() || !b->fragments.empty();
-        if (!holds && fresh.boxes.size() > 1) return no("more than it painted");
+        const bool holds = !r.nothing && (slid || !b->kids.empty() || !b->fragments.empty());
+        if (!holds && !r.nothing && fresh.boxes.size() > 1) return no("more than it painted");
         if (holds && fresh.ops.size() != r.to - r.from + 1) return no("what it paints now is otherwise");
         for (size_t i = 0; holds && i < fresh.ops.size(); ++i) {
             const PaintOp &a = fresh.ops[i], &was = page.ops[r.from + i];
@@ -7386,8 +7396,9 @@ bool Layouter::patchMoved(PageLayout& page, const std::vector<const Box*>& boxes
         r.ops = std::move(fresh.ops);
         runs.push_back(std::move(r));
     }
-    std::sort(runs.begin(), runs.end(), [](const Run& a, const Run& b) { return a.from > b.from; });
-    for (size_t i = 1; i < runs.size(); ++i)
+    // (Those with no ops last, out of the way.)
+    std::sort(runs.begin(), runs.end(), [](const Run& a, const Run& b) { return a.nothing != b.nothing ? b.nothing : a.from > b.from; });
+    for (size_t i = 1; i < runs.size() && !runs[i].nothing; ++i)
         if (runs[i].to >= runs[i - 1].from) return no("one inside another");   // (one inside another: can't be)
     // Their places: each the one recorded for that box, as it was laid out.
     std::vector<std::pair<size_t, ElementBox>> places;
@@ -7411,6 +7422,7 @@ bool Layouter::patchMoved(PageLayout& page, const std::vector<const Box*>& boxes
     }
     bool any_slid = false;
     for (Run& r : runs) {
+        if (r.nothing) continue;
         any_slid = any_slid || r.slid;
         if (r.ops.size() == r.to - r.from + 1) {
             std::move(r.ops.begin(), r.ops.end(), page.ops.begin() + static_cast<ptrdiff_t>(r.from));
