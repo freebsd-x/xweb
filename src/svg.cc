@@ -618,6 +618,97 @@ private:
     // blend, drop shadow: shadows and glows (freebsd.org's beastie's blurred shadow and
     // highlight; the shadows Figma writes, comic.naver.com's round buttons').
     std::optional<Canvas> filtered(const Node* f, const Canvas& source, const Matrix& m) const {
+        // Where nothing's drawn nothing comes of most filters, further off than they reach:
+        // only the rest is worked on (11st.co.kr's sheet of icons has four with shadows, 25
+        // pixels each, and all 435x404 of it was blurred for every step of each: 150 ms).
+        if (const auto reach = filterReach(f, m)) {
+            std::array<int, 4> box = source.covered().box;
+            if (box[2] <= box[0]) return std::nullopt;   // (nothing drawn, nothing made)
+            const int w = static_cast<int>(source.width()), h = static_cast<int>(source.height());
+            box = {std::max(0, box[0] - reach->first), std::max(0, box[1] - reach->second), std::min(w, box[2] + reach->first), std::min(h, box[3] + reach->second)};
+            if (static_cast<int64_t>(box[2] - box[0]) * (box[3] - box[1]) < static_cast<int64_t>(w) * h * 3 / 4) {
+                const auto part = filteredWhole(f, source.cropped(box), m);
+                if (!part) return std::nullopt;
+                Canvas out(source.width(), source.height());
+                out.put(*part, box[0], box[1]);
+                return out;
+            }
+        }
+        return filteredWhole(f, source, m);
+    }
+    static void twoNumbers(const std::string* v, float& a, float& b) {
+        a = b = 0;
+        if (!v) return;
+        char* end = nullptr;
+        a = std::strtof(v->c_str(), &end);
+        while (end && (*end == ' ' || *end == ',')) ++end;
+        b = end && *end ? std::strtof(end, nullptr) : a;
+    }
+    // How far, across and down, what a filter makes can be from what it's given; null when
+    // it makes something everywhere (a flood seen, a matrix adding alpha), or can't be told.
+    std::optional<std::pair<int, int>> filterReach(const Node* f, const Matrix& m) const {
+        constexpr int64_t kMost = 1 << 20;
+        const float scale_x = std::hypot(m.a, m.b), scale_y = std::hypot(m.c, m.d);
+        int64_t across = 0, down = 0;
+        std::map<std::string, bool> named;   // whether each result is everywhere
+        bool last = false;
+        const auto everywhere = [&](const Node* p, const char* attr) {
+            const std::string* in = p->attr(attr);
+            if (!in || in->empty()) return last;
+            const auto it = named.find(*in);
+            return it != named.end() && it->second;   // (one there isn't: the filter's given up)
+        };
+        const auto moved = [&](float dx, float dy) {
+            across += std::min<int64_t>(kMost, std::llabs(std::llround(std::clamp(m.a * dx + m.c * dy, -1e6f, 1e6f))));
+            down += std::min<int64_t>(kMost, std::llabs(std::llround(std::clamp(m.b * dx + m.d * dy, -1e6f, 1e6f))));
+        };
+        const auto blurred = [&](float sx, float sy) {
+            across += Canvas::blurReach(sx * scale_x);
+            down += Canvas::blurReach(sy * scale_y);
+        };
+        const auto alpha = [&](const Node* p) {
+            Color c{0, 0, 0, 255};
+            if (const std::string* fc = p->attr("flood-color")) (void)parseColor(css::tokenize(*fc), Color{0, 0, 0, 255}, c);
+            return c.a > 0 && lengthAttr(p, "flood-opacity", 1).value_or(1) > 0;
+        };
+        for (const Node* p : f->children) {
+            if (!p->isElement() || p->ns != Namespace::Svg) continue;
+            bool out = false;
+            if (p->name == "feGaussianBlur" || p->name == "feOffset" || p->name == "feDropShadow") {
+                // (What's everywhere has edges to move or blur: the canvas's own.)
+                if (everywhere(p, "in")) return std::nullopt;
+                float sx = 0, sy = 0;
+                const bool shadow = p->name == "feDropShadow";
+                if (shadow) sx = sy = 2;
+                if (const std::string* sd = p->attr("stdDeviation"); sd && p->name != "feOffset") twoNumbers(sd, sx, sy);
+                blurred(sx, sy);
+                if (p->name != "feGaussianBlur") moved(lengthAttr(p, "dx", 0).value_or(shadow ? 2.0f : 0.0f), lengthAttr(p, "dy", 0).value_or(shadow ? 2.0f : 0.0f));
+            } else if (p->name == "feFlood") {
+                out = alpha(p);
+            } else if (p->name == "feColorMatrix") {
+                const auto matrix = colorMatrixOf(p);
+                if (!matrix) return std::nullopt;
+                out = everywhere(p, "in") || (*matrix)[19] > 0;
+            } else if (p->name == "feComposite") {
+                const bool a = everywhere(p, "in"), b = everywhere(p, "in2");
+                const std::string* op = p->attr("operator");
+                out = !op || *op == "over" ? a || b : *op == "in" ? a && b : *op == "atop" ? b : a;
+            } else if (p->name == "feBlend") {
+                out = everywhere(p, "in") || everywhere(p, "in2");
+            } else if (p->name == "feMerge") {
+                for (const Node* k : p->children)
+                    if (k->isElement() && k->name == "feMergeNode" && everywhere(k, "in")) out = true;
+            } else {
+                return std::nullopt;
+            }
+            if (across > kMost || down > kMost) return std::nullopt;
+            if (const std::string* r = p->attr("result"); r && !r->empty()) named[*r] = out;
+            last = out;
+        }
+        if (last) return std::nullopt;
+        return std::pair{static_cast<int>(across), static_cast<int>(down)};
+    }
+    std::optional<Canvas> filteredWhole(const Node* f, const Canvas& source, const Matrix& m) const {
         if (const std::string* u = f->attr("primitiveUnits"); u && *u == "objectBoundingBox") return std::nullopt;
         const float scale_x = std::hypot(m.a, m.b), scale_y = std::hypot(m.c, m.d);
         std::map<std::string, Canvas> named;
@@ -637,14 +728,6 @@ private:
             if (const auto it = named.find(*in); it != named.end()) return it->second;
             return std::nullopt;   // (BackgroundImage, FillPaint, a name not made yet)
         };
-        const auto numbers = [](const std::string* v, float& a, float& b) {
-            a = b = 0;
-            if (!v) return;
-            char* end = nullptr;
-            a = std::strtof(v->c_str(), &end);
-            while (end && (*end == ' ' || *end == ',')) ++end;
-            b = end && *end ? std::strtof(end, nullptr) : a;
-        };
         int primitives = 0;
         for (const Node* p : f->children) {
             if (!p->isElement() || p->ns != Namespace::Svg) continue;
@@ -654,7 +737,7 @@ private:
                 out = input(p, "in");
                 if (!out) return std::nullopt;
                 float sx, sy;
-                numbers(p->attr("stdDeviation"), sx, sy);
+                twoNumbers(p->attr("stdDeviation"), sx, sy);
                 out->gaussianBlur(sx * scale_x, sy * scale_y);
             } else if (p->name == "feOffset") {
                 out = input(p, "in");
@@ -703,7 +786,7 @@ private:
                 const auto in = input(p, "in");
                 if (!in) return std::nullopt;
                 float sx = 2, sy = 2;
-                if (const std::string* sd = p->attr("stdDeviation")) numbers(sd, sx, sy);
+                if (const std::string* sd = p->attr("stdDeviation")) twoNumbers(sd, sx, sy);
                 const float dx = lengthAttr(p, "dx", 0).value_or(2), dy = lengthAttr(p, "dy", 0).value_or(2);
                 Canvas shape = *in;
                 shape.gaussianBlur(sx * scale_x, sy * scale_y);
@@ -843,15 +926,21 @@ private:
         const bool layered = (clip || masked || filter || (container && opacity < 1) || blend != BlendMode::Normal) && layers_ < kMaxLayerDepth;
         if (layered) {
             ++layers_;
-            Canvas layer(into.width(), into.height());
+            Canvas layer = blank();
             drawElement(n, s, depth, layer, apart ? 1.0f : opacity);
             // (Filtered first, then clipped, masked, faded: as the spec orders them.)
             if (filter)
                 if (auto made = filtered(filter, layer, s.m)) layer = std::move(*made);
             std::optional<Canvas> mask;
             if (clip) mask = clipCoverage(clip, s, depth);
-            if (masked) mask = maskCoverage(masked, s, depth, mask ? &*mask : nullptr);
+            if (masked) {
+                Canvas through = maskCoverage(masked, s, depth, mask ? &*mask : nullptr);
+                if (mask) done(std::move(*mask));
+                mask = std::move(through);
+            }
             into.composite(layer, apart ? opacity : 1.0f, mask ? &*mask : nullptr, blend);
+            done(std::move(layer));
+            if (mask) done(std::move(*mask));
             --layers_;
             return;
         }
@@ -1170,7 +1259,7 @@ private:
         ms.vp_w = s.vp_w;
         ms.vp_h = s.vp_h;
         apply(mask, ms);
-        Canvas drawn(canvas_.width(), canvas_.height());
+        Canvas drawn = blank();
         active_.insert(mask);
         children(mask, ms, depth + 1, drawn);
         active_.erase(mask);
@@ -1182,19 +1271,13 @@ private:
                 const size_t v = css->find_first_not_of(' ', at + 10);
                 alpha = v != std::string::npos && css->compare(v, 5, "alpha") == 0;
             }
-        const std::vector<float>& px = drawn.pixels();
-        std::vector<float> cover(px.size() / 4);
-        for (size_t i = 0; i < cover.size(); ++i) {
-            cover[i] = alpha ? px[i * 4 + 3] : 0.2126f * px[i * 4] + 0.7152f * px[i * 4 + 1] + 0.0722f * px[i * 4 + 2];
-            if (clip) cover[i] *= clip->pixels()[i * 4 + 3];
-        }
-        return Canvas::fromAlpha(canvas_.width(), canvas_.height(), cover);
+        drawn.toMask(!alpha, clip);
+        return drawn;
     }
 
     Canvas clipCoverage(const Node* clip, const State& s, int depth) {
         Matrix m = s.m;
         if (const std::string* t = clip->attr("transform")) m = m.after(parseTransform(*t));
-        Canvas mask(canvas_.width(), canvas_.height());
         Contours all;
         bool even_odd = false;
         for (const Node* c : clip->children) {
@@ -1217,10 +1300,27 @@ private:
                 all.push_back(std::move(out));
             }
         }
-        return Canvas::coverage(canvas_.width(), canvas_.height(), all, even_odd);
+        Canvas mask = blank();
+        mask.cover(all, even_odd);
+        return mask;
+    }
+
+    // A canvas of the picture's size with nothing in it, and one done with, for the next: each
+    // clip, mask and faded group has some, and most of their time went to getting the memory
+    // (11st.co.kr's sheet of icons: 40 of them, 3 MB each).
+    Canvas blank() {
+        if (spare_.empty()) return Canvas(canvas_.width(), canvas_.height());
+        Canvas c = std::move(spare_.back());
+        spare_.pop_back();
+        c.clear();
+        return c;
+    }
+    void done(Canvas&& c) {
+        if (spare_.size() < 4 && c.width() == canvas_.width() && c.height() == canvas_.height()) spare_.push_back(std::move(c));
     }
 
     Canvas& canvas_;
+    std::vector<Canvas> spare_;
     const StyledDocument* styles_;
     std::unordered_map<std::string, const Node*> ids_;
     std::set<const Node*> active_;

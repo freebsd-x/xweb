@@ -20,6 +20,7 @@ namespace {
 
 struct Px {
     int r, g, b, a;
+    bool operator==(const Px&) const = default;
 };
 
 Px at(const Raster& r, uint32_t x, uint32_t y) {
@@ -401,6 +402,35 @@ TEST(Svg, ShapesViewBoxAndCurrentColor) {
     EXPECT_EQ(at(r, 10, 10).a, 0);
     EXPECT_EQ(at(r, 15, 10).a, 255);   // the circle, in black: no colour was given
     EXPECT_EQ(at(r, 15, 10).r, 0);
+}
+
+// A filter works on what's drawn and as far as it reaches; one that makes something
+// everywhere still does, and one kept by what's drawn (a flood `in` it) only there.
+TEST(Paint, SvgFiltersReach) {
+    const auto with = [](const char* filter) {
+        return svgOf(std::string("<svg xmlns='http://www.w3.org/2000/svg' width='200' height='100'><defs><filter id='f'>") + filter +
+                         "</filter></defs><rect x='20' y='20' width='10' height='10' fill='#00f' filter='url(#f)'/><rect x='150' y='50' width='10' height='10' fill='#0f0'/></svg>",
+                     200, 100);
+    };
+    Raster r = with("<feDropShadow dx='30' dy='40' stdDeviation='0' flood-color='#f00'/>");
+    EXPECT_EQ(at(r, 25, 25), (Px{0, 0, 255, 255}));
+    EXPECT_EQ(at(r, 55, 65), (Px{255, 0, 0, 255}));   // (far from what's drawn)
+    EXPECT_EQ(at(r, 45, 65).a, 0);
+    EXPECT_EQ(at(r, 155, 55), (Px{0, 255, 0, 255}));
+    r = with("<feGaussianBlur stdDeviation='4'/>");
+    EXPECT_GT(at(r, 25, 12).a, 0);
+    EXPECT_GT(at(r, 17, 25).a, 0);
+    EXPECT_EQ(at(r, 60, 25).a, 0);
+    r = with("<feFlood flood-color='#f00' result='x'/><feMerge><feMergeNode in='x'/><feMergeNode in='SourceGraphic'/></feMerge>");
+    EXPECT_EQ(at(r, 190, 5), (Px{255, 0, 0, 255}));
+    EXPECT_EQ(at(r, 25, 25), (Px{0, 0, 255, 255}));
+    r = with("<feFlood flood-color='#f00'/><feComposite in2='SourceAlpha' operator='in'/><feOffset dx='5'/>");
+    EXPECT_EQ(at(r, 32, 25), (Px{255, 0, 0, 255}));
+    EXPECT_EQ(at(r, 190, 5).a, 0);
+    r = with("<feColorMatrix values='1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 1 .5'/>");
+    EXPECT_NEAR(at(r, 190, 5).a, 128, 1);
+    r = with("<feOffset dx='-60'/><feOffset dx='60'/>");   // (off the edge and back: gone)
+    EXPECT_EQ(at(r, 25, 25).a, 0);
 }
 
 // An image's own opacity on its <svg> fades all of it (htmx.org's topo.svg at .022).
