@@ -50,10 +50,10 @@ libxweb = static_library('xweb',
   'src/js/bigint_builtins.cc',
   include_directories : xweb_inc,
   # WebGL's headers only: libEGL is opened at run time (script_webgl.cc).
-  dependencies : [egl_dep.partial_dependency(compile_args : true), glesv2_dep.partial_dependency(compile_args : true)],
+  dependencies : [xraster_dep, egl_dep.partial_dependency(compile_args : true), glesv2_dep.partial_dependency(compile_args : true)],
 )
 
-xweb_dep = declare_dependency(link_with : libxweb, include_directories : xweb_inc, dependencies : [libcrypto_dep, dependency('zlib')])
+xweb_dep = declare_dependency(link_with : libxweb, include_directories : xweb_inc, dependencies : [xraster_dep, libcrypto_dep, dependency('zlib')])
 
 # Runs scripts on our JavaScript engine.
 xjs = executable('xjs', 'tools/xjs.cc', dependencies : [xweb_dep])

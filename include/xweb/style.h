@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "xrender/raster.h"
 #include "xweb/animation.h"
 #include "xweb/css.h"
 #include "xweb/dom.h"
@@ -22,11 +23,7 @@
 
 namespace fbx::xweb {
 
-struct Color {
-    uint8_t r = 0, g = 0, b = 0, a = 255;
-    [[nodiscard]] bool visible() const noexcept { return a != 0; }
-    bool operator==(const Color&) const = default;
-};
+using raster::Color;   // (straight RGBA bytes: the rasterizer's)
 
 // A length as computed: pixels plus a share of what percentages resolve against
 // (so calc(100% - 20px) needs nothing more), or auto.
@@ -282,10 +279,7 @@ class StyledDocument;
 [[nodiscard]] bool showsAsBefore(const std::vector<const Node*>& roots, const StyledDocument& before, const StyledDocument& now);
 
 // The ways of putting a layer over what's behind it (CSS Compositing's blend modes).
-enum class BlendMode : uint8_t {
-    Normal, Multiply, Screen, Overlay, Darken, Lighten, ColorDodge, ColorBurn, HardLight, SoftLight,
-    Difference, Exclusion, Hue, Saturation, Color, Luminosity, PlusLighter
-};
+using raster::BlendMode;
 [[nodiscard]] std::optional<BlendMode> blendModeNamed(std::string_view name);
 
 // The pointer's shapes, numbered as the desktop does (xkit's CursorShape); none: not shown.
