@@ -2543,6 +2543,7 @@ jit::Caches jitCaches(const VmCode& code) {
     c.set = code.set_cache.data();
     c.sets = code.set_cache.size();
     c.set_first = code.set_nodes.first;
+    c.tries = !code.handlers.empty();
     c.lengths.resize(code.get_cache.size());
     uint32_t reg = kNone;   // the last register a charCodeAt was read into
     for (const uint32_t pc : code.starts) {

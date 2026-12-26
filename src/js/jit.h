@@ -149,6 +149,7 @@ struct Caches {
     size_t sets = 0;
     uint32_t set_first = 0;
     std::vector<Direct> direct = {};   // its direct calls
+    bool tries = false;                // it has a try: anything may be read where an error lands
 };
 
 // A call whose function has always been the same small one that works on its registers

@@ -321,7 +321,7 @@ public:
         for (size_t i = 0; i < starts_.size(); ++i) {
             const uint32_t pc = starts_[i];
             index_ = static_cast<uint32_t>(i);
-            if (leader_[pc]) flush();
+            if (leader_[pc]) flushBefore(i);
             settle(pc);
             arrive(pc);
             at[pc] = static_cast<int32_t>(a_.pos());
@@ -349,11 +349,11 @@ public:
                     if (!releases_here_.empty() || anyPending(before_)) l.before = before_;
                 }
                 if (!keeps_) {
-                    flush();
+                    flushBefore(i + 1);
                     known_.clear();
                 }
             } else {
-                flush();
+                flushBefore(i);
                 known_.clear();
                 exitTo(pc);
                 // (A throw is the interpreter's as a return is the caller's: the call stops there
@@ -614,12 +614,19 @@ private:
         a_.cvtsi2sd64(XMM0, k.g);
         a_.storeX(RBX, reg(k.reg), XMM0);
     }
-    void flush() {
+    // (What nothing reads any more isn't written at all: its register keeps the plain value
+    // it had. Most of what a hash works out is read once: 11st.co.kr's spent half its time
+    // writing the rest.)
+    void letGo(Known& k, size_t i) {
+        k.pending = false;
+        if (wanted(k.reg, i)) return write(k);
+        k.g = k.x = -1;
+        k.bits = 0;
+        k.number = false;
+    }
+    void flushBefore(size_t i) {
         for (Known& k : known_)
-            if (k.pending) {
-                write(k);
-                k.pending = false;
-            }
+            if (k.pending) letGo(k, i);
     }
     void flush(uint32_t r) {
         if (Known* k = known(r); k && k->pending) {
@@ -654,18 +661,140 @@ private:
     static constexpr int kMostPending = static_cast<int>(7) - 3;
     void settle(uint32_t pc) {
         static_assert(std::size(kGprs) == 7);
-        if (!knowsPending(pc)) return flush();
+        if (!knowsPending(pc)) return flushBefore(index_);
         for (uint32_t m = pendingG(); std::popcount(m) > kMostPending; m = pendingG()) {
             uint32_t others = 0;
             for (const int g : kGprs)
                 if (!(m >> g & 1)) others |= 1u << g;
             const int g = furthest(kGprs, others, &Known::g);
             for (Known& k : known_)
-                if (k.g == g && k.pending) {
-                    write(k);
-                    k.pending = false;
-                }
+                if (k.g == g && k.pending) letGo(k, index_);
         }
+    }
+
+    // ── What's still read ──
+
+    // What an instruction does with the function's registers: those it reads (up to three,
+    // and `count` from `first` on), the one it writes for good, and where it goes on.
+    struct Uses {
+        bool any = true;       // not told here: it may read any of them
+        bool on = true;        // goes on to the next instruction
+        uint32_t def = kNoReg, reads[3] = {kNoReg, kNoReg, kNoReg};
+        uint32_t first = 0, count = 0, to = kNoReg;
+        [[nodiscard]] bool reads_it(uint32_t r) const { return r == reads[0] || r == reads[1] || r == reads[2] || (r >= first && r - first < count); }
+    };
+    static constexpr uint32_t kNoReg = 0xFFFFFFFFu;
+    static Uses usesOf(const uint32_t* o) {
+        Uses u;
+        u.any = false;
+        const Opc k = static_cast<Opc>(o[0]);
+        const auto takes = [&](uint32_t a, uint32_t b = kNoReg, uint32_t c = kNoReg) { u.reads[0] = a, u.reads[1] = b, u.reads[2] = c; };
+        if (k >= OpBAdd && k <= OpBNe) return u.def = o[1], takes(o[2], o[3]), u;
+        if (k >= OpIAdd && k <= OpIMod) return u.def = o[1], takes(o[2]), u;
+        if (k >= OpJRStrictEqT && k <= OpJRGeF) return u.to = o[3], takes(o[1], o[2]), u;
+        if (k >= OpJIStrictEqT && k <= OpJIGeF) return u.to = o[3], takes(o[1]), u;
+        switch (k) {
+            case OpSite: case OpLoop: return u;
+            case OpUndef: case OpNull: case OpTrue: case OpFalse: case OpEmpty: case OpInt: case OpConst: case OpLoadFree: case OpLoadThis: case OpLoadCap:
+                u.def = o[1];
+                return u;
+            case OpMov: case OpLoadLex: case OpGetNamed: case OpNot: case OpNeg: case OpPlus: case OpBitNot: case OpToNumeric: case OpInc: case OpDec:
+                u.def = o[1];
+                takes(o[2]);
+                return u;
+            case OpGetElem: u.def = o[1]; takes(o[2], o[3]); return u;
+            case OpSetNamed: takes(o[1], o[3]); return u;
+            case OpSetElem: takes(o[1], o[2], o[3]); return u;
+            case OpAddInPlace: takes(o[1], o[2]); return u;
+            case OpStoreCap: case OpInitCap: takes(o[2]); return u;
+            case OpCall: u.def = o[1]; takes(o[2], o[3]); u.first = o[4]; u.count = o[5]; return u;
+            case OpNew: u.def = o[1]; takes(o[2]); u.first = o[3]; u.count = o[4]; return u;
+            case OpJump: u.to = o[1]; u.on = false; return u;
+            case OpJumpIfTrue: case OpJumpIfFalse: case OpJumpIfNullish: case OpJumpIfNotNullish: case OpJumpIfNull: case OpJumpIfNotNull: case OpJumpIfNotUndef:
+                u.to = o[2];
+                takes(o[1]);
+                return u;
+            case OpReturn: case OpThrow: u.on = false; takes(o[1]); return u;
+            case OpReturnUndef: u.on = false; return u;
+            default: u.any = true; return u;
+        }
+    }
+    // Which registers are read again from where each jump goes: a bit each, `live_words_`
+    // words a place (by instruction, through live_at_). Worked out at the first question,
+    // from the end back till nothing's added.
+    std::vector<uint32_t> live_at_;
+    std::vector<uint64_t> live_;
+    size_t live_words_ = 0;
+    int8_t live_known_ = 0;   // (-1: can't be told, all are)
+    bool findLive() {
+        if (live_known_ != 0) return live_known_ > 0;
+        live_known_ = -1;
+        if (caches_.tries) return false;   // (an error in the middle goes on at the catch)
+        std::vector<Uses> uses;
+        uses.reserve(starts_.size());
+        uint32_t most = 0, places = 0;
+        const auto see = [&](uint32_t r) { if (r != kNoReg) most = std::max(most, r + 1); };
+        live_at_.assign(ops_.size() + 1, 0);
+        for (const uint32_t pc : starts_) {
+            const Uses& u = uses.emplace_back(usesOf(ops_.data() + pc));
+            if (leader_[pc]) live_at_[pc] = places++;
+            if (u.any) continue;
+            see(u.def);
+            for (const uint32_t r : u.reads) see(r);
+            if (u.count) see(u.first + u.count - 1);
+            if (u.to != kNoReg && (u.to >= leader_.size() || !leader_[u.to])) return false;
+        }
+        live_words_ = (most + 63) / 64;
+        if (most > 4096 || live_words_ == 0) return false;
+        live_.assign(places * live_words_, 0);
+        std::vector<uint64_t> now(live_words_);
+        for (int round = 0; round < 12; ++round) {
+            bool grew = false;
+            std::fill(now.begin(), now.end(), ~0ull);   // (past the end: never, but nothing's told there)
+            for (size_t i = starts_.size(); i-- > 0;) {
+                const Uses& u = uses[i];
+                const uint32_t pc = starts_[i];
+                if (u.any) {
+                    std::fill(now.begin(), now.end(), ~0ull);
+                } else {
+                    if (!u.on) std::fill(now.begin(), now.end(), 0);
+                    if (u.to != kNoReg)
+                        for (size_t w = 0; w < live_words_; ++w) now[w] |= live_[live_at_[u.to] * live_words_ + w];
+                    if (u.def != kNoReg) now[u.def / 64] &= ~(1ull << u.def % 64);
+                    const auto add = [&](uint32_t r) { if (r != kNoReg) now[r / 64] |= 1ull << r % 64; };
+                    for (const uint32_t r : u.reads) add(r);
+                    for (uint32_t r = 0; r < u.count; ++r) add(u.first + r);
+                }
+                if (leader_[pc])
+                    for (size_t w = 0; w < live_words_; ++w) {
+                        uint64_t& at = live_[live_at_[pc] * live_words_ + w];
+                        grew |= (now[w] & ~at) != 0;
+                        at |= now[w];
+                    }
+            }
+            if (!grew) {
+                live_known_ = 1;
+                return true;
+            }
+        }
+        return false;
+    }
+    [[nodiscard]] bool liveAt(uint32_t r, uint32_t pc) const {
+        return r / 64 >= live_words_ || (live_[live_at_[pc] * live_words_ + r / 64] >> r % 64 & 1);
+    }
+    // Whether register r may be read by instruction i (its place in starts_) or after it,
+    // before it's written again.
+    bool wanted(uint32_t r, size_t i) {
+        if (!findLive()) return true;
+        for (size_t n = 0; i < starts_.size() && n < 200; ++i, ++n) {
+            const uint32_t pc = starts_[i];
+            if (leader_[pc]) return liveAt(r, pc);
+            const Uses u = usesOf(ops_.data() + pc);
+            if (u.any || u.reads_it(r)) return true;
+            if (u.to != kNoReg && liveAt(r, u.to)) return true;
+            if (u.def == r || !u.on) return false;
+        }
+        return true;
     }
     void begin() {
         before_ = known_;
