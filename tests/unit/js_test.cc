@@ -1781,6 +1781,45 @@ TEST(Js, HotSameBits) {
 })())X"), "all right");
 }
 
+// === of two values that aren't the same bits, answered in place unless both are strings or
+// BigInts: right for each pair of kinds, by which of them are the same (`g`, not by === itself).
+TEST(Js, HotUnequalKinds) {
+    EXPECT_EQ(run(R"X((function () {
+  const o={},y=Symbol(),f=()=>1,long='x'.repeat(40);
+  const v=[[undefined,1],[null,2],[true,3],[false,4],[0,5],[-0,5],[NaN,-1],[NaN,-2],[1,6],[1.5,7],['',8],['ab'+String(1),9],['ab'+String(1),9],['zz',10],
+    [o,11],[{},12],[[],13],[y,14],[Symbol(),15],[10n,16],[BigInt('10'),16],[11n,17],[f,18],[long,19],['x'.repeat(39)+'x',19],['1',20]];
+  function eq(a,b){let r=0;for(let i=0;i<4;i++){const t=a===b;if(t)r|=1;if(a===b)r|=2;if(a!==b)r|=4;const u=a!==b;if(u)r|=8;let n=0;while(a===b&&n<1)n++;if(n)r|=16}return r}
+  for(let k=0;k<3000;k++){eq(k,o);eq('a',k);eq(o,o);eq(o,null)}
+  const bad=[];
+  for(let i=0;i<v.length;i++)for(let j=0;j<v.length;j++){const same=Object.is(v[i][1],v[j][1])&&v[i][1]>0;if(eq(v[i][0],v[j][0])!==(same?19:12))bad.push(i+','+j)}
+  return bad.slice(0,8).join('; ')||'all right';
+})())X"), "all right");
+}
+
+// A loop with a throw or a return in it is compiled too (React's all have an `if (x ===
+// null) throw Error(...)`): leaving it by either, with what it had done by then, and going
+// into it again after.
+TEST(Js, HotLoopsLeft) {
+    EXPECT_EQ(run(R"X((function () {
+  const bad=[];function eq(a,b,m){if(!Object.is(a,b))bad.push(m+': '+String(a)+' not '+String(b))}
+  function list(n){let l=null;for(let i=n;i>0;i--)l={v:i,next:l};return l}
+  const at={n:0,sum:0};
+  function walk(l,stop,ret){let sum=0;for(;l!==null;){if(l.v===stop)throw Error('at '+l.v+' '+sum);if(l.v===ret)return 'r'+sum;sum+=l.v;at.n=l.v;at.sum=sum;l=l.next}return sum}
+  const l=list(200);
+  for(let k=0;k<200;k++)eq(walk(l,-1,-1),20100,'whole');
+  for(let k=1;k<=200;k+=7){
+    let m='none';try{walk(l,k,-1)}catch(e){m=e.message}eq(m,'at '+k+' '+k*(k-1)/2,'thrown');eq(at.sum,k===1?20100:k*(k-1)/2,'done by then');
+    eq(walk(l,-1,k),'r'+k*(k-1)/2,'returned');eq(walk(l,-1,-1),20100,'again');
+  }
+  function inner(a){let c=0;for(let i=0;i<a.length;i++){try{for(let j=0;;j++){if(j>a[i])throw j;c++}}catch(e){c+=e*1000}finally{c+=1}}return c}
+  const xs=[];for(let i=0;i<60;i++)xs.push(i);let want=0;for(const x of xs)want+=x+1+(x+1)*1000+1;
+  for(let k=0;k<50;k++)eq(inner(xs),want,'caught inside');
+  function none(l){while(true){if(l===null)return;l=l.next}}
+  for(let k=0;k<50;k++)eq(none(l),undefined,'undefined');
+  return bad.slice(0,5).join('; ')||'all right';
+})())X"), "all right");
+}
+
 // \p{Pattern_Syntax} and \p{Pattern_White_Space}: formatjs's ICU message parser reads an
 // argument's name with [^\p{White_Space}\p{Pattern_Syntax}]* (matching nothing, it read
 // "domain}" for {domain}, and joinmastodon.org showed "Join {domain}").

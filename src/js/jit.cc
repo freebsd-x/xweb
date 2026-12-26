@@ -99,7 +99,7 @@ uint64_t doubleBits(double d) {
     return b;
 }
 
-enum Reg : int { RAX = 0, RCX = 1, RDX = 2, RBX = 3, RSP = 4, RBP = 5, RSI = 6, RDI = 7, R8 = 8, R9 = 9, R10 = 10, R11 = 11, R12 = 12, R13 = 13, R14 = 14 };
+enum Reg : int { RAX = 0, RCX = 1, RDX = 2, RBX = 3, RSP = 4, RBP = 5, RSI = 6, RDI = 7, R8 = 8, R9 = 9, R10 = 10, R11 = 11, R12 = 12, R13 = 13, R14 = 14, R15 = 15 };
 enum Cc : int { O = 0, B = 2, AE = 3, E = 4, NE = 5, BE = 6, A = 7, S = 8, P = 0xA, NP = 0xB, LE = 0xE };
 constexpr int XMM0 = 0, XMM1 = 1;
 
@@ -237,6 +237,7 @@ public:
         std::vector<int32_t> at(ops_.size() + 1, -1);
         findLeaders();
         for (const uint32_t pc : starts_) {
+            index_ = static_cast<uint32_t>(&pc - starts_.data());
             at[pc] = static_cast<int32_t>(a_.pos());
             arrive(pc);
             const uint32_t* o = ops_.data() + pc;
@@ -285,12 +286,16 @@ public:
         a_.push(R12);
         a_.push(R13);
         a_.push(R14);
+        a_.push(R15);
+        a_.push(RBP);
         a_.load(RBX, RDI, kFrameR);
         a_.mov(R12, RDI);
         a_.movImm(R13, kTagBase);
         a_.movImm(R14, kCounted);
         a_.jmpReg(RSI);
         epilogue_ = a_.pos();
+        a_.pop(RBP);
+        a_.pop(R15);
         a_.pop(R14);
         a_.pop(R13);
         a_.pop(R12);
@@ -304,6 +309,7 @@ public:
         findLeaders();
         for (size_t i = 0; i < starts_.size(); ++i) {
             const uint32_t pc = starts_[i];
+            index_ = static_cast<uint32_t>(i);
             arrive(pc);
             at[pc] = static_cast<int32_t>(a_.pos());
             pc_ = pc;
@@ -374,7 +380,8 @@ public:
         // Coming in and going out cost about as much as several instructions here save
         // (more where the instruction it stops at allocates). So it's come into only
         // inside a loop that's all machine code (a loop's body is one stretch, from where
-        // its back edge jumps to, to that jump), or where at least kRun instructions follow
+        // its back edge jumps to, to that jump) but for a return or a throw, which ends it
+        // (React's loops all have an `if (x === null) throw Error(...)`), or where at least kRun instructions follow
         // straight on, whichever way a branch goes: a loop that calls out each turn, and
         // a few instructions between calls, stay the interpreter's.
         {
@@ -386,9 +393,10 @@ public:
                 for (const uint32_t t : succ(pc)) {
                     if (t > pc) continue;   // a back edge: the loop t..pc
                     bool all = true;
-                    for (size_t k = index[t]; k <= index[pc] && all; ++k) all = fast[starts_[k]] != 0;
+                    for (size_t k = index[t]; k <= index[pc] && all; ++k) all = fast[starts_[k]] != 0 || leaves(starts_[k]);
                     if (!all) continue;
-                    for (size_t k = index[t]; k <= index[pc]; ++k) entry[starts_[k]] = at[starts_[k]];
+                    for (size_t k = index[t]; k <= index[pc]; ++k)
+                        if (fast[starts_[k]]) entry[starts_[k]] = at[starts_[k]];
                 }
             // Straight on: the least that follow (forward only), from the end back.
             std::vector<uint32_t> run(ops_.size() + 1, 0);   // (0: not fast, as an end)
@@ -431,12 +439,18 @@ private:
     Caches caches_;
     std::vector<uint8_t> avoid_;               // by instruction: not to be compiled (empty: none)
     std::vector<const Inline*> inlines_;       // by instruction: a call done in place (empty: none)
+    // The interpreter's, but only once: the loop it's in is over.
+    bool leaves(uint32_t pc) const {
+        const Opc k = static_cast<Opc>(ops_[pc]);
+        return k == OpReturn || k == OpReturnUndef || k == OpThrow;
+    }
     bool avoided(uint32_t pc) const { return pc < avoid_.size() && avoid_[pc]; }
     Asm own_;
     Asm& a_;
     const Inline* in_place_ = nullptr;   // done in place in a caller (inlineCall): what it can't do, the call does
     size_t epilogue_ = 0;
     uint32_t pc_ = 0;
+    uint32_t index_ = 0;   // the instruction's place in starts_
     std::vector<size_t> exits_here_;
     std::vector<std::pair<size_t, uint32_t>> releases_here_;
     std::vector<std::pair<size_t, uint32_t>> jumps_;
@@ -462,12 +476,11 @@ private:
         uint8_t bits = 0;      // the value itself, whole, not -0, |value| <= 2^bits
     };
     static constexpr size_t kKnown = 24;
-    static constexpr int kGprs[] = {R8, R9, R10, R11, RDI};   // (nothing else here keeps a value in them)
+    static constexpr int kGprs[] = {R8, R9, R10, R11, RDI, R15, RBP};   // (nothing else here keeps a value in them)
     static constexpr int kXmms[] = {2, 3, 4, 5, 6, 7};
     std::vector<Known> known_, before_;   // now, and where the instruction began
     bool keeps_ = false;                  // the instruction leaves known_ right (else it's forgotten)
     uint32_t pinned_g_ = 0, pinned_x_ = 0;
-    size_t next_g_ = 0, next_x_ = 0;
     std::vector<uint8_t> leader_, known_at_;   // by instruction: a jump's target; and entered with something known
     // Out of the straight way, after the rest: guards' exits, and the slow ways back in.
     struct Later {
@@ -497,29 +510,55 @@ private:
     void forget(uint32_t r) { std::erase_if(known_, [r](const Known& k) { return k.reg == r; }); }
     bool isNumber(uint32_t r) { const Known* k = known(r); return k && k->number; }
     bool isPlain(uint32_t r) { const Known* k = known(r); return k && k->plain; }
-    // A machine register to keep a value in: one with nothing, else the next in turn (not
-    // one this instruction uses).
+    // How many instructions on from here register r is read, about: kFar when it's written
+    // first, or not seen before the next place a jump comes to. (Told from the operands
+    // alone, a number or a place taken for a register now and then: it only picks which
+    // value to keep at hand.)
+    static constexpr uint32_t kFar = 96;
+    uint32_t nextUse(uint32_t r) const {
+        for (uint32_t i = index_ + 1, n = 1; i < starts_.size() && n < kFar; ++i, ++n) {
+            const uint32_t pc = starts_[i], end = i + 1 < starts_.size() ? starts_[i + 1] : static_cast<uint32_t>(ops_.size());
+            if (leader_[pc]) return kFar - 1;   // (nothing's kept past it)
+            const Opc k = static_cast<Opc>(ops_[pc]);
+            const bool reads_first = k == OpSetElem || k == OpSetNamed || k == OpAddInPlace || (k >= OpJRStrictEqT && k <= OpJIGeF);
+            for (uint32_t j = pc + (reads_first ? 1 : 2); j < end; ++j)
+                if (ops_[j] == r) return n;
+            if (!reads_first && pc + 1 < end && ops_[pc + 1] == r) return kFar;
+        }
+        return kFar - 1;
+    }
+    // Of the machine registers `of` this instruction doesn't use, the one whose values are
+    // wanted again last.
+    template <size_t N>
+    int furthest(const int (&of)[N], uint32_t pinned, int8_t Known::*where) const {
+        int best = -1;
+        uint32_t best_use = 0;
+        for (const int m : of) {
+            if (pinned >> m & 1) continue;
+            uint32_t use = kFar;
+            for (const Known& k : known_)
+                if (k.*where == m) use = std::min(use, nextUse(k.reg));
+            if (best < 0 || use > best_use) best = m, best_use = use;
+        }
+        return best;
+    }
+    // A machine register to keep a value in: one with nothing, else the one wanted again
+    // last (not one this instruction uses).
     int takeG() {
         for (const int g : kGprs)
             if (!(pinned_g_ >> g & 1) && std::none_of(known_.begin(), known_.end(), [g](const Known& k) { return k.g == g; })) return pinG(g);
-        for (;;) {
-            const int g = kGprs[next_g_++ % std::size(kGprs)];
-            if (pinned_g_ >> g & 1) continue;
-            for (Known& k : known_)
-                if (k.g == g) k.g = -1, k.bits = 0;
-            return pinG(g);
-        }
+        const int g = furthest(kGprs, pinned_g_, &Known::g);
+        for (Known& k : known_)
+            if (k.g == g) k.g = -1, k.bits = 0;
+        return pinG(g);
     }
     int takeX() {
         for (const int x : kXmms)
             if (!(pinned_x_ >> x & 1) && std::none_of(known_.begin(), known_.end(), [x](const Known& k) { return k.x == x; })) return pinX(x);
-        for (;;) {
-            const int x = kXmms[next_x_++ % std::size(kXmms)];
-            if (pinned_x_ >> x & 1) continue;
-            for (Known& k : known_)
-                if (k.x == x) k.x = -1;
-            return pinX(x);
-        }
+        const int x = furthest(kXmms, pinned_x_, &Known::x);
+        for (Known& k : known_)
+            if (k.x == x) k.x = -1;
+        return pinX(x);
     }
     int pinG(int g) { pinned_g_ |= 1u << g; return g; }
     int pinX(int x) { pinned_x_ |= 1u << x; return x; }
@@ -763,6 +802,14 @@ private:
         other.push_back(a_.jcc(AE));
         a_.movqToX(XMM0, RAX);
         a_.movqToX(XMM1, RCX);
+    }
+    // rax and rcx, values whose bits differ, not both numbers: to `unequal` when one is no
+    // string (nor BigInt), as then they can't be the same by ===.
+    void eitherPlain(std::vector<size_t>& unequal) {
+        a_.cmp(RAX, R14);
+        unequal.push_back(a_.jcc(B));
+        a_.cmp(RCX, R14);
+        unequal.push_back(a_.jcc(B));
     }
     // Where an array's element is: rsi its elements, rcx its place there, rax the array.
     // Anything else (the jumps added to `slow`): the helper's.
@@ -1592,11 +1639,23 @@ private:
                 a_.store(RBX, reg(o[1]), RAX);
                 const size_t same_done = a_.jmp();
                 a_.bind(differ, a_.pos());
+                size_t unequal_done = 0;
+                if (strict) {
+                    std::vector<size_t> unequal, counted;
+                    eitherPlain(unequal);
+                    counted.push_back(a_.jmp());
+                    for (size_t j : unequal) a_.bind(j, a_.pos());
+                    a_.movImm(RAX, o[0] == OpBStrictEq ? kFalse : kTrue);
+                    a_.store(RBX, reg(o[1]), RAX);
+                    unequal_done = a_.jmp();
+                    a_.bind(counted[0], a_.pos());
+                }
                 callRegs(fn, pc);
                 if (!strict) {
                     a_.testAl();
                     guard(E);
                 }
+                if (strict) a_.bind(unequal_done, a_.pos());
                 a_.bind(done, a_.pos());
                 a_.bind(same_done, a_.pos());
                 return true;
@@ -1682,9 +1741,15 @@ private:
                 if (when) jumpTo(o[3]);
                 const size_t same_done = a_.jmp();
                 a_.bind(differ, a_.pos());
+                std::vector<size_t> unequal;
+                eitherPlain(unequal);
                 callRegs(helpers_.same, pc);
                 a_.testAl();
                 jumpTo(when ? NE : E, o[3]);
+                const size_t asked = a_.jmp();
+                for (size_t j : unequal) a_.bind(j, a_.pos());
+                if (!when) jumpTo(o[3]);
+                a_.bind(asked, a_.pos());
                 a_.bind(done, a_.pos());
                 a_.bind(same_done, a_.pos());
                 return true;
