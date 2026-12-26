@@ -5526,6 +5526,13 @@ public:
         const std::string type = got.content_type.substr(0, got.content_type.find(';'));
         const bool pdf = !got.download_attachment && (type == "application/pdf" || type == "application/x-pdf");
         download(got.final_url, got.download_name, pdf);
+        // The page that sent us to it by itself ("your download starts now"): still there,
+        // or, this being a new process, before what's shown for the file.
+        if (replaced_ && index_ < history_.size()) {
+            if (node_->page()) history_[index_] = *replaced_;
+            else history_.insert(history_.begin() + static_cast<long>(index_++), *replaced_);
+        }
+        replaced_.reset();
         bool dropped = false;   // its place in history
         if (was_new && index_ > 0 && index_ < history_.size()) {
             history_.erase(history_.begin() + static_cast<long>(index_));
@@ -5975,8 +5982,7 @@ public:
         refresh_url_.clear();
         // (A redirect, at once: where it led takes its place, as Back would only bounce.)
         if (refresh_replaces_ && index_ < history_.size()) {
-            history_[index_].url = url;
-            navigate(url, Mode::History);
+            replaceEntry(url);
         } else {
             navigate(url, Mode::New);
         }
@@ -6277,9 +6283,19 @@ private:
         return (u.scheme == "http" || u.scheme == "https") && !web::sameSite(site_url_, url);
     }
 
-    // "xweb-handoff 1\n<bounces>\n<index>\n" then "<scroll> <url>\n" an entry.
-    [[nodiscard]] std::string state(const std::vector<Entry>& history, size_t index, int bounces) const {
-        std::string out = std::string(kHandoffMagic) + "\n" + std::to_string(bounces) + "\n" + std::to_string(index) + "\n";
+    // Goes to `url` in this entry's place.
+    void replaceEntry(const std::string& url) {
+        replaced_ = std::exchange(history_[index_], Entry{url, 0});
+        navigate(url, Mode::History);
+    }
+    std::optional<Entry> replaced_;   // what was there, until there's a page (or a file: see downloadInstead)
+
+    // "xweb-handoff 1\n<bounces>\n<index>\n" then "<scroll> <url>\n" an entry. After the
+    // bounces, " <scroll> <url>" of the entry replaced, if it may be wanted back.
+    [[nodiscard]] std::string state(const std::vector<Entry>& history, size_t index, int bounces, const std::optional<Entry>& replaced = {}) const {
+        std::string out = std::string(kHandoffMagic) + "\n" + std::to_string(bounces);
+        if (replaced) out += " " + std::to_string(static_cast<long>(replaced->scroll)) + " " + replaced->url;
+        out += "\n" + std::to_string(index) + "\n";
         for (const Entry& e : history) out += std::to_string(static_cast<long>(e.scroll)) + " " + e.url + "\n";
         return out;
     }
@@ -6304,6 +6320,10 @@ private:
         const web::Url u = web::parseUrl(history[index].url);
         if (u.scheme != "http" && u.scheme != "https" && history[index].url != kNewTab) return false;   // (a web page, or a new tab's blank one)
         bounces_ = std::atoi(lines[1].c_str());
+        replaced_.reset();
+        if (const size_t a = lines[1].find(' '); a != std::string::npos)
+            if (const size_t b = lines[1].find(' ', a + 1); b != std::string::npos)
+                replaced_ = Entry{lines[1].substr(b + 1), static_cast<float>(std::atol(lines[1].c_str() + a))};
         history_ = std::move(history);
         index_ = index;
         return true;
@@ -6332,7 +6352,7 @@ private:
             keep_bounces_ = true;
             navigate(url, mode, std::nullopt, true);
         };
-        fbx::xkit::handOffBrowsing(state(history, index, bounced ? bounces_ + 1 : 0), [stay](bool taken) {
+        fbx::xkit::handOffBrowsing(state(history, index, bounced ? bounces_ + 1 : 0, mode == Mode::History ? replaced_ : std::nullopt), [stay](bool taken) {
             if (taken) std::_Exit(0);   // the new process has the window now
             stay();
         });
@@ -6361,6 +6381,7 @@ private:
         const auto target = static_cast<long>(index_) + delta;
         if (target < 0 || target >= static_cast<long>(history_.size())) return;
         history_[index_].scroll = node_->scrollY();
+        replaced_.reset();
         index_ = static_cast<size_t>(target);
         const Entry to = history_[index_];
         const std::shared_ptr<Page> page = node_->sharedPage();
@@ -6464,7 +6485,7 @@ private:
         // load runs on another thread).
         const std::string site_url = site_url_;
         const bool may_bounce = !site_url.empty() && bounces_ < kMaxBounces && !std::getenv("XWEB_NO_HANDOFF") && XApplication::getBus();
-        if (mode == Mode::New) pushHistory(url);
+        if (mode == Mode::New) replaced_.reset(), pushHistory(url);
         showAddress(url);
         XApplication::setTitle(fbx::xkit::tr("Loading..."));
         const uint64_t mine = ++generation_;
@@ -6593,6 +6614,7 @@ private:
 
     void install(const std::shared_ptr<Page>& page, float scroll) {
         node_->show(page);
+        replaced_.reset();
         // Its scripts run once they've all come and it's been painted as it came (see
         // navigate): there's the page to look at meanwhile, not a blank one.
         scripts_pending_.reset();
@@ -6718,8 +6740,7 @@ private:
                 if (generation_.load() != mine) return;
                 const std::shared_ptr<Page> from = weak.lock();
                 if (index_ < history_.size() && (asked || (from && g_last_activation < from->shown_at))) {
-                    history_[index_] = {url, 0};
-                    navigate(url, Mode::History);
+                    replaceEntry(url);
                 } else {
                     navigate(url, Mode::New);
                 }
