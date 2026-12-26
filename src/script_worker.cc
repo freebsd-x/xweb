@@ -588,8 +588,13 @@ void PageScript::Impl::installWorkers() {
         if (self->workers.size() >= 64) rt.throwError("Error", "too many workers");
         auto w = std::make_unique<WorkerThread>();
         w->inbox = std::make_shared<Inbox>();
-        w->thread = std::thread(&Impl::runWorker, self->inbox, w->inbox, id, js::utf8(rt.toStringValue(arg(a, 1))),
-                                js::utf8(rt.toStringValue(arg(a, 2))), js::utf8(rt.toStringValue(arg(a, 3))), rt.toBoolean(arg(a, 4)));
+        // (Where the system can't make a thread just then, the page is told, not ended.)
+        try {
+            w->thread = std::thread(&Impl::runWorker, self->inbox, w->inbox, id, js::utf8(rt.toStringValue(arg(a, 1))),
+                                    js::utf8(rt.toStringValue(arg(a, 2))), js::utf8(rt.toStringValue(arg(a, 3))), rt.toBoolean(arg(a, 4)));
+        } catch (const std::system_error&) {
+            rt.throwError("Error", "the worker couldn't be started");
+        }
         if (auto early = self->worker_early.extract(id))
             for (auto& m : early.mapped()) toWorker(*w->inbox, std::move(m));
         self->workers[id] = std::move(w);

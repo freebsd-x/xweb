@@ -56,6 +56,7 @@
 #include <tuple>
 #include <vector>
 
+#include "shared/aside.h"
 #include "shared/ime_text.h"
 #include "shared/web_socket_stream.h"
 #include "xrender/font_manager.h"
@@ -360,6 +361,16 @@ Resource loadCors(const std::string& page, const std::string& address, bool& rea
     return r;
 }
 
+// A thread that's waited for. Where the system can't make one just then (memory is short),
+// std::thread throws, and nothing caught it: the tab ended. So the work is done here and
+// now instead: slower, and whole. (Threads nobody waits for: fbx::aside.)
+template <class F>
+std::thread threadOrHere(F work) {
+    try { return std::thread(work); } catch (const std::system_error&) {}
+    work();
+    return {};
+}
+
 // Several at once, the answers in the same order: a page's stylesheets and scripts,
 // which fetched one after another took seconds (bbc.com's 40 scripts: 3.6 s).
 constexpr size_t kFetchWorkers = 8;
@@ -382,7 +393,9 @@ std::vector<Resource> loadAll(const std::vector<std::string>& urls, const std::s
     };
     const size_t n = std::min(kFetchWorkers, urls.size());
     std::vector<std::thread> threads;
-    for (size_t i = 1; i < n; ++i) threads.emplace_back(work);
+    for (size_t i = 1; i < n; ++i) {
+        try { threads.emplace_back(work); } catch (const std::system_error&) { break; }   // (fewer take it all)
+    }
     if (n) work();
     for (std::thread& t : threads) t.join();
     return out;
@@ -475,7 +488,7 @@ struct VideoParts {
 // A video's decoder let go of off the UI thread: its thread may be waiting on the network,
 // and letting go waits for that.
 inline void retireVideo(std::shared_ptr<fbx::xkit::VideoDecoder> decoder) {
-    if (decoder) std::thread([d = std::move(decoder)]() mutable { d.reset(); }).detach();
+    if (decoder) fbx::aside([d = std::move(decoder)]() mutable { d.reset(); });
 }
 
 // The user's last click or key (UI thread): what lets a video play with sound.
@@ -714,7 +727,7 @@ void loadScripts(Page& page, const std::atomic<uint64_t>& generation, uint64_t m
             page.coming_scripts[url] = j.got.get_future().share();
         }
         for (size_t i = 0; i < std::min(kFetchWorkers, jobs->list.size()); ++i)
-            std::thread([jobs, page_url = page.url, &generation, mine] {
+            fbx::aside([jobs, page_url = page.url, &generation, mine] {
                 for (size_t k; (k = jobs->next.fetch_add(1)) < jobs->list.size();) {
                     Job& j = jobs->list[k];
                     std::optional<std::string> body;
@@ -727,7 +740,7 @@ void loadScripts(Page& page, const std::atomic<uint64_t>& generation, uint64_t m
                     }
                     j.got.set_value(std::move(body));
                 }
-            }).detach();
+            });
     }
     // A script that doesn't say is in its charset attribute's encoding, else the page's
     // (yes24's EUC-KR scripts).
@@ -1842,7 +1855,7 @@ public:
             // (By a thread of its own: some 9 ms on naver.com, half a frame.)
             static_assert(MALLCTL_ARENAS_ALL == 4096);
             if (swept_pixels_ > 1'000'000)
-                std::thread([] { (void)mallctl("arena.4096.purge", nullptr, nullptr, nullptr, 0); }).detach();
+                fbx::aside([] { (void)mallctl("arena.4096.purge", nullptr, nullptr, nullptr, 0); });
             swept_pixels_ = 0;
             return std::nullopt;
         }
@@ -5140,7 +5153,7 @@ public:
             // <iframe sandbox> without allow-scripts: its scripts don't run.
             bool scripted = true;
             if (const std::string* sb = iframe->attr("sandbox")) scripted = (" " + *sb + " ").find(" allow-scripts ") != std::string::npos;
-            std::thread([this, page, iframe, url = std::move(url), mine, scripted, post = std::move(post), srcdoc = std::move(srcdoc)] {
+            fbx::aside([this, page, iframe, url = std::move(url), mine, scripted, post = std::move(post), srcdoc = std::move(srcdoc)] {
                 Resource got;
                 if (srcdoc) {
                     got.ok = true;
@@ -5203,11 +5216,11 @@ public:
                         frame_scripts_running_.push_back(child);
                     }
                 });
-            }).detach();
+            });
         });
         node_->onSheetsWanted([this](const std::shared_ptr<Page>& page, std::vector<std::string> urls) {
             const uint64_t mine = generation_.load();
-            std::thread([this, page, urls = std::move(urls), mine] {
+            fbx::aside([this, page, urls = std::move(urls), mine] {
                 // Each, with what it imports, then all of them into the page at once.
                 std::vector<std::pair<std::string, std::string>> got_sheets;
                 std::deque<std::string> queue(urls.begin(), urls.end());
@@ -5234,7 +5247,7 @@ public:
                         if (css.find("@font-face") != std::string::npos) page->fonts_known = false;   // its fonts too
                     relayout_wanted_ = true;
                 });
-            }).detach();
+            });
         });
     }
 
@@ -6357,10 +6370,10 @@ private:
             stay();
         });
         // Nothing came of it (no shell to start it): carry on here.
-        std::thread([stay] {
+        fbx::aside([stay] {
             std::this_thread::sleep_for(std::chrono::seconds(10));
             XApplication::post(stay);
-        }).detach();
+        });
     }
 
     void pushHistory(const std::string& url) { pushHistory(url, node_->scrollY()); }
@@ -6499,7 +6512,7 @@ private:
             std::snprintf(css, sizeof(css), "rgb(%d,%d,%d)", static_cast<int>(c.r * 255 + 0.5f), static_cast<int>(c.g * 255 + 0.5f), static_cast<int>(c.b * 255 + 0.5f));
             built_in = "<!doctype html><title>" + fbx::xkit::tr("New tab") + std::string("</title><body style='margin:0;height:100vh;background:") + css + "'>";
         }
-        std::thread([this, url, mine, mode, restore, post = std::move(post), site_url, may_bounce, built_in = std::move(built_in)] {
+        fbx::aside([this, url, mine, mode, restore, post = std::move(post), site_url, may_bounce, built_in = std::move(built_in)] {
             // XWEB_DEBUG_PERF: how long each step of the load took.
             static const bool perf = std::getenv("XWEB_DEBUG_PERF") != nullptr;
             const auto t0 = std::chrono::steady_clock::now();
@@ -6556,15 +6569,18 @@ private:
             std::mutex sheets_mutex;
             std::condition_variable sheets_cv;
             bool sheets_in = false;
-            std::thread scripts([&] {
+            const auto fetch_scripts = [&](bool wait) {
                 static const bool together = std::getenv("XWEB_SCRIPTS_WITH_SHEETS") != nullptr;
-                if (!together) {
+                if (wait && !together) {
                     std::unique_lock lock(sheets_mutex);
                     sheets_cv.wait_for(lock, kScriptsAfterSheets, [&] { return sheets_in; });
                 }
                 loadScripts(*page, generation_, mine);
                 mark("scripts fetched");
-            });
+            };
+            // (No thread to be had just then: the scripts after the stylesheets, on this one.)
+            std::thread scripts;
+            try { scripts = std::thread(fetch_scripts, true); } catch (const std::system_error&) {}
             loadSheets(*page, generation_, mine);
             {
                 std::lock_guard lock(sheets_mutex);
@@ -6584,7 +6600,8 @@ private:
                     });
                 });
             }
-            scripts.join();
+            if (scripts.joinable()) scripts.join();
+            else fetch_scripts(false);
             if (generation_.load() != mine) return;
             XApplication::post([this, page, mine] {
                 whenNotTyping([this, page, mine] {   // (after it's shown: in order)
@@ -6593,7 +6610,7 @@ private:
                     scripts_wait_frames_ = 1;   // after it's been painted as it came
                 });
             });
-        }).detach();
+        });
     }
 
     // What to show for what we got.
@@ -6947,7 +6964,7 @@ private:
             // One of the page's own: coming already.
             if (const std::shared_ptr<Page> p = weak.lock(); p && !module)
                 if (const auto it = p->coming_scripts.find(url); it != p->coming_scripts.end()) {
-                    std::thread([this, weak, url, done = std::move(done), coming = it->second] {
+                    fbx::aside([this, weak, url, done = std::move(done), coming = it->second] {
                         std::optional<std::string> body = coming.get();
                         XApplication::post([this, weak, url, done, body = std::move(body)] {
                             std::shared_ptr<Page> p = weak.lock();
@@ -6957,10 +6974,10 @@ private:
                             done(body);
                             if (dirtied(p)) node_->scriptChanged();
                         });
-                    }).detach();
+                    });
                     return;
                 }
-            std::thread([this, weak, page_url, page_charset, url, charset, module, done = std::move(done)] {
+            fbx::aside([this, weak, page_url, page_charset, url, charset, module, done = std::move(done)] {
                 Resource got = load(url, web::sameSite(page_url, url), referrerFor(page_url, url));
                 std::optional<std::string> body;
                 // Not saying: as the script element says (jQuery's scriptCharset: Nate's
@@ -6982,7 +6999,7 @@ private:
                     done(body);
                     if (dirtied(p)) node_->scriptChanged();
                 });
-            }).detach();
+            });
         };
         // document.cookie: the browser's cookies for a page on the web (the compositor
         // allows this process's site's only); a file's page keeps its own.
@@ -7140,7 +7157,7 @@ private:
                 });
                 return;
             }
-            std::thread([this, weak, req, answer, done = std::move(done)] {
+            fbx::aside([this, weak, req, answer, done = std::move(done)] {
                 // The fetch algorithm (script_fetch.cc) chose the headers and the cookies;
                 // this only carries the request, method, headers and all.
                 web::PageScript::Host::Response r = answer(req, scriptWebBlocking(req.method, req.url, req.headers, req.body, req.cookies));
@@ -7150,7 +7167,7 @@ private:
                     done(r);
                     if (dirtied(p)) node_->scriptChanged();
                 });
-            }).detach();
+            });
         };
         // WebSockets: xfetch connects and speaks the protocol (fbx::xkit::openWebSocketBlocking),
         // and the messages come and go on a stream of this page's own (shared/web_socket_stream.h):
@@ -7215,7 +7232,7 @@ private:
                     if (dirtied(p)) node_->scriptChanged();
                 });
             };
-            std::thread([st, url, origin, protocols, deliver, debug] {
+            fbx::aside([st, url, origin, protocols, deliver, debug] {
                 fbx::xkit::WebSocketResult r = fbx::xkit::openWebSocketBlocking(url, origin, protocols, true);
                 {
                     std::lock_guard<std::mutex> lk(st->mu);
@@ -7228,7 +7245,7 @@ private:
                     return;
                 }
                 const int fd = st->stream.get();
-                std::thread([st, fd] {
+                fbx::aside([st, fd] {
                     std::unique_lock<std::mutex> lk(st->mu);
                     while (true) {
                         st->cv.wait(lk, [&] { return st->done || !st->outbox.empty(); });
@@ -7241,7 +7258,7 @@ private:
                         st->queued -= frame.size();
                         if (!written) return;
                     }
-                }).detach();
+                });
                 ws::Reader reader;
                 while (auto m = ws::readMessage(fd, reader)) {
                     if (m->kind == 'O') {
@@ -7276,7 +7293,7 @@ private:
                 if (debug) std::fprintf(stderr, "[socket] %s: closed (%u%s)\n", url.c_str(), ended.code, ended.clean ? ", clean" : "");
                 st->end();
                 deliver(std::move(ended));
-            }).detach();
+            });
             return link;
         };
         // postMessage: a page's to its frames, a frame's to its page; each where its
@@ -7506,7 +7523,7 @@ private:
         std::shared_ptr<VideoParts> parts = page->video_parts[v->url].lock();
         if (!parts) page->video_parts[v->url] = parts = std::make_shared<VideoParts>();
         const bool same_origin = sameOrigin(page->url, v->url), cors = !same_origin && n->attr("crossorigin");
-        std::thread([this, weak, n, v, failed, same_site, same_origin, cors, parts, page_url = page->url] {
+        fbx::aside([this, weak, n, v, failed, same_site, same_origin, cors, parts, page_url = page->url] {
             // A part at a time where the server allows (Range), as a browser streams one: a
             // video may be larger than a page may fetch at once (posco.co.kr's: 90 MB).
             constexpr int64_t kChunk = VideoParts::kChunk;
@@ -7608,7 +7625,7 @@ private:
                 std::fprintf(stderr, "[video] %s: %s (%lld bytes, %ux%u, %.1f s)\n", v->url.c_str(), opened ? "playing" : "FAILED", static_cast<long long>(total),
                              decoder->width(), decoder->height(), decoder->duration());
             videoOpened(weak, v, n, decoder, opened, failed);
-        }).detach();
+        });
     }
 
     // A video opened (or not), on its loading thread: said to the page, and played if asked.
@@ -7685,7 +7702,7 @@ private:
         v->audio_stream = source->audioStream();
         v->stream_cancel = std::make_shared<std::atomic<bool>>(false);
         std::weak_ptr<Page> weak = page;
-        std::thread([this, weak, n, v, failed, stream, audio = v->audio_stream, cancel = v->stream_cancel] {
+        fbx::aside([this, weak, n, v, failed, stream, audio = v->audio_stream, cancel = v->stream_cancel] {
             auto decoder = std::make_shared<fbx::xkit::VideoDecoder>();
             if (audio)
                 decoder->setAudioSource([audio, cancel](int64_t offset, uint8_t* out, int64_t size) { return audio->read(offset, out, size, *cancel); });
@@ -7700,7 +7717,7 @@ private:
                 std::fprintf(stderr, "[video] MediaSource %s: %s (%ux%u)%s\n", stream->mime().c_str(), opened ? "playing" : "FAILED", decoder->width(), decoder->height(),
                              audio ? (decoder->hasAudio() ? ", sound apart" : ", sound apart FAILED") : "");
             videoOpened(weak, v, n, decoder, opened, failed);
-        }).detach();
+        });
     }
 
     // A new frame: shown as the video's picture, drawn again (not laid out); now and then
@@ -7823,7 +7840,7 @@ private:
             page->image_queue.push_back(std::move(job));
         }
         for (; page->image_workers < std::min(kImageWorkers, page->image_queue.size()); ++page->image_workers) {
-            std::thread([this, page, mine] {
+            fbx::aside([this, page, mine] {
                 while (true) {
                     Page::ImageJob job;
                     {
@@ -7920,7 +7937,7 @@ private:
                         }
                     });
                 }
-            }).detach();
+            });
         }
     }
 
@@ -7943,7 +7960,7 @@ private:
         }
         if (work->queue.empty()) return;
         for (size_t i = 0; i < kFontWorkers; ++i) {
-            std::thread([this, page, work, mine] {
+            fbx::aside([this, page, work, mine] {
                 while (generation_.load() == mine) {
                     std::vector<std::string> sources;
                     {
@@ -7969,7 +7986,7 @@ private:
                         break;
                     }
                 }
-            }).detach();
+            });
         }
     }
 
@@ -9342,12 +9359,12 @@ int webViewMain(int argc, char** argv) {
         else if (from > tabs->shown && to <= tabs->shown) ++tabs->shown;
         fbx::xkit::moveTab(static_cast<uint32_t>(from), static_cast<uint32_t>(to), tabsChanged);
     };
-    std::thread([] {
+    fbx::aside([] {
         for (;;) {
             std::this_thread::sleep_for(std::chrono::seconds(1));
             XApplication::post([] { refresh_tabs(); });
         }
-    }).detach();
+    });
     auto tab_row = std::make_shared<TabStripWidget>(tabs);
     tab_row->setFixedSize(0, kTabRowHeight);
 
@@ -9976,28 +9993,29 @@ int webViewMain(int argc, char** argv) {
         std::memcpy(image->driver, image->shared->driver, sizeof image->driver);
         return image;
     });
-    std::thread webgl_driver([] { (void)web::prepareWebGL(); });
+    std::thread webgl_driver = threadOrHere([] { (void)web::prepareWebGL(); });
     // And the fonts, each found among all there are and opened: while the window's asked
     // for, not after; on threads of their own, a family and style each.
-    std::thread fonts([] {
+    std::thread fonts = threadOrHere([] {
         using fbx::xrender::FontManager;
         using fbx::xrender::FontStyle;
         using fbx::xrender::FontWeight;
         std::vector<std::thread> each;
         for (const char* family : {"", "sans-serif", "serif", "monospace"})
             for (const FontStyle style : {FontStyle::Normal, FontStyle::Italic})
-                each.emplace_back([family, style] {
+                each.push_back(threadOrHere([family, style] {
                     for (const int weight : {100, 200, 300, 400, 500, 600, 700, 800, 900})
                         (void)FontManager::getFace(family, static_cast<FontWeight>(weight), style);
-                });
-        each.emplace_back([] {
+                }));
+        each.push_back(threadOrHere([] {
             (void)FontManager::getCjkFace();
             (void)FontManager::getHangulFace();
             (void)FontManager::getHangulFace(true);
             (void)FontManager::getCjkFace(true);
             (void)FontManager::getLastResortFace();
-        });
-        for (std::thread& t : each) t.join();
+        }));
+        for (std::thread& t : each)
+            if (t.joinable()) t.join();
     });
     const int status = XApplication::Run(root, "/tmp/freebsdx.sock", false, false, [start, toolbar, &webgl_driver, &fonts](XBusClient& xbus) {
         g_xbus = &xbus;
