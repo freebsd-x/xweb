@@ -386,19 +386,21 @@ TEST(Script, HiddenPagesSayItAndSlowDown) {
 TEST(Script, TimersRunInOrder) {
     Page p(R"(<body><script>
         const out = [];
-        setTimeout(() => out.push('b'), 20);
+        setTimeout(() => out.push('b'), 200);
         setTimeout(() => out.push('a'), 0);
         const id = setInterval(() => { out.push('i'); if (out.filter(x => x == 'i').length == 2) clearInterval(id); }, 5);
         requestAnimationFrame(t => out.push('raf'));
         queueMicrotask(() => out.push('micro'));
-        setTimeout(() => console.log(out.join(',')), 60);
+        setTimeout(() => console.log(out.join(',')), 400);
         </script>)");
-    for (int i = 0; i < 40 && p.script->busy(); ++i) {
+    // (The late timers far enough apart that a machine busy with something else, stalling
+    // a tick for tens of milliseconds, can't put the interval's second turn after them.)
+    for (int i = 0; i < 400 && p.script->busy(); ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
         p.script->tick();
     }
     EXPECT_FALSE(p.script->busy());
-    // Microtasks first, the 0ms timer before the 5ms ones, the 20ms one last; the frame
+    // Microtasks first, the 0ms timer before the 5ms ones, the 200ms one last; the frame
     // somewhere in between, as its timing has it.
     std::string order = p.console;
     const size_t raf = order.find("raf,");
