@@ -1820,6 +1820,35 @@ TEST(Js, HotLoopsLeft) {
 })())X"), "all right");
 }
 
+// Whole numbers worked out are kept in machine registers, not written to the function's
+// till something wants them there: a call, a branch, a way out of the machine code with
+// several under way. And places counted from a loop's counter, whole or not.
+TEST(Js, HotResultsNotYetWritten) {
+    EXPECT_EQ(run(R"X((function () {
+  const bad=[];function eq(a,b,m){if(!Object.is(a,b))bad.push(m+': '+String(a)+' not '+String(b))}
+  let seen=0;function take(a,b,c){seen=(seen^a^b^c)|0;return a+b+c}
+  function many(x,k){let a=0,b=0,c=0,d=0,e=0,f=0,g=0,h=0;
+    for(let i=0;i<30;i++){a=x^i;b=a<<3;c=b>>>1;d=c&255;e=d|a;f=e^b;g=f>>2;h=g^c;if(i===k)h=take(a,b,c)-(d+e+f+g);x=(h^a^b^c^d^e^f^g)|0}
+    return [a,b,c,d,e,f,g,h,x].join()}
+  const js=(x,k)=>{let v=[0,0,0,0,0,0,0,0];for(let i=0;i<30;i++){v[0]=x^i;v[1]=v[0]<<3;v[2]=v[1]>>>1;v[3]=v[2]&255;v[4]=v[3]|v[0];v[5]=v[4]^v[1];v[6]=v[5]>>2;v[7]=v[6]^v[2];
+    if(i===k)v[7]=v[0]+v[1]+v[2]-(v[3]+v[4]+v[5]+v[6]);x=v.reduce((p,q)=>p^q)|0}return v.concat(x).join()};
+  for(let k=0;k<60;k++)eq(many(k*77777,k%31),js(k*77777,k%31),'many '+k);
+  function out(a,x){let p=0,q=0;for(let i=0;i<20;i++){p=(x^i)|0;q=p>>>3;x=(a[i]+q)^p}return p+' '+q+' '+x}
+  const nums=[];for(let i=0;i<20;i++)nums.push(i*3);
+  const want=out(nums,5);for(let k=0;k<200;k++)eq(out(nums,5),want,'numbers');
+  const odd=nums.slice();odd[7]='21';odd[11]=undefined;odd[13]={valueOf(){return 39}};odd[15]=45.5;
+  const first=out(odd,5);for(let k=0;k<200;k++)eq(out(odd,5),first,'others');
+  function str(s,x){let t=s;for(let i=0;i<20;i++){const y=(x^i)<<1;t=i%2?s+y:y;x=y^3}return t}
+  const s0=str('v',9);for(let k=0;k<200;k++)eq(str('v',9),s0,'string');
+  function back(a,from){let s=0;for(let i=from;i<20;i++){const v=a[i-1];s+=v===undefined?1000:v;a[i-0]=a[i-1]}return s}
+  for(let k=0;k<200;k++)eq(back(nums.slice(),1),0,'back');
+  eq(back(nums.slice(),0),20000,'before the first');eq(back(nums.slice(),-0),20000,'-0');eq(back(nums.slice(),0.5),20000,'between');
+  function zero(i,a){let r=0;for(let k=0;k<20;k++){r=a[i-0];if(r!==undefined)r=1/i}return r}
+  for(let k=0;k<200;k++)eq(zero(2,nums),0.5,'halves');eq(zero(-0,nums),-Infinity,'-0 kept');eq(zero(0,nums),Infinity,'0');
+  return bad.slice(0,5).join('; ')||'all right';
+})())X"), "all right");
+}
+
 // \p{Pattern_Syntax} and \p{Pattern_White_Space}: formatjs's ICU message parser reads an
 // argument's name with [^\p{White_Space}\p{Pattern_Syntax}]* (matching nothing, it read
 // "domain}" for {domain}, and joinmastodon.org showed "Join {domain}").

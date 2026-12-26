@@ -5,6 +5,7 @@
 #include <sys/mman.h>
 
 #include <algorithm>
+#include <bit>
 #include <limits>
 #include <optional>
 #include <span>
@@ -310,6 +311,8 @@ public:
         for (size_t i = 0; i < starts_.size(); ++i) {
             const uint32_t pc = starts_[i];
             index_ = static_cast<uint32_t>(i);
+            if (leader_[pc]) flush();
+            settle(pc);
             arrive(pc);
             at[pc] = static_cast<int32_t>(a_.pos());
             pc_ = pc;
@@ -333,10 +336,14 @@ public:
                     l.pc = pc;
                     l.exits = exits_here_;
                     l.releases = releases_here_;
-                    if (!releases_here_.empty()) l.before = before_;
+                    if (!releases_here_.empty() || anyPending(before_)) l.before = before_;
                 }
-                if (!keeps_) known_.clear();
+                if (!keeps_) {
+                    flush();
+                    known_.clear();
+                }
             } else {
+                flush();
                 known_.clear();
                 exitTo(pc);
                 if (const Opc k = static_cast<Opc>(ops_[pc]); k != OpReturn && k != OpReturnUndef) whole = false;
@@ -346,9 +353,14 @@ public:
         exitTo(static_cast<uint32_t>(ops_.size()));
         if (fast == 0) return false;
         for (const Later& l : later_) {
-            exits_here_ = l.exits;
+            const auto write_pending = [&] {
+                for (const Known& k : l.before)
+                    if (k.pending) write(k);
+            };
+            exits_here_.clear();
             if (!l.slow.empty()) {
                 for (const size_t j : l.slow) a_.bind(j, a_.pos());
+                write_pending();
                 std::vector<size_t> held;
                 if (l.same_a != l.same_b) {
                     // (The same string there already, as each time round a loop: nothing to count.)
@@ -362,12 +374,20 @@ public:
                 for (const size_t j : held) a_.bind(j, a_.pos());
                 a_.bind(a_.jmp(), l.back);
             }
+            // (Those before a call, then the call's own: the pending written already, their
+            // machine registers lost.)
+            if (!l.exits.empty()) {
+                for (const size_t j : l.exits) a_.bind(j, a_.pos());
+                write_pending();
+                if (exits_here_.empty()) exitTo(l.pc);
+            }
             if (!exits_here_.empty()) {
                 for (const size_t j : exits_here_) a_.bind(j, a_.pos());
                 exitTo(l.pc);
             }
             for (const auto& [j, d] : l.releases) {
                 a_.bind(j, a_.pos());
+                write_pending();
                 a_.lea(RDI, RBX, reg(d));
                 a_.movImm(RAX, reinterpret_cast<uint64_t>(&releaseRegister));
                 a_.addImm8(RSP, -8);   // (the stack 16-aligned at the call)
@@ -474,6 +494,7 @@ private:
         int8_t x = -1;         // an xmm register with its double
         int8_t g = -1;         // a general one with its ToInt32 in the low half, or, `bits` set,
         uint8_t bits = 0;      // the value itself, whole, not -0, |value| <= 2^bits
+        bool pending = false;  // only there: its register not written yet (see flush)
     };
     static constexpr size_t kKnown = 24;
     static constexpr int kGprs[] = {R8, R9, R10, R11, RDI, R15, RBP};   // (nothing else here keeps a value in them)
@@ -503,7 +524,9 @@ private:
     }
     Known& know(uint32_t r) {
         if (Known* k = known(r)) return *k;
-        if (known_.size() >= kKnown) known_.erase(known_.begin());
+        if (known_.size() >= kKnown)   // (there's one: no more are pending than machine registers, but for copies)
+            for (auto it = known_.begin(); it != known_.end(); ++it)
+                if (!it->pending) { known_.erase(it); break; }
         known_.push_back(Known{.reg = r});
         return known_.back();
     }
@@ -547,7 +570,7 @@ private:
     int takeG() {
         for (const int g : kGprs)
             if (!(pinned_g_ >> g & 1) && std::none_of(known_.begin(), known_.end(), [g](const Known& k) { return k.g == g; })) return pinG(g);
-        const int g = furthest(kGprs, pinned_g_, &Known::g);
+        const int g = furthest(kGprs, pinned_g_ | pendingG(), &Known::g);
         for (Known& k : known_)
             if (k.g == g) k.g = -1, k.bits = 0;
         return pinG(g);
@@ -562,6 +585,75 @@ private:
     }
     int pinG(int g) { pinned_g_ |= 1u << g; return g; }
     int pinX(int x) { pinned_x_ |= 1u << x; return x; }
+    // Whole numbers just worked out stay in machine registers only, `pending`, till something
+    // reads the function's register otherwise: most are the middle of a sum, the next step's
+    // alone (a hash's each cost a conversion and a store more than its own work). Written
+    // before anything that isn't known to look for them here (knowsPending), wherever a jump
+    // comes in or goes out, and on each way out of an instruction as they were at its start.
+    uint32_t pendingG() const {
+        uint32_t m = 0;
+        for (const Known& k : known_)
+            if (k.pending) m |= 1u << k.g;
+        return m;
+    }
+    void write(const Known& k) {
+        a_.xorpd(XMM0, XMM0);
+        a_.cvtsi2sd64(XMM0, k.g);
+        a_.storeX(RBX, reg(k.reg), XMM0);
+    }
+    void flush() {
+        for (Known& k : known_)
+            if (k.pending) {
+                write(k);
+                k.pending = false;
+            }
+    }
+    void flush(uint32_t r) {
+        if (Known* k = known(r); k && k->pending) {
+            write(*k);
+            k->pending = false;
+        }
+    }
+    static bool anyPending(const std::vector<Known>& ks) {
+        return std::any_of(ks.begin(), ks.end(), [](const Known& k) { return k.pending; });
+    }
+    // The instructions that take what they need of pending registers from where it is.
+    bool knowsPending(uint32_t pc) const {
+        if (in_place_ || avoided(pc)) return false;
+        switch (static_cast<Opc>(ops_[pc])) {
+            case OpSite: case OpUndef: case OpNull: case OpTrue: case OpFalse: case OpEmpty: case OpInt: case OpToNumeric: case OpPlus:
+            case OpBitNot: case OpAddInPlace: case OpBAdd: case OpBSub: case OpBMul: case OpBDiv: case OpIAdd: case OpISub: case OpInc: case OpDec:
+            case OpBBitAnd: case OpBBitOr: case OpBBitXor: case OpBShl: case OpBShr: case OpBUShr:
+            case OpIBitAnd: case OpIBitOr: case OpIBitXor: case OpIShl: case OpIShr: case OpIUShr: return true;
+            case OpConst: return ops_[pc + 2] < consts_.size() && consts_[ops_[pc + 2]] < kCounted;
+            case OpMov: case OpLoadLex: {
+                const auto k = std::find_if(known_.begin(), known_.end(), [&](const Known& x) { return x.reg == ops_[pc + 2]; });
+                return k != known_.end() && k->pending;
+            }
+            case OpGetElem: return layout_.known && helpers_.get_elem;
+            case OpSetElem: return layout_.known && helpers_.set_elem;
+            case OpLoadFree: return layout_.known && places_ && helpers_.load_free;
+            default: return false;
+        }
+    }
+    // An instruction takes three general registers at most (its two sides, its result):
+    // so many are left with nothing pending.
+    static constexpr int kMostPending = static_cast<int>(7) - 3;
+    void settle(uint32_t pc) {
+        static_assert(std::size(kGprs) == 7);
+        if (!knowsPending(pc)) return flush();
+        for (uint32_t m = pendingG(); std::popcount(m) > kMostPending; m = pendingG()) {
+            uint32_t others = 0;
+            for (const int g : kGprs)
+                if (!(m >> g & 1)) others |= 1u << g;
+            const int g = furthest(kGprs, others, &Known::g);
+            for (Known& k : known_)
+                if (k.g == g && k.pending) {
+                    write(k);
+                    k.pending = false;
+                }
+        }
+    }
     void begin() {
         before_ = known_;
         keeps_ = false;
@@ -573,7 +665,10 @@ private:
         if (k && k->x >= 0) return pinX(k->x);
         const bool sure = k && k->number;
         const int x = takeX();
-        if (sure) {
+        if (k && k->pending) {
+            a_.xorpd(x, x);
+            a_.cvtsi2sd64(x, k->g);
+        } else if (sure) {
             a_.loadX(x, RBX, reg(i));
         } else {
             a_.load(RAX, RBX, reg(i));
@@ -655,11 +750,14 @@ private:
         putWhole(d, g, is_unsigned ? 32 : 31);
     }
     void putWhole(uint32_t d, int g, uint8_t bits) {
-        a_.xorpd(XMM0, XMM0);   // (the conversion keeps the upper half: it would wait for whatever was there)
-        a_.cvtsi2sd64(XMM0, g);
-        a_.storeX(RBX, reg(d), XMM0);
+        if (in_place_) {
+            a_.xorpd(XMM0, XMM0);   // (the conversion keeps the upper half: it would wait for whatever was there)
+            a_.cvtsi2sd64(XMM0, g);
+            a_.storeX(RBX, reg(d), XMM0);
+        }
         forget(d);
         Known& n = know(d);
+        n.pending = !in_place_;
         n.g = static_cast<int8_t>(g);
         n.bits = bits;
         n.number = n.plain = true;
@@ -704,6 +802,39 @@ private:
         a_.addImm32(g, imm);
         putWhole(d, g, bits);
         return true;
+    }
+    // What this instruction leaves in d is next used as an element's place (a[n - 1]).
+    bool nextAPlace(uint32_t d) const {
+        for (uint32_t i = index_ + 1, n = 1; i < starts_.size() && n < 12; ++i, ++n) {
+            const uint32_t pc = starts_[i], end = i + 1 < starts_.size() ? starts_[i + 1] : static_cast<uint32_t>(ops_.size());
+            if (leader_[pc]) return false;
+            const Opc k = static_cast<Opc>(ops_[pc]);
+            if (k == OpGetElem && ops_[pc + 3] == d) return true;
+            if (k == OpSetElem && ops_[pc + 2] == d) return true;
+            for (uint32_t j = pc + 1; j < end; ++j)
+                if (ops_[j] == d) return false;
+        }
+        return false;
+    }
+    // Register i known whole from here on, if it is (32 bits, not -0; else out): a loop's
+    // counter, for the places counted from it, each a sum in doubles and a conversion there
+    // and back otherwise.
+    void makeWhole(uint32_t i) {
+        if (const Known* k = known(i); k && k->bits != 0) return;
+        const int x = numberIn(i);
+        const int g = takeG();
+        a_.cvttsd2si64(g, x);
+        a_.movsxd(g, g);
+        a_.xorpd(XMM1, XMM1);
+        a_.cvtsi2sd64(XMM1, g);
+        a_.movqFromX(RAX, XMM1);
+        a_.movqFromX(RCX, x);
+        a_.cmp(RAX, RCX);
+        guard(NE);
+        Known& n = know(i);
+        n.plain = n.number = true;
+        n.g = static_cast<int8_t>(g);
+        n.bits = 31;
     }
     // d has a value stored, no reference (`number`: one).
     void put(uint32_t d, bool number) {
@@ -999,6 +1130,7 @@ private:
         l.fn = fn;
         l.back = a_.pos();
         l.after = known_;
+        if (anyPending(before_)) l.before = before_;
         keeps_ = true;
         return true;
     }
@@ -1111,6 +1243,7 @@ private:
     bool getElem(const uint32_t* o, uint32_t pc) {
         if (!layout_.known || !helpers_.get_elem) return callOut(helpers_.get_elem, pc);
         std::vector<size_t> slow;
+        flush(o[2]);
         element(o[2], o[3], slow);
         a_.loadAt(RAX, RSI, RCX);
         plainElement(RAX, RDX, slow);
@@ -1122,6 +1255,8 @@ private:
     bool setElem(const uint32_t* o, uint32_t pc) {
         if (!layout_.known || !helpers_.set_elem) return callOut(helpers_.set_elem, pc);
         std::vector<size_t> slow;
+        flush(o[1]);
+        flush(o[3]);
         element(o[1], o[2], slow);
         a_.cmpByte(RAX, layout_.extensible, 0);
         slow.push_back(a_.jcc(E));
@@ -1402,7 +1537,10 @@ private:
                 const int x = numberIn(o[2]);
                 destination(o[1]);
                 a_.storeX(RBX, reg(o[1]), x);
-                copyKnown(o[1], o[2]);
+                if (o[1] != o[2]) {
+                    copyKnown(o[1], o[2]);
+                    know(o[1]).pending = false;
+                }
                 keeps_ = true;
                 return true;
             }
@@ -1486,6 +1624,14 @@ private:
             case OpTypeof: return callOut(helpers_.type_of, pc);
             case OpNot: return callOut(helpers_.logical_not, pc);
             case OpMov: case OpLoadLex: {
+                if (const Known* k = known(o[2]); k && k->pending) {   // (nothing to move yet)
+                    if (o[1] != o[2]) {
+                        destination(o[1]);
+                        copyKnown(o[1], o[2]);
+                    }
+                    keeps_ = true;
+                    return true;
+                }
                 // A string's (counted): moved by the helper; else here.
                 const bool plain = isPlain(o[2]);
                 a_.load(RAX, RBX, reg(o[2]));
@@ -1595,6 +1741,7 @@ private:
             case OpIAdd: case OpISub: {
                 keeps_ = true;
                 const int32_t imm = static_cast<int32_t>(o[3]);
+                if (nextAPlace(o[1])) makeWhole(o[2]);
                 if (imm != std::numeric_limits<int32_t>::min() && wholeSum(o[1], o[2], o[0] == OpIAdd ? imm : -imm)) return true;
                 const int x = numberIn(o[2]);
                 destination(o[1]);
