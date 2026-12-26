@@ -149,6 +149,11 @@ struct Caches {
     size_t sets = 0;
     uint32_t set_first = 0;
     std::vector<Direct> direct = {};   // its direct calls
+    uint32_t nregs = 0, nparams = 0;   // its registers (0: not said); the first, its parameters
+    // Where the code says which loop (its place, and 1) had other values than guessed on the
+    // way in (null: none guessed), and those that did (each time compiled again for it).
+    uint32_t* wrong = nullptr;
+    std::vector<uint32_t> guessed_wrong = {};
     bool tries = false;                // it has a try: anything may be read where an error lands
 };
 

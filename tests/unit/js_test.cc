@@ -1820,6 +1820,29 @@ TEST(Js, HotLoopsLeft) {
 })())X"), "all right");
 }
 
+// What a loop's variables hold is guessed from the turns before (whole numbers, numbers) and
+// checked on the way in: anything else there, or from the middle on, gives what it always
+// did, in the loop's first turn and in the hundredth. (The answers: node's.)
+TEST(Js, HotLoopsGuessed) {
+    EXPECT_EQ(run(R"X((function () {
+  const S=v=>Object.is(v,-0)?'-0':typeof v==='bigint'?v+'n':Array.isArray(v)?v.map(S).join():String(v),out=[];
+  const go=(f,...sets)=>{for(const a of sets){let r;try{for(let k=0;k<40;k++)r=f(...a)}catch(e){r=e.name}out.push(S(r))}out.push('|')};
+  const odd=[-0,NaN,1.5,2147483648,-2147483649,'7','x',undefined,null,5n,{valueOf(){return 5n}}];
+  const hash=(a,b,n)=>{let x=a,y=b;for(let i=0;i<n;i++){const t=x&y^i;x=y;y=t+x|0}return[x,y]};
+  go(hash,[1,2,9],...odd.map(v=>[v,3,2]),...odd.map(v=>[4,v,1]),...odd.map(v=>[v,1,0]),[5,6,100]);
+  const half=(a,n)=>{let s=a;for(let i=0;i<n;i++)s=s*0.5+i;return s};go(half,...odd.map(v=>[v,3]));
+  const plus=(a,n)=>{let s=a;for(let i=0;i<n;i++)s=s+i;return s};go(plus,...odd.map(v=>[v,3]));
+  const swap=(a,b,n)=>{for(let i=0;i<n;i++){const t=a;a=b;b=t}return[a,b]};go(swap,[1,2,5],['a',2,5],[-0,NaN,3]);
+  const up=a=>{let n=0,i=a;for(;i<2147483647;i++){n++;if(n>50)break}return[i,n]};go(up,[2147483600],[2147483640],[-0],[0.5]);
+  const el=(A,n)=>{let s=0;for(let i=0;i<n;i++){const v=A[i&3];s=(s^v)+A[(i+1)&3]*2-A[(i+2)&3]}return s};
+  go(el,[[1,2,3,4],20],[[1.5,NaN,-0,Infinity],20],[[1,,3,4],20],[[1,'2',3,4],20],[[1n,2n,3n,4n],20],[[4294967295,2147483648,1e15,5],20]);
+  const inf=(a,b,n)=>{let s=a,t=b;for(let i=0;i<n;i++){s=s+t;t=t-s;s=i-s}return[s,t]};go(inf,[Infinity,-Infinity,5],[1e308,1e308,9],[NaN,1,3]);
+  const mid=(n,at,w)=>{let x=0,y=0;for(let i=0;i<n;i++){y=x+1;x=y^i;if(i===at)x=w}return[x,y]};go(mid,[9,4,'s'],[9,8,'s'],[9,8,-0],[9,4,undefined],[9,4,3n],[200,150,'t']);
+  const tdz=n=>{let r=0;for(let i=0;i<n;i++){if(i===5)r+=z;let z=i;r+=z}return r};go(tdz,[4],[7]);
+  return out.join(' ');
+})())X"), "39,54 3,5 3,5 4,5 3,5 6,9 6,9 3,5 3,5 3,5 TypeError TypeError -0,0 NaN,0 1.5,1 2147483648,-2147483648 -2147483649,-2147483645 7,47 x,0 undefined,0 null,0 TypeError TypeError -0,1 NaN,1 1.5,1 2147483648,1 -2147483649,1 7,1 x,1 undefined,1 null,1 5n,1 [object Object],1 140854215,279529069 | 2.5 NaN 2.6875 268435458.5 -268435453.625 3.375 NaN NaN 2.5 TypeError TypeError | 3 NaN 4.5 2147483651 -2147483646 7012 x012 NaN 3 TypeError TypeError | 2,1 2,a NaN,-0 | 2147483647,47 2147483647,7 50,51 50.5,51 | 44 NaN NaN 44 TypeError 4302897150 | NaN,NaN NaN,NaN NaN,NaN | 15,7 s,9 -0,9 15,7 TypeError 311,496 | 6 ReferenceError |");
+}
+
 // for-in, for-of over an array and instanceof stay in machine code where nothing has to be
 // called; everything else goes the long way with the same answers. A name removed while
 // for-in runs is passed over. Whole numbers as text, and toFixed's halves.

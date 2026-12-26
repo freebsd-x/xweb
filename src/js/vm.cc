@@ -70,6 +70,10 @@ struct VmCode {
     // calls further up may still be in it.
     std::unordered_map<uint32_t, uint32_t> jit_misses;
     std::vector<uint32_t> jit_avoid;
+    // The loop whose values weren't as the machine code guessed, just now (its place, and
+    // 1), or the element that was no number; how often one wasn't; and those compiled again for it (jit::Caches).
+    uint32_t jit_wrong = 0, jit_wrongs = 0;
+    std::vector<uint32_t> jit_guessed_wrong;
     std::vector<std::unique_ptr<jit::Code>> jit_retired;
     std::vector<jit::Place> places;   // per node: a name's variable, for machine code (made once)
     // Per OpCall, until it's compiled: the function it's called (of the same script), or
@@ -2434,7 +2438,7 @@ inline int32_t toI32(double d) { return static_cast<int32_t>(static_cast<uint32_
 // The JIT's: how hot a function gets before it's compiled (a call counts so many loop
 // turns), and how many loop turns it runs before one goes by the interpreter's safe point.
 constexpr uint32_t kJitHeat = 2000, kJitCallHeat = 20;
-constexpr uint32_t kJitMisses = 64, kJitRecompiles = 4;   // (jitMissed)
+constexpr uint32_t kJitMisses = 64, kJitRecompiles = 4, kJitWrongs = 4;   // (jitMissed)
 constexpr uint32_t kInlineNotes = 16384, kInlineRecompiles = 4;   // (VmCode::inline_notes)
 constexpr int32_t kJitFuel = 1000;
 constexpr uint32_t kPureRegs = 16;   // (VmCode::pure)
@@ -2614,6 +2618,10 @@ const jit::Code* compileJit(VmCode& code) {
     if (code.set_cache.size() < code.set_nodes.count) code.set_cache.resize(code.set_nodes.count);
     jit::Caches caches = jitCaches(code);
     caches.direct = std::move(directs);
+    caches.nregs = code.nregs;
+    caches.nparams = code.nparams;
+    caches.wrong = &code.jit_wrong;
+    caches.guessed_wrong = code.jit_guessed_wrong;
     code.jit = jit::compile(code.ops, code.starts, bits, jitHelpers(), jitLayout(), code.places.data(), code.jit_avoid, inlines, caches);
     code.inline_notes = jitLayout().calls ? kInlineNotes : 0;
     code.light = code.jit && code.jit->whole() && !code.needs_env && code.nregs <= kStackRegs;
@@ -2734,8 +2742,14 @@ static bool charCodeAtFast(Runtime& rt, const Object* f, Value* r, const uint32_
 // The machine code stopped at pc, a fast path's guard saying no: once that's happened
 // often there, compiled again without it (the code to go on in).
 [[gnu::noinline]] const jit::Code* jitMissed(VmCode& code, uint32_t pc, Opc op) {
+    if (const uint32_t wrong = std::exchange(code.jit_wrong, 0)) {
+        if (++code.jit_wrongs < kJitWrongs) return code.jit.get();
+        code.jit_wrongs = 0;
+        code.jit_guessed_wrong.push_back(wrong - 1);
+        return compileJit(code);
+    }
     if (op == OpSite || op == OpLoop) return code.jit.get();   // (by design, now and then)
-    if (++code.jit_misses[pc] < kJitMisses || code.jit_retired.size() >= kJitRecompiles) return code.jit.get();
+    if (++code.jit_misses[pc] < kJitMisses || code.jit_retired.size() >= kJitRecompiles + code.jit_guessed_wrong.size()) return code.jit.get();
     code.jit_avoid.push_back(pc);
     code.jit_misses.clear();
     return compileJit(code);
