@@ -2985,6 +2985,10 @@ struct JitCtx {
     bool thrown = false;   // a call from the machine code threw: t_thrown has it
     Value this_value;
     std::span<const Value> args;   // the call's arguments (OpArgLen, OpArgElem)
+    // What a call from here to more machine code shares with it (JitHelpers::lightCall).
+    const jit::Frame* frame = nullptr;
+    ThrowSite* site = nullptr;
+    std::vector<CallFrame>* calls = nullptr;
     [[gnu::always_inline]] void setThis(const FunctionInfo* info, const Value& v) {
         arrow = info->arrow;
         if (arrow) return;
@@ -3812,6 +3816,81 @@ struct JitHelpers {
         FunctionInfo* info = f->code->info;
         return info->is_async || info->is_generator ? nullptr : vmCodeFor(info);
     }
+    // A call from machine code to a function that's all machine code (VmCode::light): what
+    // callCompiled and runLight do, in one, with what the caller's frame has already looked
+    // up (the step counter, the strings, the global object, this thread's call stack).
+    // Nothing a call keeps is left out: the depth, the error's stack, a safe point for the
+    // collector, the closure as a root, the registers let go of however it ends.
+    static Value lightCall(JitCtx& up, Object* f, VmCode& code, const Value& this_in, const std::span<const Value>& args, Object* new_target) {
+        Runtime& rt = *up.rt;
+        if (rt.call_depth >= Runtime::kMaxCallDepth) rt.throwError("RangeError", "too much recursion");
+        FunctionInfo* const info = f->code->info;
+        Env* const closure = f->code->closure;
+        const uint32_t n = code.nregs;
+        struct Leave {
+            Runtime& rt;
+            std::vector<CallFrame>& calls;
+            size_t depth;
+            Value* r = nullptr;
+            uint32_t n = 0;
+            bool env = false;
+            ~Leave() {
+                if (env) rt.env_stack.pop_back();
+                for (uint32_t i = 0; i < n; ++i) r[i].~Value();
+                if (calls.size() > depth) calls.resize(depth);
+                --rt.call_depth;
+            }
+        } leave{rt, *up.calls, up.calls->size()};
+        ++rt.call_depth;
+        if (leave.depth < 4096) up.calls->push_back({*up.site, &info->name});
+        rt.safePoint();
+        if (stackTooDeep(rt, static_cast<char*>(__builtin_frame_address(0)))) rt.throwError("RangeError", "too much recursion");
+        const jit::Code* const jit = code.jit.get();   // (kept: a call further in may make it again)
+        rt.env_stack.push_back(closure);
+        leave.env = true;
+        Value* const r = static_cast<Value*>(alloca(sizeof(Value) * n));
+        const size_t na = std::min<size_t>(args.size(), code.nparams);
+        for (size_t i = 0; i < na; ++i) new (&r[i]) Value(args[i]);
+        for (size_t i = na; i < n; ++i) new (&r[i]) Value();
+        leave.r = r;
+        leave.n = n;
+        Interpreter callee(rt, f->code->program);
+        Value made;
+        if (new_target) made = Value::object(newThis(rt, code, new_target));
+        jit::Frame jf = *up.frame;
+        jf.r = r;
+        jf.site = kNone;
+        jf.fuel = kJitFuel;
+        jf.closure = closure;
+        JitCtx c;
+        c.in = &callee;
+        c.rt = &rt;
+        c.code = &code;
+        c.closure = closure;
+        c.global = up.global;
+        c.plain_global = up.plain_global;
+        c.r = r;
+        c.setThis(info, new_target ? made : this_in);
+        c.args = args;
+        c.frame = &jf;
+        c.site = up.site;
+        c.calls = up.calls;
+        jf.ctx = &c;
+        const uint32_t pc = jit->run(jf, 0);
+        if (!c.thrown) {
+            const uint32_t op = code.ops[pc];
+            if (op == OpReturn) {
+                Value& v = r[code.ops[pc + 1]];
+                if (new_target && !v.isObject()) return made;
+                return std::move(v);
+            }
+            if (op == OpReturnUndef) return made;
+        }
+        return lightStopped(callee, f, code, jit, jf, c, pc, made, this_in, args, new_target);
+    }
+    // It stopped short of a return: the interpreter goes on from there (as runLight).
+    [[gnu::noinline]] static Value lightStopped(Interpreter& callee, Object* f, VmCode& code, const jit::Code* jit, const jit::Frame& jf, const JitCtx& c, uint32_t pc,
+                                                const Value& made, const Value& this_in, const std::span<const Value>& args, Object* new_target);
     static bool call(void* p, const uint32_t* o) noexcept {
         JitCtx& c = *static_cast<JitCtx*>(p);
         Value* r = c.r;
@@ -3828,7 +3907,8 @@ struct JitHelpers {
             if (code && code->pure && callPure(*c.rt, *code, args, r[o[1]])) return true;
             c.in->here(c.code->nodes[o[6]]);
             if (code) {
-                r[o[1]] = c.in->callCompiled(f, *code, r[o[3]], args);
+                r[o[1]] = c.frame && Interpreter::light(*code, f->code->info, nullptr) ? lightCall(c, f, *code, r[o[3]], args, nullptr)
+                                                                                      : c.in->callCompiled(f, *code, r[o[3]], args);
                 return true;
             }
             if (f->cls != ObjectClass::Function || !f->native || f->bound() || c.rt->call_depth >= Runtime::kMaxCallDepth) return false;
@@ -3866,7 +3946,9 @@ struct JitHelpers {
             c.in->here(c.code->nodes[o[5]]);
             VmCode* code = compiled(f);
             if (!code) return false;
-            Value v = c.in->callCompiled(f, *code, Value::undefined(), std::span<const Value>(r + o[3], o[4]), f);
+            const std::span<const Value> args(r + o[3], o[4]);
+            Value v = c.frame && Interpreter::light(*code, f->code->info, f) ? lightCall(c, f, *code, Value::undefined(), args, f)
+                                                                            : c.in->callCompiled(f, *code, Value::undefined(), args, f);
             if (v.isObject())
                 code->ctor_props = std::max<uint32_t>(code->ctor_props, std::min<uint32_t>(static_cast<uint32_t>(v.asObject()->shapedCount()), 32));
             r[o[1]] = std::move(v);
@@ -3941,6 +4023,9 @@ uint32_t JitEntry::enter(const JitEntry& e, uint32_t pc) {
         st->f.closure = e.closure;
         st->f.places = &e.in->rt_.place_gen;
         stringsFor(st->f, e.in->rt_);
+        st->c.frame = &st->f;
+        st->c.site = &throwSite();
+        st->c.calls = &callFrames();
     }
     jit::Frame& jf = st->f;
     jf.site = kNone;
@@ -4056,6 +4141,9 @@ Value Interpreter::runLight(Object* f, VmCode& code, const Value& this_in, const
     st.c.r = r;
     st.c.setThis(f->code->info, new_target ? made : this_in);
     st.c.args = args;
+    st.c.frame = &st.f;
+    st.c.site = &throwSite();
+    st.c.calls = &callFrames();
     const uint32_t pc = jit->run(st.f, 0);
     if (!st.c.thrown) {
         const uint32_t op = code.ops[pc];
@@ -4074,6 +4162,20 @@ Value Interpreter::runLight(Object* f, VmCode& code, const Value& this_in, const
     }
     const VmResume from{r, pc, st.c.thrown, made};
     return runVm(f, code, this_in, args, new_target, &from);
+}
+
+Value JitHelpers::lightStopped(Interpreter& callee, Object* f, VmCode& code, const jit::Code* jit, const jit::Frame& jf, const JitCtx& c, uint32_t pc, const Value& made,
+                               const Value& this_in, const std::span<const Value>& args, Object* new_target) {
+    JitEntry::siteAt(jf, code, callee.prog_.get(), *c.site);
+    if (c.thrown) {
+        if (code.handlers.empty()) throwAgain();
+    } else if (jit == code.jit.get() && jit->fast(pc)) {
+        jitMissed(code, pc, static_cast<Opc>(code.ops[pc]));
+    }
+    callee.owns_scopes_ = Interpreter::ownsScopes(f->code->info);
+    callee.owned_base_ = callee.rt_.owned_stack.size();
+    const Interpreter::VmResume from{c.r, pc, c.thrown, made};
+    return callee.runVm(f, code, this_in, args, new_target, &from);
 }
 
 bool Interpreter::plainlyIterated(const Value& v) const noexcept {
