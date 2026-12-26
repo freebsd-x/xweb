@@ -2570,6 +2570,13 @@ const jit::Code* compileJit(VmCode& code) {
     code.inline_notes = jitLayout().calls ? kInlineNotes : 0;
     code.light = code.jit && code.jit->whole() && !code.needs_env && code.nregs <= kStackRegs;
     code.pure = code.light && code.jit->pure() && code.nregs <= kPureRegs;
+    // XWEB_JIT_WHY=1: each function compiled, whether its calls are machine code alone
+    // (light) and the instructions that aren't (by number and place: vm_ops.h).
+    if (static const bool why = std::getenv("XWEB_JIT_WHY") != nullptr; why) {
+        std::fprintf(stderr, "[why] ops=%zu light=%d whole=%d env=%d nregs=%u not:", code.ops.size(), code.light, code.jit ? code.jit->whole() : -1, code.needs_env, code.nregs);
+        if (code.jit) for (const uint32_t pc : code.starts) if (!code.jit->fast(pc)) std::fprintf(stderr, " %u@%u", code.ops[pc], pc);
+        std::fprintf(stderr, "\n");
+    }
     return code.jit.get();
 }
 
@@ -3263,7 +3270,8 @@ struct JitHelpers {
         Value* r = c.r;
         const Value& base = r[o[1]];
         const Value& k = r[o[2]];
-        if (!k.isNumber() || !base.isObject()) return false;
+        if (!base.isObject()) return false;
+        if (!k.isNumber()) return setKeyed(c, base.asObject(), k, r[o[3]]);
         Object* a = base.asObject();
         const double d = k.asNumber();
         if (a->cls == ObjectClass::Array) {
@@ -3274,6 +3282,68 @@ struct JitHelpers {
             return true;
         }
         return a->cls == ObjectClass::TypedArray && typedSetFast(a, d, r[o[3]]);
+    }
+    // o[k] = v, k a string or a symbol, on an ordinary object: its own writable property
+    // written, or a new one where nothing up the chain has a say (as Runtime::set ends).
+    // A page's helper set every field of each new object so, `e[t] = n`. False: anything
+    // else, nothing done.
+    static bool setKeyed(JitCtx& c, Object* obj, const Value& k, const Value& v) noexcept {
+        if (obj->cls != ObjectClass::Ordinary || obj->ownLater() || !obj->elements.empty() || !(k.isString() || k.isSymbol())) return false;
+        try {
+            PropertyKey key;
+            if (!plainKey(k, key) || !shapeKey(key) || isPrivateKey(key)) return false;
+            if (Property* own = obj->own(key)) {
+                if ((own->flags & (kAccessor | kWritable)) != kWritable) return false;
+                own->value = v;
+                return true;
+            }
+            bool found = true;
+            if (!obj->extensible || !plainLookup(obj, key, false, nullptr, found) || found) return false;
+            obj->define(key, {v, nullptr, nullptr, kDefaultFlags});
+            return true;
+        } catch (...) {   // (out of memory)
+            t_thrown = std::current_exception();
+            c.thrown = true;
+            return false;
+        }
+    }
+    // a + b, neither an object (nothing of the page's is called): as binaryOp has it, a
+    // string's joining and what it throws.
+    static bool add(void* p, const uint32_t* o) noexcept {
+        JitCtx& c = *static_cast<JitCtx*>(p);
+        const Value &a = c.r[o[2]], &b = c.r[o[3]];
+        if (a.isObject() || b.isObject()) return false;
+        try {
+            c.r[o[1]] = c.in->binaryOp(Op::Add, a, b);
+            return true;
+        } catch (...) {
+            t_thrown = std::current_exception();
+            c.thrown = true;
+            return false;
+        }
+    }
+    // d += s, as runVm's OpAddInPlace: a string nothing else holds grows where it is.
+    static bool addInPlace(void* p, const uint32_t* o) noexcept {
+        JitCtx& c = *static_cast<JitCtx*>(p);
+        Value& d = c.r[o[1]];
+        const Value& s = c.r[o[2]];
+        if (d.isObject() || s.isObject()) return false;
+        try {
+            if (d.isString() && s.isString() && d.stringUnshared()) {
+                std::u16string& mine = d.mutableString();
+                const std::u16string& more = s.asString();
+                if (mine.size() + more.size() > (1u << 29)) return false;   // (the interpreter's to refuse)
+                if (&mine == &more) mine += std::u16string(more);
+                else mine += more;
+            } else {
+                d = c.in->binaryOp(Op::Add, d, s);
+            }
+            return true;
+        } catch (...) {
+            t_thrown = std::current_exception();
+            c.thrown = true;
+            return false;
+        }
     }
     static bool loadFree(void* p, const uint32_t* o) noexcept {
         JitCtx& c = *static_cast<JitCtx*>(p);
@@ -3935,6 +4005,8 @@ const jit::Helpers& jitHelpers() {
         x.append_free = &JitHelpers::appendFree;
         x.mod = &JitHelpers::mod;
         x.imod = &JitHelpers::imod;
+        x.add = &JitHelpers::add;
+        x.add_in_place = &JitHelpers::addInPlace;
         return x;
     }();
     return h;

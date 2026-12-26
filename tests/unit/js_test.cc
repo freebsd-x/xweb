@@ -2239,3 +2239,40 @@ TEST(Js, FunctionsInBlocksOfStrictCode) {
         t(0) + ' ' + r;)JS";
     EXPECT_EQ(run(src), "function|b0|undefined|0,2,4|g|in|5|1|q function|b1|undefined|0,2,4|g1|in|5|1|q");
 }
+
+// Small helpers a page calls for every object it makes (Babel's defineProperty and
+// toPropertyKey): a field set by a key held in a variable, text joined with +, a throw
+// that never runs. Each kept its function out of the machine code's calls; now there,
+// they do what the interpreter does (setters, read-only and frozen objects, a proxy,
+// an array's length, what + throws).
+TEST(Js, HelpersThatSetByKeyJoinTextAndMayThrow) {
+    const std::string src = R"JS(
+        var out = [], hits = 0, sym = Symbol('q');
+        var proto = { set s(v) { hits += v; } }; Object.defineProperty(proto, 'ro', { value: 1, writable: false });
+        function Cls() {} Cls.prototype = proto;
+        function setk(o, k, v) { o[k] = v; return o; }
+        var frozen = Object.freeze({ a: 1 }), keys = ['a', 'words', 's', 'ro', '12', 'length', sym];
+        for (var i = 0; i < 3000; i++) {
+          var o = i % 5 == 0 ? new Cls() : {}, k = keys[i % 7];
+          setk(o, k, i); setk(frozen, 'a', i); setk(frozen, 'z', i);
+          if (i > 2990) out.push(Object.keys(o).join() + ':' + String(o[k]) + ':' + Object.getOwnPropertySymbols(o).length);
+        }
+        var a = []; setk(a, 'x', 1); setk(a, 'length', 2); setk(a, '1', 7);
+        var p = new Proxy({}, { set(t, kk, v) { t[kk] = v * 2; return true; } }); setk(p, 'a', 4);
+        out.push(hits, frozen.a, frozen.z, a.length, a.x, a[1], p.a);
+        function strictSet(o, k, v) { 'use strict'; o[k] = v; }
+        var e1 = 0; for (var i = 0; i < 3000; i++) { try { strictSet(i % 100 == 99 ? frozen : {}, 'a', i); } catch (e) { e1++; } }
+        function add(x, y) { return x + y; }
+        var vals = [1, 's', '', null, undefined, true, -0, 10n, { toString() { return 'O'; } }, [1, 2], sym], sums = [];
+        for (var r = 0; r < 300; r++) for (var i = 0; i < vals.length; i++) for (var j = 0; j < vals.length; j++) {
+          var x; try { x = String(add(vals[i], vals[j])); } catch (e) { x = 'E'; } if (r == 299) sums.push(x); }
+        function app(n, s) { var t = ''; for (var i = 0; i < n; i++) { t += s; t += i; if (i % 3 == 0) t += null; } return t; }
+        for (var i = 0; i < 300; i++) var z = app(4, i % 2 ? 'ab' : 7);
+        function cat(v) { var t = v, u = t; t += 'x'; t += t; return u + '|' + t; }
+        for (var i = 0; i < 3000; i++) var c = cat(i % 2 ? 'q' : 3);
+        function thr(e, t) { if (typeof e != 'object' || !e) return e; if (t > 5) throw TypeError('bad ' + t); return t; }
+        var n = 0, m = 0, first = ''; for (var i = 0; i < 6000; i++) { try { n += thr(i % 3 ? i : {}, i % 10); } catch (e) { if (!m++) first = e.message; } }
+        out.push(e1, z, c, n, m, first);
+        out.join(' ') + ' ' + sums.join();)JS";
+    EXPECT_EQ(run(src), "s:2991:0 ro:2992:0 12:2993:0 length:2994:0 :2995:1 a:2996:0 words:2997:0 s:2998:0 ro:2999:0 127500 1  2 1 7 8 30 ab0nullab1ab2ab3null q|qxqx 12003000 800 bad 6 2,1s,1,1,NaN,2,1,E,1O,11,2,E,s1,ss,s,snull,sundefined,strue,s0,s10,sO,s1,2,E,1,s,,null,undefined,true,0,10,O,1,2,E,1,nulls,null,0,NaN,1,0,E,nullO,null1,2,E,NaN,undefineds,undefined,NaN,NaN,NaN,NaN,E,undefinedO,undefined1,2,E,2,trues,true,1,NaN,2,1,E,trueO,true1,2,E,1,0s,0,0,NaN,1,0,E,0O,01,2,E,E,10s,10,E,E,E,E,20,10O,101,2,E,O1,Os,O,Onull,Oundefined,Otrue,O0,O10,OO,O1,2,E,1,21,1,2s,1,2,1,2null,1,2undefined,1,2true,1,20,1,210,1,2O,1,21,2,E,E,E,E,E,E,E,E,E,E,E,E");
+}

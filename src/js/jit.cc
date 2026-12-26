@@ -324,7 +324,7 @@ public:
             exits_here_.clear();
             releases_here_.clear();
             const size_t jumps_before = jumps_.size();
-            if (!avoided(pc) && op(pc)) {
+            if (avoided(pc) ? otherwise(pc) : op(pc)) {
                 fast_at.push_back(pc);
                 is_fast[pc] = 1;
                 // Where it goes on: where it jumps, and the next instruction unless it
@@ -351,7 +351,10 @@ public:
                 flush();
                 known_.clear();
                 exitTo(pc);
-                if (const Opc k = static_cast<Opc>(ops_[pc]); k != OpReturn && k != OpReturnUndef) whole = false;
+                // (A throw is the interpreter's as a return is the caller's: the call stops there
+                // and it goes on, once. A helper that throws for what it wasn't given is no
+                // reason for each call of it to be the interpreter's from the start.)
+                if (const Opc k = static_cast<Opc>(ops_[pc]); k != OpReturn && k != OpReturnUndef && k != OpThrow && k != OpThrowConst) whole = false;
             }
         }
         // Falling off the end (never, as compiled: a return ends each function).
@@ -1587,6 +1590,17 @@ private:
         jumpTo(when ? cc : negate(cc), t);
     }
 
+    // An instruction whose fast path kept saying no (avoided): by a helper that takes what
+    // that path didn't, where there is one. Else left to the interpreter, and the function
+    // with it: every call of it through runVm (a page's small helpers, `t + ""` in each).
+    bool otherwise(uint32_t pc) {
+        if (in_place_) return false;
+        switch (static_cast<Opc>(ops_[pc])) {
+            case OpBAdd: return callOut(helpers_.add, pc);
+            case OpAddInPlace: return callOut(helpers_.add_in_place, pc);
+            default: return false;
+        }
+    }
     bool op(uint32_t pc) {
         const uint32_t* o = ops_.data() + pc;
         switch (static_cast<Opc>(o[0])) {

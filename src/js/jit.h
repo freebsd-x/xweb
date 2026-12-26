@@ -62,6 +62,9 @@ struct Helpers {
     Fn text_order = nullptr;   // a < b and the like of two strings: else false
     Fn truthy = nullptr;   // register o[1] as a boolean, 1 or 0 (a string's, a symbol's, a BigInt's)
     Fn has = nullptr;      // `k in o` (OpBin's In) where that calls nothing: else false
+    // a + b and a += b where one's a string (neither an object): for a place whose number
+    // path kept saying no, so that the function stays machine code from end to end.
+    Fn add = nullptr, add_in_place = nullptr;
     void (*constant)(void* to, uint64_t bits) noexcept = nullptr;
 };
 
