@@ -93,6 +93,10 @@ constexpr uint64_t kNaN = 0x7FF8000000000000ull;
 // A register about to be written that holds a string: let go of it (undefined there
 // now). Called from the machine code; it can't throw.
 void releaseRegister(Value* v) noexcept { *v = Value::undefined(); }
+// A direct call's registers, all let go of.
+void releaseRegisters(Value* v, uint64_t n) noexcept {
+    for (uint64_t i = 0; i < n; ++i) v[i] = Value::undefined();
+}
 
 uint64_t doubleBits(double d) {
     uint64_t b;
@@ -139,6 +143,7 @@ struct Asm {
 
     void load(int dst, int base, int32_t disp) { rex(true, dst, base); u8(0x8B); mem(dst, base, disp); }
     void store(int base, int32_t disp, int src) { rex(true, src, base); u8(0x89); mem(src, base, disp); }
+    void store32(int base, int32_t disp, int src) { rex(false, src, base); u8(0x89); mem(src, base, disp); }
     void storeImm32(int base, int32_t disp, uint32_t imm) { rex(false, 0, base); u8(0xC7); mem(0, base, disp); u32(imm); }
     void movImm(int dst, uint64_t imm) {
         u8(static_cast<uint8_t>(0x48 | (dst >> 3)));
@@ -1218,6 +1223,267 @@ private:
         if (stats()) noteInlined();
         return true;
     }
+    // OpCall straight into its callee's machine code (jit::Direct). What JitHelpers::lightCall
+    // does, in the caller's own code: every check first (any that fails: the helper, nothing
+    // done yet), then the depth, the closure as a root, the error's stack, the registers and
+    // the callee's Frame and context on the stack; after a return all of it undone.
+    // OpNew the same, with the new object as `this`, and as the result unless an object is returned.
+    bool directCall(const uint32_t* o, uint32_t pc, const Direct& d) {
+        const DirectLayout& x = layout_.direct;
+        const bool make = o[0] == OpNew;
+        const uint32_t first_arg = make ? o[3] : o[4], nargs = make ? o[4] : o[5];
+        if (make && (!helpers_.make || !helpers_.made || d.arrow)) return false;
+        if (!x.known || !helpers_.call || !helpers_.stopped || d.nregs == 0 || d.nregs > kDirectRegs) return false;
+        const int32_t frame = reg(d.nregs), ctx = frame + x.ctx;
+        // (8 off a multiple of 16, as the stack is here: aligned at the call.)
+        const int32_t room = (frame + x.record + 15) / 16 * 16 + 8;
+        std::vector<size_t> slow;
+        // The function: r8 its FunctionData, r11 its VmCode, which has machine code to go into.
+        a_.load(RAX, RBX, reg(o[2]));
+        a_.mov(RCX, RAX);
+        a_.shift64Imm(5, RCX, 48);
+        a_.cmp32Imm(RCX, kTagObject);
+        slow.push_back(a_.jcc(NE));
+        a_.shift64Imm(4, RAX, 16);
+        a_.shift64Imm(5, RAX, 16);
+        a_.load(R8, RAX, layout_.fn_code);
+        a_.test64(R8, R8);
+        slow.push_back(a_.jcc(E));
+        a_.load(RAX, R8, layout_.code_info);
+        a_.movImm(RCX, reinterpret_cast<uint64_t>(d.info));
+        a_.cmp(RAX, RCX);
+        slow.push_back(a_.jcc(NE));
+        a_.movImm(R11, reinterpret_cast<uint64_t>(d.code));
+        a_.load(RAX, R11, x.code_fn);
+        a_.test64(RAX, RAX);
+        slow.push_back(a_.jcc(E));
+        a_.load(RDX, R12, kFrameCtx);
+        a_.load(R9, RDX, x.rt);
+        // Its `this` (r10): an object, or none (sloppy code's: the global object).
+        a_.movImm(RCX, kUndefined);
+        if (d.arrow) {
+            a_.mov(R10, RCX);
+        } else if (!make) {
+            a_.load(R10, RBX, reg(o[3]));
+            a_.cmp(R10, RCX);
+            const size_t none = a_.jcc(E);
+            a_.mov(RCX, R10);
+            a_.shift64Imm(5, RCX, 48);
+            a_.cmp32Imm(RCX, kTagObject);
+            slow.push_back(a_.jcc(NE));
+            const size_t known = a_.jmp();
+            a_.bind(none, a_.pos());
+            if (!d.strict) a_.load(R10, RDX, x.global_value);
+            a_.bind(known, a_.pos());
+        }
+        // A safe point now and then (the helper's), the depth, room on the stack and in the lists.
+        a_.subMem32Imm8(R12, kFrameFuel, 1);
+        slow.push_back(a_.jcc(LE));
+        a_.load(RAX, R9, x.rt_depth);
+        a_.cmp32Imm(RAX, x.max_depth);
+        slow.push_back(a_.jcc(AE));
+        a_.lea(RAX, RSP, -room - 256);
+        a_.cmpMem(RAX, RDX, x.floor);
+        slow.push_back(a_.jcc(B));
+        a_.load(RSI, RDX, x.calls);
+        a_.load(RAX, RSI, 8);
+        a_.cmpMem(RAX, RSI, 16);
+        slow.push_back(a_.jcc(E));
+        a_.load(RCX, R9, x.rt_envs + 8);
+        a_.cmpMem(RCX, R9, x.rt_envs + 16);
+        slow.push_back(a_.jcc(E));
+        // The new object (r10); what the helper may have changed is looked up again.
+        if (make) {
+            a_.mov(RDI, RDX);
+            a_.mov(RSI, R11);
+            a_.lea(RDX, RBX, reg(o[2]));
+            a_.movImm(RAX, reinterpret_cast<uint64_t>(helpers_.made));
+            a_.addImm8(RSP, -8);
+            a_.callReg(RAX);
+            a_.addImm8(RSP, 8);
+            a_.test64(RAX, RAX);
+            slow.push_back(a_.jcc(E));
+            a_.mov(R10, RAX);
+            a_.load(RAX, RBX, reg(o[2]));
+            a_.shift64Imm(4, RAX, 16);
+            a_.shift64Imm(5, RAX, 16);
+            a_.load(R8, RAX, layout_.fn_code);
+            a_.movImm(R11, reinterpret_cast<uint64_t>(d.code));
+            a_.load(RDX, R12, kFrameCtx);
+            a_.load(R9, RDX, x.rt);
+            a_.load(RSI, RDX, x.calls);
+            a_.load(RAX, RSI, 8);
+            a_.load(RCX, R9, x.rt_envs + 8);
+        }
+        // From here on it's made. The closure (r8) a root; the call on the error's stack.
+        a_.load(R8, R8, layout_.code_closure);
+        a_.store(RCX, 0, R8);
+        a_.addImm8(RCX, 8);
+        a_.store(R9, x.rt_envs + 8, RCX);
+        a_.load(RDI, RDX, x.site);
+        const uint64_t site[] = {reinterpret_cast<uint64_t>(d.url), reinterpret_cast<uint64_t>(d.lines), d.line_offset};
+        for (int32_t i = 0; i < 3; ++i) {
+            a_.movImm(RCX, site[i]);
+            a_.store(RAX, i * 8, RCX);
+            a_.store(RDI, i * 8, RCX);
+        }
+        a_.movImm(RCX, reinterpret_cast<uint64_t>(d.name));
+        a_.store(RAX, 24, RCX);
+        a_.addImm8(RAX, 32);
+        a_.store(RSI, 8, RAX);
+        a_.load(RAX, R9, x.rt_depth);
+        a_.addImm8(RAX, 1);
+        a_.store(R9, x.rt_depth, RAX);
+        // Its registers: the arguments (a string's one more holder), the rest undefined.
+        a_.addImm32(RSP, -room);
+        const uint32_t given = std::min({nargs, d.nparams, d.nregs});
+        for (uint32_t i = 0; i < given; ++i) {
+            a_.load(RAX, RBX, reg(first_arg + i));
+            a_.cmp(RAX, R14);
+            const size_t plain = a_.jcc(B);
+            a_.mov(RCX, RAX);
+            a_.shift64Imm(4, RCX, 16);
+            a_.shift64Imm(5, RCX, 16);
+            a_.addMem32Imm8(RCX, 0, 1);
+            a_.bind(plain, a_.pos());
+            a_.store(RSP, reg(i), RAX);
+        }
+        a_.movImm(RCX, kUndefined);
+        for (uint32_t i = given; i < d.nregs; ++i) a_.store(RSP, reg(i), RCX);
+        // Its Frame, then its context: the caller's but for what's its own.
+        for (const int32_t f : {kFrameSteps, kFrameBudget, kFramePlaces, kFrameStringProto, kFrameCharCodeAt}) {
+            a_.load(RAX, R12, f);
+            a_.store(RSP, frame + f, RAX);
+        }
+        a_.storeImm32(RSP, frame + kFrameSite, 0xFFFFFFFFu);
+        a_.load32(RAX, R12, kFrameFuel);
+        a_.store32(RSP, frame + kFrameFuel, RAX);
+        a_.lea(RAX, RSP, ctx);
+        a_.store(RSP, frame + kFrameCtx, RAX);
+        a_.store(RSP, frame + kFrameClosure, R8);
+        for (const int32_t f : {x.in, x.global, x.plain_global, x.floor, x.global_value}) {
+            a_.load(RAX, RDX, f);
+            a_.store(RSP, ctx + f, RAX);
+        }
+        a_.store(RSP, ctx + x.rt, R9);
+        a_.store(RSP, ctx + x.code, R11);
+        a_.store(RSP, ctx + x.closure, R8);
+        a_.store(RSP, ctx + x.site, RDI);
+        a_.store(RSP, ctx + x.calls, RSI);
+        a_.storeImm32(RSP, ctx + x.flags, d.arrow ? 0x000100u : 0x000001u);   // (this_known, arrow, thrown)
+        a_.store(RSP, ctx + x.this_value, R10);
+        a_.lea(RAX, RSP, 0);
+        a_.store(RSP, frame + kFrameR, RAX);
+        a_.store(RSP, ctx + x.r, RAX);
+        a_.lea(RAX, RBX, reg(first_arg));
+        a_.store(RSP, ctx + x.args, RAX);
+        a_.movImm(RAX, nargs);
+        a_.store(RSP, ctx + x.args + 8, RAX);
+        a_.lea(RDI, RSP, frame);
+        a_.store(RSP, ctx + x.frame, RDI);
+        a_.load(RAX, R11, x.code_fn);
+        a_.load(RSI, R11, x.code_at);
+        a_.callReg(RAX);
+        // Back (eax where it stopped): at a return, its value, taken out of its register.
+        a_.cmpByte(RSP, ctx + x.flags + 2, 0);
+        const size_t threw = a_.jcc(NE);
+        a_.mov32(RAX, RAX);
+        a_.shift64Imm(4, RAX, 2);
+        a_.movImm(RCX, reinterpret_cast<uint64_t>(d.code));
+        a_.load(RCX, RCX, x.code_ops);
+        a_.add64(RCX, RAX);
+        a_.load32(RDX, RCX, 0);
+        a_.cmp32Imm(RDX, OpReturn);
+        const size_t other = a_.jcc(NE);
+        a_.load32(RDX, RCX, 4);
+        a_.shift64Imm(4, RDX, 3);
+        a_.lea(RSI, RSP, 0);
+        a_.add64(RSI, RDX);
+        a_.load(RAX, RSI, 0);
+        size_t no_object = 0;
+        if (make) {   // (left in its register, let go of with the others)
+            a_.mov(RCX, RAX);
+            a_.shift64Imm(5, RCX, 48);
+            a_.cmp32Imm(RCX, kTagObject);
+            no_object = a_.jcc(NE);
+        }
+        a_.movImm(RCX, kUndefined);
+        a_.store(RSI, 0, RCX);
+        const size_t have = a_.jmp();
+        a_.bind(other, a_.pos());
+        a_.cmp32Imm(RDX, OpReturnUndef);
+        const size_t short_of = a_.jcc(NE);
+        if (make) {
+            a_.bind(no_object, a_.pos());
+            a_.load(RAX, RSP, ctx + x.this_value);
+        } else {
+            a_.movImm(RAX, kUndefined);
+        }
+        a_.bind(have, a_.pos());
+        a_.store(RSP, ctx + x.this_value, RAX);
+        std::vector<size_t> counted;
+        for (uint32_t i = 0; i < d.nregs; ++i) {
+            a_.load(RDX, RSP, reg(i));
+            a_.cmp(RDX, R14);
+            counted.push_back(a_.jcc(AE));
+        }
+        const size_t released = a_.pos();
+        a_.load(RDX, R12, kFrameCtx);
+        a_.load(R9, RDX, x.rt);
+        const auto less = [&](int base, int32_t at, int8_t by) {
+            a_.load(RAX, base, at);
+            a_.addImm8(RAX, static_cast<int8_t>(-by));
+            a_.store(base, at, RAX);
+        };
+        less(R9, x.rt_depth, 1);
+        less(R9, x.rt_envs + 8, 8);
+        a_.load(RSI, RDX, x.calls);
+        less(RSI, 8, 32);
+        a_.load32(RAX, RSP, frame + kFrameFuel);
+        a_.store32(R12, kFrameFuel, RAX);
+        a_.load(RAX, RSP, ctx + x.this_value);
+        a_.addImm32(RSP, room);
+        a_.load(RDX, RBX, reg(o[1]));
+        a_.cmp(RDX, R14);
+        const size_t held = a_.jcc(AE);
+        const size_t write = a_.pos();
+        a_.store(RBX, reg(o[1]), RAX);
+        std::vector<size_t> done{a_.jmp()};
+        // A string in one of its registers; one where the result goes.
+        for (const size_t j : counted) a_.bind(j, a_.pos());
+        a_.lea(RDI, RSP, 0);
+        a_.movImm(RSI, d.nregs);
+        a_.movImm(RAX, reinterpret_cast<uint64_t>(&releaseRegisters));
+        a_.callReg(RAX);
+        a_.bind(a_.jmp(), released);
+        a_.bind(held, a_.pos());
+        a_.mov(RBP, RAX);
+        a_.lea(RDI, RBX, reg(o[1]));
+        a_.movImm(RAX, reinterpret_cast<uint64_t>(&releaseRegister));
+        a_.addImm8(RSP, -8);
+        a_.callReg(RAX);
+        a_.addImm8(RSP, 8);
+        a_.mov(RAX, RBP);
+        a_.bind(a_.jmp(), write);
+        // Short of a return: the rest of it by the interpreter.
+        a_.bind(short_of, a_.pos());
+        a_.shift64Imm(5, RAX, 2);
+        a_.bind(threw, a_.pos());
+        a_.mov32(RCX, RAX);
+        a_.load(RDI, R12, kFrameCtx);
+        a_.movImm(RSI, reinterpret_cast<uint64_t>(o));
+        a_.lea(RDX, RSP, frame);
+        a_.movImm(RAX, reinterpret_cast<uint64_t>(helpers_.stopped));
+        a_.callReg(RAX);
+        a_.addImm32(RSP, room);
+        a_.testAl();
+        guard(E);
+        done.push_back(a_.jmp());
+        for (const size_t j : slow) a_.bind(j, a_.pos());
+        callOut(make ? helpers_.make : helpers_.call, pc);
+        for (const size_t j : done) a_.bind(j, a_.pos());
+        return true;
+    }
     // x % n for a power of two (i % 4): a whole x, not negative, by its low bits; else the helper's.
     bool remainder(const uint32_t* o, uint32_t pc) {
         const int32_t n = static_cast<int32_t>(o[3]);
@@ -1724,12 +1990,25 @@ private:
                     exits_here_.clear();
                     releases_here_.clear();
                 }
+                if (!in_place_)
+                    for (const Direct& d : caches_.direct)
+                        if (d.pc == pc) {
+                            if (directCall(o, pc, d)) return true;
+                            break;
+                        }
                 if (!in_place_ && layout_.strings && helpers_.call && o[5] == 1 &&
                     std::binary_search(caches_.char_code_at.begin(), caches_.char_code_at.end(), pc))
                     return charCodeAt(o, pc);
                 return callOut(helpers_.call, pc);
             }
-            case OpNew: return callOut(helpers_.make, pc);
+            case OpNew:
+                if (!in_place_)
+                    for (const Direct& d : caches_.direct)
+                        if (d.pc == pc) {
+                            if (directCall(o, pc, d)) return true;
+                            break;
+                        }
+                return callOut(helpers_.make, pc);
             case OpClosure: return callOut(helpers_.closure, pc);
             case OpNewObject: return callOut(helpers_.new_object, pc);
             case OpDefineNamed: return callOut(helpers_.define_named, pc);

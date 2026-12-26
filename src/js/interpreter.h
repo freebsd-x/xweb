@@ -36,6 +36,14 @@ inline bool stackTooDeep(const Runtime& rt, const char* sp) {
     return stackExhausted(sp);
 }
 
+// How far down the stack sp is on code may go without asking (stackTooDeep's limit there;
+// null: no limit is known, or it's too deep already, which that says).
+inline const char* stackFloor(const Runtime& rt, const char* sp) {
+    for (const Coroutine* first : {static_cast<const Coroutine*>(rt.current_co), static_cast<const Coroutine*>(g_running_coroutine)})
+        for (const Coroutine* co = first; co; co = co->resumer)
+            if (co->mem && sp >= co->mem && sp < co->mem + co->mem_size) return co->stack_limit;
+    return sp > g_engine_stack_bottom ? g_engine_stack_limit : nullptr;
+}
 
 // ── Environments and functions ────────────────────────────────────────────────
 

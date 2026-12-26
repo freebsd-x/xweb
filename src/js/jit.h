@@ -66,6 +66,13 @@ struct Helpers {
     // path kept saying no, so that the function stays machine code from end to end.
     Fn add = nullptr, add_in_place = nullptr;
     void (*constant)(void* to, uint64_t bits) noexcept = nullptr;
+    // A direct call (Direct) that stopped at pc, short of a return: gone on with by the
+    // interpreter, its result written and what the call kept undone. `record`: its Frame.
+    // False: it threw (kept, as a call's).
+    bool (*stopped)(void* ctx, const uint32_t* o, void* record, uint32_t pc) noexcept = nullptr;
+    // A direct `new`'s object, for the constructor fn with that code (its Value's bits);
+    // 0: it can't be made simply (the call is the helper's then).
+    uint64_t (*made)(void* ctx, void* code, const void* fn) noexcept = nullptr;
 };
 
 // A name's variable in a closure's scopes, as load_free last found it: there still while
@@ -74,6 +81,18 @@ struct Place {
     const void* closure = nullptr;
     const void* binding = nullptr;
     uint64_t gen = 0;
+};
+
+// Where a direct call finds and puts things: in the context (vm.cc's JitCtx), the Runtime,
+// a function's code (VmCode). `known` false: none are made.
+struct DirectLayout {
+    bool known = false;
+    int32_t record = 0, ctx = 0;             // a callee's Frame and context on the stack: their size, the context in it
+    int32_t in = 0, rt = 0, code = 0, closure = 0, global = 0, plain_global = 0, r = 0, flags = 0, this_value = 0, args = 0, frame = 0, site = 0,
+            calls = 0, floor = 0, global_value = 0;
+    int32_t rt_depth = 0, rt_envs = 0;
+    uint32_t max_depth = 0;
+    int32_t code_fn = 0, code_at = 0, code_ops = 0;
 };
 
 // Where the machine code finds things (vm.cc's to say). `known` false: it doesn't look.
@@ -97,7 +116,26 @@ struct Layout {
     bool strings = false;
     int32_t text = 0, text_base = 0, text_off = 0, text_len = 0;
     int32_t cache_shape = 0, cache_up1 = 0, cache_up2 = 0, cache_depth = 0, cache_slot = 0, cache_size = 0;
+    DirectLayout direct;
 };
+
+// A call whose function has always been the same one, all machine code (VmCode::light), of
+// the caller's own program (so there as long as the caller is): gone into straight from
+// the caller's machine code, its registers and its Frame on the stack, while the function
+// called is that one and nothing's in the way (no room, a safe point due): else the helper's.
+struct Direct {
+    uint32_t pc = 0;                 // the caller's OpCall, or OpNew
+    const void* info = nullptr;
+    const void* code = nullptr;      // its VmCode
+    uint32_t nregs = 0, nparams = 0;
+    bool arrow = false, strict = false;
+    // The place called from, for an error's stack (a ThrowSite), and the function's name.
+    const void* url = nullptr;
+    const void* lines = nullptr;
+    uint64_t line_offset = 0;
+    const void* name = nullptr;
+};
+inline constexpr uint32_t kDirectRegs = 40;
 
 // A function's property caches (vm.cc's VmCode::get_cache, sized for good: they don't move),
 // read by the machine code as they are then.
@@ -110,6 +148,7 @@ struct Caches {
     const void* set = nullptr;
     size_t sets = 0;
     uint32_t set_first = 0;
+    std::vector<Direct> direct = {};   // its direct calls
 };
 
 // A call whose function has always been the same small one that works on its registers
@@ -150,6 +189,9 @@ public:
     // Runs from pc (has(pc)) until an instruction the interpreter has to: its place.
     uint32_t run(Frame& f, uint32_t pc) const;
     [[nodiscard]] size_t bytes() const noexcept { return size_; }
+    // For a direct call: the way in, and the first instruction's code (given to it).
+    [[nodiscard]] const void* start() const noexcept { return mem_; }
+    [[nodiscard]] const void* first() const noexcept { return static_cast<const char*>(mem_) + entry_[0]; }
 
 private:
     friend std::unique_ptr<Code> compile(const std::vector<uint32_t>& ops, const std::vector<uint32_t>& starts, const std::vector<uint64_t>& consts,

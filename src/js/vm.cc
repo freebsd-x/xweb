@@ -60,6 +60,11 @@ struct VmCode {
     bool jit_tried = false;
     bool light = false;   // machine code from end to end: called without runVm (runLight)
     bool pure = false;        // light, and works on nothing but its registers
+    // Where a direct call goes in (jit::Direct), while it's light; and the program it's of,
+    // once its calls have been noted.
+    const void* direct_fn = nullptr;
+    const void* direct_at = nullptr;
+    const Program* prog = nullptr;
     // Where its fast paths said no, how often; those that keep saying it are left to the
     // interpreter next time it's compiled (a few times at most). Earlier code is kept:
     // calls further up may still be in it.
@@ -2449,6 +2454,8 @@ struct ObjectLayout {
 
 namespace {
 
+void directLayout(jit::DirectLayout& x);   // (below, with the context)
+
 // Where machine code finds an array's elements and a variable's value.
 void textLayout(jit::Layout& x) {
     const JSString::Places at = JSString::places();
@@ -2507,6 +2514,7 @@ const jit::Layout& jitLayout() {
         static_assert(sizeof(Property) == 32 && sizeof(VmCode::PropCache::depth) == 4 && sizeof(VmCode::PropCache::slot) == 4);
         x.props = x.known && !std::getenv("XWEB_JIT_NO_PROPS");
         textLayout(x);
+        if (x.calls && !std::getenv("XWEB_JIT_NO_DIRECT")) directLayout(x.direct);
         return x;
     }();
     return l;
@@ -2543,9 +2551,30 @@ const jit::Code* compileJit(VmCode& code) {
     if (code.jit) code.jit_retired.push_back(std::move(code.jit));
     // Calls of small functions that work on their registers alone, done in place.
     std::vector<jit::Inline> inlines;
+    std::vector<jit::Direct> directs;
     for (const auto& [pc, info] : code.calls_seen) {
         VmCode* cc = info ? vmCodeFor(info) : nullptr;
-        if (!cc || cc == &code || !cc->light || !cc->jit || cc->ops.size() > jit::kInlineWords || cc->nregs > jit::kInlineRegs) continue;
+        if (!cc || cc == &code || !cc->light || !cc->jit) continue;
+        const bool make = code.ops[pc] == OpNew;
+        if (make && (info->derived || !info->fields.empty())) continue;
+        if (jitLayout().direct.known && code.prog && cc->nregs <= jit::kDirectRegs) {
+            if (std::find(code.inline_tried.begin(), code.inline_tried.end(), pc) == code.inline_tried.end()) code.inline_tried.push_back(pc);
+            const Name* at = code.nodes[code.ops[pc + (make ? 5 : 6)]];
+            jit::Direct& d = directs.emplace_back();
+            d.pc = pc;
+            d.info = info;
+            d.code = cc;
+            d.nregs = cc->nregs;
+            d.nparams = cc->nparams;
+            d.arrow = info->arrow;
+            d.strict = info->strict;
+            d.url = &code.prog->url;
+            d.lines = &code.prog->line_starts;
+            const uint32_t place[] = {static_cast<uint32_t>(at->line), static_cast<uint32_t>(at->offset)};
+            std::memcpy(&d.line_offset, place, sizeof place);
+            d.name = &info->name;
+        }
+        if (make || cc->ops.size() > jit::kInlineWords || cc->nregs > jit::kInlineRegs) continue;
         if (std::find(code.inline_tried.begin(), code.inline_tried.end(), pc) == code.inline_tried.end()) code.inline_tried.push_back(pc);
         jit::Inline& in = inlines.emplace_back();
         in.pc = pc;
@@ -2565,11 +2594,14 @@ const jit::Code* compileJit(VmCode& code) {
     }
     if (code.get_cache.size() < code.gets) code.get_cache.resize(code.gets);
     if (code.set_cache.size() < code.set_nodes.count) code.set_cache.resize(code.set_nodes.count);
-    code.jit = jit::compile(code.ops, code.starts, bits, jitHelpers(), jitLayout(), code.places.data(), code.jit_avoid, inlines,
-                             jitCaches(code));
+    jit::Caches caches = jitCaches(code);
+    caches.direct = std::move(directs);
+    code.jit = jit::compile(code.ops, code.starts, bits, jitHelpers(), jitLayout(), code.places.data(), code.jit_avoid, inlines, caches);
     code.inline_notes = jitLayout().calls ? kInlineNotes : 0;
     code.light = code.jit && code.jit->whole() && !code.needs_env && code.nregs <= kStackRegs;
     code.pure = code.light && code.jit->pure() && code.nregs <= kPureRegs;
+    code.direct_fn = code.light ? code.jit->start() : nullptr;
+    code.direct_at = code.light ? code.jit->first() : nullptr;
     // XWEB_JIT_WHY=1: each function compiled, whether its calls are machine code alone
     // (light) and the instructions that aren't (by number and place: vm_ops.h).
     if (static const bool why = std::getenv("XWEB_JIT_WHY") != nullptr; why) {
@@ -2595,11 +2627,11 @@ const jit::Code* compileJit(VmCode& code);
 [[gnu::noinline]] void considerInline(VmCode& code, uint32_t pc, Object* f, const VmCode& callee, const Program* caller) {
     if (code.jit_tried) --code.inline_notes;
     if (f->code->program.get() != caller || &callee == &code) return;
+    code.prog = caller;
     noteCall(code, pc, f->code->info);
     if (!code.jit_tried) return;
-    if (!callee.light || !callee.jit || callee.ops.size() > jit::kInlineWords || callee.nregs > jit::kInlineRegs ||
-        code.inline_recompiles >= kInlineRecompiles)
-        return;
+    if (!callee.light || !callee.jit || code.inline_recompiles >= kInlineRecompiles) return;
+    if ((code.ops[pc] == OpNew || callee.ops.size() > jit::kInlineWords || callee.nregs > jit::kInlineRegs) && !(jitLayout().direct.known && callee.nregs <= jit::kDirectRegs)) return;
     const auto it = code.calls_seen.find(pc);
     if (it == code.calls_seen.end() || !it->second) return;
     if (std::find(code.inline_tried.begin(), code.inline_tried.end(), pc) != code.inline_tried.end()) return;
@@ -2986,9 +3018,18 @@ struct JitCtx {
     Value this_value;
     std::span<const Value> args;   // the call's arguments (OpArgLen, OpArgElem)
     // What a call from here to more machine code shares with it (JitHelpers::lightCall).
-    const jit::Frame* frame = nullptr;
+    jit::Frame* frame = nullptr;
     ThrowSite* site = nullptr;
     std::vector<CallFrame>* calls = nullptr;
+    const char* floor = nullptr;   // how far down this stack a direct call may go (null: any)
+    Value global_value;            // the global object, a sloppy function's `this`
+    void share(jit::Frame& f) {
+        frame = &f;
+        site = &throwSite();
+        calls = &callFrames();
+        floor = stackFloor(*rt, static_cast<const char*>(__builtin_frame_address(0)));
+        global_value = Value::object(global);
+    }
     [[gnu::always_inline]] void setThis(const FunctionInfo* info, const Value& v) {
         arrow = info->arrow;
         if (arrow) return;
@@ -3875,6 +3916,8 @@ struct JitHelpers {
         c.frame = &jf;
         c.site = up.site;
         c.calls = up.calls;
+        c.floor = up.floor;
+        c.global_value = up.global_value;
         jf.ctx = &c;
         const uint32_t pc = jit->run(jf, 0);
         if (!c.thrown) {
@@ -3887,6 +3930,23 @@ struct JitHelpers {
             if (op == OpReturnUndef) return made;
         }
         return lightStopped(callee, f, code, jit, jf, c, pc, made, this_in, args, new_target);
+    }
+    static bool stopped(void* p, const uint32_t* o, void* record, uint32_t pc) noexcept;
+    // A direct `new`'s object: 0 where its prototype has to be asked for (made later, a getter).
+    static uint64_t made(void* p, void* code, const void* fn) noexcept {
+        Runtime& rt = *static_cast<JitCtx*>(p)->rt;
+        Object* const f = static_cast<const Value*>(fn)->asObject();
+        thread_local const PropertyKey key{u"prototype"};
+        const Property* own = f->ownLater() ? nullptr : f->own(key);
+        if (!own || (own->flags & kAccessor)) return 0;
+        try {
+            const Value v = Value::object(newThis(rt, *static_cast<VmCode*>(code), f));
+            uint64_t bits;
+            std::memcpy(&bits, static_cast<const void*>(&v), sizeof bits);
+            return bits;
+        } catch (...) {
+            return 0;   // (short of memory: the helper's to say)
+        }
     }
     // It stopped short of a return: the interpreter goes on from there (as runLight).
     [[gnu::noinline]] static Value lightStopped(Interpreter& callee, Object* f, VmCode& code, const jit::Code* jit, const jit::Frame& jf, const JitCtx& c, uint32_t pc,
@@ -3907,7 +3967,8 @@ struct JitHelpers {
             if (code && code->pure && callPure(*c.rt, *code, args, r[o[1]])) return true;
             c.in->here(c.code->nodes[o[6]]);
             if (code) {
-                r[o[1]] = c.frame && Interpreter::light(*code, f->code->info, nullptr) ? lightCall(c, f, *code, r[o[3]], args, nullptr)
+                if (c.frame->fuel <= 0) c.frame->fuel = kJitFuel;   // (the call's a safe point: direct calls again)
+                r[o[1]] = Interpreter::light(*code, f->code->info, nullptr) ? lightCall(c, f, *code, r[o[3]], args, nullptr)
                                                                                       : c.in->callCompiled(f, *code, r[o[3]], args);
                 return true;
             }
@@ -3946,8 +4007,12 @@ struct JitHelpers {
             c.in->here(c.code->nodes[o[5]]);
             VmCode* code = compiled(f);
             if (!code) return false;
+            const FunctionInfo* const info = f->code->info;
+            if (c.code->inline_notes && !info->derived && info->fields.empty()) [[unlikely]]
+                considerInline(*c.code, static_cast<uint32_t>(o - c.code->ops.data()), f, *code, c.in->prog_.get());
+            if (c.frame->fuel <= 0) c.frame->fuel = kJitFuel;
             const std::span<const Value> args(r + o[3], o[4]);
-            Value v = c.frame && Interpreter::light(*code, f->code->info, f) ? lightCall(c, f, *code, Value::undefined(), args, f)
+            Value v = Interpreter::light(*code, f->code->info, f) ? lightCall(c, f, *code, Value::undefined(), args, f)
                                                                             : c.in->callCompiled(f, *code, Value::undefined(), args, f);
             if (v.isObject())
                 code->ctor_props = std::max<uint32_t>(code->ctor_props, std::min<uint32_t>(static_cast<uint32_t>(v.asObject()->shapedCount()), 32));
@@ -4023,9 +4088,7 @@ uint32_t JitEntry::enter(const JitEntry& e, uint32_t pc) {
         st->f.closure = e.closure;
         st->f.places = &e.in->rt_.place_gen;
         stringsFor(st->f, e.in->rt_);
-        st->c.frame = &st->f;
-        st->c.site = &throwSite();
-        st->c.calls = &callFrames();
+        st->c.share(st->f);
     }
     jit::Frame& jf = st->f;
     jf.site = kNone;
@@ -4056,6 +4119,8 @@ const jit::Helpers& jitHelpers() {
         x.init_cap = &JitHelpers::initCap;
         x.mov = &JitHelpers::mov;
         x.call = &JitHelpers::call;
+        x.stopped = &JitHelpers::stopped;
+        x.made = &JitHelpers::made;
         x.make = &JitHelpers::make;
         x.load_callee = &JitHelpers::loadCallee;
         x.load_this = &JitHelpers::loadThis;
@@ -4141,9 +4206,7 @@ Value Interpreter::runLight(Object* f, VmCode& code, const Value& this_in, const
     st.c.r = r;
     st.c.setThis(f->code->info, new_target ? made : this_in);
     st.c.args = args;
-    st.c.frame = &st.f;
-    st.c.site = &throwSite();
-    st.c.calls = &callFrames();
+    st.c.share(st.f);
     const uint32_t pc = jit->run(st.f, 0);
     if (!st.c.thrown) {
         const uint32_t op = code.ops[pc];
@@ -4177,6 +4240,89 @@ Value JitHelpers::lightStopped(Interpreter& callee, Object* f, VmCode& code, con
     const Interpreter::VmResume from{c.r, pc, c.thrown, made};
     return callee.runVm(f, code, this_in, args, new_target, &from);
 }
+
+// (The record is a JitState the caller's machine code wrote, its registers before it.)
+bool JitHelpers::stopped(void* p, const uint32_t* o, void* record, uint32_t pc) noexcept {
+    JitCtx& up = *static_cast<JitCtx*>(p);
+    JitState& st = *static_cast<JitState*>(record);
+    Runtime& rt = *up.rt;
+    VmCode& code = *st.c.code;
+    Object* const f = up.r[o[2]].asObject();
+    bool ok = false;
+    try {
+        Interpreter callee(rt, f->code->program);
+        const bool make = o[0] == OpNew;
+        const Value made = make ? st.c.this_value : Value();
+        Value v = lightStopped(callee, f, code, code.jit.get(), st.f, st.c, pc, made, make ? made : up.r[o[3]], st.c.args, make ? f : nullptr);
+        up.r[o[1]] = std::move(v);
+        ok = true;
+    } catch (...) {
+        t_thrown = std::current_exception();
+        up.thrown = true;
+    }
+    for (uint32_t i = 0; i < code.nregs; ++i) st.f.r[i].~Value();
+    rt.env_stack.pop_back();
+    if (!up.calls->empty()) up.calls->pop_back();
+    --rt.call_depth;
+    up.frame->fuel = st.f.fuel > 0 ? st.f.fuel : kJitFuel;
+    return ok;
+}
+
+namespace {
+void directLayout(jit::DirectLayout& x) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Winvalid-offsetof"
+    x.record = sizeof(JitState);
+    x.ctx = offsetof(JitState, c);
+    x.in = offsetof(JitCtx, in);
+    x.rt = offsetof(JitCtx, rt);
+    x.code = offsetof(JitCtx, code);
+    x.closure = offsetof(JitCtx, closure);
+    x.global = offsetof(JitCtx, global);
+    x.plain_global = offsetof(JitCtx, plain_global);
+    x.r = offsetof(JitCtx, r);
+    x.flags = offsetof(JitCtx, this_known);
+    x.this_value = offsetof(JitCtx, this_value);
+    x.args = offsetof(JitCtx, args);
+    x.frame = offsetof(JitCtx, frame);
+    x.site = offsetof(JitCtx, site);
+    x.calls = offsetof(JitCtx, calls);
+    x.floor = offsetof(JitCtx, floor);
+    x.global_value = offsetof(JitCtx, global_value);
+    x.rt_depth = offsetof(Runtime, call_depth);
+    x.rt_envs = offsetof(Runtime, env_stack);
+    x.code_fn = offsetof(VmCode, direct_fn);
+    x.code_at = offsetof(VmCode, direct_at);
+    x.code_ops = offsetof(VmCode, ops);
+    // (Written a word at a time: what's beside each is its own, or written after.)
+    static_assert(offsetof(JitState, f) == 0 && offsetof(JitCtx, r) == offsetof(JitCtx, plain_global) + 8);
+    static_assert(offsetof(JitCtx, arrow) == offsetof(JitCtx, this_known) + 1 && offsetof(JitCtx, thrown) == offsetof(JitCtx, this_known) + 2 &&
+                  offsetof(JitCtx, this_value) >= offsetof(JitCtx, this_known) + 4);
+    static_assert(sizeof(CallFrame) == 32 && offsetof(CallFrame, site) == 0 && offsetof(CallFrame, name) == 24);
+    static_assert(offsetof(ThrowSite, url) == 0 && offsetof(ThrowSite, line_starts) == 8 && offsetof(ThrowSite, line) == 16 && offsetof(ThrowSite, offset) == 20);
+#pragma clang diagnostic pop
+    x.max_depth = static_cast<uint32_t>(std::min<size_t>(Runtime::kMaxCallDepth, 4000));   // (the error's stack takes 4096)
+    // (A vector: where it begins, ends, and its room ends; a span: where, how many.)
+    const auto vectorAs = [](const auto& v) {
+        const void* ends[3];
+        static_assert(sizeof v == sizeof ends);
+        std::memcpy(ends, static_cast<const void*>(&v), sizeof ends);
+        return ends[0] == v.data() && ends[1] == v.data() + v.size() && ends[2] == v.data() + v.capacity();
+    };
+    std::vector<Env*> envs(3);
+    envs.reserve(8);
+    std::vector<CallFrame> calls(3);
+    calls.reserve(8);
+    std::vector<uint32_t> ops(3);
+    ops.reserve(8);
+    const Value two[2];
+    const std::span<const Value> span(two);
+    uint64_t words[2];
+    static_assert(sizeof span == sizeof words);
+    std::memcpy(words, static_cast<const void*>(&span), sizeof words);
+    x.known = vectorAs(envs) && vectorAs(calls) && vectorAs(ops) && words[0] == reinterpret_cast<uint64_t>(two) && words[1] == 2;
+}
+}  // namespace
 
 bool Interpreter::plainlyIterated(const Value& v) const noexcept {
     if (!v.isObject()) return false;
@@ -5183,6 +5329,7 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                             FunctionInfo* ci = fo->code->info;
                             if (!ci->is_async && !ci->is_generator)
                                 if (VmCode* cc = vmCodeFor(ci)) {
+                                    if ((!code.jit_tried || code.inline_notes) && !ci->derived && ci->fields.empty()) [[unlikely]] considerInline(code, pc, fo, *cc, prog_.get());
                                     Value v = callCompiled(fo, *cc, Value::undefined(), std::span<const Value>(r + o[3], o[4]), fo);
                                     if (v.isObject())
                                         cc->ctor_props = std::max<uint32_t>(cc->ctor_props, std::min<uint32_t>(static_cast<uint32_t>(v.asObject()->shapedCount()), 32));
