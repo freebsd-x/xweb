@@ -80,6 +80,10 @@ struct VmCode {
     uint32_t inline_notes = 0;
     uint32_t inline_recompiles = 0;
     std::vector<uint32_t> inline_tried;
+    std::vector<uint32_t> calls_changed;   // those that called another since (noteCall)
+    // As a constructor: where its function's shape has "prototype" (JitHelpers::made).
+    const Shape* ctor_shape = nullptr;
+    uint32_t ctor_slot = 0;
     std::vector<Value> consts;
     // What its instructions name by number. Those of the function's body are in `names`,
     // or in `kept` when more is asked of them (KeepWhatRuns; see fullNode).
@@ -112,6 +116,19 @@ struct VmCode {
         const Shape* added = nullptr;
         const Shape* chain[3] = {};
     };
+    // The last sets o[k] = v by a string k, by the string itself and o's shape before.
+    struct KeyedSets {
+        static constexpr size_t kWays = 16;
+        struct Way {
+            JSString key;   // (held, so that it's that string while it's here)
+            PropCache c;
+        };
+        Way ways[kWays];
+        Way& of(const std::u16string* key, const Shape* shape) noexcept {
+            return ways[((reinterpret_cast<uintptr_t>(key) >> 5) ^ (reinterpret_cast<uintptr_t>(shape) >> 6)) % kWays];
+        }
+    };
+    std::unique_ptr<KeyedSets> keyed_sets;
     // A table with room for those nodes only that one kind of instruction names: they're
     // numbered in a row (Compiler::numberNodes), from `first`. Most nodes are none of
     // these kinds, and with a slot for each the tables were 37 MB on naver.com.
@@ -2613,9 +2630,16 @@ const jit::Code* compileJit(VmCode& code) {
 }
 
 // The function an OpCall called (VmCode::calls_seen).
+// One that calls another is taken to go on with that one, twice at most: a helper that puts
+// a better one in its own place at its first call (Babel's typeof) is another from then on.
 void noteCall(VmCode& code, uint32_t pc, FunctionInfo* info) {
     const auto [it, added] = code.calls_seen.try_emplace(pc, info);
-    if (!added && it->second != info) it->second = nullptr;
+    if (added || it->second == info || !it->second) return;
+    const bool often = std::count(code.calls_changed.begin(), code.calls_changed.end(), pc) >= 2;
+    it->second = often ? nullptr : info;
+    if (often) return;
+    code.calls_changed.push_back(pc);
+    std::erase(code.inline_tried, pc);
 }
 
 const jit::Code* compileJit(VmCode& code);
@@ -2985,6 +3009,27 @@ inline bool moreSet(const VmCode& code, uint32_t at, Object* o, const Value& v) 
         if (cachedSet(w, o, v)) return true;
     return false;
 }
+// What obj->shape() is now that `key` was set there, `before` it: the place it's at, or the
+// key added and the chain it was added over. False: nothing to go by next time.
+bool setFind(Object* obj, const Shape* before, const PropertyKey& key, VmCode::PropCache& c) {
+    if (!obj->shape() || !before || obj->ownLater()) return false;
+    const ptrdiff_t at = obj->shape()->find(key, Object::keyHash(key));
+    if (at < 0) return false;
+    if (before == obj->shape()) {
+        c.shape = before;
+        c.slot = static_cast<uint32_t>(at);
+        return true;
+    }
+    if (obj->shape()->parent() != before || static_cast<size_t>(at) + 1 != obj->shape()->count() || obj->slot(static_cast<size_t>(at)).flags != kDefaultFlags) return false;
+    Object* p = obj->prototype;
+    for (int i = 0; i < 3 && p; ++i, p = p->prototype) {
+        if (!p->shape() || p->ownLater()) return false;
+        c.chain[i] = p->shape();
+    }
+    if (p) return false;
+    c.added = obj->shape();
+    return true;
+}
 // A new find for the set at `at` (set_nodes.of): into set_cache (what the machine code checks first), what
 // was there going among the others.
 void rememberSet(VmCode& code, uint32_t at, const VmCode::PropCache& found) {
@@ -3048,14 +3093,16 @@ thread_local std::exception_ptr t_thrown;
     std::rethrow_exception(e);
 }
 
+Object* newThisOf(Runtime& rt, const VmCode& code, const Value& proto) {
+    Object* obj = rt.newObject(proto.isObject() ? proto.asObject() : rt.object_prototype);
+    if (code.ctor_props) obj->reserveProps(code.ctor_props);
+    return obj;
+}
 // A constructor's new object, from new.target's prototype.
 Object* newThis(Runtime& rt, VmCode& code, Object* new_target) {
     thread_local const PropertyKey key{u"prototype"};
     const Property* own = new_target->ownLater() ? nullptr : new_target->own(key);
-    const Value proto = own && !(own->flags & kAccessor) ? own->value : rt.get(Value::object(new_target), key);
-    Object* obj = rt.newObject(proto.isObject() ? proto.asObject() : rt.object_prototype);
-    if (code.ctor_props) obj->reserveProps(code.ctor_props);
-    return obj;
+    return newThisOf(rt, code, own && !(own->flags & kAccessor) ? own->value : rt.get(Value::object(new_target), key));
 }
 }  // namespace
 
@@ -3124,7 +3171,24 @@ bool plainLookup(Object* o, const PropertyKey& key, bool want_value, Value* out,
 // A key as toPropertyKey has it, where that converts nothing: a string, a symbol, a whole
 // number in an array's range.
 bool plainKey(const Value& k, PropertyKey& key) {
-    if (k.isString()) key = PropertyKey(k.stringRef());
+    if (k.isString()) {
+        key = PropertyKey(k.stringRef());
+        // Its hash, by the string itself, as it was the last time (each kept, so that it's
+        // that string while it's here).
+        struct Hashed {
+            JSString s;
+            size_t hash = 0;
+        };
+        thread_local Hashed last[64];
+        const JSString& s = k.stringRef();
+        Hashed& h = last[(reinterpret_cast<uintptr_t>(s.get()) >> 5) % 64];
+        if (h.s == s) {
+            key.hash = h.hash;
+        } else if (s.length() <= 64) {
+            h.hash = Object::keyHash(key);
+            h.s = s;
+        }
+    }
     else if (k.isSymbol()) key = PropertyKey(k.asSymbol());
     else if (k.isNumber() && k.asNumber() >= 0 && k.asNumber() < 4294967295.0 && k.asNumber() == std::floor(k.asNumber()))
         key = PropertyKey(indexKey(static_cast<uint64_t>(k.asNumber())));
@@ -3335,16 +3399,29 @@ struct JitHelpers {
     static bool setKeyed(JitCtx& c, Object* obj, const Value& k, const Value& v) noexcept {
         if (obj->cls != ObjectClass::Ordinary || obj->ownLater() || !obj->elements.empty() || !(k.isString() || k.isSymbol())) return false;
         try {
+            const Shape* const before = obj->shape();
+            VmCode::KeyedSets::Way* way = nullptr;
+            if (k.isString() && before) {
+                std::unique_ptr<VmCode::KeyedSets>& kept = c.code->keyed_sets;
+                if (!kept) kept = std::make_unique<VmCode::KeyedSets>();
+                JSString s = k.stringRef();
+                way = &kept->of(s.get(), before);
+                if (way->key == s && cachedSet(way->c, obj, v)) return true;
+                way->key = std::move(s);
+                way->c = {};
+            }
             PropertyKey key;
             if (!plainKey(k, key) || !shapeKey(key) || isPrivateKey(key)) return false;
             if (Property* own = obj->own(key)) {
                 if ((own->flags & (kAccessor | kWritable)) != kWritable) return false;
                 own->value = v;
+                if (way) setFind(obj, before, key, way->c);
                 return true;
             }
             bool found = true;
             if (!obj->extensible || !plainLookup(obj, key, false, nullptr, found) || found) return false;
             obj->define(key, {v, nullptr, nullptr, kDefaultFlags});
+            if (way) setFind(obj, before, key, way->c);
             return true;
         } catch (...) {   // (out of memory)
             t_thrown = std::current_exception();
@@ -3936,11 +4013,19 @@ struct JitHelpers {
     static uint64_t made(void* p, void* code, const void* fn) noexcept {
         Runtime& rt = *static_cast<JitCtx*>(p)->rt;
         Object* const f = static_cast<const Value*>(fn)->asObject();
-        thread_local const PropertyKey key{u"prototype"};
-        const Property* own = f->ownLater() ? nullptr : f->own(key);
-        if (!own || (own->flags & kAccessor)) return 0;
+        VmCode& mine = *static_cast<VmCode*>(code);
+        if (f->ownLater()) return 0;
+        if (!f->shape() || f->shape() != mine.ctor_shape) {
+            thread_local const PropertyKey key{u"prototype"};
+            const ptrdiff_t at = f->shape() ? f->shape()->find(key, Object::keyHash(key)) : -1;
+            if (at < 0) return 0;
+            mine.ctor_shape = f->shape();
+            mine.ctor_slot = static_cast<uint32_t>(at);
+        }
+        const Property& own = f->slot(mine.ctor_slot);
+        if (own.flags & kAccessor) return 0;
         try {
-            const Value v = Value::object(newThis(rt, *static_cast<VmCode*>(code), f));
+            const Value v = Value::object(newThisOf(rt, mine, own.value));
             uint64_t bits;
             std::memcpy(&bits, static_cast<const void*>(&v), sizeof bits);
             return bits;

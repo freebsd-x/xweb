@@ -1461,7 +1461,11 @@ void Runtime::collect(bool mid_script) {
     const auto sortCells = [&] {
         if (cells_sorted_ >= cells_.size()) return;
         const auto mid = cells_.begin() + static_cast<ptrdiff_t>(cells_sorted_);
-        std::sort(mid, cells_.end());
+        // (As numbers: sorted with no branch on each comparison, several times faster.)
+        std::vector<uintptr_t> at(static_cast<size_t>(cells_.end() - mid));
+        std::transform(mid, cells_.end(), at.begin(), [](Cell* c) { return reinterpret_cast<uintptr_t>(c); });
+        std::sort(at.begin(), at.end());
+        std::transform(at.begin(), at.end(), mid, [](uintptr_t a) { return reinterpret_cast<Cell*>(a); });
         std::inplace_merge(cells_.begin(), mid, cells_.end());
         cells_sorted_ = cells_.size();
     };
@@ -3398,6 +3402,10 @@ Value Interpreter::binaryOpSlow(Op op, const Value& l, const Value& r) {
         case Op::Add: {
             if (l.isNumber() && r.isNumber()) return Value::number(l.asNumber() + r.asNumber());
             if (l.isString() && r.isString()) {
+                // (t + "": t itself. Babel's helper makes each key it sets a string so, and
+                // the same string is found again at once.)
+                if (r.stringView().empty()) return l;
+                if (l.stringView().empty()) return r;
                 if (l.asString().size() + r.asString().size() > (1u << 29)) rt_.throwError("RangeError", "string too long");
                 return Value::string(l.asString() + r.asString());
             }

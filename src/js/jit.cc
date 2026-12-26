@@ -2020,7 +2020,22 @@ private:
             case OpArgElem: return callOut(helpers_.arg_elem, pc);
             case OpLoadCallee: return loadFree(helpers_.load_callee, o[1], o[2], o[3], pc);
             case OpLoadThis: {
-                if (!in_place_) return callOut(helpers_.load_this, pc);
+                if (!in_place_) {
+                    const DirectLayout& x = layout_.direct;
+                    if (!x.known || !helpers_.load_this) return callOut(helpers_.load_this, pc);
+                    // The context's, once it's known (a string's the helper's: one more holder).
+                    std::vector<size_t> slow;
+                    a_.load(RDX, R12, kFrameCtx);
+                    a_.cmpByte(RDX, x.flags, 0);
+                    slow.push_back(a_.jcc(E));
+                    a_.load(RAX, RDX, x.this_value);
+                    a_.cmp(RAX, R14);
+                    slow.push_back(a_.jcc(AE));
+                    plainRegister(o[1], slow);
+                    a_.store(RBX, reg(o[1]), RAX);
+                    forget(o[1]);
+                    return orOut(slow, helpers_.load_this, pc);
+                }
                 // The call's, if it's an object (as it is to any function): else the call's.
                 if (in_place_->arrow) return false;
                 a_.load(RAX, RBX, reg(in_place_->nregs + 1));
