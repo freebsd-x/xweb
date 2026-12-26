@@ -1310,11 +1310,14 @@ public:
         ++change_gen_;
         restyled_.reset();
         fonts_changed_ = page_changed_ = true;   // nothing kept from another page's styles
+        layout_changes_ = {};
+        laid_out_moving_.clear();
         computed_cache_.clear();
         computed_values_.clear();
     }
     // (`by_script`: the script knows what's changed, takeChanges.)
     void invalidate(bool by_script = false) {
+        layout_changes_.all = true;   // (but for scriptChanged)
         if (!by_script) styles_other_ = true;
         dirty_ = true;
         ++change_gen_;
@@ -1331,7 +1334,12 @@ public:
         static const bool off = std::getenv("XWEB_NO_CANVAS_REPAINT") != nullptr;
         const bool drawn = page_ && page_->script && page_->script->takeCanvasDrawn();
         if (drawn) repaint();
-        if (off || !drawn || page_->script->changedElements()) invalidate(true);
+        if (off || !drawn || page_->script->changedElements()) {
+            // (What it has changed, it says: makeStyles.)
+            const bool all = layout_changes_.all;
+            invalidate(true);
+            layout_changes_.all = all;
+        }
     }
 
     // A picture or a frame's page has come, or won't: laid out again, the styles as they
@@ -1906,7 +1914,7 @@ public:
             restyled_h_ = laid_out_height_;
             restyled_missing_ = std::move(missing);
         }
-        if (same_size && keepsLayouts() && !fonts_changed_ && styles_unbroken_ && restyled_->allKept() && restyled_missing_.empty() && (content_as_laid_out_ || contentPrint(false) == laid_out_print_)) {
+        if (same_size && keepsLayouts() && !fonts_changed_ && styles_unbroken_ && restyled_->allKept() && restyled_missing_.empty() && (content_as_laid_out_ || (prints_taken_ && contentPrint(false) == laid_out_print_))) {
             ++perf_.script_kept;
             styles_ = std::move(restyled_);
             computed_cache_.clear();
@@ -1935,7 +1943,12 @@ public:
         // (Style attributes have, and nothing else: styling those again is sooner done than
         // looking at everything.)
         if (!styles_other_ && page_->script && page_->script->onlyStyleAttributes() && !page_->script->onlyStyleAttributes()->empty()) return false;
-        if (contentPrint(true) != laid_out_full_print_) return false;
+        if (!prints_taken_) return false;
+        if (contentPrint(true) != laid_out_full_print_) {
+            ++prints_vain_;
+            return false;
+        }
+        prints_vain_ = 0;
         ++perf_.script_same;
         chain_styles_.reset();
         computed_cache_.clear();
@@ -3233,6 +3246,12 @@ private:
         }
         if (other || came || sheets || !attributes.empty()) content_as_laid_out_ = false;
         if (!made) made = std::make_unique<web::StyledDocument>(*page.doc, media, sheetLoader(missing), ch, &page_->forms, before);
+        // (For the next layout: what may not be as it was at the last.)
+        if (other || came || sheets || !made->styledAnew() || layout_changes_.in.size() + layout_changes_.styled.size() > 20000) layout_changes_.all = true;
+        if (!layout_changes_.all) {
+            for (const auto* list : {&style_attributes, &attributes}) layout_changes_.in.insert(layout_changes_.in.end(), list->begin(), list->end());
+            layout_changes_.styled.insert(layout_changes_.styled.end(), made->styledAnew()->begin(), made->styledAnew()->end());
+        }
         // What changed starts moving; what's moving is laid over them.
         if (animates()) animator_.styled(*made, before, seconds());
         // Only style attributes, and everything still shown as it was (nothing gains or loses a
@@ -3316,10 +3335,6 @@ private:
         Timed timed{perf_.on, perf_.print_ms};
         uint64_t h = 1469598103934665603ull, f = h;
         const auto mix = [](uint64_t& x, uint64_t v) { x = (x ^ v) * 0x9E3779B97F4A7C15ull; x ^= x >> 29; };
-        const auto common = [&](uint64_t v) {
-            mix(h, v);
-            if (both) mix(f, v);
-        };
         // The tree's part: walked once in a script's question (refreshForScript), which no
         // script or parsing can change while it's answered.
         // (Its first, without attributes, is the same either way.)
@@ -3335,6 +3350,15 @@ private:
             });
             if (script_asking_) tree_print_.emplace(h, f);
         }
+        return restPrints(both, h, f);
+    }
+    // The rest of contentPrints, besides the tree.
+    [[nodiscard]] std::pair<uint64_t, uint64_t> restPrints(bool both, uint64_t h = 0, uint64_t f = 0) const {
+        const auto mix = [](uint64_t& x, uint64_t v) { x = (x ^ v) * 0x9E3779B97F4A7C15ull; x ^= x >> 29; };
+        const auto common = [&](uint64_t v) {
+            mix(h, v);
+            if (both) mix(f, v);
+        };
         if (both) mix(f, page_->sheets.size());
         common(page_->images.size());
         common(page_->failed_images.size());
@@ -3413,7 +3437,7 @@ private:
             styles_paint_only_ = false;
         }
         const bool same = states_only_ && !fonts_changed_ && keepsLayouts() && styles_unbroken_ && styles_->allKept() && missing_sheets.empty() &&
-                          width == laid_out_for_w_ && height == laid_out_for_h_ && contentPrint(false) == laid_out_print_;
+                          width == laid_out_for_w_ && height == laid_out_for_h_ && prints_taken_ && contentPrint(false) == laid_out_print_;
         states_only_ = false;
         animate_only_ = false;
         restyled_.reset();
@@ -3482,6 +3506,16 @@ private:
             layout_ = std::move(*again);
             ++perf_.repaints;
         } else {
+            // What's laid over what moves, and moved then, comes and goes by itself; and
+            // pictures and controls are looked for everywhere when any may have changed.
+            const uint64_t rest = restPrints(true).second;
+            std::vector<const web::Node*> moving = animator_.moving();
+            if (rest != laid_out_rest_print_) layout_changes_.all = true;
+            for (const auto* list : {&moving, &laid_out_moving_}) layout_changes_.in.insert(layout_changes_.in.end(), list->begin(), list->end());
+            laid_out_rest_print_ = rest;
+            laid_out_moving_ = std::move(moving);
+            layout_state_.changes = std::move(layout_changes_);
+            layout_changes_.clear();
             layout_ = web::layoutPage(*page.doc, styles, measurer_, &images_, width, height, &page_->forms, &layout_state_, places_only, &previous);
         }
         styles_unbroken_ = true;
@@ -3501,7 +3535,14 @@ private:
         laid_out_for_h_ = height;
         // (Only what's moving changed: the content is as it was. Were it not, the print kept
         // says so, as a fresh one would.)
-        if (!(animated_only && again)) std::tie(laid_out_print_, laid_out_full_print_) = contentPrints(true);
+        // (Laid out for a script again and again, and each time something had changed: not
+        // taken, but now and then to see if it's still so. Without it, all that's lost is that
+        // a change that comes to nothing is laid out as any other. 11st.co.kr's carousels had
+        // the whole page looked at 25 times as it opened, to say so each time.)
+        if (!(animated_only && again)) {
+            prints_taken_ = !for_script || prints_vain_ < 4 || ++prints_skipped_ % 8 == 0;
+            if (prints_taken_) std::tie(laid_out_print_, laid_out_full_print_) = contentPrints(true);
+        }
         shown_changed_ = false;
         content_as_laid_out_ = true;
         ++layout_gen_;
@@ -5101,6 +5142,11 @@ private:
     float laid_out_for_w_ = 0, laid_out_for_h_ = 0;
     bool styles_unbroken_ = false;       // each restyle since the last layout kept every style
     uint64_t laid_out_print_ = 0, laid_out_full_print_ = 0;   // contentPrint() at the last layout
+    bool prints_taken_ = false;                   // (they are)
+    unsigned prints_vain_ = 0, prints_skipped_ = 0;   // scripts' questions in a row that found them otherwise; layouts without
+    web::LayoutChanges layout_changes_;           // since the last layoutPage (all: not known)
+    uint64_t laid_out_rest_print_ = 0;            // restPrints() then
+    std::vector<const web::Node*> laid_out_moving_;   // what moved then
     size_t hidden_checked_ = 0;
     bool frames_dirty_ = false;                          // a frame's page changed since
     std::optional<std::vector<web::PaintOp>> own_ops_;   // the page's ops before its frames' went in

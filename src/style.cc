@@ -8382,6 +8382,7 @@ private:
             }
             have_print = print_matches;
             out_.styles_[el] = &made;
+            out_.anew_.push_back(el);
         }
         if (have_print) out_.has_prints_[el] = match_print;
         const ComputedStyle& s = *out_.styles_[el];
@@ -8808,6 +8809,7 @@ std::unique_ptr<StyledDocument> StyledDocument::withStyleAttributes(const std::v
                 }
     }
     out->under_ = resolver.under_;
+    out->anew_known_ = resolver.moving_.empty();   // (else those kept are copies, elsewhere)
     out->checkReuse(doc, loader);
     return out;
 }

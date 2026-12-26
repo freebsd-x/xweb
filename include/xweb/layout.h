@@ -190,6 +190,16 @@ struct PageLayout {
 // A page's last layout, for the next to keep what's unchanged of: the boxes of what has the
 // same content and styles, and their sizes where they're asked for the same. reset() when
 // what isn't in those changes (fonts).
+//
+// What has changed since the last layout made with a state, if that's known: what's not in it
+// is taken to be as it was (its content, its styles, its pictures and controls), and isn't
+// looked at to find out. `all`: it isn't known, everything is looked at.
+struct LayoutChanges {
+    bool all = true;
+    std::vector<const Node*> in;       // something in these, or of them (their attributes, text, elements)
+    std::vector<const Node*> styled;   // these have other styles
+    void clear() { *this = {.all = false, .in = {}, .styled = {}}; }
+};
 class LayoutState {
 public:
     LayoutState();
@@ -200,6 +210,8 @@ public:
     // Of the last layout: boxes made and kept, and how many times their contents were
     // laid out, or were as they had been.
     size_t made = 0, kept = 0, laid = 0, skipped = 0;
+    // For the next layoutPage only (which leaves it `all`, for one that isn't told).
+    LayoutChanges changes;
     struct Impl;
     std::unique_ptr<Impl> impl;
 };

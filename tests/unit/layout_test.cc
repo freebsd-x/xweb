@@ -3097,3 +3097,149 @@ TEST(Positioned, StaticPositionFollowsTextAlign) {
                                                   {"f", 200}, {"g", 0},   {"h", 200}, {"k", 5},   {"o", 380}};
     for (const auto& [id, at] : want) EXPECT_NEAR(x(id), at, 0.5) << id;
 }
+
+// A page changed at random, each layout told what has changed since the last (as a script's
+// page is): the same as one made afresh, whatever was hidden, shown, moved or put back
+// between, and changed meanwhile; and as many boxes kept as when it's told nothing.
+TEST(Keep, ToldWhatChanged) {
+    size_t kept_told = 0, kept_untold = 0, in_part = 0;
+    for (unsigned seed = 1; seed <= 60; ++seed) {
+        unsigned r = seed * 7919;
+        const auto rnd = [&](unsigned n) {
+            r = r * 1103515245u + 12345u;
+            return (r >> 16) % n;
+        };
+        std::string html = "<!doctype html><style>.off{display:none} .big{font-size:20px} .flex{display:flex} .in b{color:red} .wide>div{padding:3px}"
+                           " .c0{margin:4px} .c1::before{content:'+'} .c2{position:relative;left:3px} img{width:20px;height:10px}"
+                           " .big+div{padding-left:7px} .in~div b{font-size:9px} .off+*{margin-top:2px}</style><body>";
+        for (int i = 0; i < 6; ++i) {
+            html += "<div class=c" + std::to_string(i % 3) + ">";
+            for (int j = 0; j < 4; ++j) html += "<div>text " + std::to_string(j) + " <b>bold</b><span>span <i>it</i></span></div>";
+            html += "<svg width=9 height=9><g><rect width=5 height=5 /></g></svg><select><option>a<option>bb</select><img src=wide.png></div>";
+        }
+        auto doc = parseHtml(html + "</body>");
+        const auto set = [](Node* n, const char* name, const std::string& v) {
+            for (Attribute& a : n->attrs)
+                if (a.name == name) {
+                    a.value = v;
+                    return;
+                }
+            n->attrs.push_back({name, v});
+        };
+        std::vector<Node*> out;   // taken out of the page, to be put back
+        const auto pick = [&](bool anywhere) {
+            std::vector<Node*> all, todo{doc->body()};
+            if (anywhere) todo.insert(todo.end(), out.begin(), out.end());
+            while (!todo.empty()) {
+                Node* n = todo.back();
+                todo.pop_back();
+                if (n->isElement()) all.push_back(n);
+                todo.insert(todo.end(), n->children.begin(), n->children.end());
+            }
+            return all[rnd(static_cast<unsigned>(all.size()))];
+        };
+        const auto inPage = [&](const Node* n) {
+            while (n->parent) n = n->parent;
+            return n == doc->root();
+        };
+        LayoutState told, untold;
+        FixedText text;
+        TestImages images;
+        const css::MediaContext media{400, 300};
+        auto styles = std::make_unique<StyledDocument>(*doc, media, StyledDocument::SheetLoader{}, StyledDocument::ChMeasure{}, nullptr, nullptr);
+        PageLayout last = layoutPage(*doc, *styles, text, &images, 400, 300, nullptr, &told);
+        (void)layoutPage(*doc, *styles, text, &images, 400, 300, nullptr, &untold);
+        LayoutChanges since;
+        since.clear();
+        for (int step = 0; step < 25; ++step) {
+            std::vector<const Node*> style_attributes, attributes;
+            for (unsigned k = 1 + rnd(3); k > 0; --k) {
+                Node* n = pick(true);
+                const bool shown = inPage(n);
+                switch (rnd(6)) {
+                case 0:
+                    set(n, "style", rnd(2) ? "margin-left:" + std::to_string(rnd(9)) + "px" : rnd(2) ? "display:none" : "");
+                    if (shown) style_attributes.push_back(n);
+                    break;
+                case 1: {
+                    static const char* const kClasses[] = {"off", "big", "flex", "in", "wide", "", "c1", "c2"};
+                    set(n, "class", kClasses[rnd(8)]);
+                    if (shown) attributes.push_back(n);
+                    break;
+                }
+                case 2: {   // its text
+                    if (n->children.empty() || n->children[0]->type != NodeType::Text) break;
+                    n->children[0]->data = "now " + std::to_string(rnd(100));
+                    if (shown) attributes.push_back(n);
+                    break;
+                }
+                case 3:   // out
+                    if (n == doc->body() || !n->parent) break;
+                    if (shown) {
+                        attributes.push_back(n->parent);
+                        attributes.push_back(n);
+                    }
+                    n->parent->remove(n);
+                    out.push_back(n);
+                    break;
+                case 4: {   // in again, anywhere
+                    if (out.empty()) break;
+                    Node* back = out.back();
+                    out.pop_back();
+                    Node* to = pick(false);
+                    to->insertBefore(back, to->children.empty() || rnd(2) ? nullptr : to->children[0]);
+                    attributes.push_back(to);
+                    break;
+                }
+                default: {   // a new one
+                    Node* made = doc->make(NodeType::Element);
+                    made->name = rnd(2) ? "div" : "b";
+                    Node* t = doc->make(NodeType::Text);
+                    t->data = "new";
+                    made->append(t);
+                    n->append(made);
+                    if (shown) attributes.push_back(n);
+                }
+                }
+            }
+            auto next = StyledDocument::withStyleAttributes(style_attributes, attributes, *doc, media, StyledDocument::SheetLoader{}, StyledDocument::ChMeasure{}, nullptr, *styles);
+            if (next && next->styledAnew()) {
+                ++in_part;
+                for (const auto* list : {&style_attributes, &attributes}) since.in.insert(since.in.end(), list->begin(), list->end());
+                since.styled.insert(since.styled.end(), next->styledAnew()->begin(), next->styledAnew()->end());
+            } else {
+                since.all = true;
+            }
+            if (!next) next = std::make_unique<StyledDocument>(*doc, media, StyledDocument::SheetLoader{}, StyledDocument::ChMeasure{}, nullptr, styles.get());
+            styles = std::move(next);
+            if (rnd(4) == 0) continue;   // (styled again before it's laid out)
+            told.changes = std::move(since);
+            since = {};
+            since.clear();
+            PageLayout previous = std::move(last);
+            last = layoutPage(*doc, *styles, text, &images, 400, 300, nullptr, &told, rnd(2) == 0, &previous);
+            kept_told += told.kept;
+            (void)layoutPage(*doc, *styles, text, &images, 400, 300, nullptr, &untold);
+            kept_untold += untold.kept;
+            const PageLayout fresh = layoutPage(*doc, *styles, text, &images, 400, 300);
+            ASSERT_EQ(last.boxes.size(), fresh.boxes.size()) << seed << " step " << step;
+            for (size_t i = 0; i < fresh.boxes.size(); ++i) {
+                ASSERT_EQ(last.boxes[i].node, fresh.boxes[i].node) << seed << " step " << step;
+                ASSERT_NEAR(last.boxes[i].x, fresh.boxes[i].x, 0.01) << seed << " step " << step << " box " << i;
+                ASSERT_NEAR(last.boxes[i].y, fresh.boxes[i].y, 0.01) << seed << " step " << step << " box " << i;
+                ASSERT_NEAR(last.boxes[i].w, fresh.boxes[i].w, 0.01) << seed << " step " << step << " box " << i;
+                ASSERT_NEAR(last.boxes[i].h, fresh.boxes[i].h, 0.01) << seed << " step " << step << " box " << i;
+            }
+            if (last.places_only) continue;
+            ASSERT_EQ(last.ops.size(), fresh.ops.size()) << seed << " step " << step;
+            for (size_t i = 0; i < fresh.ops.size(); ++i) {
+                ASSERT_EQ(last.ops[i].text, fresh.ops[i].text) << seed << " step " << step << " op " << i;
+                ASSERT_NEAR(last.ops[i].x, fresh.ops[i].x, 0.01) << seed << " step " << step << " op " << i;
+                ASSERT_NEAR(last.ops[i].y, fresh.ops[i].y, 0.01) << seed << " step " << step << " op " << i;
+                ASSERT_TRUE(last.ops[i].color == fresh.ops[i].color) << seed << " step " << step << " op " << i;
+            }
+        }
+    }
+    EXPECT_GT(in_part, 1000u);
+    EXPECT_EQ(kept_told, kept_untold);
+}

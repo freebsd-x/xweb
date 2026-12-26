@@ -589,14 +589,18 @@ private:
     bool percent_as_auto_ = false;   // measuring a min-content: an inline-block's percentage width is auto
     int measuring_cells_ = 0;   // a table's cells' min-content being measured (pictures keep their % max-width out)
     void startKeeping(const Node* root_el);
+    void checkPrints(const Node* root_el, NodeMap<uint64_t>& prints);
     void keepFor(std::unique_ptr<Box> root);
     uint32_t noteBoxes(std::unique_ptr<Box>* b, const Node* in, bool all);
-    uint64_t printOf(const Node* el);
+    // Each element's print, in `prints`. With `changes`, `prints` holds the last layout's: only
+    // those that may differ are made again.
+    uint64_t printOf(const Node* el, NodeMap<uint64_t>& prints, const LayoutChanges* changes = nullptr);
     bool overflowIsViewports(const Node* n) const;
     std::unique_ptr<Box> kept(const Node* el, const ComputedStyle& parent);
     uint64_t printFor(const Node* el, const ComputedStyle& parent) {
-        const auto it = prints_.find(el);
-        return it == prints_.end() ? 0 : (it->second ^ reinterpret_cast<uintptr_t>(&parent)) * 0x9E3779B97F4A7C15ull | 1;
+        const NodeMap<uint64_t>& prints = prints_of_ ? *prints_of_ : no_prints_;
+        const auto it = prints.find(el);
+        return it == prints.end() ? 0 : (it->second ^ reinterpret_cast<uintptr_t>(&parent)) * 0x9E3779B97F4A7C15ull | 1;
     }
 
     float lineHeightOf(const ComputedStyle& s) {
@@ -6815,7 +6819,8 @@ private:
     float vw_, vh_;
     std::deque<ComputedStyle> anon_styles_;
     LayoutState* state_ = nullptr;
-    NodeMap<uint64_t> prints_;
+    NodeMap<uint64_t>* prints_of_ = nullptr;   // the state's
+    static inline const NodeMap<uint64_t> no_prints_;
     std::deque<Node> synthetic_nodes_;   // pseudo-elements' pictures, for this layout only
     PageLayout* out_ = nullptr;
     const Box* skip_background_ = nullptr;
@@ -6873,6 +6878,7 @@ struct LayoutState::Impl {
     // the page of the latest, when its owner has given it back.
     std::deque<PaintLog> logs;
     PageLayout last_page;
+    NodeMap<uint64_t> prints;   // printOf's, of the last layout
     uint32_t last_gen = 0;
 };
 
@@ -6913,7 +6919,17 @@ static bool madeByAttributes(std::string_view n) {
     return std::find(std::begin(kThem), std::end(kThem), n) != std::end(kThem);
 }
 
-uint64_t Layouter::printOf(const Node* el) {
+uint64_t Layouter::printOf(const Node* el, NodeMap<uint64_t>& prints, const LayoutChanges* changes) {
+    // Those something has changed in (walked with all that's in them), and all that have one
+    // of those, or one styled otherwise, in them. What's in none of them is as it was.
+    std::unordered_set<const Node*> changed, path;
+    if (changes) {
+        changed.insert(changes->in.begin(), changes->in.end());
+        for (const auto* list : {&changes->in, &changes->styled})
+            for (const Node* n : *list)
+                for (const Node* p = n; p; p = p->parent)
+                    if (!path.insert(p).second) break;
+    }
     const auto mix = [](uint64_t h, uint64_t v) {
         h = (h ^ v) * 0x9E3779B97F4A7C15ull;
         return h ^ h >> 29;
@@ -6923,6 +6939,7 @@ uint64_t Layouter::printOf(const Node* el) {
         uint64_t h;
         size_t first, next, end;   // its children, in `kids`
         bool whole;   // all in it counts, shown or not (a <select>'s options, an <svg>)
+        bool afresh;  // nothing in it is taken to be as it was
     };
     const auto own = [&](const Node* n, const ComputedStyle* st, bool whole) {
         uint64_t h = mix(0x1F83, reinterpret_cast<uintptr_t>(n));
@@ -6972,7 +6989,9 @@ uint64_t Layouter::printOf(const Node* el) {
     // not one of its own each.)
     std::vector<Walk> stack;
     std::vector<const Node*> kids, composed;
-    const auto enter = [&](const Node* n, bool whole) {
+    std::vector<const Node*> hidden;
+    const auto enter = [&](const Node* n, bool whole, bool afresh) {
+        afresh = afresh || changed.contains(n);
         whole = whole || (n->ns == Namespace::Svg) || n->isHtml("select") || n->isHtml("textarea") || n->isHtml("object");
         const ComputedStyle* st = styles_.styleOf(n);
         const size_t first = kids.size();
@@ -6984,21 +7003,38 @@ uint64_t Layouter::printOf(const Node* el) {
             } else {
                 kids.insert(kids.end(), n->children.begin(), n->children.end());
             }
+        } else if (changes) {
+            // (What's in it isn't looked at from now on: were it shown again, what was known
+            // of it from before would be old.)
+            hidden.assign(n->children.begin(), n->children.end());
+            while (!hidden.empty()) {
+                const Node* e = hidden.back();
+                hidden.pop_back();
+                prints.erase(e);
+                hidden.insert(hidden.end(), e->children.begin(), e->children.end());
+            }
         }
-        stack.push_back({n, own(n, st, whole), first, first, kids.size(), whole});
+        stack.push_back({n, own(n, st, whole), first, first, kids.size(), whole, afresh});
     };
-    enter(el, false);
+    enter(el, false, !changes);
     uint64_t result = 0;
     while (!stack.empty()) {
         Walk& w = stack.back();
         if (w.next < w.end) {
             const Node* c = kids[w.next++];
             if (c->type == NodeType::Text) w.h = mix(mix(w.h, reinterpret_cast<uintptr_t>(c)), std::hash<std::string>{}(c->data));
-            else if (c->isElement()) enter(c, w.whole);
+            else if (c->isElement()) {
+                if (!w.afresh && !path.contains(c))
+                    if (const auto it = prints.find(c); it != prints.end()) {
+                        w.h = mix(w.h, it->second);
+                        continue;
+                    }
+                enter(c, w.whole, w.afresh);
+            }
             continue;
         }
         result = mix(w.h, w.end - w.first);
-        prints_[w.el] = result;
+        prints[w.el] = result;
         kids.resize(w.first);
         stack.pop_back();
         if (!stack.empty()) stack.back().h = mix(stack.back().h, result);
@@ -7788,8 +7824,40 @@ void Layouter::startKeeping(const Node* root_el) {
     state_->impl->vh = vh_;
     state_->impl->quirks = quirks_;
     state_->impl->line_quirk = line_quirk_;
-    prints_.reserve(state_->impl->boxes.size() + 1024);
-    (void)printOf(root_el);
+    // (XWEB_NO_KEPT_PRINTS=1: every element looked at, each time.)
+    static const bool off = std::getenv("XWEB_NO_KEPT_PRINTS") != nullptr;
+    static const bool check = std::getenv("XWEB_CHECK_LAYOUT") != nullptr;
+    NodeMap<uint64_t>& prints = state_->impl->prints;
+    prints_of_ = &prints;
+    const LayoutChanges changes = std::exchange(state_->changes, {});
+    // (Slots show what's elsewhere in the tree.)
+    if (off || changes.all || prints.empty() || styles_.hasShadowTrees()) {
+        const size_t had = prints.size();
+        prints.clear();
+        prints.reserve(std::max(had, state_->impl->boxes.size() + 1024));
+        (void)printOf(root_el, prints);
+        return;
+    }
+    (void)printOf(root_el, prints, &changes);
+    if (check) checkPrints(root_el, prints);
+}
+
+// XWEB_CHECK_LAYOUT=1: the prints made of what changed, compared with all made afresh.
+void Layouter::checkPrints(const Node* root_el, NodeMap<uint64_t>& prints) {
+    static size_t checks = 0, wrong = 0;
+    NodeMap<uint64_t> all;
+    (void)printOf(root_el, all);
+    size_t differ = 0;
+    for (const auto& [n, print] : all) {
+        const auto it = prints.find(n);
+        if (it != prints.end() && it->second == print) continue;
+        const std::string* cls = n->attr("class");
+        if (differ++ < 5)
+            std::fprintf(stderr, "[keep] print of <%s class=%.60s> %s\n", n->name.c_str(), cls ? cls->c_str() : "", it == prints.end() ? "missing" : "differs");
+    }
+    wrong += differ != 0;
+    if (++checks % 20 == 0 || differ) std::fprintf(stderr, "[keep] prints checked %zu times, wrong %zu times (now %zu of %zu)\n", checks, wrong, differ, all.size());
+    if (differ) prints = std::move(all);
 }
 
 std::unique_ptr<Box> Layouter::kept(const Node* el, const ComputedStyle& parent) {

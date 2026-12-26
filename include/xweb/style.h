@@ -587,6 +587,9 @@ public:
     // Every element's style is the one it had in those it was made from, and the same
     // elements are styled: none of them (nor their attributes) has changed.
     [[nodiscard]] bool allKept() const noexcept { return all_kept_; }
+    // Made by withStyleAttributes: the elements whose styles aren't the ones they had. (Those
+    // in what's now not shown have none, and aren't said.) Null if that isn't known.
+    [[nodiscard]] const std::vector<const Node*>* styledAnew() const noexcept { return anew_known_ ? &anew_ : nullptr; }
     // Holds what the styles are in, so that none of their places is another's meanwhile.
     [[nodiscard]] std::vector<std::shared_ptr<const void>> keepAlive() const {
         std::vector<std::shared_ptr<const void>> out(kept_.begin(), kept_.end());
@@ -621,6 +624,8 @@ private:
     std::unordered_map<const Node*, uint64_t> keys_;
     std::unordered_map<const Node*, std::shared_ptr<const ComputedStyle>> overlay_[3];
     bool all_kept_ = false;
+    bool anew_known_ = false;
+    std::vector<const Node*> anew_;
     bool states_matter_ = false;
     bool has_hosts_ = false;   // shadow trees
     bool asks_style_ = true;
