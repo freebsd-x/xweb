@@ -1820,6 +1820,107 @@ TEST(Js, HotLoopsLeft) {
 })())X"), "all right");
 }
 
+// for-in, for-of over an array and instanceof stay in machine code where nothing has to be
+// called; everything else goes the long way with the same answers. A name removed while
+// for-in runs is passed over. Whole numbers as text, and toFixed's halves.
+TEST(Js, HotForLoops) {
+    EXPECT_EQ(run(R"X((function () {
+  const bad=[];function eq(a,b,m){if(!Object.is(a,b))bad.push(m+': '+String(a)+' not '+String(b))}
+  // for-in in hot code: plain objects, then everything else by the long way.
+  function names(o){let s='';for(const k in o)s+=k+',';return s}
+  function count(o){let c=0;for(var k in o){if(k==='stop')break;c++}return c}
+  const plain={a:1,b:2,c:3};class K{constructor(){this.own=1}method(){}}const inh=Object.create({up:1,a:0});inh.a=1;inh.z=2;
+  const hid={shown:1};Object.defineProperty(hid,'hidden',{value:1,enumerable:false});
+  for(let k=0;k<3000;k++){eq(names(plain),'a,b,c,','plain');eq(names(new K),'own,','class');eq(names(inh),'a,z,up,','inherited, once');eq(names(hid),'shown,','hidden');
+    eq(names([7,8]),'0,1,','array');eq(names('ab'),'0,1,','text');eq(names(null)+names(undefined)+names(5),'','nothing');eq(names({2:1,b:1,1:1}),'1,2,b,','indexes first');
+    eq(count({x:1,stop:1,y:1}),1,'break');eq(names(function(){}),'','function')}
+  const grow={a:1,b:2};let seen='';for(const k in grow){seen+=k;grow['n'+k]=1;delete grow.b}eq(seen,'a','changed while listed');
+  const px=new Proxy({p:1,q:2},{ownKeys(){return['q','p']},getOwnPropertyDescriptor(t,k){return{value:1,enumerable:true,configurable:true}}});eq(names(px),'q,p,','proxy');
+  let nest='';for(const i in plain)for(const j in {x:1,y:2})nest+=i+j;eq(nest,'axaybxbycxcy','nested');
+  // instanceof.
+  function A(){}function B(){}B.prototype=Object.create(A.prototype);class C extends B{}const bound=A.bind(null);
+  const even={[Symbol.hasInstance](v){return v%2===0}};function own(){}Object.defineProperty(own,Symbol.hasInstance,{value:()=>true});
+  const is=(v,f)=>v instanceof f;
+  for(let k=0;k<3000;k++){eq(is(new A,A),true,'A');eq(is(new C,A),true,'C is A');eq(is(new A,B),false,'A not B');eq(is(1,A)||is(null,A)||is('s',A),false,'not objects');
+    eq(is({},Object),true,'Object');eq(is([],Array)&&is([],Object),true,'Array');eq(is(Object.create(null),Object),false,'no prototype');eq(is(()=>1,Function),true,'Function');
+    eq(is(new A,bound),true,'bound');eq(is(4,even),true,'its own test');eq(is(3,even),false,'its own test, no');eq(is(1,own),true,'defined on the function');
+    eq(is(new Proxy(new A,{}),A),true,'proxy');eq(is(new Error('x'),Error),true,'Error')}
+  let err='';try{is({}, {})}catch(e){err=e.name}eq(err,'TypeError','not callable');err='';try{is({},5)}catch(e){err=e.name}eq(err,'TypeError','not an object');
+  function P(){}const p1=new P;P.prototype={};eq(is(p1,P),false,'prototype replaced');eq(is(new P,P),true,'and the new one');
+  function Q(){}Q.prototype=3;err='';try{is({},Q)}catch(e){err=e.name}eq(err,'TypeError','prototype not an object');eq(is(1,Q),false,'checked after the value');
+  const gp=new Proxy(function(){}, {get(t,k){return k===Symbol.hasInstance?()=>true:t[k]}});eq(is(1,gp),true,'proxy function');
+  // for-of over arrays in hot code, and everything else.
+  function sum(l){let s=0;for(const x of l)s+=x;return s}
+  function first(l,w){for(const x of l)if(x===w)return 'found';return 'none'}
+  function text(l){let s='';for(const x of l)s+=String(x)+';';return s}
+  const arr=[1,2,3,4];
+  for(let k=0;k<3000;k++){eq(sum(arr),10,'sum');eq(sum([]),0,'empty');eq(first(arr,3),'found','return inside');eq(first(arr,9),'none','to the end');
+    eq(text([1,,3]),'1;undefined;3;','hole');eq(text('a\ud83d\ude00'),'a;\ud83d\ude00;','text');eq(sum(new Set([1,2,2,3])),6,'set');eq(text(new Map([[1,2]])),'1,2;','map')}
+  const g=[1,2,3];let seenG='';for(const x of g){seenG+=x;if(x===1)g.push(9);if(x===2)g.length=3}eq(seenG,'123','changed while read');
+  let closed=0;const it={[Symbol.iterator](){let i=0;return{next(){return{value:i++,done:i>5}},return(){closed++;return{}}}}};
+  eq(first(it,2),'found','iterable');eq(closed,1,'closed');eq(sum(it),10,'to its end');eq(closed,1,'not closed again');
+  const mine=[1,2];mine[Symbol.iterator]=function*(){yield 5};eq(sum(mine),5,'its own iterator');
+  const was=Array.prototype[Symbol.iterator];Array.prototype[Symbol.iterator]=function*(){yield 7};const patched=sum([1,2]);Array.prototype[Symbol.iterator]=was;eq(patched,7,'patched');eq(sum([1,2]),3,'restored');
+  err='';try{sum(null)}catch(e){err=e.name}eq(err,'TypeError','null');err='';try{sum({})}catch(e){err=e.name}eq(err,'TypeError','not iterable');
+  let thrown='';try{for(const x of arr){if(x===2)throw new Error('mid')}}catch(e){thrown=e.message}eq(thrown,'mid','thrown inside');
+  let lab='';outer:for(const x of arr){for(const y of arr){if(y===2)continue outer;if(x===3)break outer;lab+=x+''+y+' '}}eq(lab,'11 21 ','labels');
+  function* gen(){yield 1;yield 2}eq(sum(gen()),3,'generator');
+  // Whole numbers as text.
+  const nums=[0,-0,1,-1,9,10,99,100,12345,-12345,4294967295,4294967296,-2147483648,9007199254740991,-9007199254740991,9007199254740992,1e15,1e16,1e20,1e21,-1e21,0.5,-0.5,1.5,123456789012345680000,NaN,Infinity,-Infinity];
+  const texts=['0','0','1','-1','9','10','99','100','12345','-12345','4294967295','4294967296','-2147483648','9007199254740991','-9007199254740991','9007199254740992','1000000000000000','10000000000000000','100000000000000000000','1e+21','-1e+21','0.5','-0.5','1.5','123456789012345680000','NaN','Infinity','-Infinity'];
+  for(let i=0;i<nums.length;i++){eq(String(nums[i]),texts[i],'String');eq(''+nums[i],texts[i],'added');eq(`${nums[i]}`,texts[i],'template');eq(nums[i].toString(),texts[i],'toString')}
+  eq((255).toString(16)+(-255).toString(2)+(7).toFixed(2),'ff-111111117.00','other bases');const ko={};ko[10]=1;ko[-1]=1;ko[1e21]=1;eq(Object.keys(ko).join(),'10,-1,1e+21','as keys');
+  // toFixed: an exact half goes up, a small negative number keeps its sign.
+  eq([0.5,-0.5,1.5,2.5,-2.5,99.5,1234567.5].map(x=>x.toFixed(0)).join(),'1,-1,2,3,-3,100,1234568','halves');
+  eq([0.125,0.375,1.005,8.345,2.675,0.25].map(x=>x.toFixed(2)).join(),'0.13,0.38,1.00,8.35,2.67,0.25','two places');
+  eq((-0.000005).toFixed(2)+(-0).toFixed(1)+(0.000005).toFixed(5)+(1e21).toFixed(2),'-0.000.00.000011e+21','small ones');
+  return bad.slice(0,6).join('; ')||'all right';
+})())X"), "all right");
+}
+
+// Small functions that set a property are done in place in their callers, like those that
+// only read: the set made once, however the call goes on. typeof compared with a name is
+// one instruction, with no string made.
+TEST(Js, HotSmallCalls) {
+    EXPECT_EQ(run(R"X((function () {
+  const bad=[];function eq(a,b,m){if(!Object.is(a,b))bad.push(m+': '+String(a)+' not '+String(b))}
+  const inc=function(e){e.n=e.n+1},flag=function(e){e.flags|=4},put=function(e,t){e.v=t},ref=function(e,t){t=t.props.ref,e.ref=t===void 0?null:t};
+  const both=function(e,t){e.a=t;e.b=t+1},after=function(e,t){e.v=t;return e.name},last=function(e,t){e.v=t;return t};
+  function run(o,n){for(let i=0;i<n;i++){inc(o);flag(o);put(o,i);ref(o,o);both(o,i)}return o}
+  const mk=()=>({n:0,flags:0,v:0,ref:1,props:{ref:undefined},a:0,b:0,name:'nm'});
+  const a=run(mk(),40000);eq(a.n,40000,'counted');eq(a.flags,4,'flag');eq(a.v,39999,'put');eq(a.ref,null,'ref');eq(a.a+a.b,79999,'both');
+  // Other shapes, in turn, at the same calls.
+  const b=mk();b.extra=1;const c={v:0,n:0,flags:1,props:{ref:c1=>c1},ref:0,a:0,b:0};
+  for(let k=0;k<300;k++){run(a,7);run(b,7);run(c,7)}
+  eq(a.n,42100,'a');eq(b.n,2100,'b');eq(c.n,2100,'c');eq(c.flags,5,'c flags');eq(typeof c.ref,'function','c ref');
+  // Text where numbers were: the value there, and the value put.
+  const s=mk();s.n='x';for(let i=0;i<5;i++)inc(s);eq(s.n,'x11111','text added to');
+  const t=mk();for(let i=0;i<3000;i++)put(t,i%2?'odd':i);eq(t.v,'odd','text put');put(t,5);eq(t.v,5,'over text');
+  // A setter, a read-only one, a frozen object, one further up.
+  let sets=0;const acc={get n(){return 1},set n(x){sets+=x},flags:0,v:0,ref:0,props:{},a:0,b:0};for(let i=0;i<3000;i++)inc(acc);eq(sets,6000,'setter');
+  const ro=mk();Object.defineProperty(ro,'n',{value:7,writable:false});for(let i=0;i<3000;i++)inc(ro);eq(ro.n,7,'read-only');
+  let err='';const strict=function(e){'use strict';e.n=e.n+1};try{for(let i=0;i<3000;i++)strict(ro)}catch(e){err=e.name}eq(err,'TypeError','read-only, strict');
+  const fr=Object.freeze(mk());for(let i=0;i<3000;i++){inc(fr);put(fr,i)}eq(fr.n+fr.v,0,'frozen');
+  const up=Object.create(mk());for(let i=0;i<3000;i++)inc(up);eq(up.n,3000,'from its prototype');eq(Object.getPrototypeOf(up).n,0,'which is left');
+  // Its shape changed between the read and the write, and in a getter.
+  let turn=0;const sly={get n(){if(++turn===2500)delete this.gone;return 1},gone:1,flags:0};for(let i=0;i<3000;i++)flag(sly);eq(sly.flags,4,'changed on the way');
+  for(let i=0;i<3000;i++){const o=mk();eq(after(o,i),'nm','text returned');eq(o.v,i,'set once');eq(last(o,i),i,'number returned')}
+  const cnt={v:0,get name(){this.hits=(this.hits||0)+1;return 'g'}};for(let i=0;i<3000;i++)after(cnt,i);eq(cnt.hits,3000,'getter once a call');
+  let e2='';try{for(let i=0;i<3000;i++)inc(i===2999?null:a)}catch(e){e2=e.name}eq(e2,'TypeError','null');
+  // typeof compared, each kind, in small functions and conditions.
+  const vals=[undefined,null,true,1,'s',Symbol(),10n,function(){},()=>1,{},[],new Proxy({},{}),new Proxy(function(){},{}),class{},/x/,NaN];
+  const want=['undefined','object','boolean','number','string','symbol','bigint','function','function','object','object','object','function','function','object','number'];
+  const isF=v=>typeof v==='function',isO=v=>typeof v==`object`&&v!==null,notS=v=>'string'!=typeof v,isU=v=>typeof v=='undefined',isN=v=>typeof v===`number`,isB=v=>typeof v!=='boolean',isY=v=>typeof v==='symbol',isG=v=>typeof v==='bigint';
+  for(let k=0;k<2500;k++)for(let i=0;i<vals.length;i++){const v=vals[i],w=want[i];
+    if(isF(v)!==(w==='function')||isO(v)!==(w==='object'&&v!==null)||notS(v)!==(w!=='string')||isU(v)!==(w==='undefined')||isN(v)!==(w==='number')||isB(v)!==(w!=='boolean')||isY(v)!==(w==='symbol')||isG(v)!==(w==='bigint')){bad.push('typeof '+i+' at '+k);k=1e9;break}
+    let c='';if(typeof v==='function')c='function';else if(typeof v!=='object')c=typeof v;else c='object';if(c!==w){bad.push('condition '+i);k=1e9;break}}
+  eq(typeof nowhere==='undefined',true,'a name that is not there');eq(typeof nowhere!=`undefined`,false,'nor');
+  let order='';const side=v=>typeof (order+=v,v)==='number';side(1);side('x');eq(order,'1x','its operand once');
+  eq(typeof typeof 1==='string',true,'typeof typeof');eq(typeof 1==='Number',false,'another name');
+  return bad.slice(0,6).join('; ')||'all right';
+})())X"), "all right");
+}
+
 // `[a, b] = pair` of a plain array takes its items straight; anything else, or an array
 // whose iterator isn't the usual one, goes by the iterator as before. Text compared with
 // < in hot code, a `let` holding text read there, and objects copied at once ({...o},

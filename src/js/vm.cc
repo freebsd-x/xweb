@@ -1552,6 +1552,11 @@ private:
             }
             case N::Binary: {
                 TempMark m(*this);
+                if (Node* of = nullptr; const uint32_t k = typeIs(n, of)) {
+                    const uint32_t s = value(of);
+                    emit(OpTypeIs, {dst, s, k - 1});
+                    return;
+                }
                 const uint32_t l = value(n->a, false, {n->b});
                 binWith(dst, l, n->b, n->op);
                 return;
@@ -1672,6 +1677,13 @@ private:
             out.push_back(jumpFwd(is_null ? OpJumpIfNull : OpJumpIfNotNull, {a}));
             return;
         }
+        if (Node* of = nullptr; const uint32_t k = typeIs(c, of)) {
+            const uint32_t s = value(of);
+            const uint32_t is = temp();
+            emit(OpTypeIs, {is, s, k - 1});
+            out.push_back(jumpFwd(when ? OpJumpIfTrue : OpJumpIfFalse, {is}));
+            return;
+        }
         if (c->kind == N::Binary) {
             int which = -1;
             bool sense = when;
@@ -1697,6 +1709,23 @@ private:
         out.push_back(jumpFwd(when ? OpJumpIfTrue : OpJumpIfFalse, {v}));
     }
 
+    // typeof x === `name` (or ==, !==, !=; either way round; x not a name from outside,
+    // which may not be there at all): OpTypeIs's k plus one, and x. 0: not that.
+    uint32_t typeIs(Node* c, Node*& of) {
+        if (c->kind != N::Binary || (c->op != Op::StrictEq && c->op != Op::Eq && c->op != Op::StrictNe && c->op != Op::Ne)) return 0;
+        Node* t = c->a;
+        Node* s = c->b;
+        if (t->kind != N::Unary || t->op != Op::TypeOf) std::swap(t, s);
+        if (t->kind != N::Unary || t->op != Op::TypeOf || s->kind != N::String) return 0;
+        if (t->a->kind == N::Identifier && !findLocal(t->a->str)) return 0;
+        static constexpr const char16_t* kNames[] = {u"undefined", u"object", u"boolean", u"number", u"string", u"symbol", u"bigint", u"function"};
+        for (uint32_t i = 0; i < 8; ++i)
+            if (s->str == kNames[i]) {
+                of = t->a;
+                return 1 + (i | (c->op == Op::StrictNe || c->op == Op::Ne ? 8u : 0u));
+            }
+        return 0;
+    }
     // a OP b, b an expression: a small whole number goes in the instruction.
     void binWith(uint32_t d, uint32_t a, Node* b, Op op) {
         if (b->kind == N::Number && b->number == std::trunc(b->number) && std::abs(b->number) < 2147483648.0 &&
@@ -2411,6 +2440,9 @@ struct ObjectLayout {
         x.obj_later = offsetof(Object, later_);
         x.obj_proto = offsetof(Object, prototype);
         x.obj_html_dda = offsetof(Object, html_dda);
+        x.obj_cursor = offsetof(Object, cursor);
+        x.obj_target = offsetof(Object, target);
+        x.obj_iter_kind = offsetof(Object, iter_kind);
 #pragma clang diagnostic pop
     }
 };
@@ -2483,6 +2515,9 @@ const jit::Layout& jitLayout() {
 // A function's property caches for its machine code, and what their names say.
 jit::Caches jitCaches(const VmCode& code) {
     jit::Caches c{code.get_cache.data(), code.get_cache.size()};
+    c.set = code.set_cache.data();
+    c.sets = code.set_cache.size();
+    c.set_first = code.set_nodes.first;
     c.lengths.resize(code.get_cache.size());
     uint32_t reg = kNone;   // the last register a charCodeAt was read into
     for (const uint32_t pc : code.starts) {
@@ -2523,11 +2558,13 @@ const jit::Code* compileJit(VmCode& code) {
         in.nparams = cc->nparams;
         if (cc->places.empty()) cc->places.resize(cc->free_nodes.first + cc->free_nodes.count);
         if (cc->get_cache.size() < cc->gets) cc->get_cache.resize(cc->gets);   // (never again: they stay put)
+        if (cc->set_cache.size() < cc->set_nodes.count) cc->set_cache.resize(cc->set_nodes.count);
         in.places = cc->places.data();
         in.caches = jitCaches(*cc);
         in.arrow = info->arrow;
     }
     if (code.get_cache.size() < code.gets) code.get_cache.resize(code.gets);
+    if (code.set_cache.size() < code.set_nodes.count) code.set_cache.resize(code.set_nodes.count);
     code.jit = jit::compile(code.ops, code.starts, bits, jitHelpers(), jitLayout(), code.places.data(), code.jit_avoid, inlines,
                              jitCaches(code));
     code.inline_notes = jitLayout().calls ? kInlineNotes : 0;
@@ -3045,6 +3082,102 @@ bool plainKey(const Value& k, PropertyKey& key) {
 
 // The JIT's calls out (jit::Helpers): each an instruction's fast path as runVm has it,
 // false (nothing done) otherwise. Nothing here throws; only `call` and `make` call script.
+// `l instanceof f` where nothing's called on the way: f a function (not a bound one) with
+// no Symbol.hasInstance but Function.prototype's, its prototype a plain value, and no proxy
+// up l's chain. False: something else, nothing done.
+bool plainInstanceOf(Runtime& rt, const Value& l, const Value& fv, bool& is) {
+    if (!fv.isObject()) return false;
+    const Object* f = fv.asObject();
+    if (f->cls != ObjectClass::Function || f->bound() || f->ownLater()) return false;
+    thread_local const PropertyKey k_prototype(u"prototype");
+    const PropertyKey k_has(rt.sym_has_instance);
+    int depth = 0;
+    for (const Object* cur = f; cur != rt.function_prototype; cur = cur->prototype) {
+        if (!cur || ++depth > 16 || cur->cls == ObjectClass::Proxy) return false;
+        if (!cur->ownLater() && cur->own(k_has)) return false;
+    }
+    const Property* own_has = std::as_const(*rt.function_prototype).own(k_has);
+    if (!own_has || (own_has->flags & (kWritable | kConfigurable | kAccessor))) return false;   // (the built-in, for good)
+    const Property* proto = f->own(k_prototype);
+    if (!proto || (proto->flags & kAccessor) || !proto->value.isObject()) return false;
+    is = false;
+    if (!l.isObject()) return true;
+    const Object* want = proto->value.asObject();
+    if (l.asObject()->cls == ObjectClass::Proxy) return false;
+    depth = 0;
+    for (const Object* o = l.asObject()->prototype; o; o = o->prototype) {
+        if (o->cls == ObjectClass::Proxy || ++depth > 10000) return false;
+        if (o == want) {
+            is = true;
+            break;
+        }
+    }
+    return true;
+}
+
+// for-in's names, as an object holding them (its elements), for plain objects all the way
+// up with no index keys (they'd come first, in order) and nothing enumerable inherited
+// (no name to see twice). Null: not that, nothing made. (GTM's for-in loops took 3
+// microseconds each.)
+Object* plainForIn(Runtime& rt, const Value& subject) {
+    if (!subject.isObject()) return nullptr;
+    const Object* obj = subject.asObject();
+    for (const Object* cur = obj; cur; cur = cur->prototype)
+        if (!((cur->cls == ObjectClass::Ordinary || cur->cls == ObjectClass::Function || cur->cls == ObjectClass::Error) && cur->elements.empty() && !cur->ownLater()))
+            return nullptr;
+    bool ok = true;
+    std::vector<Value> names;
+    names.reserve(obj->shapedCount());
+    obj->forEachOwn([&](const PropertyKey& k, const Property& p) {
+        if (!ok || k.isSymbol()) return;
+        if (k.name.size() && k.name[0] >= u'0' && k.name[0] <= u'9') ok = false;   // (maybe an index)
+        else if (p.flags & kEnumerable) names.push_back(Value::string(k.name.str()));
+    });
+    for (const Object* cur = obj->prototype; cur && ok; cur = cur->prototype)
+        cur->forEachOwn([&](const PropertyKey& k, const Property& p) {
+            if (ok && !k.isSymbol() && (p.flags & kEnumerable)) ok = false;
+        });
+    if (!ok) return nullptr;
+    Object* it = rt.allocate<Object>(nullptr, ObjectClass::Internal);
+    it->elements = std::move(names);
+    it->target = subject.asObject();
+    // (Its shape as listed: while it's still that, none of the names has gone.)
+    it->host = const_cast<Shape*>(obj->shape());
+    return it;
+}
+
+// for-in's next name into `out`: those removed since they were listed are passed over
+// (where that can be told with nothing called: `target`, the object, if it's no proxy).
+// False: none left.
+bool forInStep(Object* it, Value& out) {
+    while (it->cursor < it->elements.size()) {
+        const Value& name = it->elements[it->cursor++];
+        if (it->target && name.isString() && !(it->host && it->target->shape() == it->host)) {
+            bool found = false;
+            if (plainLookup(it->target, PropertyKey(name.stringRef()), false, nullptr, found) && !found) continue;
+        }
+        out = name;
+        return true;
+    }
+    return false;
+}
+
+// OpTypeIs: typeof v === the name k & 7 stands for (Runtime::typeOf's order), or !== (k & 8).
+inline bool typeIsNamed(const Runtime& rt, const Value& v, uint32_t k) {
+    uint32_t i = 0;
+    switch (v.type()) {
+        case Value::Type::Null: i = 1; break;
+        case Value::Type::Boolean: i = 2; break;
+        case Value::Type::Number: i = 3; break;
+        case Value::Type::String: i = 4; break;
+        case Value::Type::Symbol: i = 5; break;
+        case Value::Type::BigInt: i = 6; break;
+        case Value::Type::Object: i = v.asObject()->html_dda ? 0 : rt.isCallable(v) ? 7 : 1; break;
+        default: break;
+    }
+    return (i == (k & 7)) != ((k & 8) != 0);
+}
+
 struct JitHelpers {
     static bool getElem(void* p, const uint32_t* o) noexcept {
         JitCtx& c = *static_cast<JitCtx*>(p);
@@ -3475,6 +3608,49 @@ struct JitHelpers {
         c.r[o[1]] = c.rt->typeOf(c.r[o[2]]);
         return true;
     }
+    static bool instanceOf(void* p, const uint32_t* o) noexcept {
+        JitCtx& c = *static_cast<JitCtx*>(p);
+        bool is;
+        if (!plainInstanceOf(*c.rt, c.r[o[2]], c.r[o[3]], is)) return false;
+        c.r[o[1]].setBoolean(is);
+        return true;
+    }
+    static bool forInPrep(void* p, const uint32_t* o) noexcept {
+        JitCtx& c = *static_cast<JitCtx*>(p);
+        Object* names = plainForIn(*c.rt, c.r[o[2]]);
+        if (!names) return false;
+        c.r[o[1]] = Value::object(names);
+        return true;
+    }
+    static bool forInNext(void* p, const uint32_t* o) noexcept {
+        Value* r = static_cast<JitCtx*>(p)->r;
+        return forInStep(r[o[1]].asObject(), r[o[2]]);
+    }
+    // for-of's record for an array read directly, as OpIterGet packs it.
+    static bool iterGet(void* p, const uint32_t* o) noexcept {
+        JitCtx& c = *static_cast<JitCtx*>(p);
+        if (!c.in->plainlyIterated(c.r[o[2]])) return false;
+        Object* array = c.r[o[2]].asObject();
+        Object* h = c.rt->allocate<Object>(nullptr, ObjectClass::Internal);
+        h->target = array;
+        c.r[o[1]] = Value::object(h);
+        return true;
+    }
+    // Its next item (the machine code has seen there is one, and nothing else to do).
+    static bool iterNext(void* p, const uint32_t* o) noexcept {
+        Value* r = static_cast<JitCtx*>(p)->r;
+        Object* h = r[o[1]].asObject();
+        const Object* array = h->target;
+        if (!array || h->iter_kind || h->cursor >= array->elements.size()) return false;
+        const Value& e = array->elements[h->cursor++];
+        r[o[2]] = e.isEmpty() ? Value::undefined() : e;
+        return true;
+    }
+    static bool typeIs(void* p, const uint32_t* o) noexcept {
+        JitCtx& c = *static_cast<JitCtx*>(p);
+        c.r[o[1]].setBoolean(typeIsNamed(*c.rt, c.r[o[2]], o[3]));
+        return true;
+    }
     static bool logicalNot(void* p, const uint32_t* o) noexcept {
         JitCtx& c = *static_cast<JitCtx*>(p);
         c.r[o[1]].setBoolean(!c.rt->toBoolean(c.r[o[2]]));
@@ -3729,6 +3905,12 @@ const jit::Helpers& jitHelpers() {
         x.load_callee = &JitHelpers::loadCallee;
         x.load_this = &JitHelpers::loadThis;
         x.type_of = &JitHelpers::typeOf;
+        x.type_is = &JitHelpers::typeIs;
+        x.instance_of = &JitHelpers::instanceOf;
+        x.for_in_prep = &JitHelpers::forInPrep;
+        x.for_in_next = &JitHelpers::forInNext;
+        x.iter_get = &JitHelpers::iterGet;
+        x.iter_next = &JitHelpers::iterNext;
         x.strict_eq = &JitHelpers::strictEq;
         x.loose_eq = &JitHelpers::looseEq;
         x.same = &JitHelpers::same;
@@ -3822,17 +4004,21 @@ Value Interpreter::runLight(Object* f, VmCode& code, const Value& this_in, const
     return runVm(f, code, this_in, args, new_target, &from);
 }
 
-bool Interpreter::takeItems(Value* r, const uint32_t* o) noexcept {
-    const Value& v = r[o[2]];
+bool Interpreter::plainlyIterated(const Value& v) const noexcept {
     if (!v.isObject()) return false;
     const Object* const a = v.asObject();
     if (a->cls != ObjectClass::Array || a->prototype != rt_.array_prototype) return false;
     // (Its own iterator, or Array.prototype's changed: by those.)
     const PropertyKey key(rt_.sym_iterator);
     if (a->own(key)) return false;
-    const Property* const p = rt_.array_prototype->own(key);
-    if (!p || (p->flags & kAccessor) || !p->value.isObject() || p->value.asObject() != rt_.array_values_) return false;
-    const std::vector<Value>& from = a->elements;
+    const Property* const p = std::as_const(*rt_.array_prototype).own(key);
+    return p && !(p->flags & kAccessor) && p->value.isObject() && p->value.asObject() == rt_.array_values_;
+}
+
+bool Interpreter::takeItems(Value* r, const uint32_t* o) noexcept {
+    const Value& v = r[o[2]];
+    if (!plainlyIterated(v)) return false;
+    const std::vector<Value>& from = v.asObject()->elements;
     for (uint32_t i = 0; i < o[3]; ++i) r[o[1] + i] = i < from.size() && !from[i].isEmpty() ? from[i] : Value::undefined();
     return true;
 }
@@ -3990,9 +4176,11 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
     };
     const auto unpackIter = [&](const Object* o) {
         IterRec it;
-        it.iterator = o->slots[0];
-        it.next = o->slots[1];
-        it.string = o->slots[2];
+        if (o->slots.size() >= 3) {   // (none: an array's, made by the machine code's helper)
+            it.iterator = o->slots[0];
+            it.next = o->slots[1];
+            it.string = o->slots[2];
+        }
         it.array = o->target;
         it.index = o->cursor;
         it.done = o->iter_kind & 1;
@@ -4361,7 +4549,11 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                         pc += 4;
                         break;
                     }
-                    case OpBin: r[o[1]] = binaryOp(static_cast<Op>(o[4]), r[o[2]], r[o[3]]); pc += 5; break;
+                    case OpBin:
+                        if (bool is; static_cast<Op>(o[4]) == Op::InstanceOf && plainInstanceOf(rt_, r[o[2]], r[o[3]], is)) r[o[1]].setBoolean(is);
+                        else r[o[1]] = binaryOp(static_cast<Op>(o[4]), r[o[2]], r[o[3]]);
+                        pc += 5;
+                        break;
                     case OpBAdd: {
                         const Value &a = r[o[2]], &b = r[o[3]];
                         if (a.isNumber() && b.isNumber()) {
@@ -4603,6 +4795,7 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                     }
                     case OpPlus: r[o[1]].setNumber(rt_.toNumber(r[o[2]])); pc += 3; break;
                     case OpTypeof: r[o[1]] = rt_.typeOf(r[o[2]]); pc += 3; break;
+                    case OpTypeIs: r[o[1]].setBoolean(typeIsNamed(rt_, r[o[2]], o[3])); pc += 4; break;
                     case OpToNumeric: {
                         const Value& v = r[o[2]];
                         if (v.isNumber()) r[o[1]] = v;
@@ -4966,36 +5159,16 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                     }
                     case OpForInPrep: {
                         const Value subject = r[o[2]];
-                        Object* it = rt_.allocate<Object>(nullptr, ObjectClass::Internal);
-                        // The common case at once: plain objects all the way up, no index
-                        // keys (they come first, in order), nothing enumerable inherited (so
-                        // no name to see twice). GTM's for-in loops took 3 microseconds each.
-                        bool done = false;
-                        if (subject.isObject()) {
-                            Object* obj = subject.asObject();
-                            const auto plain = [](const Object* o) {
-                                return (o->cls == ObjectClass::Ordinary || o->cls == ObjectClass::Function || o->cls == ObjectClass::Error) && o->elements.empty() &&
-                                       !o->ownLater();
-                            };
-                            bool ok = true;
-                            for (const Object* cur = obj; cur && ok; cur = cur->prototype) ok = plain(cur);
-                            if (ok) {
-                                obj->forEachOwn([&](const PropertyKey& k, const Property& p) {
-                                    if (!ok || k.isSymbol()) return;
-                                    if (k.name.size() && k.name[0] >= u'0' && k.name[0] <= u'9') ok = false;   // (maybe an index)
-                                    else if (p.flags & kEnumerable) it->elements.push_back(Value::string(k.name.str()));
-                                });
-                                for (const Object* cur = obj->prototype; cur && ok; cur = cur->prototype)
-                                    cur->forEachOwn([&](const PropertyKey& k, const Property& p) {
-                                        if (ok && !k.isSymbol() && (p.flags & kEnumerable)) ok = false;
-                                    });
-                                if (ok) done = true;
-                                else it->elements.clear();
-                            }
+                        if (Object* names = plainForIn(rt_, subject)) {
+                            r[o[1]] = Value::object(names);
+                            pc += 3;
+                            break;
                         }
-                        if (!done && !subject.isNullish()) {
+                        Object* it = rt_.allocate<Object>(nullptr, ObjectClass::Internal);
+                        if (!subject.isNullish()) {
                             // Enumerable string keys, own then inherited, each name once.
                             Object* obj = rt_.toObject(subject);
+                            if (obj->cls != ObjectClass::Proxy) it->target = obj;
                             std::unordered_set<std::u16string> seen;
                             for (Object* cur = obj; cur; cur = rt_.getPrototypeOf(cur)) {
                                 for (const PropertyKey& k : rt_.ownPropertyKeys(cur)) {
@@ -5011,13 +5184,8 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                         break;
                     }
                     case OpForInNext: {
-                        Object* it = r[o[1]].asObject();
-                        if (it->cursor >= it->elements.size()) {
-                            pc = o[3];
-                            break;
-                        }
-                        r[o[2]] = it->elements[it->cursor++];
-                        pc += 4;
+                        if (forInStep(r[o[1]].asObject(), r[o[2]])) pc += 4;
+                        else pc = o[3];
                         break;
                     }
                     case OpLoop:

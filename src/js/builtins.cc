@@ -1372,7 +1372,19 @@ void Runtime::installBuiltins() {
         char buf[512];
         std::snprintf(buf, sizeof buf, "%.*f", static_cast<int>(f), d);
         std::string s = buf;
-        if (s.size() > 1 && s[0] == '-' && std::all_of(s.begin() + 1, s.end(), [](char c) { return c == '0' || c == '.'; })) s.erase(0, 1);
+        // Exactly halfway between two (0.5, 2.5, 0.125 to two places): the larger one, where
+        // printf takes the even one.
+        if (f <= 15) {
+            const double scale = std::pow(10.0, f), scaled = std::fabs(d) * scale;
+            if (scaled < 4503599627370496.0 && std::fma(std::fabs(d), scale, -scaled) == 0 && scaled - std::floor(scaled) == 0.5) {
+                std::string digits = std::to_string(static_cast<unsigned long long>(std::floor(scaled)) + 1);
+                const size_t places = static_cast<size_t>(f);
+                if (digits.size() <= places) digits.insert(0, places + 1 - digits.size(), '0');
+                if (places) digits.insert(digits.size() - places, 1, '.');
+                s = (d < 0 ? "-" : "") + digits;
+            }
+        }
+        if (d == 0 && s.size() > 1 && s[0] == '-') s.erase(0, 1);   // (-0 only: a small negative number keeps its sign, "-0.00")
         return Value::string(utf16(s));
     });
     method(number_prototype, u"toPrecision", 1, [thisNumber](Runtime& rt, const Value& t, Args a) {

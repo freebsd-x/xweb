@@ -503,6 +503,8 @@ private:
     IterRec getIterator(const Value& v, bool async);
     // OpTakeItems' items into r, if they're a plain array's (else nothing done).
     bool takeItems(Value* r, const uint32_t* o) noexcept;
+    // An array whose iterator is the usual one (its own none, Array.prototype's as made).
+    [[nodiscard]] bool plainlyIterated(const Value& v) const noexcept;
     bool iterStep(IterRec& it, Value& out);
     void iterClose(IterRec& it, bool suppress);
     template <typename F>

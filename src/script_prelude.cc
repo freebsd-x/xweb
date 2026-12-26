@@ -1242,7 +1242,8 @@ const char* const kScriptPrelude = R"JS(
     const version = global.__xwebDomVersion;
     delete global.__xwebDomVersion;
     const listProto = Object.getPrototypeOf(document.createElement('div').childNodes);
-    const isIndex = (k) => typeof k === 'string' && k !== '' && String(k >>> 0) === k;
+    // (A name that doesn't start with a digit isn't one: no number made of it to find that out.)
+    const isIndex = (k) => typeof k === 'string' && k.charCodeAt(0) >= 48 && k.charCodeAt(0) <= 57 && String(k >>> 0) === k;
     const live = (compute) => {
       let cache = null, at = -1;
       const now = () => { const v = version(); if (!cache || v !== at) { cache = compute(); at = v; } return cache; };

@@ -237,6 +237,7 @@ public:
     bool body(std::vector<size_t>& bail, std::vector<size_t>& back) {
         std::vector<int32_t> at(ops_.size() + 1, -1);
         findLeaders();
+        bool wrote = false;   // a property's been set: from here on nothing may stop (the call would set it again)
         for (const uint32_t pc : starts_) {
             index_ = static_cast<uint32_t>(&pc - starts_.data());
             at[pc] = static_cast<int32_t>(a_.pos());
@@ -245,6 +246,8 @@ public:
             switch (static_cast<Opc>(o[0])) {
                 case OpSite: continue;   // (it can't throw, nor run long: no statement's place kept, no step counted)
                 case OpReturn:
+                    // (A string returned is the call's to make, all of it again: not after a set.)
+                    if (wrote && !isPlain(o[1])) return false;
                     a_.load(RAX, RBX, reg(o[1]));
                     back.push_back(a_.jmp());
                     continue;
@@ -260,6 +263,8 @@ public:
             const size_t jumps_before = jumps_.size();
             if (!op(pc)) return false;
             if (!keeps_) known_.clear();
+            if (wrote && !(exits_here_.empty() && releases_here_.empty())) return false;
+            if (o[0] == OpSetNamed) wrote = true;
             for (size_t j = jumps_before; j < jumps_.size(); ++j)
                 if (jumps_[j].second <= pc) return false;   // (no loops)
             bail.insert(bail.end(), exits_here_.begin(), exits_here_.end());
@@ -870,6 +875,7 @@ private:
                 case OpJILtT: case OpJILtF: case OpJILeT: case OpJILeF: case OpJIGtT: case OpJIGtF: case OpJIGeT: case OpJIGeF:
                     to(o[3]); break;
                 case OpTakeItems: to(o[4]); break;
+                case OpForInNext: case OpIterNext: to(o[3]); break;
                 default: break;   // (the interpreter's own: they come in by an entry)
             }
         }
@@ -1403,6 +1409,117 @@ private:
         }
         return orOut(slow, helpers_.get_named, pc);
     }
+    // typeof x === a name, by x's bits: a number below the tags, each other kind its tag; an
+    // object a function or not by its class (a proxy: the helper's), unless it's
+    // document.all (undefined). Symbols and BigInts: the helper's.
+    bool typeIs(const uint32_t* o, uint32_t pc) {
+        const uint32_t kind = o[3] & 7;
+        const bool negated = (o[3] & 8) != 0;
+        if (kind == 5 || kind == 6 || !layout_.known || layout_.obj_html_dda < 0) return in_place_ ? false : callOut(helpers_.type_is, pc);
+        if (!in_place_ && !helpers_.type_is) return false;
+        std::vector<size_t> slow, yes, no;
+        plainDest(o[1]);
+        a_.load(RAX, RBX, reg(o[2]));
+        const auto tagIs = [&](uint32_t tag) {
+            a_.mov(RCX, RAX);
+            a_.shift64Imm(5, RCX, 48);
+            a_.cmp32Imm(RCX, tag);
+        };
+        // An object's part: `callable` wanted or not.
+        const auto object = [&](bool callable) {
+            tagIs(kTagObject);
+            no.push_back(a_.jcc(NE));
+            payload(RAX);
+            a_.cmpByte(RAX, layout_.obj_html_dda, 0);
+            no.push_back(a_.jcc(NE));
+            a_.cmpByte(RAX, layout_.cls, static_cast<uint8_t>(ObjectClass::Proxy));
+            slow.push_back(a_.jcc(E));
+            a_.cmpByte(RAX, layout_.cls, static_cast<uint8_t>(ObjectClass::Function));
+            no.push_back(a_.jcc(callable ? NE : E));
+        };
+        switch (kind) {
+            case 0: {   // undefined, or document.all
+                a_.movImm(RCX, kUndefined);
+                a_.cmp(RAX, RCX);
+                yes.push_back(a_.jcc(E));
+                tagIs(kTagObject);
+                no.push_back(a_.jcc(NE));
+                payload(RAX);
+                a_.cmpByte(RAX, layout_.obj_html_dda, 0);
+                no.push_back(a_.jcc(E));
+                break;
+            }
+            case 1: {   // null, or an object that isn't a function
+                a_.movImm(RCX, kNull);
+                a_.cmp(RAX, RCX);
+                yes.push_back(a_.jcc(E));
+                object(false);
+                break;
+            }
+            case 2: tagIs(static_cast<uint32_t>(kFalse >> 48)); no.push_back(a_.jcc(NE)); break;
+            case 3: a_.cmp(RAX, R13); no.push_back(a_.jcc(AE)); break;
+            case 4: tagIs(kTagString); no.push_back(a_.jcc(NE)); break;
+            default: object(true); break;
+        }
+        for (const size_t j : yes) a_.bind(j, a_.pos());
+        a_.movImm(RAX, negated ? kFalse : kTrue);
+        const size_t done = a_.jmp();
+        for (const size_t j : no) a_.bind(j, a_.pos());
+        a_.movImm(RAX, negated ? kTrue : kFalse);
+        a_.bind(done, a_.pos());
+        a_.store(RBX, reg(o[1]), RAX);
+        if (in_place_) {
+            exits_here_.insert(exits_here_.end(), slow.begin(), slow.end());
+            return true;
+        }
+        return orOut(slow, helpers_.type_is, pc);
+    }
+    // A property set by its cache, as the helper's first case has it: the object's shape
+    // the cache's, the slot writable and no accessor's, and neither the value there nor
+    // the new one a string (counted: the helper's). In place, what it can't do is the call's.
+    bool setNamed(const uint32_t* o, uint32_t pc) {
+        const bool known = layout_.props && caches_.set && o[2] >= caches_.set_first && o[2] - caches_.set_first < caches_.sets;
+        if (!known) return in_place_ ? false : callOut(helpers_.set_named, pc);
+        if (!in_place_ && !helpers_.set_named) return false;
+        std::vector<size_t> slow;
+        a_.load(RAX, RBX, reg(o[1]));
+        a_.mov(RCX, RAX);
+        a_.shift64Imm(5, RCX, 48);
+        a_.cmp32Imm(RCX, kTagObject);
+        slow.push_back(a_.jcc(NE));
+        payload(RAX);
+        a_.movImm(RSI, reinterpret_cast<uint64_t>(static_cast<const char*>(caches_.set) +
+                                                  static_cast<size_t>(o[2] - caches_.set_first) * static_cast<size_t>(layout_.cache_size)));
+        a_.load(RCX, RSI, layout_.cache_shape);
+        a_.test64(RCX, RCX);
+        slow.push_back(a_.jcc(E));
+        a_.cmpMem(RCX, RAX, layout_.obj_shape);
+        slow.push_back(a_.jcc(NE));
+        a_.load(RCX, RAX, layout_.obj_later);
+        a_.test64(RCX, RCX);
+        slow.push_back(a_.jcc(NE));
+        a_.load32(RCX, RSI, layout_.cache_slot);
+        a_.shift64Imm(4, RCX, 5);
+        a_.load(RDX, RAX, layout_.obj_values);
+        a_.add64(RDX, RCX);
+        a_.testByte(RDX, static_cast<int32_t>(offsetof(Property, flags)), kAccessor);
+        slow.push_back(a_.jcc(NE));
+        a_.testByte(RDX, static_cast<int32_t>(offsetof(Property, flags)), kWritable);
+        slow.push_back(a_.jcc(E));
+        a_.load(RCX, RDX, static_cast<int32_t>(offsetof(Property, value)));
+        a_.cmp(RCX, R14);
+        slow.push_back(a_.jcc(AE));
+        a_.load(RAX, RBX, reg(o[3]));
+        a_.cmp(RAX, R14);
+        slow.push_back(a_.jcc(AE));
+        a_.store(RDX, static_cast<int32_t>(offsetof(Property, value)), RAX);
+        if (in_place_) {
+            keeps_ = true;
+            exits_here_.insert(exits_here_.end(), slow.begin(), slow.end());
+            return true;
+        }
+        return orOut(slow, helpers_.set_named, pc);
+    }
     // The register written mustn't hold a reference (a string's) to let go of.
     // (It does: let go of it, then the instruction again from its start.)
     void plainDest(uint32_t d) {
@@ -1580,7 +1697,7 @@ private:
             case OpBMod: return callOut(helpers_.mod, pc);
             case OpIMod: return remainder(o, pc);
             case OpGetNamed: return getNamed(o, pc);
-            case OpSetNamed: return callOut(helpers_.set_named, pc);
+            case OpSetNamed: return setNamed(o, pc);
             case OpLoadCap: return callOut(helpers_.load_cap, pc);
             case OpStoreCap: return callOut(helpers_.store_cap, pc);
             case OpInitCap: return callOut(helpers_.init_cap, pc);
@@ -1623,6 +1740,43 @@ private:
                 return true;
             }
             case OpTypeof: return callOut(helpers_.type_of, pc);
+            case OpTypeIs: return typeIs(o, pc);
+            case OpForInPrep: return in_place_ ? false : callOut(helpers_.for_in_prep, pc);
+            // for-of over an array read directly (vm.cc's IterRec::array), nothing else set
+            // in its record: at its end on to where the loop ends, else its next item (the
+            // helper's). Any other iterator: the interpreter's.
+            case OpIterGet: return in_place_ ? false : callOut(helpers_.iter_get, pc);
+            case OpIterNext: case OpIterClose: case OpIterCloseFin: {
+                if (in_place_ || !layout_.known || layout_.obj_cursor < 0 || layout_.obj_target < 0 || layout_.obj_iter_kind < 0 || !helpers_.iter_next) return false;
+                a_.load(RAX, RBX, reg(o[1]));
+                payload(RAX);
+                a_.load(RDX, RAX, layout_.obj_target);
+                a_.test64(RDX, RDX);
+                guard(E);
+                if (o[0] != OpIterNext) return true;   // (an array's has nothing to close)
+                a_.cmpByte(RAX, layout_.obj_iter_kind, 0);
+                guard(NE);
+                a_.load(RCX, RDX, layout_.elements + 8);
+                a_.load(RSI, RDX, layout_.elements);
+                a_.sub64(RCX, RSI);
+                a_.shift64Imm(5, RCX, 3);
+                a_.cmpMem(RCX, RAX, layout_.obj_cursor);
+                jumpTo(BE, o[3]);
+                return callOut(helpers_.iter_next, pc);
+            }
+            case OpForInNext: {
+                // Its names all taken: on to where the loop ends. Else the next, by the helper.
+                if (in_place_ || !layout_.known || layout_.obj_cursor < 0 || !helpers_.for_in_next) return false;
+                a_.load(RAX, RBX, reg(o[1]));
+                payload(RAX);
+                a_.load(RCX, RAX, layout_.elements + 8);
+                a_.load(RSI, RAX, layout_.elements);
+                a_.sub64(RCX, RSI);
+                a_.shift64Imm(5, RCX, 3);
+                a_.cmpMem(RCX, RAX, layout_.obj_cursor);
+                jumpTo(BE, o[3]);
+                return callOut(helpers_.for_in_next, pc);
+            }
             case OpNot: return callOut(helpers_.logical_not, pc);
             case OpTemplate: return callOut(helpers_.text, pc);
             case OpObjSpread: return callOut(helpers_.obj_spread, pc);
@@ -1667,6 +1821,7 @@ private:
             case OpJump: jumpTo(o[1]); return true;
             case OpBin: {
                 // Of what the interpreter's binaryOp does, `in` by a helper given the registers.
+                if (o[4] == static_cast<uint32_t>(Op::InstanceOf) && !in_place_) return callOut(helpers_.instance_of, pc);
                 if (o[4] != static_cast<uint32_t>(Op::In) || !helpers_.has) return false;
                 plainDest(o[1]);   // (the helper writes it as a Value would)
                 callRegs(helpers_.has, pc);

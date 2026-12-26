@@ -995,6 +995,15 @@ std::u16string Runtime::numberToString(double d, int radix) {
     if (std::isnan(d)) return u"NaN";
     if (d == 0) return u"0";
     if (std::isinf(d)) return d < 0 ? u"-Infinity" : u"Infinity";
+    // A whole number that a double holds exactly: its digits, at once (keys, counters and
+    // sizes turned to text, which is most of what's asked).
+    if (radix == 10 && std::fabs(d) < 9007199254740992.0 && d == std::trunc(d)) {
+        char16_t digits[20];
+        size_t at = 20;
+        for (uint64_t u = static_cast<uint64_t>(std::fabs(d)); u; u /= 10) digits[--at] = static_cast<char16_t>(u'0' + u % 10);
+        if (d < 0) digits[--at] = u'-';
+        return std::u16string(digits + at, 20 - at);
+    }
     if (d < 0) return u"-" + numberToString(-d, radix);
     if (radix != 10) {
         std::u16string out;

@@ -52,7 +52,7 @@ struct Helpers {
     Fn load_cap = nullptr, store_cap = nullptr, init_cap = nullptr, mov = nullptr;
     Fn store_free = nullptr, append_free = nullptr, mod = nullptr, imod = nullptr;
     Fn call = nullptr, make = nullptr, load_callee = nullptr, load_this = nullptr;
-    Fn type_of = nullptr, logical_not = nullptr, text = nullptr, take_items = nullptr, obj_spread = nullptr;   // (text: a template)
+    Fn type_of = nullptr, logical_not = nullptr, text = nullptr, take_items = nullptr, obj_spread = nullptr, type_is = nullptr, instance_of = nullptr, for_in_prep = nullptr, for_in_next = nullptr, iter_get = nullptr, iter_next = nullptr;   // (text: a template)
     // Things made: a function expression's closure (in runVm's scope), an object or an
     // array literal and its parts; and the arguments' count and elements, not made.
     Fn closure = nullptr, new_object = nullptr, define_named = nullptr, new_array = nullptr;
@@ -86,6 +86,8 @@ struct Layout {
     // A property read by its cache (vm.cc's PropCache), as cachedGet does it. `props`: known.
     bool props = false;
     int32_t obj_shape = 0, obj_values = 0, obj_later = 0, obj_proto = 0;   // in an Object
+    int32_t obj_cursor = -1;     // an iterator's place (for-in's list of names: its elements)
+    int32_t obj_target = -1, obj_iter_kind = -1;   // for-of's record: the array read directly, if any; done and the like
     int32_t obj_html_dda = -1;   // its byte saying it's document.all (false as a boolean), if known
     // A string's characters, in what its Value points to (its count of holders first): a
     // u16string's (`text`), or part of another's (`base`, if any). `strings`: known.
@@ -101,12 +103,17 @@ struct Caches {
     size_t gets = 0;
     std::vector<uint8_t> lengths = {};             // per property read: it's of `length`
     std::vector<uint32_t> char_code_at = {};       // the OpCalls of a method so named, in order
+    // Its sets' (VmCode::set_cache, sized for good too): of the nodes from set_first on.
+    const void* set = nullptr;
+    size_t sets = 0;
+    uint32_t set_first = 0;
 };
 
 // A call whose function has always been the same small one that works on its registers
 // alone (VmCode::pure): its instructions done in place, in registers of its own on the
 // stack, while the function called is still that one (its FunctionInfo, `info`); where
-// they stop, the call is made as any other (the callee changed nothing but its registers).
+// they stop, the call is made as any other (the callee changed nothing but its registers:
+// once it has set a property, nothing in it stops any more).
 struct Inline {
     uint32_t pc = 0;                     // the caller's OpCall
     const void* info = nullptr;

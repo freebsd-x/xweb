@@ -162,6 +162,7 @@ enum Opc : uint32_t {
     OpYield,         // d s                 : a generator's yield: d is what next() sends
     OpYieldStar,     // d s                 : yield* s
     OpAwait,         // d s
+    OpTypeIs,        // d s k               : typeof s === a name (k & 7: which, as Runtime::typeOf has them; k & 8: !==)
     OpTakeItems,     // d v n t             : `[a, b] = v` of a plain array: its first n into d, d+1...; else to t
     OpCount,
 };
