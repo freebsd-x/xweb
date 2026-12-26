@@ -869,6 +869,7 @@ private:
                 case OpJRGtT: case OpJRGtF: case OpJRGeT: case OpJRGeF: case OpJIStrictEqT: case OpJIStrictEqF:
                 case OpJILtT: case OpJILtF: case OpJILeT: case OpJILeF: case OpJIGtT: case OpJIGtF: case OpJIGeT: case OpJIGeF:
                     to(o[3]); break;
+                case OpTakeItems: to(o[4]); break;
                 default: break;   // (the interpreter's own: they come in by an entry)
             }
         }
@@ -1623,6 +1624,9 @@ private:
             }
             case OpTypeof: return callOut(helpers_.type_of, pc);
             case OpNot: return callOut(helpers_.logical_not, pc);
+            case OpTemplate: return callOut(helpers_.text, pc);
+            case OpObjSpread: return callOut(helpers_.obj_spread, pc);
+            case OpTakeItems: return callOut(helpers_.take_items, pc);   // (not a plain array: out, and the interpreter jumps)
             case OpMov: case OpLoadLex: {
                 if (const Known* k = known(o[2]); k && k->pending) {   // (nothing to move yet)
                     if (o[1] != o[2]) {
@@ -1636,7 +1640,7 @@ private:
                 const bool plain = isPlain(o[2]);
                 a_.load(RAX, RBX, reg(o[2]));
                 if (!plain) a_.cmp(RAX, R14);
-                const bool moved = !plain && o[0] == OpMov && helpers_.mov;
+                const bool moved = !plain && helpers_.mov;   // (a string's there: not a variable before its `let`)
                 size_t counted = 0;
                 if (moved) counted = a_.jcc(AE);
                 else if (!plain) guard(AE);
@@ -1808,10 +1812,20 @@ private:
                 return true;
             }
             case OpBLt: case OpBGt: case OpBLe: case OpBGe: {
-                number(XMM0, RAX, o[2]);
-                number(XMM1, RCX, o[3]);
                 plainDest(o[1]);
+                std::vector<size_t> other;
+                numbers(o[2], o[3], other);
                 storeFlag(o[1], compare(static_cast<Opc>(o[0])));
+                if (!helpers_.text_order) {
+                    exits_here_.insert(exits_here_.end(), other.begin(), other.end());
+                    return true;
+                }
+                const size_t done = a_.jmp();
+                for (size_t j : other) a_.bind(j, a_.pos());
+                callRegs(helpers_.text_order, pc);
+                a_.testAl();
+                guard(E);
+                a_.bind(done, a_.pos());
                 return true;
             }
             case OpILt: case OpIGt: case OpILe: case OpIGe: {

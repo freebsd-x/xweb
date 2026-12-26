@@ -501,6 +501,8 @@ private:
         bool sync_wrapped = false; // for await over a sync iterator: values are awaited
     };
     IterRec getIterator(const Value& v, bool async);
+    // OpTakeItems' items into r, if they're a plain array's (else nothing done).
+    bool takeItems(Value* r, const uint32_t* o) noexcept;
     bool iterStep(IterRec& it, Value& out);
     void iterClose(IterRec& it, bool suppress);
     template <typename F>

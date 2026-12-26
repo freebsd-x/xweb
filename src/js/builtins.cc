@@ -866,12 +866,21 @@ void Runtime::installBuiltins() {
     method(object_ctor, u"values", 1, [](Runtime& rt, const Value&, Args a) {
         Object* o = rt.toObject(arg(a, 0));
         std::vector<Value> out;
+        if (o->plainOwn()) {
+            o->forEachOwn([&](const PropertyKey&, const Property& p) { if (p.flags & kEnumerable) out.push_back(p.value); });
+            return Value::object(rt.newArray(std::move(out)));
+        }
         for (const PropertyKey& k : enumerableOwnKeys(rt, o)) out.push_back(rt.get(o, k, Value::object(o)));
         return Value::object(rt.newArray(std::move(out)));
     });
     method(object_ctor, u"entries", 1, [](Runtime& rt, const Value&, Args a) {
         Object* o = rt.toObject(arg(a, 0));
         std::vector<Value> out;
+        if (o->plainOwn()) {
+            out.reserve(o->shapedCount());
+            o->forEachOwn([&](const PropertyKey& k, const Property& p) { if (p.flags & kEnumerable) out.push_back(Value::object(rt.newArray({Value::string(k.name.str()), p.value}))); });
+            return Value::object(rt.newArray(std::move(out)));
+        }
         for (const PropertyKey& k : enumerableOwnKeys(rt, o))
             out.push_back(Value::object(rt.newArray({Value::string(k.name.str()), rt.get(o, k, Value::object(o))})));
         return Value::object(rt.newArray(std::move(out)));
@@ -900,6 +909,17 @@ void Runtime::installBuiltins() {
         for (size_t i = 1; i < a.size(); ++i) {
             if (a[i].isNullish()) continue;
             Object* src = rt.toObject(a[i]);
+            // Plain values onto a plain object: nothing's called, unless something named so
+            // is inherited (a setter, `__proto__`'s).
+            if (src != target && src->plainOwn() && target->plainOwn() && target->extensible && target->prototype == rt.object_prototype) {
+                bool plain = true;
+                src->forEachOwn([&](const PropertyKey& k, const Property&) { plain = plain && !std::as_const(*rt.object_prototype).own(k); });
+                target->forEachOwn([&](const PropertyKey&, const Property& p) { plain = plain && p.flags == kDefaultFlags; });
+                if (plain) {
+                    target->copyPlain(*src);
+                    continue;
+                }
+            }
             for (const PropertyKey& k : ownKeysOf(rt, src)) {
                 Property p;
                 if (ownProperty(rt, src, k, p) && (p.flags & kEnumerable)) rt.set(Value::object(target), k, rt.get(src, k, a[i]), true);

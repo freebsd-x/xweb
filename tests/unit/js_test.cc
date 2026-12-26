@@ -1820,6 +1820,81 @@ TEST(Js, HotLoopsLeft) {
 })())X"), "all right");
 }
 
+// `[a, b] = pair` of a plain array takes its items straight; anything else, or an array
+// whose iterator isn't the usual one, goes by the iterator as before. Text compared with
+// < in hot code, a `let` holding text read there, and objects copied at once ({...o},
+// Object.assign, entries and values) where they hold plain values only.
+TEST(Js, HotPairsAndCopies) {
+    EXPECT_EQ(run(R"X((function () {
+  const bad=[];function eq(a,b,m){if(!Object.is(a,b))bad.push(m+': '+String(a)+' not '+String(b))}
+  const state=v=>[v,'set'+v];
+  function pair(v){const [a,b]=state(v);return a+b}
+  function more(p){let [a,b=5,,d='x',e=null]=p;return [a,b,d,e].join()}
+  function any(p){var [a,b]=p;return a+'|'+b}
+  for(let k=0;k<300;k++){eq(pair(k),k+'set'+k,'pair');eq(more([1,2,3,4,5]),'1,2,4,5','five');eq(more([1]),'1,5,x,','defaults');eq(more([,undefined,,undefined,undefined]),',5,x,','holes')}
+  eq(any('xy'),'x|y','text');eq(any(new Set([7,8,9])),'7|8','set');eq(any((function*(){yield 1})()),'1|undefined','generator');
+  let closed=0;const it={[Symbol.iterator](){let i=0;return{next(){return{value:i++,done:false}},return(){closed++;return{}}}}};
+  eq(any(it),'0|1','iterable');eq(closed,1,'closed');
+  let err='';try{any(null)}catch(e){err=e.name}eq(err,'TypeError','null');err='';try{any({})}catch(e){err=e.name}eq(err,'TypeError','object');
+  const own=[1,2];own[Symbol.iterator]=function*(){yield 'a';yield 'b'};eq(any(own),'a|b','its own iterator');
+  class Mine extends Array{*[Symbol.iterator](){yield 'm'}}eq(any(Mine.from([1,2])),'m|undefined','subclass');
+  const was=Array.prototype[Symbol.iterator];Array.prototype[Symbol.iterator]=function*(){yield 'p'};const patched=any([1,2]);Array.prototype[Symbol.iterator]=was;
+  eq(patched,'p|undefined','patched');eq(any([1,2]),'1|2','restored');
+  function order(a,b){return (a<b)+' '+(a>b)+' '+(a<=b)+' '+(a>=b)}
+  function sorted(l){const r=l.slice();for(let i=1;i<r.length;i++)for(let j=i;j>0&&r[j]<r[j-1];j--){const t=r[j];r[j]=r[j-1];r[j-1]=t}return r.join()}
+  for(let k=0;k<300;k++){eq(order('ab','b'),'true false true false','text');eq(order('b','b'),'false false true true','same');eq(order(2,10),'true false true false','numbers');
+    eq(sorted(['pear','Apple','apple','fig','','\ud83d\ude00','\uffff']),',Apple,apple,fig,pear,\ud83d\ude00,\uffff','sorted')}
+  eq(order('2','10'),'false true false true','digits as text');eq(order('2',10),'true false true false','text and number');eq(order('a',1),'false false false false','not a number');
+  eq(order({valueOf(){return 3}},'4'),'true false true false','object');
+  function held(n){let s='q',t=s;for(let i=0;i<n;i++){let u=t;t=u+(i%10);if(t.length>6)t=s}return t}
+  for(let k=0;k<50;k++)eq(held(25),'q4','held');
+  function early(f){try{return f()}catch(e){return e.name}}
+  eq(early(()=>{for(let i=0;i<300;i++){if(i===299){x;}}let x='late';return x}),'ReferenceError','before its let');
+  const base={a:1,b:'two',c:null,d:undefined};
+  function copy(o,i){return {...o,e:i}}
+  for(let k=0;k<300;k++){const c=copy(base,k);eq(Object.keys(c).join(),'a,b,c,d,e','keys');eq(c.b+c.e,'two'+k,'values')}
+  const c1=copy(base,1);c1.a=9;eq(base.a,1,'a copy');
+  let got=0;const odd={x:1,get y(){got++;return 2},[Symbol.for('s')]:3,5:'five'};Object.defineProperty(odd,'hid',{value:1,enumerable:false});
+  const c2={...odd};eq(Object.keys(c2).join(),'5,x,y','indexes first, hidden left');eq(c2.y,2,'by its getter');eq(got,1,'once');eq(c2[Symbol.for('s')],3,'symbol');
+  eq(Object.getOwnPropertyDescriptor(c2,'y').get,undefined,'a value now');
+  const fixed=Object.freeze({p:1,q:2});const c3={...fixed};c3.p=5;eq(c3.p,5,'not frozen');eq(Object.isFrozen(c3),false,'nor said to be');
+  const over={a:0,...base,a:7,...{b:'last'}};eq(over.a+over.b,'7last','in order');eq(Object.keys(over).join(),'a,b,c,d','their first places');
+  eq(Object.keys({...'ab',...[9],...null,...undefined,...5}).join(),'0,1','text and arrays');
+  function Made(){this.k=1}Made.prototype.inherited=2;eq(Object.keys({...new Made}).join(),'k','own only');eq(Object.getPrototypeOf({...new Made}),Object.prototype,'plain');
+  const t=Object.assign({z:0},base,{z:5});eq(Object.keys(t).join()+t.z,'z,a,b,c,d5','assign');
+  let set=0;const proto={set a(v){set=v}};const child=Object.create(proto);Object.assign(child,base);eq(set,1,'inherited setter');eq(Object.keys(child).join(),'b,c,d','not its own');
+  const ro=Object.freeze({a:0});err='';try{(function(){'use strict';Object.assign(ro,base)})()}catch(e){err=e.name}eq(err,'TypeError','read-only');
+  const named=Object.assign({},{toString:1,__proto__:null,valueOf:2});eq(typeof named.toString+Object.keys(named).join(),'numbertoString,valueOf','named as inherited ones');
+  eq(Object.assign(base,base),base,'itself');eq(Object.keys(base).join(),'a,b,c,d','unchanged');
+  eq(JSON.stringify(Object.entries(odd)),'[["5","five"],["x",1],["y",2]]','entries');eq(got,2,'getter again');
+  eq(JSON.stringify(Object.entries(base)),'[["a",1],["b","two"],["c",null],["d",null]]','plain entries');eq(Object.values(base).length+String(Object.values(fixed)),'41,2','values');
+  eq(Object.values(odd).join(),'five,1,2','values in order');
+  return bad.slice(0,6).join('; ')||'all right';
+})())X"), "all right");
+}
+
+// Text in backquotes: with nothing filled in, a string (but no directive, and a tag's
+// still a template); with something, in hot code too, whatever it is.
+TEST(Js, HotTemplates) {
+    EXPECT_EQ(run(R"X((function () {
+  const bad=[];function eq(a,b,m){if(!Object.is(a,b))bad.push(m+': '+String(a)+' not '+String(b))}
+  function kind(e){switch(typeof e){case`string`:return`s`;case`number`:return`n`;case`object`:return e===null?`null`:`o`}return`other`}
+  function fill(a,b){let r=``;for(let i=0;i<20;i++)r=`${a}-${i}:${b}|`;return r}
+  let calls=0;const odd={toString(){calls++;return 'odd'}};
+  for(let k=0;k<300;k++){
+    eq(kind(`x`)+kind(1)+kind(null)+kind({})+kind(void 0),'snnulloother','kinds');
+    eq(fill('p',k),'p-19:'+k+'|','number');eq(fill(null,undefined),'null-19:undefined|','null');eq(fill(true,-0.5),'true-19:-0.5|','others');eq(fill(10n,''),'10-19:|','bigint');
+  }
+  eq(fill(odd,1),'odd-19:1|','object');eq(calls,20,'once each');
+  let err='';try{fill(Symbol('s'),1)}catch(e){err=e.name}eq(err,'TypeError','symbol');
+  eq((function(){`use strict`;return this===undefined})(),false,'no directive');
+  const tag=(s,...v)=>s.raw[0]+s.length+v.length;eq(tag`a\n`,'a\\n10','tag');eq(`a\n`.length,2,'escape');eq(`l
+m`,'l\nm','lines');
+  eq(`abc`.length+`abc`[1],'3b','of it');eq({[`k`]:1}.k,1,'key');eq(typeof `a`===`string`,true,'typeof');
+  return bad.slice(0,5).join('; ')||'all right';
+})())X"), "all right");
+}
+
 // Whole numbers worked out are kept in machine registers, not written to the function's
 // till something wants them there: a call, a branch, a way out of the machine code with
 // several under way. And places counted from a loop's counter, whole or not.

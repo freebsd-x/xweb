@@ -2233,6 +2233,12 @@ private:
             n->kids.push_back(part);
             if (cur_.template_tail) {
                 advance();
+                // Nothing filled in: a string like any other (some bundlers write them all so,
+                // 11st.co.kr's: each was put together anew whenever it came to it).
+                if (!tagged && n->kids.size() == 1) {
+                    part->str2 = std::u16string();
+                    return part;
+                }
                 break;
             }
             advance();

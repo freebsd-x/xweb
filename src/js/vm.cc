@@ -1245,6 +1245,14 @@ private:
 
     enum class Bind { Let, Var, Assign };   // a let/const/param declaration, a var, an assignment
 
+    // An array pattern's item that's a name (or nothing), its default a plain value.
+    static bool simpleItem(const Node* k) {
+        if (!k) return true;
+        if (k->kind == N::AssignPattern)
+            return k->a->kind == N::Identifier && (k->b->kind == N::Number || k->b->kind == N::String || k->b->kind == N::Boolean || k->b->kind == N::Null);
+        return k->kind == N::Identifier;
+    }
+
     static void patternNames(Node* p, std::vector<std::u16string>& out) {
         if (!p) return;
         switch (p->kind) {
@@ -1292,6 +1300,35 @@ private:
                 return;
             }
             case N::ArrayPattern: {
+                // Of a plain array (`const [a, setA] = useState()`), into names: its items
+                // straight, no iterator made. (Names and simple defaults: nothing that
+                // could change the array on the way, nor tell.)
+                uint32_t rest = kNone;
+                if (mode != Bind::Assign && !p->kids.empty() && p->kids.size() <= 8 && std::all_of(p->kids.begin(), p->kids.end(), simpleItem)) {
+                    TempMark m(*this);
+                    const auto many = static_cast<uint32_t>(p->kids.size());
+                    const uint32_t first = next_;
+                    for (uint32_t i = 0; i < many; ++i) (void)temp();
+                    const uint32_t slow = jumpFwd(OpTakeItems, {first, v, many});
+                    for (uint32_t i = 0; i < many; ++i) {
+                        Node* k = p->kids[i];
+                        if (!k) continue;
+                        if (k->kind == N::AssignPattern) {
+                            const uint32_t skip = jumpFwd(OpJumpIfNotUndef, {first + i});
+                            expr(k->b, first + i);
+                            patchHere(skip);
+                            k = k->a;
+                        }
+                        bindPattern(k, first + i, mode);
+                    }
+                    rest = jumpFwd(OpJump);
+                    patchHere(slow);
+                }
+                struct Rest {
+                    Compiler& c;
+                    uint32_t at;
+                    ~Rest() { if (at != kNone) c.patchHere(at); }
+                } to_rest{*this, rest};
                 const uint32_t it = temp();
                 floor_ = std::max(floor_, next_);   // (lives through the pattern)
                 emit(OpIterGet, {it, v});
@@ -3229,6 +3266,32 @@ struct JitHelpers {
             return false;
         }
     }
+    // A template's text (OpTemplate), where making it calls nothing.
+    static bool text(void* p, const uint32_t* o) noexcept {
+        JitCtx& c = *static_cast<JitCtx*>(p);
+        const Node* t = fullNode(c.code->nodes[o[2]]);
+        const Value* const sub = c.r + o[3];
+        size_t size = 0;
+        for (size_t i = 0; i < t->kids.size(); ++i) {
+            const Value* v = i % 2 == 0 ? nullptr : &sub[i / 2];
+            if (v && (v->isObject() || v->isSymbol())) return false;
+            size += !v ? t->kids[i]->str.size() : v->isString() ? v->asString().size() : 8;
+        }
+        try {
+            std::u16string out;
+            out.reserve(size);
+            for (size_t i = 0; i < t->kids.size(); ++i)
+                if (i % 2 == 0) out += t->kids[i]->str;
+                else if (const Value& v = sub[i / 2]; v.isString()) out += v.asString();
+                else out += *c.rt->toString(v);
+            c.r[o[1]] = Value::string(std::move(out));
+            return true;
+        } catch (...) {
+            t_thrown = std::current_exception();
+            c.thrown = true;
+            return false;
+        }
+    }
     // An object literal and its keys, as runVm makes them.
     static bool newObject(void* p, const uint32_t* o) noexcept {
         JitCtx& c = *static_cast<JitCtx*>(p);
@@ -3374,6 +3437,27 @@ struct JitHelpers {
         }
     }
     // Whether two registers are ===: 1 or 0 (for a jump on it).
+    // <, >, <= and >= of two strings.
+    static bool textOrder(void* p, const uint32_t* o) noexcept {
+        Value* r = static_cast<Value*>(p);
+        const Value &a = r[o[2]], &b = r[o[3]];
+        if (!a.isString() || !b.isString()) return false;
+        const int c = a.asString().compare(b.asString());
+        r[o[1]].setBoolean(o[0] == OpBLt ? c < 0 : o[0] == OpBGt ? c > 0 : o[0] == OpBLe ? c <= 0 : c >= 0);
+        return true;
+    }
+    static bool objSpread(void* p, const uint32_t* o) noexcept {
+        JitCtx& c = *static_cast<JitCtx*>(p);
+        const Value &to = c.r[o[1]], &from = c.r[o[2]];
+        if (from.isNullish()) return true;
+        if (!from.isObject() || !to.isObject() || !from.asObject()->plainOwn()) return false;
+        to.asObject()->copyPlain(*from.asObject());
+        return true;
+    }
+    static bool takeItems(void* p, const uint32_t* o) noexcept {
+        JitCtx& c = *static_cast<JitCtx*>(p);
+        return c.in->takeItems(c.r, o);
+    }
     static bool same(void* p, const uint32_t* o) noexcept {
         Value* r = static_cast<Value*>(p);
         return Runtime::strictEquals(r[o[1]], r[o[2]]);
@@ -3661,6 +3745,10 @@ const jit::Helpers& jitHelpers() {
         x.has = &JitHelpers::has;
         x.constant = &JitHelpers::constant;
         x.logical_not = &JitHelpers::logicalNot;
+        x.text = &JitHelpers::text;
+        x.take_items = &JitHelpers::takeItems;
+        x.obj_spread = &JitHelpers::objSpread;
+        x.text_order = &JitHelpers::textOrder;
         x.store_free = &JitHelpers::storeFree;
         x.append_free = &JitHelpers::appendFree;
         x.mod = &JitHelpers::mod;
@@ -3732,6 +3820,21 @@ Value Interpreter::runLight(Object* f, VmCode& code, const Value& this_in, const
     }
     const VmResume from{r, pc, st.c.thrown, made};
     return runVm(f, code, this_in, args, new_target, &from);
+}
+
+bool Interpreter::takeItems(Value* r, const uint32_t* o) noexcept {
+    const Value& v = r[o[2]];
+    if (!v.isObject()) return false;
+    const Object* const a = v.asObject();
+    if (a->cls != ObjectClass::Array || a->prototype != rt_.array_prototype) return false;
+    // (Its own iterator, or Array.prototype's changed: by those.)
+    const PropertyKey key(rt_.sym_iterator);
+    if (a->own(key)) return false;
+    const Property* const p = rt_.array_prototype->own(key);
+    if (!p || (p->flags & kAccessor) || !p->value.isObject() || p->value.asObject() != rt_.array_values_) return false;
+    const std::vector<Value>& from = a->elements;
+    for (uint32_t i = 0; i < o[3]; ++i) r[o[1] + i] = i < from.size() && !from[i].isEmpty() ? from[i] : Value::undefined();
+    return true;
 }
 
 Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::span<const Value> args, Object* new_target, const VmResume* from) {
@@ -4791,6 +4894,11 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                         if (!src.isNullish()) {
                             Object* obj = r[o[1]].asObject();
                             Object* so = rt_.toObject(src);
+                            if (so->plainOwn()) {
+                                obj->copyPlain(*so);
+                                pc += 3;
+                                break;
+                            }
                             for (const PropertyKey& k : rt_.ownPropertyKeys(so)) {
                                 Property prop;
                                 if (!rt_.getOwnProperty(so, k, prop) || !(prop.flags & kEnumerable)) continue;
@@ -4803,6 +4911,9 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                     case OpTemplate: {
                         Node* t = fullNode(nodes[o[2]]);
                         std::u16string out;
+                        size_t size = 0;
+                        for (size_t i = 0; i < t->kids.size(); ++i) size += i % 2 == 0 ? t->kids[i]->str.size() : r[o[3] + i / 2].isString() ? r[o[3] + i / 2].asString().size() : 8;
+                        out.reserve(size);
                         uint32_t sub = o[3];
                         for (size_t i = 0; i < t->kids.size(); ++i) {
                             if (i % 2 == 0) {
@@ -5121,6 +5232,10 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                         pc += 2;
                         break;
                     }
+                    case OpTakeItems:
+                        if (takeItems(r, o)) pc += 5;
+                        else pc = o[4];
+                        break;
                     case OpIterGet: {
                         const IterRec it = getIterator(r[o[2]], false);
                         Object* h = rt_.allocate<Object>(nullptr, ObjectClass::Internal);

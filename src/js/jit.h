@@ -52,13 +52,14 @@ struct Helpers {
     Fn load_cap = nullptr, store_cap = nullptr, init_cap = nullptr, mov = nullptr;
     Fn store_free = nullptr, append_free = nullptr, mod = nullptr, imod = nullptr;
     Fn call = nullptr, make = nullptr, load_callee = nullptr, load_this = nullptr;
-    Fn type_of = nullptr, logical_not = nullptr;
+    Fn type_of = nullptr, logical_not = nullptr, text = nullptr, take_items = nullptr, obj_spread = nullptr;   // (text: a template)
     // Things made: a function expression's closure (in runVm's scope), an object or an
     // array literal and its parts; and the arguments' count and elements, not made.
     Fn closure = nullptr, new_object = nullptr, define_named = nullptr, new_array = nullptr;
     Fn array_new = nullptr, array_push = nullptr, array_hole = nullptr, arg_len = nullptr, arg_elem = nullptr;
     // These given the registers (rdi), not the context: pure code may use them.
     Fn strict_eq = nullptr, loose_eq = nullptr, same = nullptr;
+    Fn text_order = nullptr;   // a < b and the like of two strings: else false
     Fn truthy = nullptr;   // register o[1] as a boolean, 1 or 0 (a string's, a symbol's, a BigInt's)
     Fn has = nullptr;      // `k in o` (OpBin's In) where that calls nothing: else false
     void (*constant)(void* to, uint64_t bits) noexcept = nullptr;

@@ -6,6 +6,7 @@
 // functions (on coroutines of their own), modules, weak collections, Date, typed arrays
 // and eval. Not yet: BigInt, Proxy.
 
+#include <algorithm>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -518,6 +519,28 @@ public:
                 for (const auto& [k, p] : rare_->dict->props)
                     if (p.flags != kTombstone) f(k, p);
         }
+    }
+    // Its own properties are all of them plain values under names that aren't indexes, in
+    // the order forEachOwn has them: listed and copied with nothing called.
+    [[nodiscard]] bool plainOwn() const noexcept {
+        if (cls != ObjectClass::Ordinary || !shape_ || later_ || !elements.empty() || shape_->digitKeys() || shape_->symbolKeys()) return false;
+        for (const Property& p : values_)
+            if (p.flags & kAccessor) return false;
+        return true;
+    }
+    // `{...from}`: the enumerable ones of an object that's plainOwn. At once into an empty
+    // one, whose shape is then the same (React's props are copied at every redrawing).
+    void copyPlain(const Object& from) {
+        const bool all = shape_ && !later_ && values_.empty() && shape_->count() == 0 &&
+                         std::all_of(from.values_.begin(), from.values_.end(), [](const Property& p) { return p.flags == kDefaultFlags; });
+        values_.reserve(std::max(values_.capacity(), values_.size() + from.values_.size()));
+        if (all) {
+            shape_ = from.shape_;
+            values_.assign(from.values_.begin(), from.values_.end());
+            return;
+        }
+        for (size_t i = 0; i < from.values_.size(); ++i)
+            if (from.values_[i].flags & kEnumerable) define(from.shape_->keyAt(i), {from.values_[i].value});
     }
     // A key's hash, worked out once and kept in it.
     [[nodiscard]] static size_t keyHash(const PropertyKey& k) noexcept;
