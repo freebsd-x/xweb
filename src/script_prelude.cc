@@ -2819,6 +2819,7 @@ const char* const kScriptPrelude = R"JS(
       format(list) { return this.formatToParts(list).map(p => p.value).join(''); }
       resolvedOptions() { return { locale, type: this._type, style: this._style }; }
     }
+    const collate = String.prototype.localeCompare, call = Function.prototype.call.bind(Function.prototype.call);
     class Collator {
       constructor(locales, o = {}) { this._sens = o.sensitivity || 'variant'; this._numeric = !!o.numeric; }
       compare(a, b) {
@@ -2834,9 +2835,7 @@ const char* const kScriptPrelude = R"JS(
           }
           return x.length - y.length;
         }
-        const la = a.toLowerCase(), lb = b.toLowerCase();
-        if (la !== lb) return la < lb ? -1 : 1;
-        return a === b ? 0 : a < b ? 1 : -1;   // lower case first, as ICU's root collation
+        return call(collate, a, b);
       }
       resolvedOptions() { return { locale, usage: 'sort', sensitivity: this._sens, numeric: this._numeric }; }
     }
@@ -2955,12 +2954,6 @@ const char* const kScriptPrelude = R"JS(
     Date.prototype.toLocaleTimeString = function (l, o = {}) { return new DateTimeFormat(l, has(o, timeKeys) ? o : { ...o, ...timeDefaults }).format(this); };
     Date.prototype.toLocaleString = function (l, o = {}) {
       return new DateTimeFormat(l, has(o, dateKeys) || has(o, timeKeys) ? o : { ...o, ...dateDefaults, ...timeDefaults }).format(this);
-    };
-    // (Without options, one collator for them all: a sort made one a comparison.)
-    let plainCollator = null;
-    String.prototype.localeCompare = function (that, l, o) {
-      const c = o === undefined ? (plainCollator || (plainCollator = new Collator())) : new Collator(l, o);
-      return c.compare(String(this), that);
     };
   }
 

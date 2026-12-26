@@ -722,6 +722,24 @@ TEST(Script, TimeElementAndLocalZone) {
         EXPECT_NE(p.console.find(want), std::string::npos) << want << "\n" << p.console;
 }
 
+// Text in the order for people: ICU's for ASCII (punctuation, digits, letters whatever
+// their case, then lower case first), control characters nothing, options by Intl.Collator.
+TEST(Script, TextInOrder) {
+    Page p(R"(<body><script>
+        const all = []; for (let i = 32; i < 127; i++) all.push(String.fromCharCode(i));
+        const icu = " _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$0123456789aAbBcCdDeEfFgGhHiIjJkKlLmMnNoOpPqQrRsStTuUvVwWxXyYzZ";
+        const by = (a, b) => a.localeCompare(b);
+        console.log('one', all.sort(by).join('') === icu, all.reverse().sort(new Intl.Collator('en').compare).join('') === icu);
+        console.log('two', [['a', 'A'], ['aB', 'Ab'], ['ab', 'aB'], ['a b', 'ab'], ['a-b', 'ab'], ['Ab', 'aC'], ['가', '나'], ['a\u0001', 'a'],
+                            ['', 'a'], ['a', ''], ['', ''], ['É', 'é'], ['z', '가'], ['item10', 'item9']].map(x => by(...x)).join());
+        console.log('three', ['Title', 'src', 'alt', '_x', '$y', 'width'].sort(by).join());
+        console.log('four', 'item10'.localeCompare('item9', undefined, { numeric: true }), 'A'.localeCompare('a', 'en', { sensitivity: 'base' }), 'a'.localeCompare('A', 'en'),
+                    String('undefined'.localeCompare()));
+        </script>)");
+    for (const char* want : {"log:one true true\n", "log:two -1,-1,-1,-1,-1,-1,-1,0,-1,1,0,1,-1,-1\n", "log:three _x,$y,alt,src,Title,width\n", "log:four 1 0 -1 0\n"})
+        EXPECT_NE(p.console.find(want), std::string::npos) << want << "\n" << p.console;
+}
+
 TEST(Script, CryptoAndIntl) {
     Page p(R"(<body><script>
         const a = crypto.getRandomValues(new Uint8Array(32));

@@ -696,6 +696,40 @@ std::u16string toCase(const std::u16string& s, bool upper) {
     return out;
 }
 
+// The order of text for people, as Unicode's root collation has ASCII: punctuation, digits,
+// then letters whatever their case, and where that's all the same, lower case first. Control
+// characters count for nothing. Anything past ASCII comes after it, by its lower case's
+// number (Hangul's own order). In place, a character at a time: a page may sort the names of
+// all its properties by this (11st.co.kr's `ohash`, for each redrawing of its sale).
+int collate(std::u16string_view a, std::u16string_view b) {
+    struct Order {
+        uint8_t of[128] = {};   // 0: counts for nothing
+        Order() {
+            uint8_t n = 0;
+            for (const char c : std::string_view("\t\n\v\f\r _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$0123456789")) of[static_cast<uint8_t>(c)] = ++n;
+            for (int c = 'a'; c <= 'z'; ++c) of[c] = of[c - 32] = ++n;
+        }
+    };
+    static const Order order;
+    const auto lower = [](char16_t c) {
+        if (c >= 0x2E80 && c < 0xFB00) return c;   // (no case: Hangul, Han, kana)
+        const std::u16string l = toCase(std::u16string(1, c), false);
+        return l.size() == 1 ? l[0] : c;
+    };
+    const auto rank = [&](char16_t c) -> uint32_t { return c < 128 ? order.of[c] : 0x100u + lower(c); };
+    int by_case = 0;
+    for (size_t i = 0, j = 0;; ++i, ++j) {
+        while (i < a.size() && a[i] < 128 && order.of[a[i]] == 0) ++i;
+        while (j < b.size() && b[j] < 128 && order.of[b[j]] == 0) ++j;
+        if (i >= a.size() || j >= b.size()) return i < a.size() ? 1 : j < b.size() ? -1 : by_case;
+        const char16_t x = a[i], y = b[j];
+        if (x == y) continue;
+        const uint32_t rx = rank(x), ry = rank(y);
+        if (rx != ry) return rx < ry ? -1 : 1;
+        if (by_case == 0) by_case = x < 128 ? (x > y ? -1 : 1) : lower(x) == x ? -1 : 1;
+    }
+}
+
 bool isWhite(char16_t c) { return isJsSpace(c) || isLineTerminator(c); }
 
 std::u16string uriEncode(Runtime& rt, const std::u16string& s, const char* keep) {
@@ -2303,8 +2337,16 @@ void Runtime::installBuiltins() {
         return Value::string(std::move(s));
     });
     method(string_prototype, u"localeCompare", 1, [thisString](Runtime& rt, const Value& t, Args a) {
-        const JSString s_ref = thisString(rt, t); const std::u16string& s = *s_ref; const std::u16string o = *rt.toString(arg(a, 0));
-        return Value::number(s < o ? -1 : s > o ? 1 : 0);
+        const JSString s = thisString(rt, t), o = rt.toString(arg(a, 0));
+        if (!arg(a, 2).isUndefined()) {   // (numeric, sensitivity...: Intl.Collator's, script_prelude.cc)
+            const Value intl = rt.get(Value::object(rt.global()), u"Intl");
+            const Value collator = intl.isObject() ? rt.get(intl, u"Collator") : Value::undefined();
+            if (collator.isObject()) {
+                const Value options[] = {arg(a, 1), arg(a, 2)}, sides[] = {Value::string(s), Value::string(o)};
+                return rt.call(rt.get(rt.construct(collator, options), u"compare"), Value::undefined(), sides);
+            }
+        }
+        return Value::number(collate(*s, *o));
     });
     // The four forms, for Hangul by its algorithm (Unicode 3.12): a syllable decomposed
     // into its jamo, and jamo composed back. Other text is left as it is (no tables yet).
