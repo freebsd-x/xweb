@@ -2664,17 +2664,21 @@ struct Notes {
     // A selector that looks at an element's earlier siblings (a + b, a ~ b, :nth-child(of S)):
     // an attribute changed can change what those after it match.
     bool sibling_matters_ = false;
-    // The attributes selectors ask about (lower case), and whether a rule's value reads one
-    // (attr()): a data- or aria- attribute nothing asks about changes no style.
+    // The attributes selectors ask about, or a rule's value reads (attr()), in lower case: a
+    // data- or aria- attribute nothing asks about changes no style. attr_function_: an attr()
+    // whose attribute can't be told by its name, so any might be.
     Cow<std::unordered_set<std::string>> attr_names_;
     bool attr_function_ = false;
     // What selectors ask of an element for others than itself (an ancestor's or a
     // sibling's compound, or anything in :has() or :host-context()): those attributes
-    // (lower case) and classes, or any class (an attribute selector on class there). The
+    // (lower case) and classes, and what attribute selectors on class ask there
+    // ([class^="x-"]: only whether each matches; too many of them, any class). The
     // rest of an element's attributes and classes are in its children's keys only by the
     // rules it matched (see childrenPrint).
     Cow<std::unordered_set<std::string>> context_attrs_, context_classes_;
     bool context_class_any_ = false;
+    static constexpr size_t kMaxClassTests = 64;
+    Cow<std::map<std::string, SimpleSelector>> context_class_tests_;   // by what each asks
     // Elements asked about siblings after them (:last-child, ...): any, or with these.
     Cow<std::map<std::string, const css::KeyframesRule*>> keyframes_;
     Cow<std::unordered_map<std::string, const css::PropertyRule*>> properties_;   // @property's
@@ -2727,6 +2731,8 @@ struct Notes {
         all(context_attrs_, o.context_attrs_);
         all(context_classes_, o.context_classes_);
         context_class_any_ |= o.context_class_any_;
+        all(context_class_tests_, o.context_class_tests_);
+        if (context_class_tests_.size() > kMaxClassTests) context_class_any_ = true;
         for (const auto& [name, rule] : o.keyframes_) keyframes_[name] = rule;
         for (const auto& [name, rule] : o.properties_) properties_[name] = rule;
         state_any_ |= o.state_any_;
@@ -3762,10 +3768,30 @@ private:
                         else inherit_any_.insert(d.name);
                     }
                 }
-                if (!attr_function_)
-                    for (const Token& t : d.value)
-                        if (t.type == TokenType::Function && lower(t.text) == "attr") attr_function_ = true;
+                if (!attr_function_) noteAttrFunctions(d.value);
             }
+        }
+    }
+
+    // The attributes a value's attr()s read: an element's own, and its children's by what
+    // they inherit of it. (11st.co.kr's sheet has one, `#debug:target .x:before { content:
+    // attr(data-type) }`: with every attribute taken to matter for it, each class its
+    // carousels put on theirs restyled all 1000-1500 elements in them.)
+    void noteAttrFunctions(const std::vector<Token>& value) {
+        for (size_t i = 0; i < value.size(); ++i) {
+            if (value[i].type != TokenType::Function || lower(value[i].text) != "attr") continue;
+            size_t j = i + 1;
+            while (j < value.size() && value[j].type == TokenType::Whitespace) ++j;
+            // (attr(ns|name), attr(var(--x)): not told.)
+            if (j >= value.size() || value[j].type != TokenType::Ident ||
+                (j + 1 < value.size() && value[j + 1].type == TokenType::Delim)) {
+                attr_function_ = true;
+                return;
+            }
+            const std::string name = lower(value[j].text);
+            if (name == "class") context_class_any_ = true;
+            attr_names_.insert(name);
+            context_attrs_.insert(name);
         }
     }
 
@@ -7468,6 +7494,8 @@ private:
         for (const Attribute& a : el->attrs) {
             if (a.name == "style" ? !styleAskedInContext(el) : !attributeMatters(a.name)) continue;
             if (a.name == "class" && !context_class_any_) {
+                for (const auto& [asks, test] : context_class_tests_)
+                    if (matchAttribute(el, test)) h = mixText(mix(h, 0xC1A55), asks);
                 if (context_classes_.empty()) continue;
                 size_t i = 0;
                 const std::string& v = a.value;
@@ -8023,8 +8051,12 @@ private:
     void noteContextSimple(const SimpleSelector& x) {
         if (x.kind == SimpleKind::Attribute) {
             const std::string n = lower(x.name);
-            context_attrs_.insert(n);
-            if (n == "class") context_class_any_ = true;
+            if (n != "class") {
+                context_attrs_.insert(n);
+            } else if (!context_class_any_) {
+                context_class_tests_[std::to_string(static_cast<int>(x.op)) + (x.case_insensitive ? "i" : "s") + x.value] = x;
+                if (context_class_tests_.size() > kMaxClassTests) context_class_any_ = true;
+            }
         } else if (x.kind == SimpleKind::Class) {
             context_classes_.insert(x.name);
         }

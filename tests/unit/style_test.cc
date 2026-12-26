@@ -2267,6 +2267,66 @@ TEST(Restyle, SiblingPutInBetween) {
     EXPECT_EQ(styles->styleOf(elementById(*doc, "i"))->color.g, 200);
 }
 
+// A rule reading one attribute (attr()), or asking a class by its start: another attribute or
+// class of an element keeps what's in it (11st.co.kr's carousels, 1000-1500 elements each
+// restyled at each class put on one); the one read or asked for still restyles it.
+TEST(Restyle, AttrFunctionAndClassTestsAreTold) {
+    auto doc = parseHtml("<!doctype html><style>#z:target i:before{content:attr(data-type)} [class^=ssg-] .c{color:rgb(0,7,0)}"
+                         " [class*=\"_cart\"] > p{color:rgb(0,0,7)} .c::after{content:attr(data-n)} [class$=END i] em{margin-top:5px}</style>"
+                         "<body><div id=d class=swiper><span id=s class=c data-n=1>x</span><p id=p>y</p><em id=e>z</em></div></body>");
+    auto styles = std::make_unique<StyledDocument>(*doc, css::MediaContext{800, 600});
+    const auto by = [&](const char* id) { return styles->styleOf(elementById(*doc, id)); };
+    const auto set = [&](const char* id, const char* name, const char* value) {
+        Node* e = elementById(*doc, id);
+        std::erase_if(e->attrs, [&](const Attribute& a) { return a.name == name; });
+        if (value) e->attrs.push_back({name, value});
+        auto next = StyledDocument::withStyleAttributes({}, {e}, *doc, css::MediaContext{800, 600}, {}, {}, nullptr, *styles);
+        ASSERT_TRUE(next);
+        styles = std::move(next);
+        expectSameAsFresh(*doc, *styles, value ? value : "none");
+    };
+    const ComputedStyle *s0 = by("s"), *p0 = by("p"), *e0 = by("e");
+    // Asked by nothing: what's in it is kept.
+    set("d", "class", "swiper swiper-initialized");
+    set("d", "data-sent", "true");
+    EXPECT_EQ(by("s"), s0);
+    EXPECT_EQ(by("p"), p0);
+    EXPECT_EQ(by("e"), e0);
+    // Asked by how it starts, what it has in it, how it ends; and no more.
+    set("d", "class", "ssg-a swiper");
+    EXPECT_EQ(by("s")->color.g, 7);
+    EXPECT_EQ(by("p")->color.b, 0);
+    s0 = by("s");
+    set("d", "class", "ssg-b swiper");   // (asked the same, and answered the same)
+    EXPECT_EQ(by("s"), s0);
+    set("d", "class", "a_cart__tail");
+    EXPECT_EQ(by("s")->color.g, 0);
+    EXPECT_EQ(by("p")->color.b, 7);
+    set("d", "class", "the-end");
+    EXPECT_EQ(by("p")->color.b, 0);
+    EXPECT_FLOAT_EQ(by("e")->margin[Top].px, 5);
+    set("d", "class", nullptr);
+    EXPECT_FLOAT_EQ(by("e")->margin[Top].px, 0);
+    // The attribute read: the element's own styled again, its ::after with it.
+    s0 = by("s");
+    set("s", "data-n", "2");
+    EXPECT_NE(by("s"), s0);
+    const ComputedStyle* after = styles->afterOf(elementById(*doc, "s"));
+    ASSERT_TRUE(after);
+    EXPECT_NE(after->content.find('2'), std::string::npos);
+}
+// One whose name isn't told (attr(ns|x)): any attribute might be read.
+TEST(Restyle, AttrFunctionNotTold) {
+    auto doc = parseHtml("<!doctype html><style>i:before{content:attr(ns|x)}</style><body><div id=d><p id=p>y</p></div></body>");
+    StyledDocument styles(*doc, css::MediaContext{800, 600});
+    Node* d = elementById(*doc, "d");
+    const ComputedStyle* p0 = styles.styleOf(elementById(*doc, "p"));
+    d->attrs.push_back({"data-x", "1"});
+    auto next = StyledDocument::withStyleAttributes({}, {d}, *doc, css::MediaContext{800, 600}, {}, {}, nullptr, styles);
+    ASSERT_TRUE(next);
+    EXPECT_NE(next->styleOf(elementById(*doc, "p")), p0);
+}
+
 // An element put in before one with much in it, with a rule asking of any element what's
 // before it (`* + x`): what's in that one is kept (youtube.com's hidden <iframe> before the
 // page restyled all of it), but for what a rule asks for it (`.a + .b .c`, `section:first-child
