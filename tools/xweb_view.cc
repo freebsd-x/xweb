@@ -7185,10 +7185,11 @@ private:
         if (const web::Url u = web::parseUrl(page_url); u.scheme == "http" || u.scheme == "https")
             host.cookie = [](const std::string& url, const std::string* set) { return fbx::xkit::documentCookie(url, set); };
         // <video>: played here (see VideoPlayer). One with autoplay starts once laid out;
-        // the rest when a script plays them.
+        // the rest when a script plays them. <audio> (in the page or made by a script:
+        // new Audio(url)) the same way, with nothing to show.
         host.media_control = [this, weak](const web::Node* n, const std::string& op, double value) {
             std::shared_ptr<Page> p = weak.lock();
-            if (!p || !n->isHtml("video")) return;
+            if (!p || !(n->isHtml("video") || n->isHtml("audio"))) return;
             if (std::getenv("XWEB_DEBUG_IMAGES")) {
                 const auto it = p->videos.find(n);
                 std::fprintf(stderr, "[video] %s %.3f (%s)\n", op.c_str(), value,
@@ -7909,18 +7910,21 @@ private:
         v->frame_due = false;
         auto image = std::make_shared<LoadedImage>();
         image->readable = v->readable;
-        if (!v->decoder->frame(v->version, image->pixels, image->width, image->height)) return;
+        const bool sound_only = v->decoder->width() == 0;
+        if (!sound_only && !v->decoder->frame(v->version, image->pixels, image->width, image->height)) return;
         const bool resized = v->shown_w && (image->width != v->shown_w || image->height != v->shown_h);
         v->shown_w = image->width;
         v->shown_h = image->height;
-        image->id = nextImageId();
-        Page* shown = node_->picturesOf(p.get());
-        std::shared_ptr<LoadedImage>& last = shown->images[web::videoSource(n)];
-        if (last) retireImageId(last->id);
-        last = std::move(image);
-        if (shown == node_->page()) {
-            node_->repaint();
-            XApplication::post([] {});   // (the loop comes round to draw it)
+        if (!sound_only) {
+            image->id = nextImageId();
+            Page* shown = node_->picturesOf(p.get());
+            std::shared_ptr<LoadedImage>& last = shown->images[web::videoSource(n)];
+            if (last) retireImageId(last->id);
+            last = std::move(image);
+            if (shown == node_->page()) {
+                node_->repaint();
+                XApplication::post([] {});   // (the loop comes round to draw it)
+            }
         }
         if (resized && p->script) {
             p->script->mediaEvent(const_cast<web::Node*>(n), "resize");
