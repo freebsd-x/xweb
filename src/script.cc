@@ -727,6 +727,45 @@ void PageScript::Impl::installElement() {
         }
         return Value::object(rt.newArray(std::move(out)));
     });
+    // __xwebPageSelection(): [anchor, offset, focus, offset, text], null when nothing's selected,
+    // undefined when nobody knows. A place in a shadow tree is its host's, from outside.
+    method(rt.global(), u"__xwebPageSelection", 0, [self](Runtime& rt, const Value&, Args) {
+        if (!self->host.page_selection) return Value::undefined();
+        const auto s = self->pageSelection();
+        if (!s) return Value::null();
+        const auto place = [&](const Node* n, size_t at) -> std::pair<Value, Value> {
+            if (n->containingShadowRoot()) {
+                while (const Node* r = n->containingShadowRoot()) n = r->shadow_host;
+                size_t i = 0;
+                for (const Node* c : n->parent->children) {
+                    if (c == n) break;
+                    ++i;
+                }
+                return {self->wrap(n->parent), Value::number(static_cast<double>(i))};
+            }
+            return {self->wrap(const_cast<Node*>(n)), Value::number(static_cast<double>(js::utf16(n->data.substr(0, at)).size()))};
+        };
+        const auto [a, ao] = place(s->anchor, s->anchor_at);
+        const auto [f, fo] = place(s->focus, s->focus_at);
+        return Value::object(rt.newArray({a, ao, f, fo, Value::string(js::utf16(s->text))}));
+    });
+    // __xwebSelectPage(text node, offset, text node, offset), or with none: nothing.
+    method(rt.global(), u"__xwebSelectPage", 4, [self](Runtime& rt, const Value&, Args a) {
+        if (!self->host.select_page) return Value::undefined();
+        PageScript::Host::PageSelection s;
+        const auto place = [&](size_t i, const Node*& n, size_t& at) {
+            n = arg(a, i).isObject() ? self->node(arg(a, i)) : nullptr;
+            if (!n || n->type != NodeType::Text || !self->inDocument(n)) return false;
+            const std::u16string wide = js::utf16(n->data);
+            size_t u = static_cast<size_t>(std::clamp(rt.toIntegerOrInfinity(arg(a, i + 1)), 0.0, static_cast<double>(wide.size())));
+            if (u > 0 && u < wide.size() && wide[u] >= 0xDC00 && wide[u] < 0xE000) --u;   // (not inside a pair)
+            at = js::utf8(wide.substr(0, u)).size();
+            return true;
+        };
+        const bool some = place(0, s.anchor, s.anchor_at) && place(2, s.focus, s.focus_at);
+        self->host.select_page(some ? &s : nullptr);
+        return Value::undefined();
+    });
     method(p, u"getClientRects", 0, [self](Runtime& rt, const Value& t, Args) {
         // None for an element without a box (display:none, or in one): jQuery's :hidden.
         Node* el = self->thisElement(t);
@@ -2810,6 +2849,23 @@ void PageScript::Impl::selectionMoved(const Node* field) {
             if (s && s->anchor != s->caret) fire(const_cast<Node*>(n), u"select", true, false);
             fire(const_cast<Node*>(n), u"selectionchange", true, false);
         }
+    });
+}
+std::optional<PageScript::Host::PageSelection> PageScript::Impl::pageSelection() const {
+    auto s = host.page_selection ? host.page_selection() : std::nullopt;
+    if (s && !(s->anchor && s->focus && inDocument(s->anchor) && inDocument(s->focus))) s.reset();
+    return s;
+}
+void PageScript::pageSelectionMoved() {
+    Impl& s = *impl_;
+    if (std::exchange(s.page_selection_news, true)) return;
+    s.laterTask([&s] {
+        s.page_selection_news = false;
+        auto now = s.pageSelection();
+        const auto places = [](const auto& p) { return p ? std::tuple(p->anchor, p->anchor_at, p->focus, p->focus_at) : std::tuple<const Node*, size_t, const Node*, size_t>{}; };
+        const bool moved = places(now) != places(s.told_page_selection);
+        s.told_page_selection = std::move(now);
+        if (moved) s.fire(s.doc.root(), u"selectionchange", false, false);
     });
 }
 void PageScript::Impl::firePopState() {

@@ -76,6 +76,18 @@ public:
         std::function<std::optional<ElementRect>(const Node*)> rect_as_laid_out;
         // A text node's boxes, a line's worth each, on the page (for a Range over it).
         std::function<std::vector<ElementRect>(const Node* text)> text_rects;
+        // What's selected of the page's text: from where to where (text nodes, and bytes in
+        // them; the focus is the end that moves), and as it's copied. And to select it
+        // (null: nothing). Without these, only a script's own selection is known.
+        struct PageSelection {
+            const Node* anchor = nullptr;
+            size_t anchor_at = 0;
+            const Node* focus = nullptr;
+            size_t focus_at = 0;
+            std::string text;
+        };
+        std::function<std::optional<PageSelection>()> page_selection;
+        std::function<void(const PageSelection*)> select_page;
         // The element shown at a point of the page (not the window); null if none.
         std::function<Node*(float page_x, float page_y)> element_at;
         // For 2D canvases. Text in a CSS font at `scale` times its size: its coverage (in
@@ -257,6 +269,8 @@ public:
     // The caret or the selection may have moved in the field typed into: `selectionchange` and
     // `select` go to it, soon, if so.
     void selectionMoved();
+    // What's selected of the page's text may have changed: the document hears of it, soon.
+    void pageSelectionMoved();
     void change(Node* control);
     // `evdev`: which key it is on the keyboard (0: not known), whatever it types.
     bool key(Node* target, bool down, const std::string& key, int key_code, uint32_t modifiers, int evdev = 0);

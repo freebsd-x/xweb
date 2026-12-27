@@ -12,6 +12,7 @@
 #include "xweb/html_parser.h"
 #include "xweb/script.h"
 #include "xweb/style.h"
+#include "xweb/text_places.h"
 
 using namespace fbx::xweb;
 
@@ -28,6 +29,7 @@ struct Page {
     std::vector<std::function<void()>> pending;   // network answers, delivered by deliver()
     std::map<const Node*, PageScript::Host::MediaState> media;   // a pretend player's, by element
     std::string media_ops;
+    std::optional<PageScript::Host::PageSelection> selected;   // of the page's text, as a browser has it
     void deliver() {
         while (!pending.empty()) {
             auto todo = std::move(pending);
@@ -49,6 +51,11 @@ struct Page {
         host.rect = [](const Node*) { return std::optional<ElementRect>(ElementRect{10, 20, 300, 40}); };
         // A pretend text layout: every text node one line 100px wide at (10, 20).
         host.text_rects = [](const Node*) { return std::vector<ElementRect>{ElementRect{10, 20, 100, 16}}; };
+        host.page_selection = [this] { return selected; };
+        host.select_page = [this](const PageScript::Host::PageSelection* s) {
+            selected = s ? std::optional(*s) : std::nullopt;
+            if (selected) selected->text = "as drawn";
+        };
         // A pretend style: each element's display is its id, and it's red.
         host.computed_style = [](const Node* n) {
             auto m = std::make_shared<std::unordered_map<std::string, std::string>>();
@@ -307,6 +314,74 @@ TEST(Interfaces, APageIsToldWhenTheSelectionChanges) {
     p.forms.moveTo(p.byId("i"));
     p.script->selectionMoved();
     EXPECT_EQ(told(), "log:own\nlog:selectionchange i 1 2\nlog:select i 1 2\nlog:own\nlog:selectionchange i 1 2\n");
+}
+
+TEST(Interfaces, WhereDrawnTextIsInItsNode) {
+    // Spaces collapsed, one gone where a line ends, a soft hyphen drawn as one, capitals, an ellipsis.
+    const std::string data = "  One\n  two exam\xC2\xADple \xEA\xB0\x80\xEB\x82\x98 end";
+    const std::vector<std::string_view> runs{"ONE two", "exam-", "ple \xEA\xB0\x80", "\xEB\x82\x98\xE2\x80\xA6"};
+    const auto from = [&](size_t run, size_t byte) { return placeInData(data, runs, run, byte); };
+    EXPECT_EQ(from(0, 0), 2u);
+    EXPECT_EQ(from(0, 4), 8u);                      // "two", after a line end and two spaces
+    EXPECT_EQ(from(0, 7), 11u);
+    EXPECT_EQ(from(1, 0), 12u);
+    EXPECT_EQ(from(1, 5), 16u);                     // after the hyphen that isn't in it
+    EXPECT_EQ(from(2, 0), 18u);
+    EXPECT_EQ(from(2, 7), data.find("\xEB\x82\x98"));
+    EXPECT_EQ(from(3, 6), data.find(" end"));       // after the ellipsis
+    // And back: a beginning goes to what's drawn next, an end stays with what's drawn before.
+    using Spot = std::pair<size_t, size_t>;
+    EXPECT_EQ(placeInRuns(data, runs, 0, false), (Spot{0, 0}));
+    EXPECT_EQ(placeInRuns(data, runs, 8, false), (Spot{0, 4}));
+    EXPECT_EQ(placeInRuns(data, runs, 11, true), (Spot{0, 7}));
+    EXPECT_EQ(placeInRuns(data, runs, 12, false), (Spot{1, 0}));
+    EXPECT_EQ(placeInRuns(data, runs, data.size(), true), (Spot{3, 3}));
+    EXPECT_EQ(placeInRuns(data, {}, 3, false), (Spot{0, 0}));
+}
+
+TEST(Interfaces, TextSelectedOnThePage) {
+    Page p("<body><p id=a>One <b id=b>two</b> three</p><p id=c>Four</p><template></template><script>"
+           "const s = getSelection(), show = () => console.log(s.type, s.rangeCount, JSON.stringify(String(s)), s.anchorNode?.data, s.anchorOffset, s.focusNode?.data, s.focusOffset, s.direction);"
+           "const run = (f) => { try { f(); show(); } catch (e) { console.log(e.name); } };"
+           "document.addEventListener('selectionchange', (e) => { console.log('told', e.target === document); show(); });"
+           "b.onclick = () => { const r = s.getRangeAt(0), d = document.createElement('div'); d.append(r.cloneContents());"
+           "  console.log(d.innerHTML, '|', String(r), s.containsNode(b), s.containsNode(a), s.containsNode(a, true), r.compareBoundaryPoints(Range.START_TO_END, r)); };"
+           "c.onclick = () => { run(() => s.selectAllChildren(a)); run(() => s.collapseToEnd()); run(() => s.extend(c.firstChild, 2));"
+           "  run(() => s.setBaseAndExtent(c.firstChild, 3, b.firstChild, 1)); run(() => s.collapse(b.firstChild, 9)); const r = s.getRangeAt(0); s.removeAllRanges();"
+           "  run(() => s.addRange(r)); console.log(s.getRangeAt(0) === r); run(() => s.removeRange(r)); run(() => s.getRangeAt(0)); };</script>");
+    using Selected = PageScript::Host::PageSelection;
+    const auto told = [&] {
+        for (int i = 0; i < 3; ++i) p.script->tick(true);
+        return std::exchange(p.console, {});
+    };
+    EXPECT_EQ(told(), "");
+    const Node* one = p.byId("a")->children[0];
+    const Node* three = p.byId("a")->children[2];
+    p.selected = Selected{one, 2, three, 3, "e two th"};
+    p.script->pageSelectionMoved();
+    p.script->pageSelectionMoved();
+    EXPECT_EQ(told(), "log:told true\nlog:Range 1 \"e two th\" One  2  three 3 forward\n");
+    p.script->pageSelectionMoved();
+    EXPECT_EQ(told(), "");
+    p.script->click(p.byId("b"), 0, 0);
+    EXPECT_EQ(told(), "log:e <b id=\"b\">two</b> th | e two th true false true 1\n");
+    // Gone, as when the page is pressed.
+    p.selected.reset();
+    p.script->pageSelectionMoved();
+    EXPECT_EQ(told(), "log:told true\nlog:None 0 \"\" undefined 0 undefined 0 none\n");
+    // By a script: selected on the page too, the way it said.
+    p.script->click(p.byId("c"), 0, 0);
+    EXPECT_EQ(p.console,
+              "log:Range 1 \"as drawn\" undefined 0 undefined 3 forward\n"
+              "log:Caret 1 \"\" undefined 3 undefined 3 none\n"
+              "log:Range 1 \"as drawn\" undefined 3 Four 2 forward\n"
+              "log:Range 1 \"as drawn\" Four 3 two 1 backward\n"
+              "log:IndexSizeError\n"
+              "log:Range 1 \"as drawn\" two 1 Four 3 forward\n"
+              "log:true\n"
+              "log:None 0 \"\" undefined 0 undefined 0 none\n"
+              "log:IndexSizeError\n");
+    EXPECT_FALSE(p.selected);
 }
 
 TEST(Interfaces, AttributeNodesAreLive) {

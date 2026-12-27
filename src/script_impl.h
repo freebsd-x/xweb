@@ -1440,6 +1440,9 @@ struct PageScript::Impl {
     void selectionMoved(const Node* field);
     std::unordered_map<const Node*, FormState::Selection> told_selections;
     std::vector<const Node*> selection_news;
+    std::optional<Host::PageSelection> pageSelection() const;   // (if it's all in this document)
+    std::optional<Host::PageSelection> told_page_selection;
+    bool page_selection_news = false;
     void firePopState();
     void fireHashChange(const std::string& from, const std::string& to);
     void goTo(const std::string& url, bool replace);

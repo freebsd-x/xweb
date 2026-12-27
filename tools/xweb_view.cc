@@ -74,6 +74,7 @@
 #include "xweb/raster_cache.h"
 #include "xweb/script.h"
 #include "xweb/style.h"
+#include "xweb/text_places.h"
 #include "xweb/text_measurer.h"
 #include "xweb/url.h"
 
@@ -2791,6 +2792,7 @@ public:
         if (clicks == 2) wordAround(*spot);
         else if (clicks >= 3) paragraphAround(*spot);
         selectionChanged();
+        tellSelection();
     }
     // The pointer, dragged: the selection reaches it.
     void extendSelection(float page_x, float page_y) {
@@ -2800,6 +2802,7 @@ public:
         if (!spot || (sel_focus_ && *spot == *sel_focus_)) return;
         sel_focus_ = *spot;
         selectionChanged();
+        tellSelection();
     }
     void selectAllText() {
         clearSelection();
@@ -2814,6 +2817,7 @@ public:
         sel_anchor_ = first;
         sel_focus_ = last;
         selectionChanged();
+        tellSelection();
     }
     void clearSelection() {
         if (!sel_anchor_ && sel_pieces_.empty()) return;
@@ -2821,6 +2825,7 @@ public:
         sel_focus_.reset();
         sel_pieces_.clear();
         repaint();
+        tellSelection();
     }
     [[nodiscard]] bool hasSelection() {
         checkSelection();
@@ -2859,6 +2864,64 @@ public:
         for (char& c : out)
             if (c == '\t') c = ' ';
         return out;
+    }
+    // What's selected, as the page's scripts have it: from which place in which text node to
+    // which (a list's marker or a ::before is nobody's text: from the next, or to the last).
+    using PageSelection = web::PageScript::Host::PageSelection;
+    [[nodiscard]] std::optional<PageSelection> pageSelection() {
+        if (!hasSelection()) return std::nullopt;
+        TextSpot from = std::min(*sel_anchor_, *sel_focus_), to = std::max(*sel_anchor_, *sel_focus_);
+        const auto has = [&](size_t i) { return selectable(layout_.ops[i]) && layout_.ops[i].node; };
+        while (from.op < to.op && (!has(from.op) || from.byte >= layout_.ops[from.op].text.size())) from = {from.op + 1, 0};
+        while (to.op > from.op && (!has(to.op) || to.byte == 0)) to = {to.op - 1, layout_.ops[to.op - 1].text.size()};
+        if (!has(from.op) || !has(to.op)) return std::nullopt;
+        const auto place = [&](const TextSpot& s) {
+            const auto [runs, which] = runsOf(layout_.ops[s.op].node, s.op);
+            return web::placeInData(layout_.ops[s.op].node->data, runs, which, s.byte);
+        };
+        PageSelection out{layout_.ops[from.op].node, place(from), layout_.ops[to.op].node, place(to), selectedText()};
+        if (*sel_focus_ < *sel_anchor_) {
+            std::swap(out.anchor, out.focus);
+            std::swap(out.anchor_at, out.focus_at);
+        }
+        return out;
+    }
+    // A script selects (null: nothing).
+    void selectPage(const PageSelection* s) {
+        clearSelection();
+        if (!s) return;
+        const auto spot = [&](const web::Node* n, size_t at, bool ends) -> std::optional<TextSpot> {
+            const auto [runs, which] = runsOf(n, 0);
+            if (runs.empty()) return std::nullopt;
+            const auto [run, byte] = web::placeInRuns(n->data, runs, at, ends);
+            for (size_t i = 0, r = 0; i < layout_.ops.size(); ++i)
+                if (selectable(layout_.ops[i]) && layout_.ops[i].node == n && r++ == run) return TextSpot{i, byte};
+            return std::nullopt;
+        };
+        // (Which is the end isn't known till both are found: as if forwards, then the other way.)
+        auto a = spot(s->anchor, s->anchor_at, false), f = spot(s->focus, s->focus_at, true);
+        if (a && f && *f < *a) {
+            a = spot(s->anchor, s->anchor_at, true);
+            f = spot(s->focus, s->focus_at, false);
+        }
+        if (!a || !f || *a == *f) return;
+        sel_anchor_ = a;
+        sel_focus_ = f;
+        selectionChanged();
+        tellSelection();
+    }
+    // The runs a text node's drawn in, and which of them `op` is.
+    [[nodiscard]] std::pair<std::vector<std::string_view>, size_t> runsOf(const web::Node* n, size_t op) const {
+        std::pair<std::vector<std::string_view>, size_t> out;
+        for (size_t i = 0; i < layout_.ops.size(); ++i) {
+            if (!selectable(layout_.ops[i]) || layout_.ops[i].node != n) continue;
+            if (i == op) out.second = out.first.size();
+            out.first.push_back(layout_.ops[i].text);
+        }
+        return out;
+    }
+    void tellSelection() {
+        if (page_ && page_->script) page_->script->pageSelectionMoved();
     }
     // Whether the point is on text (the pointer's an I-beam there, as in browsers).
     [[nodiscard]] bool onText(float page_x, float page_y) const {
@@ -6888,6 +6951,14 @@ private:
         if (keepable(page->url) || page->url == kNewTab) fbx::xkit::saveTabState(state(history_, index_, bounces_));
     }
 
+    // What a script has changed, laid out and drawn: it asks where the text is.
+    void freshForScript(Page* page) {
+        if (page->script && dirtied(page)) node_->scriptChanged();
+        const bool changed = node_->takeUnasked();
+        if (changed || node_->layoutStale() || node_->stale()) node_->refreshForScript();
+        node_->paintForScript();
+    }
+
     // A script moved the keyboard: the page hears of it, as when the user does. (Two that give
     // it to each other, for ever, are stopped.)
     static void tellFocus(Page& page, web::Node* from, web::Node* to) {
@@ -7052,11 +7123,17 @@ private:
                 const std::shared_ptr<Page> in = node_->liveFrameFor(*raw, n);
                 return in ? node_->frameTextRectsOf(in.get(), n) : std::vector<web::ElementRect>{};
             }
-            if (raw->script && dirtied(raw)) node_->scriptChanged();
-            const bool changed = node_->takeUnasked();
-            if (changed || node_->layoutStale() || node_->stale()) node_->refreshForScript();
-            node_->paintForScript();
+            freshForScript(raw);
             return node_->textRectsOf(n);
+        };
+        host.page_selection = [this, raw = page.get()]() -> std::optional<web::PageScript::Host::PageSelection> {
+            if (node_->page() != raw || !node_->hasSelection()) return std::nullopt;
+            return node_->pageSelection();
+        };
+        host.select_page = [this, raw = page.get()](const web::PageScript::Host::PageSelection* s) {
+            if (node_->page() != raw) return;
+            if (s) freshForScript(raw);
+            node_->selectPage(s);
         };
         host.computed_style = [this, raw = page.get()](const web::Node* n) -> std::shared_ptr<const std::unordered_map<std::string, std::string>> {
             if (raw->script && raw->script->inFrame(n)) {
@@ -7654,6 +7731,8 @@ private:
                 node_->freshFrame(*raw);
                 return node_->frameElementAt(raw, x, y);
             };
+            host.page_selection = nullptr;   // (the page's own only, so far)
+            host.select_page = nullptr;
             host.computed_style = [this, whose](const web::Node* n) { return node_->frameComputedStyle(whose(n).get(), n); };
             host.computed_value = [this, whose](const web::Node* n, const std::string& name) { return node_->frameComputedValue(whose(n).get(), n, name); };
             host.activate = nullptr;
@@ -8683,7 +8762,8 @@ public:
             }
             if (down) {
                 pressed_control_ = control;
-                node_->clearSelection();   // (any press: what's selected goes)
+                // (Any press: what's selected goes. But a button may be the page's own, for just that.)
+                if (!control || web::isTypedInto(kind)) node_->clearSelection();
                 selecting_text_ = false;
                 selecting_field_ = nullptr;
                 // Presses counted: a double and a triple click are near each other in
