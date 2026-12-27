@@ -1,0 +1,96 @@
+// What Tab comes to on a page, and in what order, against the HTML standard.
+
+#include <gtest/gtest.h>
+
+#include <string>
+
+#include "xweb/focus.h"
+#include "xweb/html_parser.h"
+
+using namespace fbx::xweb;
+
+namespace {
+
+const Node* byId(const Document& doc, const std::string& id) {
+    std::vector<const Node*> todo{doc.root()};
+    while (!todo.empty()) {
+        const Node* n = todo.back();
+        todo.pop_back();
+        if (n->isElement())
+            if (const std::string* v = n->attr("id"); v && *v == id) return n;
+        todo.insert(todo.end(), n->children.begin(), n->children.end());
+    }
+    return nullptr;
+}
+
+bool all(const Node*) { return true; }
+
+std::string ids(const std::vector<const Node*>& stops) {
+    std::string out;
+    for (const Node* n : stops) out += (out.empty() ? "" : " ") + (n->attr("id") ? *n->attr("id") : std::string("?"));
+    return out;
+}
+
+std::string stopsOf(const std::string& html) {
+    const auto doc = parseHtml(html);
+    return ids(tabStops(doc->root(), FormState{}, all));
+}
+
+}  // namespace
+
+TEST(Focus, LinksButtonsAndFieldsAsThePageHasThem) {
+    EXPECT_EQ(stopsOf("<a id=a href=/x>x</a><p>text</p><button id=b>b</button><input id=c><select id=d></select><textarea id=e></textarea>"
+                      "<input type=checkbox id=f><iframe id=g></iframe><details><summary id=h>s</summary><summary id=no>n</summary></details>"),
+              "a b c d e f g h");
+}
+
+TEST(Focus, NotWhatTakesNoKeyboard) {
+    EXPECT_EQ(stopsOf("<a id=a>no address</a><button id=b disabled>b</button><input type=hidden id=c><fieldset disabled><input id=d></fieldset>"
+                      "<a id=e href=/x tabindex=-1>x</a><div id=f>div</div><summary id=g>alone</summary><button id=ok>ok</button>"),
+              "ok");
+}
+
+TEST(Focus, TabIndex) {
+    EXPECT_EQ(stopsOf("<a id=a href=/x>x</a><div id=b tabindex=0>b</div><button id=c tabindex=2>c</button><button id=d tabindex=1>d</button>"
+                      "<button id=e tabindex=1>e</button><button id=f tabindex=nonsense>f</button>"),
+              "d e c a b f");
+}
+
+TEST(Focus, InertAndHidden) {
+    const auto doc = parseHtml("<div inert><button id=a>a</button></div><button id=b>b</button><button id=c>c</button>");
+    const Node* hidden = byId(*doc, "b");
+    EXPECT_EQ(ids(tabStops(doc->root(), FormState{}, [&](const Node* n) { return n != hidden; })), "c");
+}
+
+TEST(Focus, AGroupOfRadioButtonsIsOneStop) {
+    const char* html = "<form><input type=radio name=r id=a><input type=radio name=r id=b><input type=radio name=r id=c></form>"
+                       "<input type=radio name=r id=other><input type=radio id=x><input type=radio id=y>";
+    EXPECT_EQ(stopsOf(html), "a other x y");
+    const auto doc = parseHtml(html);
+    FormState forms;
+    forms.activate(byId(*doc, "b"));
+    EXPECT_EQ(ids(tabStops(doc->root(), forms, all)), "b other x y");
+    const Node* a = byId(*doc, "a");
+    const Node* c = byId(*doc, "c");
+    EXPECT_EQ(nextRadio(doc->root(), a, false, all), c);
+    EXPECT_EQ(nextRadio(doc->root(), c, true, all), a);
+    EXPECT_EQ(nextRadio(doc->root(), byId(*doc, "x"), true, all), nullptr);
+}
+
+TEST(Focus, NextAndPast) {
+    const auto doc = parseHtml("<button id=a>a</button><p id=p>text</p><button id=b>b</button><p id=q>text</p>");
+    const Node* root = doc->root();
+    const auto stops = tabStops(root, FormState{}, all);
+    const Node* a = byId(*doc, "a");
+    const Node* b = byId(*doc, "b");
+    EXPECT_EQ(nextTabStop(stops, root, nullptr, true), a);
+    EXPECT_EQ(nextTabStop(stops, root, nullptr, false), b);
+    EXPECT_EQ(nextTabStop(stops, root, a, true), b);
+    EXPECT_EQ(nextTabStop(stops, root, b, true), nullptr);
+    EXPECT_EQ(nextTabStop(stops, root, a, false), nullptr);
+    // From what was pressed, which is no stop itself.
+    EXPECT_EQ(nextTabStop(stops, root, byId(*doc, "p"), true), b);
+    EXPECT_EQ(nextTabStop(stops, root, byId(*doc, "p"), false), a);
+    EXPECT_EQ(nextTabStop(stops, root, byId(*doc, "q"), true), nullptr);
+    EXPECT_EQ(nextTabStop({}, root, a, true), nullptr);
+}

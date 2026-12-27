@@ -65,6 +65,7 @@
 #include "xweb/picture.h"
 #include "xweb/css.h"
 #include "xweb/encoding.h"
+#include "xweb/focus.h"
 #include "xweb/forms.h"
 #include "xweb/html_parser.h"
 #include "xweb/js.h"
@@ -1162,6 +1163,54 @@ public:
         const auto it = frames_.find(iframe);
         return it == frames_.end() ? nullptr : it->second.page;
     }
+    // What of a page (this one, or a frame's in it) has a box and isn't hidden: Tab's stops are
+    // among it. As it was last laid out.
+    [[nodiscard]] std::unordered_set<const web::Node*> shownIn(const Page* p) const {
+        std::unordered_set<const web::Node*> out;
+        const Frame* f = p == page_.get() ? nullptr : frameFor(p);
+        if (!f && p != page_.get()) return out;
+        const web::StyledDocument* styles = f ? f->styles.get() : styles_.get();
+        for (const web::ElementBox& b : f ? f->boxes : layout_.boxes) {
+            const web::ComputedStyle* s = styles ? styles->styleOf(b.node) : nullptr;
+            if (!s || !s->hidden) out.insert(b.node);
+        }
+        return out;
+    }
+    [[nodiscard]] bool holdsStops() const noexcept override { return page_ && page_->doc; }
+
+    // The ring round what Tab came to (none: null), and the page it's in.
+    void setRing(const std::shared_ptr<Page>& page, const web::Node* n) {
+        if (n == ring_ && page == ring_page_.lock()) return;
+        ring_ = n;
+        ring_page_ = page;
+        repaint();
+        XApplication::requestFrame();
+    }
+    // Where it is on the page (with what's fixed or sticky where it is now), and its pin.
+    [[nodiscard]] std::optional<std::pair<web::ElementRect, int>> placeOf(const Page* p, const web::Node* n) const {
+        if (!p || !n) return std::nullopt;
+        if (p == page_.get()) {
+            const web::ElementBox* b = boxOf(n);
+            if (!b) return std::nullopt;
+            return std::pair{web::ElementRect{b->x, b->y + pinShift(b->pin), b->w, b->h}, b->pin};
+        }
+        const Frame* f = frameFor(p);
+        const auto r = frameRectOf(p, n);
+        if (!f || !r) return std::nullopt;
+        return std::pair{web::ElementRect{r->x + f->x, r->y + f->y, r->w, r->h}, -1};
+    }
+    // Scrolled into view, if it's out of it.
+    void reveal(const Page* p, const web::Node* n) {
+        const auto at = placeOf(p, n);
+        if (!at || at->second >= 0) return;
+        const float view = std::max(100.0f / g_zoom, pageWindowSize().second - viewportTop());
+        const float top = scrollY();
+        const web::ElementRect& r = at->first;
+        if (r.y >= top + 8 && r.y + r.h <= top + view - 8) return;
+        if (r.h >= view && r.y < top + view && r.y + r.h > top) return;   // (taller than the window, and in it)
+        scrollTo(std::max(0.0f, r.y - view / 3));
+    }
+
     [[nodiscard]] const web::Node* frameOf(const Page* page) const {
         for (const auto& [n, f] : frames_)
             if (f.page.get() == page) return n;
@@ -1747,8 +1796,24 @@ public:
             clips.clear();
             applyClip();
         }
+        if (const auto in = ring_page_.lock(); ring_ && in)
+            if (const auto r = placeOf(in.get(), ring_)) paintRing(dl, r->first, at);
         if (popup_) paintPopup(dl, at);
     }
+    // Two lines, dark and light, so it shows on any page.
+    static void paintRing(fbx::xrender::DisplayList& dl, const web::ElementRect& r, Offset at) {
+        const auto box = [&](float out, float line, web::Color c) {
+            const float x = r.x + at.x_ - out, y = r.y + at.y_ - out, w = r.w + 2 * out, h = r.h + 2 * out;
+            fill(dl, x, y, w, line, c);
+            fill(dl, x, y + h - line, w, line, c);
+            fill(dl, x, y + line, line, h - 2 * line, c);
+            fill(dl, x + w - line, y + line, line, h - 2 * line, c);
+        };
+        box(4, 1, {255, 255, 255, 255});
+        box(3, 2, {0x00, 0x5f, 0xcc, 255});
+    }
+    const web::Node* ring_ = nullptr;
+    std::weak_ptr<Page> ring_page_;
 
     [[nodiscard]] std::string visibleText() const override { return layout_.title; }
     // The page's <title>: from its document, which a tab behind another (not laid out
@@ -7011,6 +7076,7 @@ private:
         host.focus = [this, raw](const web::Node* n) {
             if (!web::isTypedInto(web::controlKind(n))) return;
             raw->forms.focused = n;
+            node_->setRing(nullptr, nullptr);
             raw->forms.anchor = raw->forms.caret = raw->forms.value(n).size();
             node_->invalidate();
         };
@@ -8445,6 +8511,7 @@ public:
             const web::ControlKind kind = web::controlKind(control);
             web::Node* pressed_on = page ? const_cast<web::Node*>(page->forms.pressed) : nullptr;
             if (down && !key_frame_.expired()) keysTo(nullptr);
+            if (down) tab_from_ = page ? node_->nodeAt(x, y) : nullptr;      // (Tab goes on from there)
             if (page) {
                 page->forms.pressed = down ? node_->nodeAt(x, y) : nullptr;
                 if (page->forms.pressed != pressed_on) node_->stateChanged();
@@ -8591,9 +8658,14 @@ public:
             if (down) page->activated = true;
             const bool go_on = page->script->key(field ? const_cast<web::Node*>(field) : page->live_in ? page->doc->body() : nullptr, down, key, code, event.modifiers_, event.value_a_);
             if (dirtied(page)) changed();
-            if (!go_on && field) return true;
+            if (!go_on && (field || event.value_a_ == 15)) return true;   // (Tab: a page's dialog keeps it)
+        }
+        if (event.type_ == InputEventType::KeyPress && event.value_b_ != 0 && event.value_a_ == 15 && !(event.modifiers_ & (2u | 4u | 8u))) {
+            focusNext(event.modifiers_ & 1 ? -1 : 1);   // Tab: the next thing on the page (or the one before)
+            return true;
         }
         if (!field) return false;
+        if (!web::isTypedInto(web::controlKind(field))) return keyOn(page, field, event);
         if (event.type_ == InputEventType::ImeCommit) {
             if (!ime_text_.take(event)) return true;   // (more of it follows)
             if (!ime_text_.text().empty())
@@ -8611,10 +8683,6 @@ public:
         const bool ctrl = event.modifiers_ & 2, shift = event.modifiers_ & 1;
         const int kc = event.value_a_;
         const bool multiline = web::controlKind(field) == web::ControlKind::TextArea;
-        if (kc == 15) {   // Tab: the next field (or the one before)
-            focusNext(shift ? -1 : 1);
-            return true;
-        }
         if (kc == 28 || kc == 96) {
             if (multiline) edit([](TextEditState& e) { e.insert('\n'); });
             else submitFrom(field);
@@ -8664,10 +8732,18 @@ public:
         return true;   // a field being typed into keeps its keys
     }
 
-    // Tab stays in the page while a field has the keyboard.
-    [[nodiscard]] bool wantsTabKey() const noexcept override {
-        const Page* page = const_cast<WebPageElement*>(this)->inputPage();   // (a frame's field too)
-        return page && page->forms.focused;
+    // Tab goes through the page (its scripts hear of it first), and past its last on to the bars.
+    [[nodiscard]] bool wantsTabKey() const noexcept override { return node_->holdsStops(); }
+    [[nodiscard]] bool wantsShiftTab() const noexcept override { return node_->holdsStops(); }
+    [[nodiscard]] bool tabInto(bool forward, bool pressed) noexcept override {
+        if (!pressed) {
+            keysTo(nullptr);
+            blur();
+            tab_from_ = nullptr;
+        }
+        if (!goToStop(forward)) return false;
+        XApplication::requestFocus(shared_from_this());
+        return true;
     }
 
 private:
@@ -8781,24 +8857,7 @@ private:
                 return true;
             }
             if (go_on && hit && !hit->link.empty() && hit->link == press.link) {
-                // Where it says: the frame, or the window (_top, _parent, _blank: no tabs here).
-                std::string where;
-                for (const web::Node* a = target; a; a = a->parent)
-                    if (a->isHtml("a") && a->attr("href")) {
-                        if (const std::string* t = a->attr("target")) where = *t;
-                        break;
-                    }
-                const std::string href = hit->link;
-                if (where == "_blank") {
-                    Browser* browser = browser_;
-                    XApplication::post([browser, href] { browser->openInTab(href); });
-                } else if (where == "_top" || where == "_parent") {
-                    Browser* browser = browser_;
-                    XApplication::post([browser, href] { browser->follow(href); });
-                } else {
-                    const web::Node* iframe = press.iframe;
-                    XApplication::post([this, iframe, href] { node_->navigateFrame(iframe, href); });
-                }
+                followInFrame(press.iframe, target, hit->link);
             }
             return true;
         }
@@ -8844,6 +8903,7 @@ private:
             if (dirtied(&child)) node_->frameChanged();
         }
         keysTo(hit->page);
+        tab_from_ = hit->node;
         if (go_on) {
             const web::Node* control = nullptr;
             for (const web::Node* n = hit->node; n && !control; n = n->parent)
@@ -8972,38 +9032,62 @@ private:
         if (link && *link == pressed_) {
             const std::string href = *link;
             pressed_.clear();
-            // A new tab: the link's target says so (_blank, or a window by a name), or Ctrl
-            // or the middle button. Not from inside the event: following it replaces what's
-            // being clicked on.
-            std::string where;
-            const std::string* download_as = nullptr;   // <a download>: kept, not gone to
-            for (const web::Node* a = node_->nodeAt(x, y); a; a = a->parent)
-                if (a->isHtml("a") || a->isHtml("area")) {
-                    if (const std::string* t = a->attr("target")) where = *t;
-                    download_as = a->attr("download");
-                    break;
-                }
-            if (Page* page = node_->page(); download_as && page && browser_) {
-                // (Only for its own site's files, as browsers have it; another's is gone to,
-                // and downloaded then if it's a file.)
-                const std::string url = web::resolveUrl(page->base, href);
-                if (web::sameSite(page->url, url)) {
-                    Browser* browser = browser_;
-                    XApplication::post([browser, url, name = *download_as] { browser->download(url, name); });
-                    return true;
-                }
-            }
-            for (char& ch : where) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-            constexpr uint32_t kCtrl = 2, kMiddleButton = 274;
-            const bool behind = (modifiers & kCtrl) || (modifiers >> 16) == kMiddleButton;
-            const bool tab = behind || (!where.empty() && where != "_self" && where != "_top" && where != "_parent");
-            Browser* browser = browser_;
-            if (tab) XApplication::post([browser, href, behind] { browser->openInTab(href, behind); });
-            else XApplication::post([browser, href] { browser->follow(href); });
+            followLink(node_->nodeAt(x, y), href, modifiers);
             return true;
         }
         pressed_.clear();
         return false;
+    }
+
+    // And one in a frame's page.
+    void followInFrame(const web::Node* iframe, const web::Node* on, const std::string& href) {
+        // Where it says: the frame, or the window (_top, _parent, _blank: no tabs here).
+        std::string where;
+        for (const web::Node* a = on; a; a = a->parent)
+            if (a->isHtml("a") && a->attr("href")) {
+                if (const std::string* t = a->attr("target")) where = *t;
+                break;
+            }
+        if (where == "_blank") {
+            Browser* browser = browser_;
+            XApplication::post([browser, href] { browser->openInTab(href); });
+        } else if (where == "_top" || where == "_parent") {
+            Browser* browser = browser_;
+            XApplication::post([browser, href] { browser->follow(href); });
+        } else {
+            XApplication::post([this, iframe, href] { node_->navigateFrame(iframe, href); });
+        }
+    }
+    // A link of the page's followed: `on`, or what's round it, is the link.
+    void followLink(const web::Node* on, const std::string& href, uint32_t modifiers) {
+        // A new tab: the link's target says so (_blank, or a window by a name), or Ctrl
+        // or the middle button. Not from inside the event: following it replaces what's
+        // being clicked on.
+        std::string where;
+        const std::string* download_as = nullptr;   // <a download>: kept, not gone to
+        for (const web::Node* a = on; a; a = a->parent)
+            if (a->isHtml("a") || a->isHtml("area")) {
+                if (const std::string* t = a->attr("target")) where = *t;
+                download_as = a->attr("download");
+                break;
+            }
+        if (Page* page = node_->page(); download_as && page && browser_) {
+            // (Only for its own site's files, as browsers have it; another's is gone to,
+            // and downloaded then if it's a file.)
+            const std::string url = web::resolveUrl(page->base, href);
+            if (web::sameSite(page->url, url)) {
+                Browser* browser = browser_;
+                XApplication::post([browser, url, name = *download_as] { browser->download(url, name); });
+                return;
+            }
+        }
+        for (char& ch : where) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        constexpr uint32_t kCtrl = 2, kMiddleButton = 274;
+        const bool behind = (modifiers & kCtrl) || (modifiers >> 16) == kMiddleButton;
+        const bool tab = behind || (!where.empty() && where != "_self" && where != "_top" && where != "_parent");
+        Browser* browser = browser_;
+        if (tab) XApplication::post([browser, href, behind] { browser->openInTab(href, behind); });
+        else XApplication::post([browser, href] { browser->follow(href); });
     }
 
     void changed() {
@@ -9055,7 +9139,8 @@ private:
         Page* page = inputPage();
         if (!page) return;
         auto* from = const_cast<web::Node*>(page->forms.focused);
-        page->forms.focused = field;
+        page->forms.focused = tab_from_ = field;
+        node_->setRing(nullptr, nullptr);
         page->forms.anchor = page->forms.caret = std::min(caret, page->forms.value(field).size());
         if (page->script) page->script->focusMoved(from, const_cast<web::Node*>(field));
         XApplication::requestFocus(shared_from_this());
@@ -9076,6 +9161,7 @@ private:
         if (!page || !page->forms.focused) return;
         auto* from = const_cast<web::Node*>(page->forms.focused);
         page->forms.focused = nullptr;
+        node_->setRing(nullptr, nullptr);
         if (page->script) page->script->focusMoved(from, nullptr);
         if (auto* bus = XApplication::getBus())
             bus->Call("com.freebsdx.IME", static_cast<uint32_t>(fbx::shared::IMEOpcode::Deactivate), {}, [](const fbx::shared::XBusMessage&) {});
@@ -9102,7 +9188,7 @@ private:
     template <typename F>
     void edit(F&& f) {
         Page* page = inputPage();
-        if (!page || !page->forms.focused) return;
+        if (!page || !web::isTypedInto(web::controlKind(page->forms.focused))) return;
         const web::Node* field = page->forms.focused;
         TextEditState e;
         e.text = page->forms.value(field);
@@ -9189,33 +9275,138 @@ private:
         browser_->submitAt(*page, form, submitter, std::move(*sub), true);
     }
 
-    // Tab and Shift+Tab: the next field that takes typing, in document order.
+    // Tab and Shift+Tab: the next link, button or field; past the last, the window's own.
     void focusNext(int direction) {
-        Page* page = inputPage();
-        if (!page || !page->doc) return;
-        const bool framed = page != node_->page();
-        std::vector<const web::Node*> fields;
-        std::vector<const web::Node*> todo{page->doc->root()};
-        while (!todo.empty()) {
-            const web::Node* n = todo.back();
-            todo.pop_back();
-            if (web::isTypedInto(web::controlKind(n)) && !web::isDisabled(n) && (framed ? node_->frameRectOf(page, n).has_value() : node_->boxOf(n) != nullptr)) fields.push_back(n);
-            todo.insert(todo.end(), n->children.rbegin(), n->children.rend());
+        if (goToStop(direction > 0)) return;
+        keysTo(nullptr);
+        blur();
+        tab_from_ = nullptr;
+        XApplication::moveFocus(direction > 0);
+    }
+
+    // To the next stop from where the keyboard is, into frames and out of them. False: none left.
+    bool goToStop(bool forward) {
+        std::shared_ptr<Page> page = inputShared();
+        if (!page || !page->doc) return false;
+        const web::Node* from = page->forms.focused ? page->forms.focused : tab_from_;
+        for (int moves = 0; moves < 1000; ++moves) {   // (a page of nothing but empty frames)
+            const auto shown = node_->shownIn(page.get());
+            const auto stops = web::tabStops(page->doc->root(), page->forms, [&](const web::Node* n) { return shown.contains(n); });
+            const web::Node* to = web::nextTabStop(stops, page->doc->root(), from, forward);
+            if (!to) {
+                const web::Node* iframe = node_->frameOf(page.get());
+                std::shared_ptr<Page> out = iframe ? node_->parentOf(page.get()) : nullptr;
+                if (!out || !out->doc) return false;
+                page = std::move(out);
+                from = iframe;
+                continue;
+            }
+            if (to->isHtml("iframe")) {
+                if (std::shared_ptr<Page> in = node_->framePage(to); in && in->doc) {
+                    page = std::move(in);
+                    from = nullptr;
+                } else {
+                    from = to;
+                }
+                continue;
+            }
+            keysTo(page.get() == node_->page() ? nullptr : page);
+            focusStop(page, to);
+            return true;
         }
-        if (fields.empty()) return;
-        const auto it = std::find(fields.begin(), fields.end(), page->forms.focused);
-        long i = it == fields.end() ? 0 : (it - fields.begin()) + direction;
-        if (i < 0 || i >= static_cast<long>(fields.size())) {
+        return false;
+    }
+    std::shared_ptr<Page> inputShared() {
+        const Page* p = inputPage();
+        for (const auto& [iframe, child] : node_->framePages())
+            if (child.get() == p) return child;
+        return node_->sharedPage();
+    }
+
+    // The keyboard to `n`, by a key: a field takes what's typed, anything else has the ring.
+    void focusStop(const std::shared_ptr<Page>& page, const web::Node* n) {
+        if (web::isTypedInto(web::controlKind(n))) {
+            focusField(n, page->forms.value(n).size());
+        } else {
+            auto* from = const_cast<web::Node*>(page->forms.focused);
+            page->forms.focused = tab_from_ = n;
+            page->forms.anchor = page->forms.caret = 0;
+            node_->setRing(page, n);
+            if (page->script) page->script->focusMoved(from, const_cast<web::Node*>(n));
+            if (auto* bus = XApplication::getBus())
+                bus->Call("com.freebsdx.IME", static_cast<uint32_t>(fbx::shared::IMEOpcode::Deactivate), {}, [](const fbx::shared::XBusMessage&) {});
+            changed();
+        }
+        node_->reveal(page.get(), n);
+    }
+
+    // A key on what has the ring: Enter and Space press it, the arrows go through a group of
+    // radio buttons and open a list, Esc lets go of it. Else false: the keys scroll.
+    bool keyOn(Page* page, const web::Node* n, const fbx::shared::InputMessage& event) {
+        constexpr int kEsc = 1, kEnter = 28, kPadEnter = 96, kSpace = 57, kUp = 103, kDown = 108, kLeft = 105, kRight = 106;
+        if (event.type_ != fbx::shared::InputEventType::KeyPress || event.value_b_ == 0) return false;
+        if (event.modifiers_ & (4u | 8u)) return false;
+        const int key = event.value_a_;
+        const web::ControlKind kind = web::controlKind(n);
+        if (key == kEsc) {
             blur();
-            return;
+            return true;
         }
-        focusField(fields[static_cast<size_t>(i)], page->forms.value(fields[static_cast<size_t>(i)]).size());
+        const auto shown = node_->shownIn(page);
+        if ((key == kUp || key == kDown || key == kLeft || key == kRight) && kind == web::ControlKind::Radio) {
+            const web::Node* to = web::nextRadio(page->doc->root(), n, key == kDown || key == kRight, [&](const web::Node* c) { return shown.contains(c); });
+            if (!to) return true;
+            if (const std::shared_ptr<Page> in = inputShared(); in.get() == page) focusStop(in, to);
+            pressByKey(page, to, event.modifiers_);
+            return true;
+        }
+        if ((key == kUp || key == kDown) && kind == web::ControlKind::Select) {
+            node_->openSelect(n, page);
+            changed();
+            return true;
+        }
+        const bool enter = key == kEnter || key == kPadEnter;
+        if (!enter && key != kSpace) return false;
+        const bool link = (n->isHtml("a") || n->isHtml("area")) && n->attr("href");
+        if (link && !enter) return false;                 // (Space scrolls)
+        if (kind == web::ControlKind::None && !link && !n->isHtml("summary")) return false;   // (its scripts have had the key)
+        if (event.value_b_ == 2 || !shown.contains(n)) return true;      // (held down: once; hidden since: not at all)
+        if (enter && (kind == web::ControlKind::Checkbox || kind == web::ControlKind::Radio)) submitFrom(n);
+        else pressByKey(page, n, event.modifiers_);
+        return true;
+    }
+
+    // What a click on it does: its scripts hear of one, and may cancel the rest.
+    void pressByKey(Page* page, const web::Node* n, uint32_t modifiers) {
+        g_last_activation = std::chrono::steady_clock::now();
+        page->activated = true;
+        if (page->script) {
+            float x = 0, y = 0;
+            if (page == node_->page()) {
+                if (const auto at = node_->placeOf(page, n)) x = at->first.x + at->first.w / 2, y = at->first.y + at->first.h / 2;
+            } else if (const auto r = node_->frameRectOf(page, n)) {
+                x = r->x + r->w / 2, y = r->y + r->h / 2;
+            }
+            page->script->setModifiers(modifiers);
+            const bool go_on = page->script->click(const_cast<web::Node*>(n), x, y);
+            if (dirtied(page)) changed();
+            if (!go_on || inputPage() != page) return;
+        }
+        if (const std::string* href = n->isHtml("a") || n->isHtml("area") ? n->attr("href") : nullptr) {
+            if (page == node_->page()) followLink(n, *href, modifiers);
+            else followInFrame(node_->frameOf(page), n, web::resolveUrl(page->base, *href));
+        } else if (web::controlKind(n) != web::ControlKind::None) {
+            activate(n);
+        } else if (browser_ && page == node_->page() && browser_->toggleDetails(const_cast<web::Node*>(n))) {
+            changed();
+        }
     }
 
     std::shared_ptr<RenderWebPage> node_;
     Browser* browser_;
     std::string pressed_;
     const web::Node* pressed_control_ = nullptr;
+    const web::Node* tab_from_ = nullptr;   // what Tab goes on from (only compared: it may be gone)
     // Selecting text: the button's down and dragging; and the presses counted (a double
     // and a triple click: near each other in place and time).
     bool selecting_text_ = false;
@@ -9972,7 +10163,7 @@ int webViewMain(int argc, char** argv) {
         if ((key.modifiers_ & kCtrl) && !(key.modifiers_ & (kAlt | 1)) && (key.value_a_ == kC || key.value_a_ == kA)) {
             const bool in_bar = focused && (focused->sourceWidget() == address || focused->sourceWidget() == find_field);
             Page* shown = browser.node().page();
-            if (!in_bar && !(shown && shown->forms.focused)) {
+            if (!in_bar && !(shown && web::isTypedInto(web::controlKind(shown->forms.focused)))) {
                 if (key.value_a_ == kA) {
                     browser.node().selectAllText();
                     return true;

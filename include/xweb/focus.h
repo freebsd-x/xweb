@@ -1,0 +1,30 @@
+#pragma once
+
+// Tab on a page: what it comes to, and in what order (HTML's sequential focus navigation).
+
+#include <functional>
+#include <vector>
+
+#include "xweb/dom.h"
+#include "xweb/forms.h"
+
+namespace fbx::xweb {
+
+// Whether `n` can be come to by Tab, were it shown: a link, a control that isn't disabled, a
+// <details>' summary, a frame, or what has a tabindex; and none with a tabindex below 0.
+[[nodiscard]] bool isTabStop(const Node* n);
+
+// The stops under `root`, in Tab's order: those with a tabindex above 0 first, by it, then the
+// rest as the page has them (its shadow trees too). Not what's inert or not `shown`; and of a
+// group of radio buttons only the one that's on, or else the first.
+[[nodiscard]] std::vector<const Node*> tabStops(const Node* root, const FormState& forms, const std::function<bool(const Node*)>& shown);
+
+// The one after `from` (before, not `forward`), or null past the last. `from` needn't be a stop
+// itself (what was pressed with the mouse); null, or gone from the page: from the start.
+[[nodiscard]] const Node* nextTabStop(const std::vector<const Node*>& stops, const Node* root, const Node* from, bool forward);
+
+// The radio button the arrows go to from `radio`: the next of its group that's `shown` and not
+// disabled, round the ends. Null when there's no other.
+[[nodiscard]] const Node* nextRadio(const Node* root, const Node* radio, bool forward, const std::function<bool(const Node*)>& shown);
+
+}  // namespace fbx::xweb
