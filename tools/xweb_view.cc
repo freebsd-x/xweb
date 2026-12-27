@@ -299,6 +299,11 @@ Resource load(const std::string& address, bool cookies = false, const std::strin
     if (url.scheme == "file") return loadLocal(url);
     Resource r;
     r.final_url = address;
+    if (address == "about:blank") {   // an empty page, as in every browser
+        r.ok = true;
+        r.content_type = "text/html";
+        return r;
+    }
     if (url.scheme != "http" && url.scheme != "https") {
         r.error = fbx::xkit::trf("This address isn't something a browser can open here: {0}", {url.scheme + ":"});
         return r;
@@ -9079,6 +9084,7 @@ private:
                     const std::string url = web::resolveUrl(page->base, *src);
                     items.push_back({"Open image in new tab", [browser, url] { XApplication::post([browser, url] { browser->openInTab(url, true); }); }});
                     items.push_back({"Copy image address", [copy, url] { copy(url); }});
+                    items.push_back({"Download image", [browser, url] { XApplication::post([browser, url] { browser->download(url, ""); }); }});
                     items.push_back(MenuItem::sep());
                 }
                 break;
@@ -10353,6 +10359,11 @@ int webViewMain(int argc, char** argv) {
         }
         if (key.value_a_ == kF5 || (key.value_a_ == kR && (key.modifiers_ & kCtrl))) {
             browser.reload();
+            return true;
+        }
+        constexpr int kF11 = 87;   // the page alone on the whole screen, and back (Esc too)
+        if (key.value_a_ == kF11 && !(key.modifiers_ & (kCtrl | kAlt))) {
+            XApplication::setFullscreen(!XApplication::isFullscreen());
             return true;
         }
         constexpr int kHomeKey = 102;
