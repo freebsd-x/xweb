@@ -123,6 +123,7 @@ public:
         std::function<void(const Node*)> activate;     // a click's default action (a link, a checkbox, a submit button)
         std::function<void(const Node*)> submit;       // form.submit(): no event, straight off
         std::function<void(const Node*)> focus;
+        std::function<void(const Node*)> blur;
         std::function<void(float x, float y)> scroll_to;
         std::function<float()> scroll_y;
         // A script the page wants that wasn't fetched ahead (import(), a module's

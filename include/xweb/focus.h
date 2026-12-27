@@ -14,6 +14,10 @@ namespace fbx::xweb {
 // <details>' summary, a frame, or what has a tabindex; and none with a tabindex below 0.
 [[nodiscard]] bool isTabStop(const Node* n);
 
+// Whether a script's focus() can give it the keyboard: what Tab comes to, and what has a
+// tabindex below 0 (the items of a menu, which the arrows go through).
+[[nodiscard]] bool isFocusable(const Node* n);
+
 // The stops under `root`, in Tab's order: those with a tabindex above 0 first, by it, then the
 // rest as the page has them (its shadow trees too). Not what's inert or not `shown`; and of a
 // group of radio buttons only the one that's on, or else the first.

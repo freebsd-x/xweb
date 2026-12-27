@@ -53,9 +53,14 @@ bool isSummary(const Node* n) {
 }  // namespace
 
 bool isTabStop(const Node* n) {
+    if (!isFocusable(n)) return false;
+    const auto index = tabIndex(n);
+    return !index || *index >= 0;
+}
+
+bool isFocusable(const Node* n) {
     if (!n || !n->isElement()) return false;
     const auto index = tabIndex(n);
-    if (index && *index < 0) return false;
     const ControlKind k = controlKind(n);
     if (k == ControlKind::Hidden) return false;
     if (k != ControlKind::None) return !isDisabled(n);

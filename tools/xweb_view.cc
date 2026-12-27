@@ -96,6 +96,8 @@ float g_bars = kToolbarHeight;
 // each). What the page reckons in (window sizes, where it is on the screen, the
 // toolbar's height) is in its pixels: the window's divided by the zoom.
 float g_zoom = 1.0f;
+// The last thing done here was a key, not the pointer.
+bool g_keys_last = false;
 // The window's size in the page's pixels (0 while it isn't known).
 std::pair<float, float> pageWindowSize() {
     int w = 0, h = 0;
@@ -2512,6 +2514,31 @@ public:
             i = j;
         }
         return best;
+    }
+
+    // The caret of a text area a line up (-1) or down (1), as near as can be to `x` along it
+    // (below 0: where it is now, which `x` then says). Past the first line its start, past the last its end.
+    [[nodiscard]] size_t caretByLine(const Page* p, const web::Node* control, const std::string& value, size_t caret, int by, float& x) {
+        const Frame* f = p == page_.get() ? nullptr : frameFor(p);
+        const web::StyledDocument* styles = f ? f->styles.get() : styles_.get();
+        const web::ComputedStyle* st = styles ? styles->styleOf(control) : nullptr;
+        if (!st) return caret;
+        const web::FontSpec font = fontFor(*st);
+        caret = std::min(caret, value.size());
+        const size_t before = caret ? value.rfind('\n', caret - 1) : std::string::npos;
+        const size_t start = before == std::string::npos ? 0 : before + 1;
+        if (x < 0) x = measurer_.width(value.substr(start, caret - start), font);
+        size_t to = 0;
+        if (by < 0) {
+            if (!start) return 0;
+            const size_t above = start > 1 ? value.rfind('\n', start - 2) : std::string::npos;
+            to = above == std::string::npos ? 0 : above + 1;
+        } else {
+            const size_t end = value.find('\n', caret);
+            if (end == std::string::npos) return value.size();
+            to = end + 1;
+        }
+        return to + caretInLine(std::string_view(value).substr(to), x, font);
     }
 
     // About where the caret is in the window: x, the top of its line, its height. (On a
@@ -7074,10 +7101,18 @@ private:
             if (auto sub = web::submitForm(form, nullptr, raw->forms, raw->base, raw->charset)) submitAt(*raw, form, nullptr, std::move(*sub), false);
         };
         host.focus = [this, raw](const web::Node* n) {
-            if (!web::isTypedInto(web::controlKind(n))) return;
+            if (!web::isFocusable(n)) return;
             raw->forms.focused = n;
-            node_->setRing(nullptr, nullptr);
+            // (The ring, when it was a key that led to it: a menu opened by Enter.)
+            const bool ring = g_keys_last && !web::isTypedInto(web::controlKind(n)) && node_->page() == raw;
+            node_->setRing(ring ? node_->sharedPage() : nullptr, ring ? n : nullptr);
             raw->forms.anchor = raw->forms.caret = raw->forms.value(n).size();
+            node_->invalidate();
+        };
+        host.blur = [this, raw](const web::Node* n) {
+            if (!n || raw->forms.focused != n) return;
+            raw->forms.focused = nullptr;
+            node_->setRing(nullptr, nullptr);
             node_->invalidate();
         };
         host.scroll_to = [this](float, float y) { node_->scrollTo(y); };
@@ -7530,6 +7565,7 @@ private:
             host.activate = nullptr;
             host.submit = nullptr;
             host.focus = nullptr;
+            host.blur = nullptr;
             host.scroll_to = nullptr;
             host.scroll_y = nullptr;
         }
@@ -8514,6 +8550,7 @@ public:
             const web::ControlKind kind = web::controlKind(control);
             web::Node* pressed_on = page ? const_cast<web::Node*>(page->forms.pressed) : nullptr;
             if (down && !key_frame_.expired()) keysTo(nullptr);
+            if (down) g_keys_last = false;
             if (down) tab_from_ = page ? node_->nodeAt(x, y) : nullptr;      // (Tab goes on from there)
             if (page) {
                 page->forms.pressed = down ? node_->nodeAt(x, y) : nullptr;
@@ -8626,6 +8663,7 @@ public:
             return true;
         }
         page = inputPage();
+        if (event.type_ == InputEventType::KeyPress && event.value_b_ != 0) g_keys_last = true;
         const web::Node* field = page->forms.focused;
         if (page->script && event.type_ == InputEventType::KeyPress) {
             // keydown and keyup, to the field being typed into or the page.
@@ -8716,8 +8754,28 @@ public:
             case 111: edit([](TextEditState& e) { e.deleteForward(); }); return true;
             case 105: edit([&](TextEditState& e) { e.moveLeft(shift); }); return true;   // (Shift: selecting)
             case 106: edit([&](TextEditState& e) { e.moveRight(shift); }); return true;
-            case 102: edit([&](TextEditState& e) { e.moveHome(shift); }); return true;
-            case 107: edit([&](TextEditState& e) { e.moveEnd(shift); }); return true;
+            case 103:                                                        // Up and Down, in a text area
+            case 108: {
+                if (!multiline) return true;
+                float x = page->forms.caret == line_caret_ ? line_x_ : -1;   // (past a short line, back out as far as it was)
+                edit([&](TextEditState& e) {
+                    e.cursor = node_->caretByLine(page, field, e.text, e.cursor, kc == 103 ? -1 : 1, x);
+                    if (!shift) e.anchor = e.cursor;
+                });
+                line_caret_ = page->forms.caret;
+                line_x_ = x;
+                return true;
+            }
+            case 102:                                                        // (its line's, in a text area; with Ctrl, all of it's)
+            case 107:
+                edit([&](TextEditState& e) {
+                    if (!multiline || ctrl) return kc == 102 ? e.moveHome(shift) : e.moveEnd(shift);
+                    const size_t before = e.cursor ? e.text.rfind('\n', e.cursor - 1) : std::string::npos;
+                    const size_t end = e.text.find('\n', e.cursor);
+                    e.cursor = kc == 102 ? (before == std::string::npos ? 0 : before + 1) : std::min(end, e.text.size());
+                    if (!shift) e.anchor = e.cursor;
+                });
+                return true;
             case 1: blur(); return true;   // Esc
             default: break;
         }
@@ -9409,6 +9467,8 @@ private:
     Browser* browser_;
     std::string pressed_;
     const web::Node* pressed_control_ = nullptr;
+    size_t line_caret_ = std::string::npos;   // where Up or Down left the caret, and how far along they go
+    float line_x_ = -1;
     const web::Node* tab_from_ = nullptr;   // what Tab goes on from (only compared: it may be gone)
     // Selecting text: the button's down and dragging; and the presses counted (a double
     // and a triple click: near each other in place and time).

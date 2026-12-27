@@ -830,7 +830,10 @@ void PageScript::Impl::installElement() {
         if (self->host.focus) self->host.focus(self->thisElement(t));
         return Value::undefined();
     });
-    method(p, u"blur", 0, [](Runtime&, const Value&, Args) { return Value::undefined(); });
+    method(p, u"blur", 0, [self](Runtime&, const Value& t, Args) {
+        if (self->host.blur) self->host.blur(self->thisElement(t));
+        return Value::undefined();
+    });
     method(p, u"click", 0, [self](Runtime&, const Value& t, Args) {
         Node* n = self->thisElement(t);
         if (self->fire(n, u"click", true, true) && self->host.activate) self->host.activate(n);

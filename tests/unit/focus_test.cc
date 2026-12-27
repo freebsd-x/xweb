@@ -50,6 +50,16 @@ TEST(Focus, NotWhatTakesNoKeyboard) {
               "ok");
 }
 
+TEST(Focus, AScriptCanGiveItToMore) {
+    const auto doc = parseHtml("<div id=a tabindex=-1>item</div><div id=b>div</div><button id=c disabled tabindex=0>c</button><a id=d href=/x>x</a>");
+    EXPECT_TRUE(isFocusable(byId(*doc, "a")));
+    EXPECT_FALSE(isTabStop(byId(*doc, "a")));
+    EXPECT_FALSE(isFocusable(byId(*doc, "b")));
+    EXPECT_FALSE(isFocusable(byId(*doc, "c")));
+    EXPECT_TRUE(isFocusable(byId(*doc, "d")));
+    EXPECT_FALSE(isFocusable(nullptr));
+}
+
 TEST(Focus, TabIndex) {
     EXPECT_EQ(stopsOf("<a id=a href=/x>x</a><div id=b tabindex=0>b</div><button id=c tabindex=2>c</button><button id=d tabindex=1>d</button>"
                       "<button id=e tabindex=1>e</button><button id=f tabindex=nonsense>f</button>"),
