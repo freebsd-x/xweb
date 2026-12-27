@@ -3,6 +3,7 @@
 #include <zlib.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <string>
 #include <thread>
 
@@ -10,6 +11,7 @@
 #include "xweb/forms.h"
 #include "xweb/html_parser.h"
 #include "xweb/script.h"
+#include "xweb/style.h"
 
 using namespace fbx::xweb;
 
@@ -2093,6 +2095,89 @@ static Node* byId(Page& p, const std::string& id) {
         return nullptr;
     };
     return in(p.doc->root());
+}
+
+// One element's style asked for after a change: by the rules found before, when no style
+// sheet has changed since. Each way one can change is told of (sameSheets), and either way
+// the answer is what styling the whole page afresh gives.
+TEST(Script, StyleSheetsKeptUntilOneChanges) {
+    struct Step {
+        const char* name;
+        const char* script;
+        bool same;   // no sheet changed
+    };
+    const std::vector<Step> steps = {
+        {"a class", "t.className = 'a'", true},
+        {"elements put in", "for (let i = 0; i < 3; ++i) box.appendChild(document.createElement('p'))", true},
+        {"text", "t.textContent = 'other'", true},
+        {"a style attribute and a class", "t.style.width = '9px'; box.className = 'b'", true},
+        {"an element taken out", "box.lastChild.remove()", true},
+        {"in a shadow tree, a class", "inner.className = 'a'", true},
+        {"a <style> put in", "s2 = document.createElement('style'); s2.textContent = '#t { color: rgb(1, 0, 0) }'; document.head.appendChild(s2)", false},
+        {"a class after it", "t.className = 'c'", true},
+        {"its text changed", "s2.textContent = '#t { color: rgb(2, 0, 0) }'", false},
+        {"its text node's data", "s2.firstChild.data = '#t { color: rgb(3, 0, 0) }'", false},
+        {"its media", "s2.media = 'print'", false},
+        {"its media again", "s2.removeAttribute('media')", false},
+        {"moved before the first", "document.head.insertBefore(s2, document.head.firstChild)", false},
+        {"insertRule", "s2.sheet.insertRule('#t { color: rgb(4, 0, 0) !important }', 0)", false},
+        {"deleteRule", "s2.sheet.deleteRule(0)", false},
+        {"taken out", "s2.remove()", false},
+        {"innerHTML with one in it", "box2.innerHTML = '<div><style>#t { color: rgb(5, 0, 0) !important }</style></div>'", false},
+        {"innerHTML without", "box2.innerHTML = '<i>x</i>'", false},
+        {"adopted", "cs = new CSSStyleSheet(); cs.replaceSync('#t { color: rgb(6, 0, 0) !important }'); document.adoptedStyleSheets = [cs]", false},
+        {"the adopted one changed", "cs.replaceSync('#t { color: rgb(7, 0, 0) !important }')", false},
+        {"a shadow tree's <style> changed", "root.querySelector('style').textContent = '.a { color: rgb(8, 0, 0) }'", false},
+        {"a shadow tree's adopted", "cs2 = new CSSStyleSheet(); cs2.replaceSync('.a { color: rgb(9, 0, 0) !important }'); root.adoptedStyleSheets = [cs2]", false},
+        {"another shadow tree", "h2 = document.createElement('div'); box2.appendChild(h2); h2.attachShadow({ mode: 'open' }).innerHTML = '<style>:host { color: red }</style>'", false},
+        {"and that taken out", "h2.remove()", false},
+        {"a class at the end", "inner.className = 'a b'; t.className = 'a'", true},
+    };
+    std::string list;
+    for (const Step& st : steps) list += std::string("() => { ") + st.script + " },\n";
+    Page p(R"(<!doctype html><head><style>.a { font-size: 21px } .b { font-size: 22px } .c { font-size: 23px } p { width: 5px }</style></head>
+        <body><div id=box><p id=t>t</p></div><div id=box2></div><div id=host></div><script>
+        const t = document.getElementById('t'), box = document.getElementById('box'), box2 = document.getElementById('box2');
+        const root = document.getElementById('host').attachShadow({ mode: 'open' });
+        root.innerHTML = '<style>.a { color: rgb(0, 9, 0) } .b { font-size: 31px }</style><span id=inner>x</span>';
+        const inner = root.getElementById('inner'); let s2, cs, cs2, h2;
+        const steps = [)" + list + R"(];
+        const next = () => { steps.shift()(); console.log('step'); if (steps.length) requestAnimationFrame(next); };
+        requestAnimationFrame(next);
+        </script>)");
+    const css::MediaContext media{800, 600};
+    std::vector<const Node*> a, b;
+    const auto settle = [&] {
+        bool sheets = false;
+        (void)p.script->takeDirty();
+        (void)p.script->takeChanges(a, b, &sheets);
+    };
+    const Node* t = byId(p, "t");
+    const Node* inner = nullptr;
+    for (const Node* n : byId(p, "host")->shadow_root->children)
+        if (n->attr("id")) inner = n;
+    ASSERT_TRUE(t && inner);
+    auto styles = std::make_unique<StyledDocument>(*p.doc, media);
+    settle();
+    size_t k = 0;
+    for (int i = 0; i < 400 && k < steps.size(); ++i) {
+        p.script->tick();
+        if (static_cast<size_t>(std::count(p.console.begin(), p.console.end(), '\n')) == k) continue;   // (not its next step yet)
+        const Step& st = steps[k++];
+        EXPECT_TRUE(p.script->dirty()) << st.name;
+        EXPECT_EQ(p.script->sameSheets(), st.same) << st.name;
+        auto fresh = std::make_unique<StyledDocument>(*p.doc, media);
+        for (const Node* n : {t, inner}) {
+            const auto chain = StyledDocument::chainOf(n, *p.doc, media, {}, {}, nullptr, styles.get(), false, nullptr, p.script->sameSheets());
+            ASSERT_TRUE(chain && chain->styleOf(n) && fresh->styleOf(n)) << st.name;
+            EXPECT_EQ(chain->styleOf(n)->color, fresh->styleOf(n)->color) << st.name << (n == t ? "" : ", in the shadow tree");
+            EXPECT_EQ(chain->styleOf(n)->font_size, fresh->styleOf(n)->font_size) << st.name << (n == t ? "" : ", in the shadow tree");
+            EXPECT_EQ(chain->styleOf(n)->width.px, fresh->styleOf(n)->width.px) << st.name;
+        }
+        styles = std::move(fresh);
+        settle();
+    }
+    EXPECT_EQ(k, steps.size()) << p.console;
 }
 
 TEST(Script, DragsAndWheelsAreToldAsTheyAre) {

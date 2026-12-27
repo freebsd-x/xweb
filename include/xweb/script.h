@@ -315,6 +315,8 @@ public:
     bool takeChanges(std::vector<const Node*>& style_attributes, std::vector<const Node*>& attributes, bool* sheets = nullptr);
     // As takeChanges would, leaving them: null if anything else has.
     [[nodiscard]] const std::vector<const Node*>* onlyStyleAttributes() const;
+    // No style sheet put in, taken out or changed since the changes were last taken.
+    [[nodiscard]] bool sameSheets() const;
     // The elements changed in since the changes were last taken (their attributes, the text
     // right in them, which elements are in them), when that's all that has changed.
     // A blob: URL's bytes and MIME type, if the page made one of a Blob it hasn't revoked

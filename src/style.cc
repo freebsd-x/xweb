@@ -2775,29 +2775,18 @@ class StyleResolver : Notes {
         std::string url;
         bool to_ua;
     };
+    struct ShadowRules;
+    using ShadowScopes = std::unordered_map<const Node*, std::unique_ptr<Scope>>;
 public:
-    StyleResolver(const Document& doc, StyledDocument& out, const StyledDocument::SheetLoader& loader, const StyledDocument* previous)
+    // `same_sheets`: no style sheet has changed since `previous` was styled, whatever else
+    // has: the rules are its, not looked for in the page again.
+    StyleResolver(const Document& doc, StyledDocument& out, const StyledDocument::SheetLoader& loader, const StyledDocument* previous,
+                  bool same_sheets = false)
         : doc_(doc), out_(out), loader_(loader) {
         lengths_.ch_asked = &out.asks_fonts_;
         lengths_.viewport_w = out.media_.width;
         lengths_.viewport_h = out.media_.height;
-        // Which sheets apply, in order, first; their rules indexed only if that's not
-        // the same as last time (a script asking for layout again and again).
-        recording_ = true;
-        to_ua_ = true;
-        addSheet(detail::kUserAgentStyle, Origin::UserAgent, 0);
-        if (doc.quirks) addSheet(detail::kQuirksStyle, Origin::UserAgent, 0);
-        // What's for browsers without scripts isn't shown where they run.
-        if (doc.scripting) addSheet("noscript { display: none }", Origin::UserAgent, 0);
-        addSheet("::placeholder { color: #757575 }", Origin::UserAgent, 0);
-        // A modal dialog's backdrop: the viewport, just under it in the top layer.
-        addSheet("::backdrop { display: block; position: fixed; inset: 0; z-index: 2147483647 } dialog::backdrop { background: rgba(0, 0, 0, 0.1) } :fullscreen::backdrop { background: black }", Origin::UserAgent, 0);
-        to_ua_ = false;
-        collectSheets(doc_.root());
-        for (const auto& css : doc_.root()->adopted_css) addSheet(css, Origin::Author);   // document.adoptedStyleSheets
-        recording_ = false;
-        useIndex(previous ? static_cast<const Cached*>(previous->index_kept_.get()) : nullptr, previous);
-        collectShadowScopes();
+        if (!same_sheets || !previous || !takeGathered(*previous)) gather(previous);
         out_.has_hosts_ = !hosts_.empty();
         out_.asks_style_ = style_selector_;
         // Styles kept from the last time only with the same rules (and not too many
@@ -2823,6 +2812,65 @@ public:
             out_.asks_fonts_ = previous->asks_fonts_;
             keepGenerations(*previous);
         }
+    }
+
+    // Which sheets apply, in order, first; their rules indexed only if that's not the
+    // same as last time (a script asking for layout again and again).
+    void gather(const StyledDocument* previous) {
+        recording_ = true;
+        to_ua_ = true;
+        addSheet(detail::kUserAgentStyle, Origin::UserAgent, 0);
+        if (doc_.quirks) addSheet(detail::kQuirksStyle, Origin::UserAgent, 0);
+        // What's for browsers without scripts isn't shown where they run.
+        if (doc_.scripting) addSheet("noscript { display: none }", Origin::UserAgent, 0);
+        addSheet("::placeholder { color: #757575 }", Origin::UserAgent, 0);
+        // A modal dialog's backdrop: the viewport, just under it in the top layer.
+        addSheet("::backdrop { display: block; position: fixed; inset: 0; z-index: 2147483647 } dialog::backdrop { background: rgba(0, 0, 0, 0.1) } :fullscreen::backdrop { background: black }", Origin::UserAgent, 0);
+        to_ua_ = false;
+        collectSheets(doc_.root());
+        for (const auto& css : doc_.root()->adopted_css) addSheet(css, Origin::Author);   // document.adoptedStyleSheets
+        recording_ = false;
+        useIndex(previous ? static_cast<const Cached*>(previous->index_kept_.get()) : nullptr, previous);
+        collectShadowScopes();
+        auto kept = std::make_shared<Gathered>();
+        kept->index = index_kept_;
+        kept->notes = *this;
+        kept->fonts = out_.font_faces_;
+        kept->order = order_;
+        kept->hosts = hosts_;
+        kept->scopes = shadow_scopes_;
+        kept->shadow_rules = shadow_rules_;
+        kept->print = out_.media_.print;
+        out_.gathered_ = std::move(kept);
+    }
+
+    // What gather makes, kept with the styles made by it.
+    struct Gathered {
+        std::shared_ptr<const void> index;
+        Notes notes;
+        std::vector<WebFontFace> fonts;
+        size_t order = 0;
+        std::vector<const Node*> hosts;
+        std::shared_ptr<ShadowScopes> scopes;   // (not changed any more)
+        std::vector<std::shared_ptr<const ShadowRules>> shadow_rules;
+        bool print = false;
+    };
+    // False: it was styled for another viewport (or by nothing gathered).
+    bool takeGathered(const StyledDocument& previous) {
+        const auto* g = static_cast<const Gathered*>(previous.gathered_.get());
+        if (!g || previous.media_.width != out_.media_.width || previous.media_.height != out_.media_.height || g->print != out_.media_.print) return false;
+        const auto* index = static_cast<const Cached*>(g->index.get());
+        index_kept_ = g->index;
+        ua_p_ = index->ua.get();
+        doc_p_ = index->doc.get();
+        order_ = g->order;
+        static_cast<Notes&>(*this) = g->notes;
+        out_.font_faces_ = g->fonts;
+        hosts_ = g->hosts;
+        shadow_scopes_ = g->scopes;
+        shadow_rules_ = g->shadow_rules;
+        out_.gathered_ = previous.gathered_;
+        return true;
     }
 
     // What useIndex makes and keeps.
@@ -3074,6 +3122,7 @@ public:
         static_cast<Notes&>(*this) = index->notes;
         out_.index_id_ = previous.index_id_;
         out_.index_kept_ = previous.index_kept_;
+        out_.gathered_ = previous.gathered_;
         out_.reusable_ = true;
         out_.uses_has_ = uses_has_ || previous.uses_has_;
         out_.font_faces_ = previous.font_faces_;
@@ -3920,7 +3969,7 @@ private:
                     if (out_.font_faces_.size() < kMaxFontFaces) out_.font_faces_.push_back(f);
             }
             scope->rules = made->rules;
-            shadow_scopes_[n->shadow_root] = std::move(scope);
+            (*shadow_scopes_)[n->shadow_root] = std::move(scope);
         }
         uses_.clear();
     }
@@ -3985,8 +4034,8 @@ private:
 
     const Scope* scopeFor(const Node* el) const {
         if (const Node* root = el->containingShadowRoot()) {
-            const auto it = shadow_scopes_.find(root);
-            if (it != shadow_scopes_.end()) return it->second.get();
+            const auto it = shadow_scopes_->find(root);
+            if (it != shadow_scopes_->end()) return it->second.get();
         }
         return doc_p_;
     }
@@ -6872,8 +6921,8 @@ private:
         collect(el, scope->rules->normal, matched);
         // A host's own :host rules, below the rules of the tree it's in.
         if (el->shadow_root) {
-            const auto it = shadow_scopes_.find(el->shadow_root);
-            if (it != shadow_scopes_.end()) {
+            const auto it = shadow_scopes_->find(el->shadow_root);
+            if (it != shadow_scopes_->end()) {
                 host_context_ = el;
                 fuel_ = kSelectorFuel;
                 std::vector<MatchedDecl> host_matched;
@@ -8450,8 +8499,8 @@ private:
                 met_host_ = true;   // (restyle says no: what's in it is the whole page's to style)
                 return;
             }
-            const auto it = shadow_scopes_.find(el->shadow_root);
-            const Scope* inner = it == shadow_scopes_.end() ? scope : it->second.get();
+            const auto it = shadow_scopes_->find(el->shadow_root);
+            const Scope* inner = it == shadow_scopes_->end() ? scope : it->second.get();
             for (const Node* c : el->shadow_root->children)
                 if (c->isElement()) walk(c, s, depth + 1, inner, nullptr, children_key, key);
             return;
@@ -8561,7 +8610,7 @@ private:
     const Scope* doc_p_ = nullptr;
     ScopeRules* target_ = nullptr;   // where applySheet puts rules
     const Node* target_host_ = nullptr;   // the host, of a shadow tree's
-    std::unordered_map<const Node*, std::unique_ptr<Scope>> shadow_scopes_;   // by shadow root
+    std::shared_ptr<ShadowScopes> shadow_scopes_ = std::make_shared<ShadowScopes>();   // by shadow root
     std::vector<std::shared_ptr<const ShadowRules>> shadow_rules_;   // those those have
     std::unordered_set<const ShadowRules*> notes_added_;
     bool in_host_arg_ = false;   // matching what's in :host(...)
@@ -8830,11 +8879,13 @@ std::unique_ptr<StyledDocument> StyledDocument::withSheets(const std::vector<con
 std::unique_ptr<StyledDocument> StyledDocument::chainOf(const Node* target, const Document& doc, css::MediaContext media,
                                                         const SheetLoader& loader, const ChMeasure& measure_ch, const FormState* forms,
                                                         const StyledDocument* previous, bool same_rules,
-                                                        const std::vector<const Node*>* changed_style_attributes) {
+                                                        const std::vector<const Node*>* changed_style_attributes, bool same_sheets) {
     std::unique_ptr<StyledDocument> out(new StyledDocument(media, measure_ch, forms));
     std::optional<StyleResolver> resolver;
+    // (XWEB_NO_KEPT_SHEETS=1: looked for each time, for telling whether a wrong style comes of it.)
+    static const bool no_kept = std::getenv("XWEB_NO_KEPT_SHEETS") != nullptr;
     if (same_rules && previous && StyleResolver::canStyleAgain(*previous, *out)) resolver.emplace(doc, *out, loader, *previous, StyleResolver::Again{false});
-    else resolver.emplace(doc, *out, loader, previous);
+    else resolver.emplace(doc, *out, loader, previous, same_sheets && !no_kept);
     if (!resolver->runChain(target, same_rules ? changed_style_attributes : nullptr)) {
         // It isn't shown: no style, as styling the whole page would give it none.
         out->styles_.erase(target);

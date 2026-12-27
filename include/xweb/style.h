@@ -544,11 +544,13 @@ public:
     // `previous` as that does): for one element's style, in a fraction of the time. It has
     // none if it isn't shown. `same_rules`: nothing but style attributes has changed since,
     // of `changed_style_attributes` if given: the ancestors above the first of those are as
-    // they were in `previous`, and taken from it unmatched.
+    // they were in `previous`, and taken from it unmatched. `same_sheets`: no style sheet has
+    // changed since, whatever else has: the rules are `previous`'s.
     [[nodiscard]] static std::unique_ptr<StyledDocument> chainOf(const Node* target, const Document& doc, css::MediaContext media,
                                                                  const SheetLoader& loader, const ChMeasure& measure_ch,
                                                                  const class FormState* forms, const StyledDocument* previous, bool same_rules = false,
-                                                                 const std::vector<const Node*>* changed_style_attributes = nullptr);
+                                                                 const std::vector<const Node*>* changed_style_attributes = nullptr,
+                                                                 bool same_sheets = false);
 
     // Nullptr for anything that has no box-generating style (or is too deep).
     [[nodiscard]] const ComputedStyle* styleOf(const Node* element) const;
@@ -638,6 +640,7 @@ private:
     std::unordered_map<const Node*, uint64_t> has_prints_;
     uint64_t index_id_ = 0;   // its rules' lineage (StyleResolver::Cached)
     std::shared_ptr<const void> index_kept_;
+    std::shared_ptr<const void> gathered_;   // the rules and where they came from (StyleResolver::Gathered)
     std::shared_ptr<void> under_;   // what's in each element, for the next restyle in part (StyleResolver::under)
     bool reusable_ = false;
     bool uses_has_ = true;   // (till known not to)

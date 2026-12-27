@@ -3285,7 +3285,8 @@ private:
                                                   [this](const web::ComputedStyle& s) { return web::chWidth(measurer_, s); },
                                                   &page_->forms, previous,
                                                   !styles_other_ && page_->script && page_->script->onlyStyleAttributes(),
-                                                  !styles_other_ && page_->script ? page_->script->onlyStyleAttributes() : nullptr);
+                                                  !styles_other_ && page_->script ? page_->script->onlyStyleAttributes() : nullptr,
+                                                  !styles_other_ && page_->script && page_->script->sameSheets());
         if (!missing.empty()) return false;
         // What starts moving does so from its style as it's asked for now: styled whole.
         if (animates()) {

@@ -393,14 +393,14 @@ struct PageScript::Impl {
                 (child->children.empty() || child->children[0]->type == NodeType::Text)) {
                 if (debug()) std::fprintf(stderr, "[dirty] sheet <%s> in <%s>\n", child->name.c_str(), parent->name.c_str());
                 sheets = true;
+                ++changes;
+                set = true;   // (out of the <head>, too: it was styled again only with the next change)
                 // Into the <head>: nothing there's shown, so the sheet itself is what changed
                 // (a :has() above it is found from it); the head's, with a selector looking
                 // at siblings, had all the body after it styled again.
                 const bool head = parent->name == "head" && parent->parent && parent->parent->name == "html";
                 if (!head) attribute(parent);
                 else if (child->parent == parent && !other) {
-                    ++changes;
-                    set = true;
                     if (attributes.size() >= 4096) other = true;
                     else attributes.push_back(child);
                 }
