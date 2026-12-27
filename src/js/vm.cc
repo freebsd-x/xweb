@@ -2447,6 +2447,11 @@ constexpr uint32_t kJitHeat = 2000, kJitCallHeat = 20;
 constexpr uint32_t kJitMisses = 64, kJitRecompiles = 4, kJitWrongs = 4;   // (jitMissed)
 constexpr uint32_t kInlineNotes = 16384, kInlineRecompiles = 4;   // (VmCode::inline_notes)
 constexpr int32_t kJitFuel = 1000;
+// Compiling takes as long as the function is, so a big one is to earn it: a loop turn
+// each so many words before it's compiled, a call each so many before it's compiled again
+// with what it calls in it. (youtube.com's player is one function of 307,000 words that
+// runs once: it was compiled five times, 0.16 s, for its first loops and helpers.)
+constexpr size_t kWordsATurn = 2, kWordsACall = 16;
 constexpr uint32_t kPureRegs = 16;   // (VmCode::pure)
 
 bool vmProfiling();
@@ -2670,6 +2675,7 @@ const jit::Code* compileJit(VmCode& code);
     noteCall(code, pc, f->code->info);
     if (!code.jit_tried) return;
     if (!callee.light || !callee.jit || code.inline_recompiles >= kInlineRecompiles) return;
+    if (kInlineNotes - code.inline_notes < code.ops.size() / kWordsACall && !jit::eager()) return;   // (not called enough yet, for its size)
     if ((code.ops[pc] == OpNew || callee.ops.size() > jit::kInlineWords || callee.nregs > jit::kInlineRegs) && !(jitLayout().direct.known && callee.nregs <= jit::kDirectRegs)) return;
     const auto it = code.calls_seen.find(pc);
     if (it == code.calls_seen.end() || !it->second) return;
@@ -2680,7 +2686,7 @@ const jit::Code* compileJit(VmCode& code);
 
 [[gnu::noinline]] const jit::Code* warm(VmCode& code, uint32_t by) {
     if (code.jit_tried) return nullptr;
-    if ((code.heat += by) < kJitHeat && !jit::eager()) return nullptr;
+    if ((code.heat += by) < std::max<size_t>(kJitHeat, code.ops.size() / kWordsATurn) && !jit::eager()) return nullptr;
     code.jit_tried = true;
     return compileJit(code);
 }
