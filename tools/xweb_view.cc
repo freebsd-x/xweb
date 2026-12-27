@@ -9621,6 +9621,8 @@ int webViewMain(int argc, char** argv) {
     address->setPadding(6);
     address->setOnSubmit([](const std::string& text) {
         const int picked = browser.suggestion();
+        // The page has the keyboard from here on, as in other browsers: Tab goes to its first link.
+        if (const auto page = g_page_element.lock()) XApplication::requestFocus(page);
         browser.go(picked >= 0 && static_cast<size_t>(picked) < browser.suggestions().size()
                        ? browser.suggestions()[static_cast<size_t>(picked)].url : text);
     });
