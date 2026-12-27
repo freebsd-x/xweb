@@ -423,6 +423,22 @@ public:
             }
             for (const auto& [j, d] : l.releases) {
                 a_.bind(j, a_.pos());
+                if (layout_.strings) {
+                    // (Not its last holder, as a rule: one fewer, and nothing in machine
+                    // registers lost. 11st.co.kr's loop over a string's characters let go of
+                    // the string in each turn, by a call, and loaded seven of them again.)
+                    payload(RDX);
+                    a_.test64(RDX, RDX);
+                    const size_t none = a_.jcc(E);
+                    a_.cmpMem32Imm8(RDX, 0, 1);
+                    const size_t last = a_.jcc(E);
+                    a_.subMem32Imm8(RDX, 0, 1);
+                    a_.bind(none, a_.pos());
+                    a_.movImm(RAX, kUndefined);
+                    a_.store(RBX, reg(d), RAX);
+                    a_.bind(a_.jmp(), static_cast<size_t>(at[l.pc]));
+                    a_.bind(last, a_.pos());
+                }
                 write_pending();
                 a_.lea(RDI, RBX, reg(d));
                 a_.movImm(RAX, reinterpret_cast<uint64_t>(&releaseRegister));
