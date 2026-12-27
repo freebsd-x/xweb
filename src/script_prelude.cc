@@ -1625,89 +1625,99 @@ const char* const kScriptPrelude = R"JS(
   // getSelection(): what the user selected of the page's text, or a script did (which is then
   // selected on the page too, where there's text in it).
   if (typeof global.getSelection !== 'function') {
-    let at = null, range = null;       // [anchor, offset, focus, offset]; and a Range of it, once asked for
-    let seen = null;                   // what the browser had when `at` was last its own, or told to it
+    // Each document's: { doc; at: [anchor, offset, focus, offset]; range: a Range of that, once
+    // asked for; seen: what the browser had when `at` was last its own, or told to it }.
+    const states = new WeakMap(), selections = new WeakMap();
     const same = (p, q) => p === q || !!p && !!q && p[0] === q[0] && p[1] === q[1] && p[2] === q[2] && p[3] === q[3];
-    const now = () => {
-      const q = pageSelection();
-      if (q !== undefined && !same(q, seen)) { seen = q; at = q && q.slice(0, 4); range = null; }
-      return at;
+    const now = (sel) => {
+      const st = states.get(sel), q = pageSelection(st.doc);
+      if (q !== undefined && !same(q, st.seen)) { st.seen = q; st.at = q && q.slice(0, 4); st.range = null; }
+      return st.at;
     };
     const ordered = (p) => (comparePlaces(p[0], p[1], p[2], p[3]) > 0 ? [p[2], p[3], p[0], p[1]] : p);
     const rangeOf = (p) => { const r = document.createRange(), [a, ao, b, bo] = ordered(p); r.setStart(a, ao); r.setEnd(b, bo); return r; };
-    const set = (p, own = null) => {
+    const set = (sel, p, own = null) => {
+      const st = states.get(sel), doc = st.doc;
       if (p) {
         for (const i of [0, 2]) {
           p[i + 1] >>>= 0;
           if (p[i + 1] > lengthOf(p[i])) throw new DOMException('The offset ' + p[i + 1] + " is larger than the node's length.", 'IndexSizeError');
         }
-        if (!document.contains(p[0]) || !document.contains(p[2])) return;
+        if (!doc.contains(p[0]) || !doc.contains(p[2])) return;
       }
-      at = p;
-      range = own;
+      st.at = p;
+      st.range = own;
       const texts = p ? rangeTexts(rangeOf(p)) : [];
       if (texts.length) {
         const [a, from] = texts[0], [b, , to] = texts[texts.length - 1];
-        if (comparePlaces(p[0], p[1], p[2], p[3]) > 0) selectPage(b, to, a, from); else selectPage(a, from, b, to);
+        if (comparePlaces(p[0], p[1], p[2], p[3]) > 0) selectPage(doc, b, to, a, from); else selectPage(doc, a, from, b, to);
       } else {
-        selectPage();
+        selectPage(doc);
       }
-      seen = pageSelection() ?? null;
+      st.seen = pageSelection(doc) ?? null;
     };
     class Selection {
-      constructor(key) { if (key !== Selection) throw new TypeError('Illegal constructor'); }
-      get rangeCount() { return now() ? 1 : 0; }
-      get isCollapsed() { const p = now(); return !p || p[0] === p[2] && p[1] === p[3]; }
-      get type() { return !now() ? 'None' : this.isCollapsed ? 'Caret' : 'Range'; }
-      get anchorNode() { return now()?.[0] ?? null; }
-      get anchorOffset() { return now()?.[1] ?? 0; }
-      get focusNode() { return now()?.[2] ?? null; }
-      get focusOffset() { return now()?.[3] ?? 0; }
-      get direction() { const p = now(), c = p ? comparePlaces(p[0], p[1], p[2], p[3]) : 0; return c < 0 ? 'forward' : c > 0 ? 'backward' : 'none'; }
-      getRangeAt(i) {
-        const p = now();
-        if (!p || i >>> 0 !== 0) throw new DOMException('no range at ' + i, 'IndexSizeError');
-        return range || (range = rangeOf(p));
+      constructor(key, doc) {
+        if (key !== states) throw new TypeError('Illegal constructor');
+        states.set(this, { doc, at: null, range: null, seen: null });
       }
-      addRange(r) { if (!now()) set([r.startContainer, r.startOffset, r.endContainer, r.endOffset], r); }
-      removeRange(r) { if (now() && range === r) set(null); else throw new DOMException("The range isn't the selection's.", 'NotFoundError'); }
-      removeAllRanges() { now(); set(null); }
+      get rangeCount() { return now(this) ? 1 : 0; }
+      get isCollapsed() { const p = now(this); return !p || p[0] === p[2] && p[1] === p[3]; }
+      get type() { return !now(this) ? 'None' : this.isCollapsed ? 'Caret' : 'Range'; }
+      get anchorNode() { return now(this)?.[0] ?? null; }
+      get anchorOffset() { return now(this)?.[1] ?? 0; }
+      get focusNode() { return now(this)?.[2] ?? null; }
+      get focusOffset() { return now(this)?.[3] ?? 0; }
+      get direction() { const p = now(this), c = p ? comparePlaces(p[0], p[1], p[2], p[3]) : 0; return c < 0 ? 'forward' : c > 0 ? 'backward' : 'none'; }
+      getRangeAt(i) {
+        const p = now(this);
+        if (!p || i >>> 0 !== 0) throw new DOMException('no range at ' + i, 'IndexSizeError');
+        const st = states.get(this);
+        return st.range || (st.range = rangeOf(p));
+      }
+      addRange(r) { if (!now(this)) set(this, [r.startContainer, r.startOffset, r.endContainer, r.endOffset], r); }
+      removeRange(r) { if (now(this) && states.get(this).range === r) set(this, null); else throw new DOMException("The range isn't the selection's.", 'NotFoundError'); }
+      removeAllRanges() { now(this); set(this, null); }
       empty() { this.removeAllRanges(); }
-      collapse(node, offset = 0) { now(); set(node ? [node, offset, node, offset] : null); }
+      collapse(node, offset = 0) { now(this); set(this, node ? [node, offset, node, offset] : null); }
       setPosition(node, offset) { this.collapse(node, offset); }
       collapseToStart() { this._end(0); }
       collapseToEnd() { this._end(2); }
       _end(i) {
-        const p = now();
+        const p = now(this);
         if (!p) throw new DOMException('Nothing is selected.', 'InvalidStateError');
         const o = ordered(p);
-        set([o[i], o[i + 1], o[i], o[i + 1]]);
+        set(this, [o[i], o[i + 1], o[i], o[i + 1]]);
       }
       extend(node, offset = 0) {
-        const p = now();
+        const p = now(this);
         if (!p) throw new DOMException('Nothing is selected.', 'InvalidStateError');
-        set([p[0], p[1], node, offset]);
+        set(this, [p[0], p[1], node, offset]);
       }
-      selectAllChildren(node) { now(); set([node, 0, node, node.childNodes.length]); }
-      setBaseAndExtent(a, ao, f, fo) { now(); set([a, ao, f, fo]); }
+      selectAllChildren(node) { now(this); set(this, [node, 0, node, node.childNodes.length]); }
+      setBaseAndExtent(a, ao, f, fo) { now(this); set(this, [a, ao, f, fo]); }
       deleteFromDocument() {} modify() {}
       containsNode(node, partly = false) {
-        const p = now();
+        const p = now(this);
         if (!p || !node.parentNode) return false;
         const [a, ao, b, bo] = ordered(p), up = node.parentNode, i = Array.prototype.indexOf.call(up.childNodes, node);
         return partly ? comparePlaces(up, i + 1, a, ao) > 0 && comparePlaces(up, i, b, bo) < 0 : comparePlaces(up, i, a, ao) >= 0 && comparePlaces(up, i + 1, b, bo) <= 0;
       }
       toString() {
-        const p = now(), q = pageSelection();
+        const p = now(this), q = pageSelection(states.get(this).doc);
         return q ? q[4] : q === undefined && p ? rangeOf(p).toString() : '';
       }
     }
     for (const name of ['_end']) Object.defineProperty(Selection.prototype, name, { enumerable: false });
-    const selection = new Selection(Selection);
+    const selectionOf = (doc) => {
+      let sel = selections.get(doc);
+      if (!sel) selections.set(doc, sel = new Selection(states, doc));
+      return sel;
+    };
     Object.defineProperty(global, 'Selection', { value: Selection, writable: true, configurable: true });
-    Object.defineProperty(global, 'getSelection', { value: function getSelection() { return selection; }, writable: true, configurable: true });
+    Object.defineProperty(global, 'getSelection', { value: function getSelection() { return selectionOf(document); }, writable: true, configurable: true });
     if (typeof Document === 'function' && !Document.prototype.getSelection)
-      Object.defineProperty(Document.prototype, 'getSelection', { value: function getSelection() { return selection; }, writable: true, configurable: true });
+      Object.defineProperty(Document.prototype, 'getSelection', { value: function getSelection() { return selectionOf(this); }, writable: true, configurable: true });
   }
 
   // Text.splitText (Svelte's hydration splits text nodes: news.daum.net).
@@ -2492,6 +2502,7 @@ const char* const kScriptPrelude = R"JS(
             get frames() { return w; }, get self() { return w; }, get window() { return w; }, get globalThis() { return w; }, length: 0,
             get location() { return frameLocation(frame); }, set location(v) { frameLocation(frame).assign(v); },
             get document() { return frameDocument(frame); },
+            getSelection() { return frameDocument(frame)?.getSelection() ?? null; },
             get innerWidth() { return frame.clientWidth; }, get innerHeight() { return frame.clientHeight; },
             get frameElement() { return frame; },
           };

@@ -1440,8 +1440,14 @@ struct PageScript::Impl {
     void selectionMoved(const Node* field);
     std::unordered_map<const Node*, FormState::Selection> told_selections;
     std::vector<const Node*> selection_news;
-    std::optional<Host::PageSelection> pageSelection() const;   // (if it's all in this document)
+    // (If it's all in one document, and that's `root`'s, if given.)
+    std::optional<Host::PageSelection> pageSelection(const Node* root = nullptr) const;
+    static const Node* rootOf(const Node* n) {
+        while (n->parent || n->shadow_host) n = n->parent ? n->parent : n->shadow_host;
+        return n;
+    }
     std::optional<Host::PageSelection> told_page_selection;
+    const Node* told_page_root = nullptr;
     bool page_selection_news = false;
     void firePopState();
     void fireHashChange(const std::string& from, const std::string& to);

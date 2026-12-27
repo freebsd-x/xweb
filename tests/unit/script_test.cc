@@ -52,7 +52,7 @@ struct Page {
         // A pretend text layout: every text node one line 100px wide at (10, 20).
         host.text_rects = [](const Node*) { return std::vector<ElementRect>{ElementRect{10, 20, 100, 16}}; };
         host.page_selection = [this] { return selected; };
-        host.select_page = [this](const PageScript::Host::PageSelection* s) {
+        host.select_page = [this](const Node*, const PageScript::Host::PageSelection* s) {
             selected = s ? std::optional(*s) : std::nullopt;
             if (selected) selected->text = "as drawn";
         };
@@ -382,6 +382,35 @@ TEST(Interfaces, TextSelectedOnThePage) {
               "log:None 0 \"\" undefined 0 undefined 0 none\n"
               "log:IndexSizeError\n");
     EXPECT_FALSE(p.selected);
+}
+
+// A blank frame's document is the page's scripts' too, and has a selection of its own.
+TEST(Interfaces, TextSelectedInABlankFrame) {
+    Page p("<body><p id=a>out</p><iframe id=f></iframe><script>const d = f.contentDocument, w = f.contentWindow; d.body.innerHTML = '<p>in it</p>';"
+           "const show = (n, s) => console.log(n, s.type, JSON.stringify(String(s)), s.anchorOffset, s.focusOffset);"
+           "document.addEventListener('selectionchange', () => show('page', getSelection()));"
+           "d.addEventListener('selectionchange', () => show('frame', w.getSelection()));"
+           "console.log(w.getSelection() === d.getSelection(), getSelection() === document.getSelection(), d.getSelection() === getSelection());"
+           "a.onclick = () => w.getSelection().selectAllChildren(d.body.firstChild);</script>");
+    const auto told = [&] {
+        for (int i = 0; i < 3; ++i) p.script->tick(true);
+        return std::exchange(p.console, {});
+    };
+    EXPECT_EQ(told(), "log:true true false\n");
+    const Node* out = p.byId("a")->children[0];
+    p.selected = PageScript::Host::PageSelection{out, 0, out, 2, "ou"};
+    p.script->pageSelectionMoved();
+    EXPECT_EQ(told(), "log:page Range \"ou\" 0 2\n");
+    // In the frame now: the page has nothing selected, and each is told.
+    p.script->click(p.byId("a"), 0, 0);
+    ASSERT_TRUE(p.selected);
+    EXPECT_EQ(p.selected->anchor->data, "in it");
+    EXPECT_EQ(p.selected->focus_at, 5u);
+    p.script->pageSelectionMoved();
+    EXPECT_EQ(told(), "log:page None \"\" 0 0\nlog:frame Range \"as drawn\" 0 1\n");
+    p.selected.reset();
+    p.script->pageSelectionMoved();
+    EXPECT_EQ(told(), "log:frame None \"\" 0 0\n");
 }
 
 TEST(Interfaces, AttributeNodesAreLive) {

@@ -727,11 +727,12 @@ void PageScript::Impl::installElement() {
         }
         return Value::object(rt.newArray(std::move(out)));
     });
-    // __xwebPageSelection(): [anchor, offset, focus, offset, text], null when nothing's selected,
+    // __xwebPageSelection(document): [anchor, offset, focus, offset, text], null when nothing's selected,
     // undefined when nobody knows. A place in a shadow tree is its host's, from outside.
-    method(rt.global(), u"__xwebPageSelection", 0, [self](Runtime& rt, const Value&, Args) {
+    method(rt.global(), u"__xwebPageSelection", 1, [self](Runtime& rt, const Value&, Args a) {
         if (!self->host.page_selection) return Value::undefined();
-        const auto s = self->pageSelection();
+        const Node* root = arg(a, 0).isObject() ? self->node(arg(a, 0)) : nullptr;
+        const auto s = self->pageSelection(root ? root : self->doc.root());
         if (!s) return Value::null();
         const auto place = [&](const Node* n, size_t at) -> std::pair<Value, Value> {
             if (n->containingShadowRoot()) {
@@ -745,25 +746,27 @@ void PageScript::Impl::installElement() {
             }
             return {self->wrap(const_cast<Node*>(n)), Value::number(static_cast<double>(js::utf16(n->data.substr(0, at)).size()))};
         };
-        const auto [a, ao] = place(s->anchor, s->anchor_at);
-        const auto [f, fo] = place(s->focus, s->focus_at);
-        return Value::object(rt.newArray({a, ao, f, fo, Value::string(js::utf16(s->text))}));
+        const auto [from, from_at] = place(s->anchor, s->anchor_at);
+        const auto [to, to_at] = place(s->focus, s->focus_at);
+        return Value::object(rt.newArray({from, from_at, to, to_at, Value::string(js::utf16(s->text))}));
     });
-    // __xwebSelectPage(text node, offset, text node, offset), or with none: nothing.
-    method(rt.global(), u"__xwebSelectPage", 4, [self](Runtime& rt, const Value&, Args a) {
+    // __xwebSelectPage(document, text node, offset, text node, offset), or with none: nothing.
+    method(rt.global(), u"__xwebSelectPage", 5, [self](Runtime& rt, const Value&, Args a) {
         if (!self->host.select_page) return Value::undefined();
         PageScript::Host::PageSelection s;
+        const Node* root = arg(a, 0).isObject() ? self->node(arg(a, 0)) : nullptr;
+        if (!root) return Value::undefined();
         const auto place = [&](size_t i, const Node*& n, size_t& at) {
             n = arg(a, i).isObject() ? self->node(arg(a, i)) : nullptr;
-            if (!n || n->type != NodeType::Text || !self->inDocument(n)) return false;
+            if (!n || n->type != NodeType::Text || rootOf(n) != root) return false;
             const std::u16string wide = js::utf16(n->data);
             size_t u = static_cast<size_t>(std::clamp(rt.toIntegerOrInfinity(arg(a, i + 1)), 0.0, static_cast<double>(wide.size())));
             if (u > 0 && u < wide.size() && wide[u] >= 0xDC00 && wide[u] < 0xE000) --u;   // (not inside a pair)
             at = js::utf8(wide.substr(0, u)).size();
             return true;
         };
-        const bool some = place(0, s.anchor, s.anchor_at) && place(2, s.focus, s.focus_at);
-        self->host.select_page(some ? &s : nullptr);
+        const bool some = place(1, s.anchor, s.anchor_at) && place(3, s.focus, s.focus_at);
+        self->host.select_page(root, some ? &s : nullptr);
         return Value::undefined();
     });
     method(p, u"getClientRects", 0, [self](Runtime& rt, const Value& t, Args) {
@@ -2851,9 +2854,9 @@ void PageScript::Impl::selectionMoved(const Node* field) {
         }
     });
 }
-std::optional<PageScript::Host::PageSelection> PageScript::Impl::pageSelection() const {
+std::optional<PageScript::Host::PageSelection> PageScript::Impl::pageSelection(const Node* root) const {
     auto s = host.page_selection ? host.page_selection() : std::nullopt;
-    if (s && !(s->anchor && s->focus && inDocument(s->anchor) && inDocument(s->focus))) s.reset();
+    if (s && !(s->anchor && s->focus && rootOf(s->anchor) == rootOf(s->focus) && (!root || rootOf(s->anchor) == root))) s.reset();
     return s;
 }
 void PageScript::pageSelectionMoved() {
@@ -2863,9 +2866,13 @@ void PageScript::pageSelectionMoved() {
         s.page_selection_news = false;
         auto now = s.pageSelection();
         const auto places = [](const auto& p) { return p ? std::tuple(p->anchor, p->anchor_at, p->focus, p->focus_at) : std::tuple<const Node*, size_t, const Node*, size_t>{}; };
-        const bool moved = places(now) != places(s.told_page_selection);
+        if (places(now) == places(s.told_page_selection)) return;
+        // The document it's in, and the one it was in, if that's another (and still there).
+        Node* const root = const_cast<Node*>(now ? Impl::rootOf(now->anchor) : nullptr);
+        Node* const was = const_cast<Node*>(std::exchange(s.told_page_root, root));
         s.told_page_selection = std::move(now);
-        if (moved) s.fire(s.doc.root(), u"selectionchange", false, false);
+        for (Node* n : {was == root ? nullptr : was, root})
+            if (n && (n == s.doc.root() || s.frameHolding(n))) s.fire(n, u"selectionchange", false, false);
     });
 }
 void PageScript::Impl::firePopState() {

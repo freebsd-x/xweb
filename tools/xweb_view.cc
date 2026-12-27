@@ -2800,7 +2800,12 @@ public:
     }
     // Text that a selection begun in sel_frame_ can have in it: that frame's (or the page's).
     [[nodiscard]] bool inReach(size_t i) const { return selectable(layout_.ops[i]) && frameOfOp(i) == sel_frame_; }
-    [[nodiscard]] const web::Node* selectionFrame() const { return sel_frame_; }
+    // Whether what's selected is for a page's scripts to see: it's in it, or in a blank frame
+    // they filled.
+    [[nodiscard]] bool selectionIsFor(const Page* p) const {
+        const auto f = frames_.find(sel_frame_);
+        return f == frames_.end() ? !sel_frame_ && p == page_.get() : f->second.page && (f->second.page.get() == p || f->second.page->live_in.get() == p);
+    }
     // The frame that has the keys (null: the page), for what's of all of it (Ctrl+A).
     void keysIn(const std::shared_ptr<Page>& frame) { keys_in_ = frame; }
     [[nodiscard]] Page* keysPage() const {
@@ -2916,7 +2921,13 @@ public:
         return out;
     }
     // A script selects (null: nothing).
-    void selectPage(const PageSelection* s, const web::Node* frame = nullptr) {
+    void selectPage(const web::Node* root, const PageSelection* s) {
+        const web::Node* frame = nullptr;
+        if (!page_ || !page_->doc || root != page_->doc->root()) {
+            const std::shared_ptr<Page> in = frameOwning(root);
+            if (!in) return;   // (not shown)
+            frame = frameOf(in.get());
+        }
         if (s || sel_frame_ == frame) clearSelection();   // (none: what's selected elsewhere stays)
         if (!s) return;
         sel_frame_ = frame;
@@ -7166,13 +7177,14 @@ private:
             return node_->textRectsOf(n);
         };
         host.page_selection = [this, raw = page.get()]() -> std::optional<web::PageScript::Host::PageSelection> {
-            if (node_->page() != raw || node_->selectionFrame() || !node_->hasSelection()) return std::nullopt;
+            if (!node_->selectionIsFor(raw) || !node_->hasSelection()) return std::nullopt;
             return node_->pageSelection();
         };
-        host.select_page = [this, raw = page.get()](const web::PageScript::Host::PageSelection* s) {
+        host.select_page = [this, raw = page.get()](const web::Node* root, const web::PageScript::Host::PageSelection* s) {
             if (node_->page() != raw) return;
-            if (s) freshForScript(raw);
-            node_->selectPage(s);
+            if (s && raw->script->inFrame(root)) (void)node_->liveFrameFor(*raw, root);
+            else if (s) freshForScript(raw);
+            node_->selectPage(root, s);
         };
         host.computed_style = [this, raw = page.get()](const web::Node* n) -> std::shared_ptr<const std::unordered_map<std::string, std::string>> {
             if (raw->script && raw->script->inFrame(n)) {
@@ -7770,14 +7782,9 @@ private:
                 node_->freshFrame(*raw);
                 return node_->frameElementAt(raw, x, y);
             };
-            host.page_selection = [this, raw = page.get()]() -> std::optional<web::PageScript::Host::PageSelection> {
-                const web::Node* f = node_->selectionFrame();
-                if (!f || node_->frameOf(raw) != f || !node_->hasSelection()) return std::nullopt;
-                return node_->pageSelection();
-            };
-            host.select_page = [this, raw = page.get()](const web::PageScript::Host::PageSelection* s) {
+            host.select_page = [this, raw = page.get()](const web::Node* root, const web::PageScript::Host::PageSelection* s) {
                 if (s) node_->freshFrame(*raw);
-                if (const web::Node* f = node_->frameOf(raw)) node_->selectPage(s, f);
+                node_->selectPage(root, s);
             };
             host.computed_style = [this, whose](const web::Node* n) { return node_->frameComputedStyle(whose(n).get(), n); };
             host.computed_value = [this, whose](const web::Node* n, const std::string& name) { return node_->frameComputedValue(whose(n).get(), n, name); };

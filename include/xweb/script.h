@@ -86,8 +86,10 @@ public:
             size_t focus_at = 0;
             std::string text;
         };
+        // (Or in a blank frame, whose document the page's scripts made: `root` is the document's
+        // it's to be in, or that nothing of is to be selected.)
         std::function<std::optional<PageSelection>()> page_selection;
-        std::function<void(const PageSelection*)> select_page;
+        std::function<void(const Node* root, const PageSelection*)> select_page;
         // The element shown at a point of the page (not the window); null if none.
         std::function<Node*(float page_x, float page_y)> element_at;
         // For 2D canvases. Text in a CSS font at `scale` times its size: its coverage (in
