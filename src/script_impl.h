@@ -749,7 +749,8 @@ struct PageScript::Impl {
         // (A page's start makes 250,000 before it's first shown, and most are kept: no time for it.)
         // (From the last collection's, mid-script ones too: measured from an older one, it
         // collected again when there was next to nothing to free, 150 ms on YouTube.)
-        if (rt.heapSize() < rt.liveAfterGc() * 2 + 500'000) return;
+        // (The first one later: PageScript::rest comes once the page is quiet.)
+        if (rt.heapSize() < (rt.liveAfterGc() ? rt.liveAfterGc() * 2 + 500'000 : js::Runtime::firstGc())) return;
         rt.collectGarbage();   // the page's own values come from host_roots
     }
 

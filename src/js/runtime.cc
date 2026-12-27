@@ -1411,6 +1411,15 @@ void Runtime::iterate(const Value& iterable, const std::function<void(const Valu
 
 // ── Garbage collection ──
 
+size_t Runtime::firstGc() {
+    static const size_t first = [] {
+        const char* n = std::getenv("XWEB_GC_FIRST");
+        const size_t cells = n ? std::strtoul(n, nullptr, 10) : 0;
+        return cells ? cells : size_t{1'000'000};
+    }();
+    return first;
+}
+
 void Runtime::collectGarbage() { collect(false); }
 
 void Runtime::collectMidScript() {

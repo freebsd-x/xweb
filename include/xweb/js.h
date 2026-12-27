@@ -946,6 +946,10 @@ public:
     // The heap's size after the last collection, whatever ran it (mid-script or between
     // tasks): what the embedder's own collections measure growth from.
     [[nodiscard]] size_t liveAfterGc() const noexcept { return live_after_gc_; }
+    // The heap size the first collection waits for. A page's start makes some 600,000 cells
+    // (daum.net) and would stop for 85 ms in the middle of it: the embedder's own, once the
+    // page is quiet, comes soon after. (XWEB_GC_FIRST=n: another, for comparing.)
+    [[nodiscard]] static size_t firstGc();
     // Called by the interpreter where a collection may run mid-script (a loop's next
     // round, a call's start): it does once the heap has grown enough, unless C++ that
     // holds values where the collector can't see them is on the stack (NoGc).
@@ -1062,7 +1066,7 @@ private:
     size_t cells_sorted_ = 0;   // so many of cells_, from the start, by address
     size_t allocations_ = 0;
     size_t live_after_gc_ = 0;
-    size_t gc_next_ = 500'000;   // the heap size at which a safe point collects
+    size_t gc_next_ = firstGc();   // the heap size at which a safe point collects
     size_t external_since_gc_ = 0;
     void collectMidScript();
     void collect(bool mid_script);
