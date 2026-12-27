@@ -300,9 +300,8 @@ Resource load(const std::string& address, bool cookies = false, const std::strin
         return r;
     }
     // A fragment isn't sent to the server.
-    auto got = !referrer.empty() ? fbx::xkit::scriptWebBlocking("GET", url.withoutFragment(), {{"Referer", referrer}}, {}, cookies)
-             : page              ? fbx::xkit::fetchPageBlocking(url.withoutFragment(), cookies)
-                                 : fetchWebBlocking(url.withoutFragment(), cookies);
+    auto got = page ? fbx::xkit::fetchPageBlocking(url.withoutFragment(), cookies)
+                    : fbx::xkit::fetchFileBlocking(url.withoutFragment(), cookies, referrer);
     r.http_status = got.http_status;
     switch (got.status) {
         case fbx::shared::FetchStatus::Download:
@@ -5718,6 +5717,13 @@ public:
         });
     }
 
+    void clearKeptFiles() {
+        fbx::xkit::clearKeptFiles([this](bool ok) {
+            sayCleared(ok ? "Saved files cleared" : "Couldn't clear the saved files");
+            std::fprintf(stderr, "[settings] saved files %s\n", ok ? "cleared" : "not cleared");
+        });
+    }
+
     void rememberZoom(const std::string& site, float zoom) {
         if (site.empty()) return;
         std::erase_if(site_zooms_, [&](const auto& e) { return e.first == site; });
@@ -9723,6 +9729,8 @@ int webViewMain(int argc, char** argv) {
                 small(fbx::xkit::tr("Clear cookies"), 120, [] { browser.clearCookies(); })});
             clear_row->setGap(8);
             library_rows->addChild(clear_row);
+            library_rows->addChild(small(fbx::xkit::tr("Clear saved files"), 160, [] { browser.clearKeptFiles(); }));
+            note(fbx::xkit::tr("Parts of sites kept so they open faster: 500 MB at most"));
             if (!browser.cleared().empty()) note(browser.cleared());
             return XApplication::requestFrame();
         }
