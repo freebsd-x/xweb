@@ -57,6 +57,7 @@
 #include <vector>
 
 #include "shared/aside.h"
+#include "shared/icons.h"
 #include "shared/ime_text.h"
 #include "shared/web_socket_stream.h"
 #include "xrender/font_manager.h"
@@ -111,7 +112,7 @@ std::function<void()> g_tabs_changed;
 void tabsChanged(bool = true) {
     if (g_tabs_changed) g_tabs_changed();
 }
-constexpr float kChromiumButtonWidth = 136;
+constexpr float kNavButtonWidth = 36;   // Back, Forward, Reload, Home: an icon each
 constexpr size_t kMaxSheets = 256;          // stylesheets one page can make us fetch (theverge.com has 66)
 constexpr size_t kMaxImages = 2048;          // (inven.co.kr: 256 thumbnails first, then no logo; memory is kMaxPagePixels's)
 constexpr size_t kImageWorkers = 8;
@@ -5915,6 +5916,12 @@ public:
     [[nodiscard]] bool canGoBack() const { return index_ > 0 && index_ < history_.size(); }
     [[nodiscard]] bool canGoForward() const { return index_ + 1 < history_.size(); }
     std::function<void()> on_find;   // (the find box opened: main() has it)
+    // The Home button (and Alt+Home, as in Edge): the page a new tab starts with, with the
+    // favourites; where it is already, nothing.
+    void home() {
+        if (index_ < history_.size() && history_[index_].url == kNewTab) return;
+        navigate(kNewTab, Mode::New);
+    }
     void reload() {
         if (index_ < history_.size()) navigate(history_[index_].url, Mode::Reload);
     }
@@ -9329,9 +9336,11 @@ int webViewMain(int argc, char** argv) {
         toolbar->addChild(b);
         return b;
     };
-    button(fbx::xkit::tr("Back"), 56, [] { browser.back(); });
-    button(fbx::xkit::tr("Forward"), 72, [] { browser.forward(); });
-    button(fbx::xkit::tr("Reload"), 64, [] { browser.reload(); });
+    // Back, Forward, Reload and Home: icons, as in other browsers; a screen reader has their names.
+    button(ICON_ARROW_LEFT, kNavButtonWidth, [] { browser.back(); })->setAccessibilityLabel(fbx::xkit::tr("Back"));
+    button(ICON_ARROW_RIGHT, kNavButtonWidth, [] { browser.forward(); })->setAccessibilityLabel(fbx::xkit::tr("Forward"));
+    button(ICON_REFRESH, kNavButtonWidth, [] { browser.reload(); })->setAccessibilityLabel(fbx::xkit::tr("Reload"));
+    button(ICON_HOME, kNavButtonWidth, [] { browser.home(); })->setAccessibilityLabel(fbx::xkit::tr("Home"));
     address->setFixedSize(0, 30);   // (as wide as the buttons leave it)
     // The zoom, when it isn't 100%: at the address field's right end, as in Edge; a click
     // puts it back to 100%.
@@ -9355,12 +9364,34 @@ int webViewMain(int argc, char** argv) {
     address_area->setFixedSize(0, 30);
     address_area->setFlexGrow(1.0f);
     toolbar->addChild(address_area);
-    button(fbx::xkit::tr("Favourites"), 84, [] {   // and History: Ctrl+Shift+O, Ctrl+H
-        browser.showLibrary(browser.library() == Browser::Library::Closed ? Browser::Library::Favourites : Browser::Library::Closed);
-    });
-    button("↓", 36, [] { browser.showDownloads(!browser.downloadsOpen()); })   // Downloads (Ctrl+J)
+    button("↓", kNavButtonWidth, [] { browser.showDownloads(!browser.downloadsOpen()); })   // Downloads (Ctrl+J)
         ->setAccessibilityLabel(fbx::xkit::tr("Downloads"));
-    button(fbx::xkit::tr("Open in Chromium"), kChromiumButtonWidth, [] { openInChromium(browser.currentUrl()); });
+    // The main menu, at the right end as Chromium's ⋮: what the Browser can do, in one place.
+    // (Favourites, History and Settings are the panel's three parts: Ctrl+Shift+O, Ctrl+H.)
+    button(ICON_MORE_VERTICAL, kNavButtonWidth, [] {
+        const auto panel = [](Browser::Library which) {
+            return [which] { XApplication::post([which] { browser.showLibrary(which); }); };
+        };
+        std::vector<MenuItem> items;
+        items.push_back({"New tab", [] { XApplication::post([] { browser.newTab(); }); }});
+        items.push_back(MenuItem::sep());
+        items.push_back({"Favourites", panel(Browser::Library::Favourites)});
+        items.push_back({"History", panel(Browser::Library::History)});
+        items.push_back({"Downloads", [] { XApplication::post([] { browser.showDownloads(true); }); }});
+        items.push_back(MenuItem::sep());
+        items.push_back({"Zoom in", [] { XApplication::post([] { browser.zoomStep(1); }); }});
+        items.push_back({"Zoom out", [] { XApplication::post([] { browser.zoomStep(-1); }); }});
+        items.push_back({"Reset zoom", [] { XApplication::post([] { browser.zoomReset(); }); }});
+        items.push_back(MenuItem::sep());
+        items.push_back({"Find on page", [] { XApplication::post([] { if (browser.on_find) browser.on_find(); }); }});
+        items.push_back({"Print…", [] { XApplication::post([] { browser.print(); }); }});
+        items.push_back(MenuItem::sep());
+        items.push_back({"Settings", panel(Browser::Library::Settings)});
+        items.push_back({"Open in Chromium", [] { openInChromium(browser.currentUrl()); }});
+        int window_w = 0, window_h = 0;
+        XApplication::windowSize(window_w, window_h);
+        Menu::showBelow({static_cast<float>(window_w) - 6 - kNavButtonWidth, kTabRowHeight + 7, kNavButtonWidth, 30}, std::move(items));
+    })->setAccessibilityLabel(fbx::xkit::tr("Menu"));
 
     // The toolbar is the window's title bar too: some of it to move the window by, and
     // room for the window's buttons (how much is known once the window's there).
@@ -9789,7 +9820,7 @@ int webViewMain(int argc, char** argv) {
         suggest_rows->setBackgroundColor(c.shown);
         suggest_rows->clearChildren();
         // As wide as the address field: the window's, less the buttons either side of it.
-        const float left = 6 + 56 + 6 + 72 + 6 + 64 + 6, right = 6 + 84 + 6 + 36 + 6 + kChromiumButtonWidth + 6;
+        const float left = 6 + 4 * (kNavButtonWidth + 6), right = 6 + 2 * (kNavButtonWidth + 6);
         int window_w = 0, window_h = 0;
         XApplication::windowSize(window_w, window_h);
         const float width = std::max(240.0f, static_cast<float>(window_w) - left - right);
@@ -10005,6 +10036,11 @@ int webViewMain(int argc, char** argv) {
         }
         if (key.value_a_ == kF5 || (key.value_a_ == kR && (key.modifiers_ & kCtrl))) {
             browser.reload();
+            return true;
+        }
+        constexpr int kHomeKey = 102;
+        if (key.value_a_ == kHomeKey && (key.modifiers_ & kAlt) && !(key.modifiers_ & kCtrl)) {
+            browser.home();
             return true;
         }
         // The address field: Ctrl+L, Alt+D or F6, as in Edge.
