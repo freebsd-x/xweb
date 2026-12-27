@@ -5773,11 +5773,44 @@ public:
             engine_ = v;
             if (on_library) on_library();
         });
+        loadHome();
         AppSettings::load("ask-where", [this](const std::string& v) {
             if ((v == "1") == ask_where_) return;
             ask_where_ = v == "1";
             if (on_library) on_library();
         });
+    }
+    // The home page ("home-page": an address; none is the New tab page), and whether the
+    // Browser starts with it ("start-with", "home") or with the tabs it had.
+    void loadHome() {
+        AppSettings::load("home-page", [this](const std::string& v) {
+            const std::string url = keepable(v) ? v : std::string{};
+            if (url == home_page_) return;
+            home_page_ = url;
+            if (on_library) on_library();
+        });
+        AppSettings::load("start-with", [this](const std::string& v) {
+            if ((v == "home") == start_home_) return;
+            start_home_ = v == "home";
+            if (on_library) on_library();
+        });
+    }
+    [[nodiscard]] const std::string& homePage() const { return home_page_; }
+    [[nodiscard]] bool startsHome() const { return start_home_; }
+    // An address AppSettings has the room for.
+    [[nodiscard]] static bool canBeHome(const std::string& url) {
+        return keepable(url) && url.size() < sizeof(fbx::shared::AppSetting::value_);
+    }
+    void setHomePage(const std::string& url) {
+        if (!url.empty() && !canBeHome(url)) return;
+        home_page_ = url;
+        AppSettings::save("home-page", url);
+        if (on_library) on_library();
+    }
+    void setStartsHome(bool home) {
+        start_home_ = home;
+        AppSettings::save("start-with", home ? "home" : "tabs");
+        if (on_library) on_library();
     }
     void setDefaultZoom(int step) {
         size_t i = 0;
@@ -5899,8 +5932,12 @@ public:
                 const std::string url = space == std::string::npos ? std::string{} : entry.substr(space + 1);
                 return !keepable(url) && url != kNewTab;
             });
+            // (Asked for before the session was, so known by now.)
+            if (start_home_) states.clear();
             size_t first = 0;
-            if (here && !states.empty() && restore(states[0])) {
+            if (here && start_home_ && !home_page_.empty()) {
+                navigate(home_page_, Mode::New);
+            } else if (here && !states.empty() && restore(states[0])) {
                 navigate(history_[index_].url, Mode::History);
                 first = 1;
             } else if (here) {
@@ -6028,11 +6065,12 @@ public:
     [[nodiscard]] bool canGoBack() const { return index_ > 0 && index_ < history_.size(); }
     [[nodiscard]] bool canGoForward() const { return index_ + 1 < history_.size(); }
     std::function<void()> on_find;   // (the find box opened: main() has it)
-    // The Home button (and Alt+Home, as in Edge): the page a new tab starts with, with the
-    // favourites; where it is already, nothing.
+    // The Home button (and Alt+Home, as in Edge): the home page picked in Settings, or the
+    // page a new tab starts with, with the favourites; where it is already, nothing.
     void home() {
-        if (index_ < history_.size() && history_[index_].url == kNewTab) return;
-        navigate(kNewTab, Mode::New);
+        const std::string to = home_page_.empty() ? std::string(kNewTab) : home_page_;
+        if (index_ < history_.size() && history_[index_].url == to) return;
+        navigate(to, Mode::New);
     }
     void reload() {
         if (index_ < history_.size()) navigate(history_[index_].url, Mode::Reload);
@@ -8201,6 +8239,8 @@ private:
     // address field wouldn't work at all with it.
     std::string engine_ = "naver";
     bool ask_where_ = false;
+    std::string home_page_;     // none: the New tab page
+    bool start_home_ = false;   // starts with the home page, not the tabs it had
     std::optional<std::string> zoom_site_shown_;   // the site whose zoom is shown
     std::string site_url_;            // the first page's: this process's site
     bool handing_off_ = false;
@@ -10077,6 +10117,35 @@ int webViewMain(int argc, char** argv) {
             }
             note(fbx::xkit::tr("Words typed in the address field are searched for with it"));
 
+            const auto pick = [&](const char* text, float w, bool on, std::function<void()> act) {
+                const std::string name = fbx::xkit::tr(text);
+                auto b = small(name, w, std::move(act));
+                if (on) b->setBackgroundColor(c.accent);
+                b->setAccessibilityLabel(on ? fbx::xkit::trf("{0}: chosen", {name}) : name);
+                return b;
+            };
+            heading("Home page");
+            {
+                const std::string here = browser.currentUrl(), home = browser.homePage();
+                auto row = std::make_shared<FlexRow>();
+                row->setGap(6);
+                row->addChild(pick("New tab page", 130, home.empty(), [] { browser.setHomePage({}); }));
+                if (Browser::canBeHome(here))
+                    row->addChild(pick("This page", 130, home == here, [here] { browser.setHomePage(here); }));
+                library_rows->addChild(row);
+                note(home.empty() ? fbx::xkit::tr("The Home button opens it. To pick a site, open it first")
+                                  : fbx::xkit::trf("The Home button opens {0}", {fit(bare(home), 44)}));
+            }
+
+            heading("When the Browser starts");
+            {
+                auto row = std::make_shared<FlexRow>();
+                row->setGap(6);
+                row->addChild(pick("Tabs from last time", 160, !browser.startsHome(), [] { browser.setStartsHome(false); }));
+                row->addChild(pick("The home page", 130, browser.startsHome(), [] { browser.setStartsHome(true); }));
+                library_rows->addChild(row);
+            }
+
             heading("Page zoom");
             auto less = small("−", 32, [] { browser.setDefaultZoom(-1); });
             less->setAccessibilityLabel(fbx::xkit::tr("Zoom pages out"));
@@ -10465,6 +10534,7 @@ int webViewMain(int argc, char** argv) {
         // The last chance to open font files: the sandbox closes right after this.
         if (fonts.joinable()) fonts.join();
         browser.loadZooms();
+        browser.loadHome();
         if (start.starts_with("xweb-handoff:")) XApplication::post([token = start.substr(13)] { browser.takeOver(token); });
         else XApplication::post([start] {
             // (Asked first: this tab's own state, once shown, is the session's too.)
