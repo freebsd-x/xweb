@@ -2782,10 +2782,37 @@ public:
         bool operator<(const TextSpot& o) const { return op != o.op ? op < o.op : byte < o.byte; }
         bool operator==(const TextSpot& o) const { return op == o.op && byte == o.byte; }
     };
+    // The innermost frame an op is of (its <iframe>), or null: the page's own.
+    [[nodiscard]] const web::Node* frameOfOp(size_t i) const {
+        if (op_frames_gen_ != layout_gen_ || op_frames_.size() != layout_.ops.size()) {
+            op_frames_gen_ = layout_gen_;
+            op_frames_.assign(layout_.ops.size(), nullptr);
+            std::vector<const web::Node*> in{nullptr};
+            for (size_t k = 0; k < layout_.ops.size() && !frames_.empty(); ++k) {
+                const web::PaintOp& op = layout_.ops[k];
+                const bool frames = op.node && op.node->isHtml("iframe");
+                if (op.kind == web::PaintKind::ClipBegin && frames) in.push_back(op.node);
+                op_frames_[k] = in.back();
+                if (op.kind == web::PaintKind::ClipEnd && frames && in.size() > 1) in.pop_back();
+            }
+        }
+        return op_frames_[i];
+    }
+    // Text that a selection begun in sel_frame_ can have in it: that frame's (or the page's).
+    [[nodiscard]] bool inReach(size_t i) const { return selectable(layout_.ops[i]) && frameOfOp(i) == sel_frame_; }
+    [[nodiscard]] const web::Node* selectionFrame() const { return sel_frame_; }
+    // The frame that has the keys (null: the page), for what's of all of it (Ctrl+A).
+    void keysIn(const std::shared_ptr<Page>& frame) { keys_in_ = frame; }
+    [[nodiscard]] Page* keysPage() const {
+        const std::shared_ptr<Page> f = keys_in_.lock();
+        return f && frameOf(f.get()) ? f.get() : page_.get();
+    }
     // A press: `clicks` 1 begins a selection there, 2 a word, 3 its paragraph; 0 none (a link's).
-    void beginSelection(float page_x, float page_y, int clicks) {
+    // In `frame`, only its own text; else only the page's.
+    void beginSelection(float page_x, float page_y, int clicks, const web::Node* frame = nullptr) {
         clearSelection();
         if (clicks <= 0) return;
+        sel_frame_ = frame;
         const auto spot = textSpotAt(page_x, page_y, clicks == 1);
         if (!spot) return;
         sel_anchor_ = sel_focus_ = *spot;
@@ -2806,10 +2833,11 @@ public:
     }
     void selectAllText() {
         clearSelection();
+        sel_frame_ = frameOf(keysPage());
         std::optional<TextSpot> first, last;
         for (size_t i = 0; i < layout_.ops.size(); ++i) {
             const web::PaintOp& op = layout_.ops[i];
-            if (!selectable(op)) continue;
+            if (!inReach(i)) continue;
             if (!first) first = TextSpot{i, 0};
             last = TextSpot{i, op.text.size()};
         }
@@ -2826,6 +2854,7 @@ public:
         sel_pieces_.clear();
         repaint();
         tellSelection();
+        sel_frame_ = nullptr;
     }
     [[nodiscard]] bool hasSelection() {
         checkSelection();
@@ -2841,7 +2870,7 @@ public:
         bool any = false;
         for (size_t i = from.op; i <= to.op && i < layout_.ops.size(); ++i) {
             const web::PaintOp& op = layout_.ops[i];
-            if (!selectable(op)) continue;
+            if (!inReach(i)) continue;
             const size_t b0 = i == from.op ? std::min(from.byte, op.text.size()) : 0;
             const size_t b1 = i == to.op ? std::min(to.byte, op.text.size()) : op.text.size();
             if (b1 <= b0) continue;
@@ -2871,7 +2900,7 @@ public:
     [[nodiscard]] std::optional<PageSelection> pageSelection() {
         if (!hasSelection()) return std::nullopt;
         TextSpot from = std::min(*sel_anchor_, *sel_focus_), to = std::max(*sel_anchor_, *sel_focus_);
-        const auto has = [&](size_t i) { return selectable(layout_.ops[i]) && layout_.ops[i].node; };
+        const auto has = [&](size_t i) { return inReach(i) && layout_.ops[i].node; };
         while (from.op < to.op && (!has(from.op) || from.byte >= layout_.ops[from.op].text.size())) from = {from.op + 1, 0};
         while (to.op > from.op && (!has(to.op) || to.byte == 0)) to = {to.op - 1, layout_.ops[to.op - 1].text.size()};
         if (!has(from.op) || !has(to.op)) return std::nullopt;
@@ -2887,15 +2916,16 @@ public:
         return out;
     }
     // A script selects (null: nothing).
-    void selectPage(const PageSelection* s) {
-        clearSelection();
+    void selectPage(const PageSelection* s, const web::Node* frame = nullptr) {
+        if (s || sel_frame_ == frame) clearSelection();   // (none: what's selected elsewhere stays)
         if (!s) return;
+        sel_frame_ = frame;
         const auto spot = [&](const web::Node* n, size_t at, bool ends) -> std::optional<TextSpot> {
             const auto [runs, which] = runsOf(n, 0);
             if (runs.empty()) return std::nullopt;
             const auto [run, byte] = web::placeInRuns(n->data, runs, at, ends);
             for (size_t i = 0, r = 0; i < layout_.ops.size(); ++i)
-                if (selectable(layout_.ops[i]) && layout_.ops[i].node == n && r++ == run) return TextSpot{i, byte};
+                if (inReach(i) && layout_.ops[i].node == n && r++ == run) return TextSpot{i, byte};
             return std::nullopt;
         };
         // (Which is the end isn't known till both are found: as if forwards, then the other way.)
@@ -2914,14 +2944,17 @@ public:
     [[nodiscard]] std::pair<std::vector<std::string_view>, size_t> runsOf(const web::Node* n, size_t op) const {
         std::pair<std::vector<std::string_view>, size_t> out;
         for (size_t i = 0; i < layout_.ops.size(); ++i) {
-            if (!selectable(layout_.ops[i]) || layout_.ops[i].node != n) continue;
+            if (!inReach(i) || layout_.ops[i].node != n) continue;
             if (i == op) out.second = out.first.size();
             out.first.push_back(layout_.ops[i].text);
         }
         return out;
     }
+    // Whoever's text it's of is told.
     void tellSelection() {
-        if (page_ && page_->script) page_->script->pageSelectionMoved();
+        const auto f = frames_.find(sel_frame_);
+        const std::shared_ptr<Page> whose = f != frames_.end() ? f->second.page : page_;
+        if (whose && whose->script) whose->script->pageSelectionMoved();
     }
     // Whether the point is on text (the pointer's an I-beam there, as in browsers).
     [[nodiscard]] bool onText(float page_x, float page_y) const {
@@ -3071,7 +3104,7 @@ private:
             const web::PaintOp& op = layout_.ops[i];
             if (op.kind == web::PaintKind::PinBegin) pins.push_back(op.pin);
             else if (op.kind == web::PaintKind::PinEnd) { if (!pins.empty()) pins.pop_back(); }
-            if (!selectable(op)) continue;
+            if (!inReach(i)) continue;
             const float top = op.y + pinShift(pins.empty() ? -1 : pins.back());
             const float dy = page_y < top ? top - page_y : page_y > top + op.h ? page_y - (top + op.h) : 0;
             const float dx = page_x < op.x ? op.x - page_x : page_x > op.x + op.w ? page_x - (op.x + op.w) : 0;
@@ -3137,12 +3170,12 @@ private:
         size_t first = at.op, last = at.op;
         const auto same = [&](size_t i) {
             const web::PaintOp& op = layout_.ops[i];
-            return !selectable(op) || blockOf(op.node) == block;
+            return !inReach(i) || blockOf(op.node) == block;
         };
         while (first > 0 && same(first - 1)) --first;
         while (last + 1 < layout_.ops.size() && same(last + 1)) ++last;
-        while (first < at.op && !selectable(layout_.ops[first])) ++first;
-        while (last > at.op && !selectable(layout_.ops[last])) --last;
+        while (first < at.op && !inReach(first)) ++first;
+        while (last > at.op && !inReach(last)) --last;
         sel_anchor_ = TextSpot{first, 0};
         sel_focus_ = TextSpot{last, layout_.ops[last].text.size()};
     }
@@ -3159,7 +3192,7 @@ private:
             const TextSpot from = std::min(*sel_anchor_, *sel_focus_), to = std::max(*sel_anchor_, *sel_focus_);
             for (size_t i = from.op; i <= to.op && i < layout_.ops.size(); ++i) {
                 const web::PaintOp& op = layout_.ops[i];
-                if (!selectable(op)) continue;
+                if (!inReach(i)) continue;
                 const size_t b0 = i == from.op ? std::min(from.byte, op.text.size()) : 0;
                 const size_t b1 = i == to.op ? std::min(to.byte, op.text.size()) : op.text.size();
                 if (b1 <= b0) continue;
@@ -3181,7 +3214,7 @@ private:
             std::optional<size_t> best;
             for (size_t i = 0; i < layout_.ops.size(); ++i) {
                 const web::PaintOp& op = layout_.ops[i];
-                if (op.kind != web::PaintKind::Text || op.text != r.text || std::abs(op.x - r.x) > 0.5f || std::abs(op.y - r.y) > 0.5f) continue;
+                if (!inReach(i) || op.text != r.text || std::abs(op.x - r.x) > 0.5f || std::abs(op.y - r.y) > 0.5f) continue;
                 if (!best || (i > near ? i - near : near - i) < (*best > near ? *best - near : near - *best)) best = i;
             }
             return best;
@@ -5007,6 +5040,10 @@ private:
     struct SelPiece { size_t op; float x, w; };
     std::optional<TextSpot> sel_anchor_, sel_focus_;
     std::vector<SelPiece> sel_pieces_;
+    const web::Node* sel_frame_ = nullptr;   // the frame it's in (its <iframe>; null: the page)
+    std::weak_ptr<Page> keys_in_;
+    mutable std::vector<const web::Node*> op_frames_;   // frameOfOp's, of this layout
+    mutable uint64_t op_frames_gen_ = ~uint64_t{0};
     uint64_t sel_gen_ = 0;
     struct SelRun { std::string text; float x = 0, y = 0; };
     std::array<SelRun, 2> sel_runs_;   // the first and last runs selected, to know them again
@@ -5257,6 +5294,7 @@ private:
             std::vector<web::PaintOp> inner_ops = spliceInto(std::move(inner.ops), child_page, dx, dy, depth + 1, frames_drawn);
             web::PaintOp clip;
             clip.kind = web::PaintKind::ClipBegin;
+            clip.node = op.node;   // (whose, for frameOfOp)
             clip.x = op.x;   // (in its owner's coordinates, as its ops are)
             clip.y = op.y;
             clip.w = op.w;
@@ -5284,6 +5322,7 @@ private:
             }
             web::PaintOp end;
             end.kind = web::PaintKind::ClipEnd;
+            end.node = op.node;
             out.push_back(end);
         }
         return out;
@@ -7127,7 +7166,7 @@ private:
             return node_->textRectsOf(n);
         };
         host.page_selection = [this, raw = page.get()]() -> std::optional<web::PageScript::Host::PageSelection> {
-            if (node_->page() != raw || !node_->hasSelection()) return std::nullopt;
+            if (node_->page() != raw || node_->selectionFrame() || !node_->hasSelection()) return std::nullopt;
             return node_->pageSelection();
         };
         host.select_page = [this, raw = page.get()](const web::PageScript::Host::PageSelection* s) {
@@ -7731,8 +7770,15 @@ private:
                 node_->freshFrame(*raw);
                 return node_->frameElementAt(raw, x, y);
             };
-            host.page_selection = nullptr;   // (the page's own only, so far)
-            host.select_page = nullptr;
+            host.page_selection = [this, raw = page.get()]() -> std::optional<web::PageScript::Host::PageSelection> {
+                const web::Node* f = node_->selectionFrame();
+                if (!f || node_->frameOf(raw) != f || !node_->hasSelection()) return std::nullopt;
+                return node_->pageSelection();
+            };
+            host.select_page = [this, raw = page.get()](const web::PageScript::Host::PageSelection* s) {
+                if (s) node_->freshFrame(*raw);
+                if (const web::Node* f = node_->frameOf(raw)) node_->selectPage(s, f);
+            };
             host.computed_style = [this, whose](const web::Node* n) { return node_->frameComputedStyle(whose(n).get(), n); };
             host.computed_value = [this, whose](const web::Node* n, const std::string& name) { return node_->frameComputedValue(whose(n).get(), n, name); };
             host.activate = nullptr;
@@ -8770,14 +8816,7 @@ public:
                 // place and time. (Not the middle button's.)
                 constexpr uint32_t kMiddleButton = 274;
                 const bool middle = (event.modifiers_ >> 16) == kMiddleButton;
-                if (!middle) {
-                    const auto now = std::chrono::steady_clock::now();
-                    const bool again = now - last_press_ < std::chrono::milliseconds(500) && std::abs(x - last_press_x_) < 4 && std::abs(y - last_press_y_) < 4;
-                    clicks_ = again ? clicks_ % 3 + 1 : 1;
-                    last_press_ = now;
-                    last_press_x_ = x;
-                    last_press_y_ = y;
-                }
+                if (!middle) countPress(x, y);
                 if (web::isTypedInto(kind)) {
                     // In a field: the caret there, and dragging selects; twice, the word;
                     // three times, all of it. (Shift: from where the caret was.)
@@ -9055,6 +9094,16 @@ private:
         return !go_on;
     }
 
+    // Presses counted: a double and a triple click are near each other in place and time.
+    void countPress(float x, float y) {
+        const auto now = std::chrono::steady_clock::now();
+        const bool again = now - last_press_ < std::chrono::milliseconds(500) && std::abs(x - last_press_x_) < 4 && std::abs(y - last_press_y_) < 4;
+        clicks_ = again ? clicks_ % 3 + 1 : 1;
+        last_press_ = now;
+        last_press_x_ = x;
+        last_press_y_ = y;
+    }
+
     // The pointer over a frame, or pressed in one: the frame's script hears it, at where it
     // is in the frame; a click on a link there follows it. False: not a frame's.
     bool handleFramePointer(const fbx::shared::InputMessage& event, float x, float y) {
@@ -9064,6 +9113,8 @@ private:
         // (Pressed in a frame: its letting go is the frame's too, wherever it is.)
         std::optional<RenderWebPage::FrameHit> hit = frameUnder(x, y);
         const int button = (event.modifiers_ >> 16) == 274 ? 1 : 0;
+        // Text being selected, in a frame or the page: wherever the pointer goes.
+        if (event.type_ == InputEventType::MouseMove && selecting_text_) node_->extendSelection(x, y);
         // A drag begun in a frame, now out of it: it's still the frame's.
         const auto dragged = frame_press_.page.lock() ? PressedIn{frame_press_.page, frame_press_.iframe} : right_press_;
         if (const auto child = dragged.frame.lock(); child && event.type_ == InputEventType::MouseMove && (!hit || hit->page != child)) {
@@ -9075,6 +9126,7 @@ private:
             return true;
         }
         const bool up = event.type_ == InputEventType::MouseButton && event.char_value_ == 0;
+        if (up) selecting_text_ = false;
         // And one begun in the page is the page's, over a frame too.
         if (!frame_press_.page.lock() && !right_press_.iframe && page && page->script && page->script->pointerHeld()) return false;
         if (up && !frame_press_.page.lock()) return false;
@@ -9121,7 +9173,8 @@ private:
         Page& child = *hit->page;
         if (event.type_ == InputEventType::MouseMove) {
             const uint8_t shape = node_->frameCursorOf(hit->page.get(), hit->node);
-            node_->setCursor(shape ? static_cast<CursorShape>(shape) : !hit->link.empty() ? CursorShape::Pointer : CursorShape::Default);
+            node_->setCursor(shape ? static_cast<CursorShape>(shape) : !hit->link.empty() ? CursorShape::Pointer
+                             : node_->onText(x, y) ? CursorShape::Text : CursorShape::Default);
             web::Node* from = frame_over_.lock() == hit->page ? frame_over_node_ : nullptr;
             if (child.script) {
                 child.script->setModifiers(event.modifiers_);
@@ -9145,6 +9198,7 @@ private:
         }
         keysTo(hit->page);
         tab_from_ = hit->node;
+        selecting_text_ = false;
         if (go_on) {
             const web::Node* control = nullptr;
             for (const web::Node* n = hit->node; n && !control; n = n->parent)
@@ -9152,6 +9206,12 @@ private:
             if (control && web::isTypedInto(web::controlKind(control)) && !web::isDisabled(control)) focusField(control, child.forms.value(control).size());
             else blur();
             frame_press_.control = control;
+            // Its text, as the page's: a drag selects, two presses a word, three the paragraph.
+            selecting_field_ = nullptr;
+            if (button == 0) countPress(x, y);
+            if (!control) node_->beginSelection(x, y, button != 0 || !hit->link.empty() ? 0 : clicks_, hit->iframe);
+            else if (web::isTypedInto(web::controlKind(control))) node_->clearSelection();
+            selecting_text_ = !control && button == 0 && hit->link.empty() && clicks_ == 1;
         }
         return true;
     }
@@ -9360,6 +9420,7 @@ private:
         if (frame == key_frame_.lock()) return;
         blur();   // (what had the focus loses it)
         key_frame_ = frame;
+        node_->keysIn(frame);
     }
 
     // The input method asks what's before the caret, and where the caret is.
@@ -10489,7 +10550,7 @@ int webViewMain(int argc, char** argv) {
         constexpr int kC = 46, kA = 30;
         if ((key.modifiers_ & kCtrl) && !(key.modifiers_ & (kAlt | 1)) && (key.value_a_ == kC || key.value_a_ == kA)) {
             const bool in_bar = focused && (focused->sourceWidget() == address || focused->sourceWidget() == find_field);
-            Page* shown = browser.node().page();
+            const Page* shown = browser.node().keysPage();   // (the page, or the frame in it that has the keys)
             if (!in_bar && !(shown && web::isTypedInto(web::controlKind(shown->forms.focused)))) {
                 if (key.value_a_ == kA) {
                     browser.node().selectAllText();
