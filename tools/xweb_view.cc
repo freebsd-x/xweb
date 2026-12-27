@@ -1517,15 +1517,20 @@ public:
         std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
         int paints = 0, layouts = 0, repaints = 0, script_restyles = 0, script_layouts = 0, script_chains = 0, script_kept = 0, script_same = 0, styled_parts = 0, hidden_only = 0, frames_only = 0, patched = 0;
         double paint_ms = 0, layout_ms = 0, layout_style_ms = 0, script_restyle_ms = 0, script_layout_ms = 0;
+        // The pages' timers, tasks and frame callbacks (with the styles and layouts they ask
+        // for, script_restyle_ms and script_layout_ms, in it).
+        int ticks = 0;
+        double script_ms = 0;
         mutable int prints = 0;   // contentPrint: how often, and what it took
         mutable double print_ms = 0;
         // (Also from a script's questions: a long task paints nothing meanwhile.)
         void report() {
             const auto now = std::chrono::steady_clock::now();
             if (!on || now - since < std::chrono::seconds(5)) return;
-            std::fprintf(stderr, "[perf] 5s: %d paints (%.0f ms), %d layouts (%.0f ms, styling %.0f; %d painted again, %d of them in place, %d hidden only, %d frames only); for scripts %d restyles (%.0f ms), %d layouts (%.0f ms; %d kept, %d same), %d chains; %d styled in part; %d prints (%.0f ms)\n",
-                         paints, paint_ms, layouts, layout_ms, layout_style_ms, repaints, patched, hidden_only, frames_only, script_restyles, script_restyle_ms, script_layouts, script_layout_ms, script_kept, script_same, script_chains, styled_parts, prints, print_ms);
+            std::fprintf(stderr, "[perf] 5s: %d paints (%.0f ms), %d layouts (%.0f ms, styling %.0f; %d painted again, %d of them in place, %d hidden only, %d frames only); for scripts %d restyles (%.0f ms), %d layouts (%.0f ms; %d kept, %d same), %d chains; %d styled in part; %d prints (%.0f ms); %d script turns (%.0f ms, those restyles and layouts in it)\n",
+                         paints, paint_ms, layouts, layout_ms, layout_style_ms, repaints, patched, hidden_only, frames_only, script_restyles, script_restyle_ms, script_layouts, script_layout_ms, script_kept, script_same, script_chains, styled_parts, prints, print_ms, ticks, script_ms);
             since = now;
+            ticks = 0, script_ms = 0;
             paints = layouts = repaints = patched = script_restyles = script_layouts = script_chains = script_kept = script_same = styled_parts = hidden_only = frames_only = prints = 0;
             paint_ms = layout_ms = layout_style_ms = script_restyle_ms = script_layout_ms = print_ms = 0;
         }
@@ -1536,6 +1541,16 @@ public:
         std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
         ~Timed() { if (on) total += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(); }
     };
+
+    // A turn of a page's scripts, counted (XWEB_DEBUG_PERF).
+    void scriptTurn(const std::function<void()>& run) {
+        ++perf_.ticks;
+        {
+            Timed timed{perf_.on, perf_.script_ms};
+            run();
+        }
+        perf_.report();
+    }
 
     // The lazy images that have come near what's shown, asked for.
     // Draws come no nearer together than a frame, nor than a page that takes long to lay
@@ -6296,7 +6311,7 @@ public:
                 if (child->script->runSome(20)) frame_scripts_running_.erase(it);
                 else XApplication::wakeIn(child->script->waitingForScript() ? 16 : 0);
             } else if (child->script->busy()) {
-                child->script->tick(child->script->framesDue() && node_->mayDraw());
+                node_->scriptTurn([&] { child->script->tick(child->script->framesDue() && node_->mayDraw()); });
             }
             if (dirtied(child)) node_->frameChanged();
             node_->noteFrames(*child);
@@ -6315,7 +6330,7 @@ public:
             if (page->script->busy()) {
                 const bool frames = page->script->framesDue() && node_->drawIn() <= lead + 0.5;
                 const auto began = std::chrono::steady_clock::now();
-                page->script->tick(frames);
+                node_->scriptTurn([&] { page->script->tick(frames); });
                 if (frames) {
                     const double took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
                     frame_scripts_ms_ = 0.75 * frame_scripts_ms_ + 0.25 * took;
