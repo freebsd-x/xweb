@@ -6809,6 +6809,16 @@ private:
         if (keepable(page->url) || page->url == kNewTab) fbx::xkit::saveTabState(state(history_, index_, bounces_));
     }
 
+    // A script moved the keyboard: the page hears of it, as when the user does. (Two that give
+    // it to each other, for ever, are stopped.)
+    static void tellFocus(Page& page, web::Node* from, web::Node* to) {
+        static int deep = 0;
+        if (!page.script || deep >= 8) return;
+        ++deep;
+        page.script->focusMoved(from, to);
+        --deep;
+    }
+
     // The page's scripts run once it's shown, in its own world; what they ask of the
     // browser goes through these.
     // A frame's (`frame`: its <iframe> in the page shown) run in a world of their own too,
@@ -7101,19 +7111,22 @@ private:
             if (auto sub = web::submitForm(form, nullptr, raw->forms, raw->base, raw->charset)) submitAt(*raw, form, nullptr, std::move(*sub), false);
         };
         host.focus = [this, raw](const web::Node* n) {
-            if (!web::isFocusable(n)) return;
+            if (!web::isFocusable(n) || raw->forms.focused == n) return;
+            auto* from = const_cast<web::Node*>(raw->forms.focused);
             raw->forms.focused = n;
             // (The ring, when it was a key that led to it: a menu opened by Enter.)
             const bool ring = g_keys_last && !web::isTypedInto(web::controlKind(n)) && node_->page() == raw;
             node_->setRing(ring ? node_->sharedPage() : nullptr, ring ? n : nullptr);
             raw->forms.anchor = raw->forms.caret = raw->forms.value(n).size();
             node_->invalidate();
+            tellFocus(*raw, from, const_cast<web::Node*>(n));
         };
         host.blur = [this, raw](const web::Node* n) {
             if (!n || raw->forms.focused != n) return;
             raw->forms.focused = nullptr;
             node_->setRing(nullptr, nullptr);
             node_->invalidate();
+            tellFocus(*raw, const_cast<web::Node*>(n), nullptr);
         };
         host.scroll_to = [this](float, float y) { node_->scrollTo(y); };
         host.scroll_y = [this] { return node_->scrollY(); };
