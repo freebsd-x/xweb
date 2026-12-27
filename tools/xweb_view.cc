@@ -1135,6 +1135,7 @@ constexpr const char* kLive = "about:live";
 // A new tab's page (Ctrl+T, the + button): blank, in the window's colour, the address
 // field empty and ready for one.
 constexpr const char* kNewTab = "about:newtab";
+constexpr std::string_view kViewSource = "view-source:";   // before a web page's address: what its server sent, as text
 static Color newTabGround();   // (from the theme: see tabColours)
 
 class RenderWebPage : public RenderNode {
@@ -5422,6 +5423,17 @@ public:
         fbx::xkit::openTab(state({{url, 0}}, 0, 0), tabsChanged, behind);
     }
 
+    // What the page's server sends for it, as text in a new tab (Ctrl+U, as in Chromium).
+    // Asked for again: the page may have changed itself since.
+    void viewSource() {
+        const std::string url = currentUrl();
+        if (keepable(url)) fbx::xkit::openTab(state({{std::string(kViewSource) + url, 0}}, 0, 0), tabsChanged);
+    }
+    // A "view-source:" address's page; any other as it is.
+    [[nodiscard]] static std::string sourceOf(const std::string& url) {
+        return url.starts_with(kViewSource) ? url.substr(kViewSource.size()) : url;
+    }
+
     // Find on the page (Ctrl+F): passed to the page, which lights what it finds.
     void find(const std::string& query) { node_->find(query); }
     void findStep(int step) { node_->findStep(step); }
@@ -6485,6 +6497,10 @@ private:
             const std::string words = typed.substr(typed.find_first_not_of("? "));
             return words.empty() || typed.find_first_not_of("? ") == std::string::npos ? std::string{} : searchFor(words);
         }
+        if (typed.starts_with(kViewSource)) {
+            const std::string page = normalize(typed.substr(kViewSource.size()));
+            return keepable(page) ? std::string(kViewSource) + page : std::string{};
+        }
         if (!looksLikeAddress(typed)) return searchFor(typed);
         const web::Url parsed = web::parseUrl(typed);
         if (parsed.scheme == "http" || parsed.scheme == "https" || parsed.scheme == "file" || parsed.scheme == "about") return web::resolveUrl(typed, "");
@@ -6502,8 +6518,9 @@ private:
 
     [[nodiscard]] bool otherSite(const std::string& url) const {
         if (site_url_.empty() || handing_off_ || std::getenv("XWEB_NO_HANDOFF") || !XApplication::getBus()) return false;
-        const web::Url u = web::parseUrl(url);
-        return (u.scheme == "http" || u.scheme == "https") && !web::sameSite(site_url_, url);
+        const std::string page = sourceOf(url);
+        const web::Url u = web::parseUrl(page);
+        return (u.scheme == "http" || u.scheme == "https") && !web::sameSite(site_url_, page);
     }
 
     // Goes to `url` in this entry's place.
@@ -6540,7 +6557,7 @@ private:
         }
         const size_t index = static_cast<size_t>(std::strtoul(lines[2].c_str(), nullptr, 10));
         if (index >= history.size()) return false;
-        const web::Url u = web::parseUrl(history[index].url);
+        const web::Url u = web::parseUrl(sourceOf(history[index].url));
         if (u.scheme != "http" && u.scheme != "https" && history[index].url != kNewTab) return false;   // (a web page, or a new tab's blank one)
         bounces_ = std::atoi(lines[1].c_str());
         replaced_.reset();
@@ -6700,10 +6717,8 @@ private:
         }
         if (keep_bounces_) keep_bounces_ = false;
         else bounces_ = 0;   // somewhere the user went, not a redirect
-        if (site_url_.empty()) {
-            const web::Url u = web::parseUrl(url);
-            if (u.scheme == "http" || u.scheme == "https") site_url_ = url;
-        }
+        const bool source = url.starts_with(kViewSource);
+        if (site_url_.empty() && keepable(sourceOf(url))) site_url_ = sourceOf(url);
         // Whether a redirect to another site goes on to a new process (decided now: the
         // load runs on another thread).
         const std::string site_url = site_url_;
@@ -6722,7 +6737,7 @@ private:
             std::snprintf(css, sizeof(css), "rgb(%d,%d,%d)", static_cast<int>(c.r * 255 + 0.5f), static_cast<int>(c.g * 255 + 0.5f), static_cast<int>(c.b * 255 + 0.5f));
             built_in = "<!doctype html><title>" + fbx::xkit::tr("New tab") + std::string("</title><body style='margin:0;height:100vh;background:") + css + "'>";
         }
-        fbx::aside([this, url, mine, mode, restore, post = std::move(post), site_url, may_bounce, built_in = std::move(built_in)] {
+        fbx::aside([this, url, source, mine, mode, restore, post = std::move(post), site_url, may_bounce, built_in = std::move(built_in)] {
             // XWEB_DEBUG_PERF: how long each step of the load took.
             static const bool perf = std::getenv("XWEB_DEBUG_PERF") != nullptr;
             const auto t0 = std::chrono::steady_clock::now();
@@ -6738,7 +6753,7 @@ private:
                 got.content_type = "text/html";
                 got.final_url = url;
             } else {
-                got = post ? loadPost(*post) : load(url, true, {}, true);
+                got = post ? loadPost(*post) : load(sourceOf(url), true, {}, true);
             }
             mark("page fetched");
             if (generation_.load() != mine) return;
@@ -6753,7 +6768,7 @@ private:
             if (got.ok && !post && may_bounce && !got.final_url.empty() && !web::sameSite(site_url, got.final_url)) {
                 const web::Url f = web::parseUrl(got.final_url);
                 if (f.scheme == "http" || f.scheme == "https") {
-                    XApplication::post([this, mine, final_url = got.final_url] {
+                    XApplication::post([this, mine, final_url = (source ? std::string(kViewSource) : std::string{}) + got.final_url] {
                         if (generation_.load() != mine) return;
                         if (index_ < history_.size()) history_[index_].url = final_url;
                         handOff(final_url, Mode::History, true);
@@ -6761,9 +6776,10 @@ private:
                     return;
                 }
             }
-            page->url = got.ok ? got.final_url : url;
+            page->url = !got.ok ? url : source ? std::string(kViewSource) + got.final_url : got.final_url;
             if (got.ok) page->charset = web::detectCharset(got.body, got.content_type);
-            page->doc = web::parseHtml(htmlFor(got, url), web::ParseOptions{.scripting = true});
+            // (A source is text, all of it escaped: nothing in it runs or is fetched.)
+            page->doc = web::parseHtml(source && got.ok ? sourceHtml(got, page->url) : htmlFor(got, url), web::ParseOptions{.scripting = true});
             page->base = findBase(*page->doc, page->url);
             mark("parsed");
             // Its scripts are fetched while it's shown: it can be looked at once its
@@ -6821,6 +6837,11 @@ private:
                 });
             });
         });
+    }
+
+    static std::string sourceHtml(const Resource& got, const std::string& url) {
+        return "<!doctype html><title>" + escapeHtml(url) + "</title><body style='margin:8px;background:#fff;color:#000'>"
+               "<pre style='margin:0;font-size:13px;white-space:pre-wrap;overflow-wrap:anywhere'>\n" + escapeHtml(web::decodeToUtf8(got.body, got.content_type)) + "</pre>";
     }
 
     // What to show for what we got.
@@ -6948,6 +6969,7 @@ private:
         // (Not once something else is being gone to: a page's own redirect, its script's
         // timer, mustn't take over the address the user has just typed, nor a link clicked.)
         host.navigate = [this, mine = generation_.load()](const std::string& url) {
+            if (url.starts_with(kViewSource)) return;   // (the user's only, as in Chromium)
             XApplication::post([this, url, mine] {
                 if (generation_.load() == mine) navigate(url, Mode::New);
                 else std::fprintf(stderr, "[nav] a page's own going to %s dropped: another was gone to\n", url.substr(0, 120).c_str());
@@ -6973,6 +6995,7 @@ private:
         // The next page in this one's place: asked for, or gone to as it loads with nobody
         // having touched it (Back would only bounce off it).
         host.navigate_instead = [this, weak = std::weak_ptr<Page>(page), mine = generation_.load()](const std::string& url, bool asked) {
+            if (url.starts_with(kViewSource)) return;   // (the user's only, as in Chromium)
             XApplication::post([this, url, asked, weak, mine] {
                 if (generation_.load() != mine) return;
                 const std::shared_ptr<Page> from = weak.lock();
@@ -9157,6 +9180,9 @@ private:
         items.push_back(MenuItem::sep());
         items.push_back({"Find on page", [browser] { if (browser->on_find) browser->on_find(); }});
         items.push_back({"Print…", [browser] { XApplication::post([browser] { browser->print(); }); }});
+        MenuItem source{"View page source", [browser] { XApplication::post([browser] { browser->viewSource(); }); }};
+        source.disabled = !Browser::keepable(browser->currentUrl());
+        items.push_back(std::move(source));
         items.push_back({"Open in Chromium", [browser] { openInChromium(browser->currentUrl()); }});
         Menu::showAt(wx, wy, std::move(items));
     }
@@ -10475,6 +10501,8 @@ int webViewMain(int argc, char** argv) {
         if (key.modifiers_ & kCtrl) {
             if (key.value_a_ == kT && (key.modifiers_ & kShift)) { browser.reopenClosedTab(); return true; }
             if (key.value_a_ == kT) { browser.newTab(); return true; }
+            constexpr int kU = 22;
+            if (key.value_a_ == kU && !(key.modifiers_ & (kShift | kAlt))) { browser.viewSource(); return true; }
         }
         if (key.modifiers_ & kAlt) {
             if (key.value_a_ == kLeft) { browser.back(); return true; }
