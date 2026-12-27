@@ -8405,7 +8405,10 @@ public:
         widget_ = std::move(widget);
         renderNode_ = std::move(node);
     }
-    void mount(std::shared_ptr<Element> parent) noexcept override { parent_ = parent; }
+    void mount(std::shared_ptr<Element> parent) noexcept override {
+        parent_ = parent;
+        renderNode_->setOwnerElement(shared_from_this());   // (for Tab to find it, from the Browser's bars)
+    }
     void update(std::shared_ptr<Widget> w) noexcept override { widget_ = std::move(w); }
     void unmount() noexcept override {}
 
