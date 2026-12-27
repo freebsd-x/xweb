@@ -2,6 +2,7 @@
 
 // The parser's tree, and the lexer's tokens. Internal to the engine.
 
+#include <algorithm>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -10,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "xweb/js.h"
@@ -190,10 +192,13 @@ public:
             }
         }
     }
-    [[nodiscard]] bool owns(const Node* n) const noexcept {
-        for (size_t i = chunks_.size(); i-- > 0;)
-            if (!std::less<const Node*>()(n, chunks_[i]) && std::less<const Node*>()(n, chunks_[i] + capacity(i))) return true;
-        return false;
+    // Where its nodes are, from and to, in the order of their addresses.
+    [[nodiscard]] std::vector<std::pair<const Node*, const Node*>> places() const {
+        std::vector<std::pair<const Node*, const Node*>> all;
+        all.reserve(chunks_.size());
+        for (size_t i = 0; i < chunks_.size(); ++i) all.emplace_back(chunks_[i], chunks_[i] + capacity(i));
+        std::sort(all.begin(), all.end(), [](const auto& x, const auto& y) { return std::less<const Node*>()(x.first, y.first); });
+        return all;
     }
     std::vector<std::shared_ptr<const std::vector<std::u16string>>> lexicals;   // what its nodes' `lexical` point to
 

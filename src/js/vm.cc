@@ -563,8 +563,11 @@ private:
         static constexpr uint8_t kPlace[8] = {7, 1, 3, 2, 5, 0, 4, 0};   // by its uses
         const size_t many = code_->nodes.size();
         std::vector<uint32_t> order(many), number(many);
-        for (uint32_t i = 0; i < many; ++i) order[i] = i;
-        std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return kPlace[node_uses_[a]] < kPlace[node_uses_[b]]; });
+        // (By counting: there are only so many places.)
+        uint32_t next[9] = {};
+        for (uint32_t i = 0; i < many; ++i) ++next[kPlace[node_uses_[i]] + 1];
+        for (int k = 1; k < 9; ++k) next[k] += next[k - 1];
+        for (uint32_t i = 0; i < many; ++i) order[next[kPlace[node_uses_[i]]]++] = i;
         std::vector<Name*> nodes(many);
         const auto take = [](VmCode::Range& range, uint32_t i) {
             if (range.count == 0) range.first = i;
@@ -588,11 +591,10 @@ private:
     std::vector<uint8_t> node_uses_;    // per node
     uint32_t here() const { return static_cast<uint32_t>(code_->ops.size()); }
     NodeRef node(Node* n) {
-        if (auto it = node_index_.find(n); it != node_index_.end()) return {it->second};
         const auto i = static_cast<uint32_t>(code_->nodes.size());
+        if (const auto [it, fresh] = node_index_.try_emplace(n, i); !fresh) return {it->second};
         code_->nodes.push_back(n);
         node_uses_.push_back(0);
-        node_index_[n] = i;
         return {i};
     }
     // A call or new, with what it calls as an error has it (runVm's calleeName).
@@ -2295,7 +2297,7 @@ namespace {
 // Nothing inside it has run yet, as it's compiled before its own first call.
 class KeepWhatRuns {
 public:
-    KeepWhatRuns(FunctionInfo* info, VmCode& code) : from_(*info->own), code_(code) {}
+    KeepWhatRuns(FunctionInfo* info, VmCode& code) : from_(info->own->places()), code_(code) {}
     void run() {
         size_t names = 0, nodes = 0;
         for (const Name* n : code_.nodes) {
@@ -2319,7 +2321,11 @@ private:
     // (Null: a parameter's, which are with what's around the function.)
     const Node* ofBody(const Name* n) const {
         const Node* node = static_cast<const Node*>(n);
-        return from_.owns(node) ? node : nullptr;
+        // (Looked up, not looked through: youtube.com's main script is one function of
+        // thousands of chunks, and asking each about each name took 0.2 s.)
+        const auto after = std::upper_bound(from_.begin(), from_.end(), node,
+                                            [](const Node* x, const auto& place) { return std::less<const Node*>()(x, place.first); });
+        return after != from_.begin() && std::less<const Node*>()(node, std::prev(after)->second) ? node : nullptr;
     }
     // Those the code asks more of than a name (fullNode).
     static bool inFull(const Node* n) {
@@ -2383,7 +2389,7 @@ private:
         }
         return k;
     }
-    const NodeArena& from_;
+    const std::vector<std::pair<const Node*, const Node*>> from_;   // where the body's nodes are (NodeArena::places)
     VmCode& code_;
     std::unordered_map<const Node*, Node*> done_;
     std::unordered_set<const FunctionInfo*> functions_;

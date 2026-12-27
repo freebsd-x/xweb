@@ -3,6 +3,8 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <chrono>
 #include <map>
 #include <random>
 #include <string>
@@ -2218,6 +2220,37 @@ TEST(Js, CompiledBodiesLeaveWhatRuns) {
 
 // Names of several kinds at once (read off an object, set on it, from outside) each find
 // their own place in the tables of what was found before.
+// One giant function around everything, as youtube.com's main script has: what getting it
+// ready takes grows as it does, not faster (each name was looked for through all of the
+// function's memory: a fifth of that script's time). Compared with itself, eight times
+// shorter, so that a slow computer is no matter; the best of three each.
+TEST(Js, GiantFunctionsArePreparedInStep) {
+    const auto script = [](int statements) {
+        std::string s = "(function () { var o = { x: 1, y: 2, n: 0 }, f = function (v) { return v & 1023; };\n";
+        for (int i = 0; i < statements; ++i) {
+            const std::string n = std::to_string(i);
+            s += "o.x = f(o.y + " + n + "); o.y = o.x ^ o.n; o.n = o.n + 1;";
+            if (i % 50 == 0) s += "o.g" + std::to_string(i % 500) + " = function (a) { return a + o.x + " + n + "; };";
+            if (i % 40 == 0) s += "\n";
+        }
+        return s + " return o.n + ' ' + (typeof o.g50) + ' ' + (o.g0(1) - o.x); })()";
+    };
+    const auto best = [&](int statements) {
+        const std::string s = script(statements);
+        double ms = 1e9;
+        for (int i = 0; i < 3; ++i) {
+            const auto t0 = std::chrono::steady_clock::now();
+            const std::string got = run(s);
+            ms = std::min(ms, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+            // (g0 as last set: at the last multiple of 500.)
+            EXPECT_EQ(got, std::to_string(statements) + " function " + std::to_string(1 + (statements - 1) / 500 * 500));
+        }
+        return ms;
+    };
+    const double small = best(6000), big = best(48000);
+    EXPECT_LT(big, small * 14) << small << " ms, then " << big << " ms for eight times as much";
+}
+
 TEST(Js, NamesOfSeveralKinds) {
     EXPECT_EQ(run(R"JS(
         var g1 = 1, g2 = 2, a, b, c = 0;
