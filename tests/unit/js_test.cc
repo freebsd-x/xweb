@@ -9,6 +9,8 @@
 #include <random>
 #include <string>
 
+#include <time.h>
+
 #include "xweb/js.h"
 
 using namespace fbx::xweb::js;
@@ -2223,7 +2225,10 @@ TEST(Js, CompiledBodiesLeaveWhatRuns) {
 // One giant function around everything, as youtube.com's main script has: what getting it
 // ready takes grows as it does, not faster (each name was looked for through all of the
 // function's memory: a fifth of that script's time). Compared with itself, eight times
-// shorter, so that a slow computer is no matter; the best of three each.
+// shorter, so that a slow computer is no matter. What this thread itself worked, not the
+// time that passed: other tests run beside it. The best of five each, in turns, so that a
+// busy moment meets both (once it met the long one alone: 14.65). Some 10 to 12 times as
+// long as it is; 21 to 25 with the names looked for through all of it again.
 TEST(Js, GiantFunctionsArePreparedInStep) {
     const auto script = [](int statements) {
         std::string s = "(function () { var o = { x: 1, y: 2, n: 0 }, f = function (v) { return v & 1023; };\n";
@@ -2235,19 +2240,26 @@ TEST(Js, GiantFunctionsArePreparedInStep) {
         }
         return s + " return o.n + ' ' + (typeof o.g50) + ' ' + (o.g0(1) - o.x); })()";
     };
-    const auto best = [&](int statements) {
-        const std::string s = script(statements);
-        double ms = 1e9;
-        for (int i = 0; i < 3; ++i) {
-            const auto t0 = std::chrono::steady_clock::now();
-            const std::string got = run(s);
-            ms = std::min(ms, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
-            // (g0 as last set: at the last multiple of 500.)
-            EXPECT_EQ(got, std::to_string(statements) + " function " + std::to_string(1 + (statements - 1) / 500 * 500));
-        }
+    const auto worked = [] {
+        timespec t{};
+        ::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+        return static_cast<double>(t.tv_sec) * 1e3 + static_cast<double>(t.tv_nsec) / 1e6;
+    };
+    const auto once = [&](const std::string& s, int statements) {
+        const double t0 = worked();
+        const std::string got = run(s);
+        const double ms = worked() - t0;
+        // (g0 as last set: at the last multiple of 500.)
+        EXPECT_EQ(got, std::to_string(statements) + " function " + std::to_string(1 + (statements - 1) / 500 * 500));
         return ms;
     };
-    const double small = best(6000), big = best(48000);
+    const std::string shorter = script(6000), longer = script(48000);
+    double small = 1e9, big = 1e9;
+    for (int i = 0; i < 5; ++i) {
+        small = std::min(small, once(shorter, 6000));
+        big = std::min(big, once(longer, 48000));
+    }
+    RecordProperty("times_as_long", std::to_string(big / small));
     EXPECT_LT(big, small * 14) << small << " ms, then " << big << " ms for eight times as much";
 }
 
