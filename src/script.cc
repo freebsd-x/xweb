@@ -835,6 +835,7 @@ void PageScript::Impl::installElement() {
         const ElementRect r = rectOf(t);
         float right = r.x + r.w, bottom = r.y + r.h;
         const Node* el = self->thisElement(t);
+        if (const auto b = el && self->host.scrolled_box ? self->host.scrolled_box(el) : std::nullopt) return std::pair<float, float>{b->content_w, b->content_h};
         // The page's own: its boxes already reach as far as the page does (and scripts ask
         // for document.body.scrollHeight as it scrolls).
         if (!el || !self->host.rect || !el->parent || el->parent->type == NodeType::Document || el == self->doc.body())
@@ -862,9 +863,65 @@ void PageScript::Impl::installElement() {
     };
     accessor(p, u"scrollWidth", [scrollSize](Runtime&, const Value& t, Args) { return Value::number(std::round(scrollSize(t).first)); });
     accessor(p, u"scrollHeight", [scrollSize](Runtime&, const Value& t, Args) { return Value::number(std::round(scrollSize(t).second)); });
-    accessor(p, u"scrollTop", [](Runtime&, const Value&, Args) { return Value::number(0); }, [](Runtime&, const Value&, Args) { return Value::undefined(); });
-    accessor(p, u"scrollLeft", [](Runtime&, const Value&, Args) { return Value::number(0); }, [](Runtime&, const Value&, Args) { return Value::undefined(); });
+    // How far it's scrolled: the root element, as the page is; a box that scrolls by itself, as that is.
+    // (The body too, unless it's a box of its own.)
+    const auto isPages = [self, isRoot](const Value& t) {
+        const Node* el = self->thisElement(t);
+        return isRoot(t) || (el && el == self->doc.body() && !(self->host.scrolled_box && self->host.scrolled_box(el)));
+    };
+    const auto scrolledTo = [self, isPages](const Value& t) {
+        if (isPages(t)) return std::pair<float, float>{0, self->host.scroll_y ? self->host.scroll_y() : 0};
+        const Node* el = self->thisElement(t);
+        const auto b = el && self->host.scrolled_box ? self->host.scrolled_box(el) : std::nullopt;
+        return b ? std::pair<float, float>{b->left, b->top} : std::pair<float, float>{0, 0};
+    };
+    const auto scrollElement = [self, isPages](const Value& t, double left, double top) {
+        const auto sane = [](double v) { return std::isfinite(v) ? static_cast<float>(std::clamp(v, 0.0, 1e8)) : 0.0f; };
+        if (isPages(t)) {
+            if (self->host.scroll_to) self->host.scroll_to(sane(left), sane(top));
+        } else if (const Node* el = self->thisElement(t); el && self->host.scroll_box) self->host.scroll_box(el, sane(left), sane(top));
+    };
+    accessor(p, u"scrollTop", [scrolledTo](Runtime&, const Value& t, Args) { return Value::number(scrolledTo(t).second); },
+             [scrolledTo, scrollElement](Runtime& rt, const Value& t, Args a) {
+                 const double to = rt.toNumber(arg(a, 0));
+                 scrollElement(t, scrolledTo(t).first, to);
+                 return Value::undefined();
+             });
+    accessor(p, u"scrollLeft", [scrolledTo](Runtime&, const Value& t, Args) { return Value::number(scrolledTo(t).first); },
+             [scrolledTo, scrollElement](Runtime& rt, const Value& t, Args a) {
+                 const double to = rt.toNumber(arg(a, 0));
+                 scrollElement(t, to, scrolledTo(t).second);
+                 return Value::undefined();
+             });
+    // scrollTo(left, top), or ({ left, top }): what's not given stays.
+    const auto scrollElementTo = [scrolledTo, scrollElement](bool by) {
+        return [scrolledTo, scrollElement, by](Runtime& rt, const Value& t, Args a) {
+            const auto [left, top] = scrolledTo(t);
+            double x = by ? 0 : left, y = by ? 0 : top;
+            if (arg(a, 0).isObject()) {
+                if (const Value v = rt.get(arg(a, 0), u"left"); !v.isUndefined()) x = rt.toNumber(v);
+                if (const Value v = rt.get(arg(a, 0), u"top"); !v.isUndefined()) y = rt.toNumber(v);
+            } else if (!a.empty()) {
+                x = rt.toNumber(arg(a, 0));
+                y = rt.toNumber(arg(a, 1));
+            }
+            scrollElement(t, x + (by ? left : 0), y + (by ? top : 0));
+            return Value::undefined();
+        };
+    };
+    method(p, u"scrollTo", 2, scrollElementTo(false));
+    method(p, u"scroll", 2, scrollElementTo(false));
+    method(p, u"scrollBy", 2, scrollElementTo(true));
     method(p, u"scrollIntoView", 0, [self, rectOf](Runtime&, const Value& t, Args) {
+        // Each box around it that scrolls, to it; then the page.
+        const Node* el = self->thisElement(t);
+        for (const Node* n = el ? el->parent : nullptr; n && self->host.scrolled_box && self->host.scroll_box; n = n->parent ? n->parent : n->shadow_host) {
+            const auto b = n->isElement() ? self->host.scrolled_box(n) : std::nullopt;
+            const auto in = b && self->host.rect ? self->host.rect(n) : std::nullopt;
+            if (!in) continue;
+            const ElementRect at = rectOf(t);
+            self->host.scroll_box(n, at.x < in->x || at.x + at.w > in->x + in->w ? b->left + at.x - in->x : b->left, b->top + at.y - in->y);
+        }
         if (self->host.scroll_to) self->host.scroll_to(0, rectOf(t).y);
         return Value::undefined();
     });
@@ -2858,6 +2915,16 @@ std::optional<PageScript::Host::PageSelection> PageScript::Impl::pageSelection(c
     auto s = host.page_selection ? host.page_selection() : std::nullopt;
     if (s && !(s->anchor && s->focus && rootOf(s->anchor) == rootOf(s->focus) && (!root || rootOf(s->anchor) == root))) s.reset();
     return s;
+}
+void PageScript::boxScrolled(const Node* box) {
+    Impl& s = *impl_;
+    if (std::ranges::find(s.scrolled_boxes, box) != s.scrolled_boxes.end()) return;   // (however far by then: once)
+    s.scrolled_boxes.push_back(box);
+    if (s.scrolled_boxes.size() > 1) return;
+    s.laterTask([&s] {
+        for (const Node* n : std::exchange(s.scrolled_boxes, {}))
+            if (s.connected(n)) s.fire(const_cast<Node*>(n), u"scroll", false, false);
+    });
 }
 void PageScript::pageSelectionMoved() {
     Impl& s = *impl_;

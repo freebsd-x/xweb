@@ -1008,7 +1008,7 @@ const char* const kScriptPrelude = R"JS(
       keepChecking(false);
     }, 250);
   };
-  global.addEventListener('scroll', checkObservers);
+  global.addEventListener('scroll', checkObservers, true);   // (a box's in the page too, which doesn't bubble)
   global.addEventListener('resize', checkObservers);
   const entryClass = () => global.IntersectionObserverEntry;   // (defined further on)
   let ownEntry = null;

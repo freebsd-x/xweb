@@ -988,17 +988,6 @@ void PageScript::Impl::installDom() {
 
     // Small parts pages expect everywhere.
     method(proto_element, u"hasAttributes", 0, [self](Runtime&, const Value& t, Args) { return Value::boolean(!self->thisElement(t)->attrs.empty()); });
-    for (const char16_t* name : {u"scrollTo", u"scroll", u"scrollBy"})
-        method(proto_element, name, 0, [self, name](Runtime& rt, const Value& t, Args a) {
-            Node* el = self->thisElement(t);
-            if (!self->doc.body() || (el != self->doc.body() && el != self->doc.documentElement())) return Value::undefined();
-            double y = 0;
-            if (arg(a, 0).isObject()) y = rt.toNumber(rt.get(arg(a, 0), u"top"));
-            else if (a.size() > 1) y = rt.toNumber(a[1]);
-            if (std::u16string_view(name) == u"scrollBy" && self->host.scroll_y) y += self->host.scroll_y();
-            if (self->host.scroll_to && std::isfinite(y)) self->host.scroll_to(0, static_cast<float>(y));
-            return Value::undefined();
-        });
     method(proto_document, u"importNode", 1, [self](Runtime& rt, const Value&, Args a) {
         Node* n = self->node(arg(a, 0));
         if (!n || n->type == NodeType::Document) domError(rt, "NotSupportedError", "that node can't be imported");

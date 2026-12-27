@@ -29,7 +29,8 @@ struct Page {
     std::vector<std::function<void()>> pending;   // network answers, delivered by deliver()
     std::map<const Node*, PageScript::Host::MediaState> media;   // a pretend player's, by element
     std::string media_ops;
-    std::optional<PageScript::Host::PageSelection> selected;   // of the page's text, as a browser has it
+    std::optional<PageScript::Host::PageSelection> selected;
+    std::pair<float, float> box_at;   // how far #scrolls is scrolled   // of the page's text, as a browser has it
     void deliver() {
         while (!pending.empty()) {
             auto todo = std::move(pending);
@@ -52,6 +53,14 @@ struct Page {
         // A pretend text layout: every text node one line 100px wide at (10, 20).
         host.text_rects = [](const Node*) { return std::vector<ElementRect>{ElementRect{10, 20, 100, 16}}; };
         host.page_selection = [this] { return selected; };
+        host.scrolled_box = [this](const Node* n) -> std::optional<PageScript::Host::ScrolledBox> {
+            if (!n->attr("id") || *n->attr("id") != "scrolls") return std::nullopt;
+            return PageScript::Host::ScrolledBox{box_at.first, box_at.second, 300, 900};
+        };
+        host.scroll_box = [this](const Node* n, float left, float top) {
+            const std::pair<float, float> to{std::min(left, 200.0f), std::min(top, 800.0f)};
+            if (n->attr("id") && *n->attr("id") == "scrolls" && std::exchange(box_at, to) != to) script->boxScrolled(n);
+        };
         host.select_page = [this](const Node*, const PageScript::Host::PageSelection* s) {
             selected = s ? std::optional(*s) : std::nullopt;
             if (selected) selected->text = "as drawn";
@@ -382,6 +391,20 @@ TEST(Interfaces, TextSelectedOnThePage) {
               "log:None 0 \"\" undefined 0 undefined 0 none\n"
               "log:IndexSizeError\n");
     EXPECT_FALSE(p.selected);
+}
+
+// A box that scrolls by itself: scripts see how far, and scroll it; it's told once a turn,
+// itself only (scroll doesn't bubble from an element).
+TEST(Interfaces, BoxesThatScroll) {
+    Page p("<body><div id=scrolls><p id=in>x</p></div><div id=other></div><script>const b = document.getElementById('scrolls'), o = document.getElementById('other');"
+           "const at = (what) => console.log(what, b.scrollLeft, b.scrollTop);"
+           "b.addEventListener('scroll', (e) => at('told ' + (e.target === b) + ' ' + e.bubbles)); document.addEventListener('scroll', () => console.log('page told'));"
+           "console.log(b.scrollWidth, b.scrollHeight, typeof b.scrollTo);"
+           "b.scrollTop = 40; b.scrollTop += 10; at('set'); b.scrollTo(5, 60); at('to'); b.scrollTo({ top: 70 }); at('top only'); b.scrollBy({ left: 1, top: 2 }); at('by');"
+           "b.scrollTop = b.scrollHeight; at('end'); b.scrollTop = -9; b.scrollLeft = NaN; at('start'); b.scrollTop = 7;"
+           "o.scrollTop = 30; console.log(o.scrollTop);</script>");
+    for (int i = 0; i < 3; ++i) p.script->tick(true);
+    EXPECT_EQ(p.console, "log:300 900 function\nlog:set 0 50\nlog:to 5 60\nlog:top only 5 70\nlog:by 6 72\nlog:end 6 800\nlog:start 0 0\nlog:0\nlog:told true false 0 7\n");
 }
 
 // A blank frame's document is the page's scripts' too, and has a selection of its own.

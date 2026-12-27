@@ -1448,6 +1448,7 @@ struct PageScript::Impl {
     }
     std::optional<Host::PageSelection> told_page_selection;
     const Node* told_page_root = nullptr;
+    std::vector<const Node*> scrolled_boxes;   // to be told
     bool page_selection_news = false;
     void firePopState();
     void fireHashChange(const std::string& from, const std::string& to);

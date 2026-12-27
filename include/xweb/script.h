@@ -140,6 +140,11 @@ public:
         std::function<void(const Node*)> blur;
         std::function<void(float x, float y)> scroll_to;
         std::function<float()> scroll_y;
+        // A box that scrolls by itself (overflow: auto): how far it is, and how large what's in
+        // it is. None if it's not one.
+        struct ScrolledBox { float left = 0, top = 0, content_w = 0, content_h = 0; };
+        std::function<std::optional<ScrolledBox>(const Node*)> scrolled_box;
+        std::function<void(const Node*, float left, float top)> scroll_box;
         // A script the page wants that wasn't fetched ahead (import(), a module's
         // import): fetched now, its text (or nothing) handed back later on this thread.
         // `charset`: what to read it as if the response doesn't say (a script's charset
@@ -271,6 +276,8 @@ public:
     // The caret or the selection may have moved in the field typed into: `selectionchange` and
     // `select` go to it, soon, if so.
     void selectionMoved();
+    // A box of the page's that scrolls by itself was scrolled: it hears of it, soon.
+    void boxScrolled(const Node* box);
     // What's selected of the page's text may have changed: the document hears of it, soon.
     void pageSelectionMoved();
     void change(Node* control);
