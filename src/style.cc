@@ -5560,7 +5560,11 @@ private:
         else if (p == "float") to.float_side = from.float_side;
         else if (p == "clear") to.clear = from.clear;
         else if (p == "position") { to.position = from.position; to.sticky = from.sticky; }
-        else if (p == "overflow" || p == "overflow-x" || p == "overflow-y") to.overflow_clip = from.overflow_clip;
+        else if (p == "overflow" || p == "overflow-x" || p == "overflow-y") {
+            to.overflow_clip = from.overflow_clip;
+            if (p != "overflow-y") to.scrolls_x = from.scrolls_x;
+            if (p != "overflow-x") to.scrolls_y = from.scrolls_y;
+        }
         else if (p == "container-type") to.container_type = from.container_type;
         else if (p == "container-name") to.container_names = from.container_names;
         else if (p == "container") to.container_type = from.container_type, to.container_names = from.container_names;
@@ -6044,16 +6048,26 @@ private:
             // overflow: unset over an earlier hidden, cut its close button in four).
             if (kw == "inherit") {
                 s.overflow_clip = parent.overflow_clip;
+                if (p != "overflow-y") s.scrolls_x = parent.scrolls_x;
+                if (p != "overflow-x") s.scrolls_y = parent.scrolls_y;
                 return;
             }
             const auto starts = valueStarts(v);
             bool clip = false;
+            bool scrolls[2] = {false, false};   // across, down: one value is both's
+            size_t values = 0;
             for (size_t start : starts)
                 if (v[start].type == TokenType::Ident) {
                     const std::string k = lower(v[start].text);
+                    const bool scroll = k == "auto" || k == "scroll" || k == "overlay";
+                    if (values == 0) scrolls[0] = scrolls[1] = scroll;
+                    else if (values == 1) scrolls[1] = scroll;
+                    ++values;
                     if (k != "visible" && k != "initial" && k != "unset" && k != "revert" && k != "revert-layer") clip = true;
                 }
             if (p == "overflow" || clip) s.overflow_clip = clip;
+            if (values && p != "overflow-y") s.scrolls_x = scrolls[0];
+            if (values && p != "overflow-x") s.scrolls_y = scrolls[1];
             return;
         }
         if (p == "border-radius") {

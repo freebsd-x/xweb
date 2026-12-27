@@ -6,6 +6,7 @@
 // with no idea how anything gets drawn. It asks TextMeasurer about text and emits
 // paint operations.
 
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -74,24 +75,51 @@ enum class PaintKind {
     Backdrop,
 };
 
-// A fixed or sticky box, as the page scrolls: how far down it's moved when the page is
-// scrolled to `scroll` (see pinShift).
+// What moves otherwise than the page does as it's scrolled: a fixed or sticky box, or what's in
+// a box that scrolls by itself (overflow: auto); how far, pinShifts says.
 struct Pin {
     bool fixed = false;
-    float inset = 0;       // sticky: its top's distance from the top of the screen, stuck
+    float inset = 0;       // sticky: its top's distance from the top of the screen (or the box it scrolls in), stuck
     float y = 0;           // sticky: its top where it is when not stuck
     float max_shift = 0;   // sticky: as far as it may go (its parent's bottom)
     int parent = -1;       // the pin it's in, if any
+    // What's in a scrolling box: whose, the part of the page it shows through when nothing's
+    // scrolled (inside its border), and how large what's in it is (no less than that).
+    const Node* scroller = nullptr;
+    float x = 0, w = 0, h = 0;   // (and `y`)
+    float content_w = 0, content_h = 0;
+    bool across = false, down = false;   // which ways it can be scrolled by the user
+    [[nodiscard]] float maxLeft() const { return std::max(0.0f, content_w - w); }
+    [[nodiscard]] float maxTop() const { return std::max(0.0f, content_h - h); }
 };
 
-// Each pin's shift at a scroll position (pins come after the ones they're in).
-inline std::vector<float> pinShifts(const std::vector<Pin>& pins, float scroll) {
-    std::vector<float> out(pins.size(), 0);
+struct Shift {
+    float x = 0, y = 0;
+    bool operator==(const Shift&) const = default;
+};
+
+// Each pin's shift, the page scrolled to `scroll` and each scrolling box to what `scrolled`
+// says (left, top; none: its start). Pins come after the ones they're in, whose shift theirs has in it.
+inline std::vector<Shift> pinShifts(const std::vector<Pin>& pins, float scroll, const std::function<Shift(const Node*)>& scrolled = {}) {
+    std::vector<Shift> out(pins.size());
+    const auto in = [&](int parent, size_t i) { return parent >= 0 && static_cast<size_t>(parent) < i ? out[static_cast<size_t>(parent)] : Shift{}; };
     for (size_t i = 0; i < pins.size(); ++i) {
         const Pin& p = pins[i];
-        const float base = p.parent >= 0 && static_cast<size_t>(p.parent) < i ? out[static_cast<size_t>(p.parent)] : 0;
-        if (p.fixed) out[i] = scroll;
-        else out[i] = base + std::clamp(scroll + p.inset - (p.y + base), 0.0f, std::max(0.0f, p.max_shift));
+        const Shift base = in(p.parent, i);
+        if (p.fixed) out[i] = {0, scroll};
+        else if (p.scroller) {
+            const Shift by = scrolled ? scrolled(p.scroller) : Shift{};
+            out[i] = {base.x - std::clamp(by.x, 0.0f, p.maxLeft()), base.y - std::clamp(by.y, 0.0f, p.maxTop())};
+        } else {
+            // It sticks to the top of the nearest box that scrolls it: the screen's, if none.
+            float top = scroll;
+            for (int up = p.parent, hops = 0; up >= 0 && static_cast<size_t>(up) < i && hops < 1000; up = pins[static_cast<size_t>(up)].parent, ++hops)
+                if (const Pin& q = pins[static_cast<size_t>(up)]; q.scroller) {
+                    top = q.y + in(q.parent, static_cast<size_t>(up)).y;
+                    break;
+                }
+            out[i] = {base.x, base.y + std::clamp(top + p.inset - (p.y + base.y), 0.0f, std::max(0.0f, p.max_shift))};
+        }
     }
     return out;
 }
@@ -132,7 +160,9 @@ struct PaintOp {
     // TransformBegin: mask-image gradients over its box (x, y, w, h), the group kept by their alpha.
     std::shared_ptr<const std::vector<std::shared_ptr<const Gradient>>> masks;
     float opacity = 1;     // Svg, Box: all of it. (An Image's is its colour's alpha, but a tint's.)
-    int pin = -1;          // PinBegin: which
+    // PinBegin: which. ClipBegin: the one it moves with (-1: the page; kPinHere: what it's in).
+    int pin = kPinHere;
+    static constexpr int kPinHere = -2;
     const void* decoration_of = nullptr;   // the box whose own decoration this is (painted again alone, see repaintPage)
     const void* transform_of = nullptr;    // TransformBegin: the box whose transform this is (likewise)
 };

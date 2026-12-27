@@ -2653,10 +2653,10 @@ TEST(Positioned, FixedAndStickyArePinned) {
     EXPECT_TRUE(r.page.pins[static_cast<size_t>(f)].fixed);
     EXPECT_FALSE(r.page.pins[static_cast<size_t>(st)].fixed);
     const auto at = [&](float scroll) { return pinShifts(r.page.pins, scroll); };
-    EXPECT_FLOAT_EQ(at(600)[static_cast<size_t>(f)], 600);
-    EXPECT_FLOAT_EQ(at(0)[static_cast<size_t>(st)], 0);                  // not reached yet
-    EXPECT_FLOAT_EQ(at(600)[static_cast<size_t>(st)], 600 + 60 - 300);   // stuck 60 px down
-    EXPECT_FLOAT_EQ(at(5000)[static_cast<size_t>(st)], 1200 - 40);       // no further than its section
+    EXPECT_FLOAT_EQ(at(600)[static_cast<size_t>(f)].y, 600);
+    EXPECT_FLOAT_EQ(at(0)[static_cast<size_t>(st)].y, 0);                  // not reached yet
+    EXPECT_FLOAT_EQ(at(600)[static_cast<size_t>(st)].y, 600 + 60 - 300);   // stuck 60 px down
+    EXPECT_FLOAT_EQ(at(5000)[static_cast<size_t>(st)].y, 1200 - 40);       // no further than its section
     int begins = 0, ends = 0;
     for (const PaintOp& op : r.page.ops) {
         begins += op.kind == PaintKind::PinBegin;
@@ -2664,6 +2664,113 @@ TEST(Positioned, FixedAndStickyArePinned) {
     }
     EXPECT_EQ(begins, 2);
     EXPECT_EQ(ends, 2);
+}
+
+// overflow: auto: what's in the box is pinned to it, and moves as the box is scrolled; the box
+// itself, and what it's cut to, don't.
+namespace {
+int pinOfBox(const Result& r, const char* id) {
+    for (const ElementBox& b : r.page.boxes)
+        if (const std::string* v = b.node->attr("id"); v && *v == id) return b.pin;
+    return -2;
+}
+}  // namespace
+TEST(Scrolling, WhatsInABoxMovesInIt) {
+    const auto r = layout("<div style='height:50px'></div><div id=box style='overflow:auto;width:200px;height:100px;border:5px solid;padding:10px'>"
+                          "<div id=in style='height:400px;width:300px'></div></div><div id=after style='height:20px'></div>");
+    ASSERT_EQ(r.page.pins.size(), 1u);
+    const Pin& p = r.page.pins[0];
+    ASSERT_TRUE(p.scroller);
+    EXPECT_EQ(*p.scroller->attr("id"), "box");
+    EXPECT_TRUE(p.across && p.down);
+    EXPECT_FLOAT_EQ(p.y, 55);
+    EXPECT_FLOAT_EQ(p.h, 120);
+    EXPECT_FLOAT_EQ(p.w, 220);
+    EXPECT_FLOAT_EQ(p.content_h, 420);   // (its padding above and under)
+    EXPECT_FLOAT_EQ(p.content_w, 320);
+    EXPECT_FLOAT_EQ(p.maxTop(), 300);
+    EXPECT_EQ(pinOfBox(r, "box"), -1);
+    EXPECT_EQ(pinOfBox(r, "in"), 0);
+    EXPECT_EQ(pinOfBox(r, "after"), -1);
+    EXPECT_FLOAT_EQ(r.box("after").y, 180);
+    const auto by = [&](float x, float y) { return pinShifts(r.page.pins, 30, [=](const Node*) { return Shift{x, y}; })[0]; };
+    EXPECT_EQ(by(0, 0), (Shift{0, 0}));   // (the page's own scrolling moves it no otherwise)
+    EXPECT_EQ(by(40, 120), (Shift{-40, -120}));
+    EXPECT_EQ(by(9999, 9999), (Shift{-100, -300}));
+    EXPECT_EQ(by(-5, -5), (Shift{0, 0}));
+}
+
+// Which ways: each by its own property; hidden only cuts. What fits needn't scroll.
+TEST(Scrolling, WhichWaysAndWhatFits) {
+    const auto r = layout("<div style='overflow-x:hidden;overflow-y:auto;height:50px'><p style='height:90px;margin:0'></p></div>"
+                          "<div style='overflow:auto hidden;height:50px'></div><div style='overflow:hidden;height:5px'><p style='height:90px'></p></div>"
+                          "<div style='overflow:auto'>one line</div>");
+    ASSERT_EQ(r.page.pins.size(), 3u);
+    EXPECT_FALSE(r.page.pins[0].across);
+    EXPECT_TRUE(r.page.pins[0].down);
+    EXPECT_FLOAT_EQ(r.page.pins[0].maxTop(), 40);
+    EXPECT_TRUE(r.page.pins[1].across);
+    EXPECT_FALSE(r.page.pins[1].down);
+    EXPECT_FLOAT_EQ(r.page.pins[2].maxTop(), 0);
+    EXPECT_FLOAT_EQ(r.page.pins[2].maxLeft(), 0);
+}
+
+// What's in it out of its view doesn't make the page longer; what a box in it cuts off
+// doesn't make the box's longer.
+TEST(Scrolling, WhatsCutIsntCounted) {
+    const auto r = layout("<div style='overflow:auto;height:100px'><div style='overflow:hidden;height:150px'><div style='height:9000px'></div></div>"
+                          "<div style='position:relative'><div style='position:absolute;top:0;height:8000px;width:5px'></div></div></div>");
+    ASSERT_EQ(r.page.pins.size(), 1u);
+    EXPECT_FLOAT_EQ(r.page.pins[0].content_h, 8150);
+    EXPECT_LT(r.page.height, 2000);
+}
+
+// Positioned boxes are painted later, and still in the box that scrolls them (each time
+// inside its clip); one whose containing block is outside it stays where it is.
+TEST(Scrolling, PositionedBoxesMoveWithTheirs) {
+    const auto r = layout("<div style='overflow:auto;height:100px' id=box><div style='height:500px;position:relative'>"
+                          "<div id=a style='position:absolute;top:30px;width:9px;height:9px;background:red'></div>"
+                          "<div id=rel style='position:relative;z-index:2;height:9px;background:red'></div></div>"
+                          "<div id=out style='position:absolute;top:3px;width:9px;height:9px;background:red'></div>"
+                          "<div id=fix style='position:fixed;top:3px;width:9px;height:9px;background:red'></div></div>");
+    const int box = pinOfBox(r, "a");
+    ASSERT_GE(box, 0);
+    EXPECT_TRUE(r.page.pins[static_cast<size_t>(box)].scroller);
+    EXPECT_EQ(pinOfBox(r, "rel"), box);
+    EXPECT_EQ(pinOfBox(r, "out"), -1);
+    ASSERT_GE(pinOfBox(r, "fix"), 0);
+    EXPECT_TRUE(r.page.pins[static_cast<size_t>(pinOfBox(r, "fix"))].fixed);
+    int pins = 0, clips = 0;
+    for (const PaintOp& op : r.page.ops) {
+        if (op.kind == PaintKind::PinBegin) {
+            ++pins;
+            if (op.pin == box) EXPECT_GT(clips, 0);
+        }
+        if (op.kind == PaintKind::ClipBegin) {
+            ++clips;
+            EXPECT_EQ(op.pin, -1);   // (the box doesn't move with what's in it)
+        }
+        pins -= op.kind == PaintKind::PinEnd;
+        clips -= op.kind == PaintKind::ClipEnd;
+        ASSERT_GE(pins, 0);
+        ASSERT_GE(clips, 0);
+    }
+    EXPECT_EQ(pins, 0);
+    EXPECT_EQ(clips, 0);
+}
+
+// One in another: each by its own, and a sticky heading sticks to the top of the box it's in.
+TEST(Scrolling, OneInAnotherAndSticky) {
+    const auto r = layout("<div id=outer style='overflow:auto;height:200px;margin-top:40px'><div style='height:60px'></div>"
+                          "<div id=inner style='overflow:auto;height:100px'><div id=head style='position:sticky;top:0;height:10px'></div><div id=in style='height:300px'></div></div>"
+                          "<div style='height:600px'></div></div>");
+    const int in = pinOfBox(r, "in"), outer = pinOfBox(r, "inner"), head = pinOfBox(r, "head");
+    ASSERT_TRUE(in >= 0 && outer >= 0 && head >= 0 && in != outer);
+    const auto shifts = pinShifts(r.page.pins, 0, [&](const Node* n) { return Shift{0, *n->attr("id") == "outer" ? 50.0f : 70.0f}; });
+    EXPECT_FLOAT_EQ(shifts[static_cast<size_t>(outer)].y, -50);
+    EXPECT_FLOAT_EQ(shifts[static_cast<size_t>(in)].y, -120);
+    EXPECT_FLOAT_EQ(shifts[static_cast<size_t>(head)].y, -50);   // where the inner box's top is
+    EXPECT_FLOAT_EQ(r.page.pins[static_cast<size_t>(outer)].content_h, 760);
 }
 
 // A gap's percentage is of the container (hyundai.com's header, gap: 0 12.8%, had its menu

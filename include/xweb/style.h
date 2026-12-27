@@ -310,7 +310,9 @@ struct ComputedStyle {
     // z-index descendants paint over its ancestors' backgrounds (11st.co.kr's banner
     // images, z-index -1 in a moved carousel list, went under the page's white).
     bool makes_stacking_context = false;
-    bool overflow_clip = false;        // overflow other than visible; we don't draw scrollbars
+    bool overflow_clip = false;        // overflow other than visible
+    // overflow: auto or scroll, each way: what's in it past its box can be scrolled to.
+    bool scrolls_x = false, scrolls_y = false;
     // background-clip: text: the background shows only through the text (in its box and
     // its descendants'), not behind it.
     bool background_clip_text = false;

@@ -47,6 +47,8 @@ enum class BoxKind { Block, Inline, InlineBlock, Text, Replaced, LineBreak };
 struct PaintRect {
     float x, y, w, h;
     float rx = 0, ry = 0;   // an overflow clip's rounded corners (all four alike)
+    int pin = -1;           // the pin it moves with
+    int scrolls = -1;       // the pin of what's in it, if it scrolls (PageLayout::pins)
     bool operator==(const PaintRect&) const = default;
 };
 // The clips a box was painted inside, for it to be painted again alone (Box::slid_clips).
@@ -546,6 +548,7 @@ public:
         flushPositioned();
         if (log_) notePut();
         placeBelowContent();
+        measureScrolled(page);
         page.places_only = places_only_;
         if (!places_only_) roundClippedCorners(page.ops);
         stampPainted(page);
@@ -6056,6 +6059,8 @@ private:
                             : cb_in;
         const size_t outer_cb_clip_depth = cb_clip_depth_;
         const bool clips = s.overflow_clip && !overflowIsViewports(b.node);
+        bool scrolls = false;
+        const float outer_bottom = max_bottom_;   // (what's cut off doesn't make the page longer)
         if (clips) {
             PaintOp op;
             op.kind = PaintKind::ClipBegin;
@@ -6081,8 +6086,20 @@ private:
                     op.radius_y = ry;
                 }
             }
-            clip_stack_.push_back({op.x, op.y, op.w, op.h, op.radius, op.radius_y});
+            op.pin = currentPin();
+            clip_stack_.push_back({op.x, op.y, op.w, op.h, op.radius, op.radius_y, op.pin});
+            Pin pin;
+            // What's in it scrolls. (Not in a transform, nor under its stacking context, which
+            // are painted aside: only cut, there.)
+            scrolls = (s.scrolls_x || s.scrolls_y) && b.node && b.node->isElement() && !b.synthetic && transforms_.empty() && !painting_below_;
+            pin.scroller = b.node;
+            pin.x = op.x, pin.y = op.y, pin.w = op.w, pin.h = op.h;
+            pin.across = s.scrolls_x, pin.down = s.scrolls_y;
             out_->ops.push_back(std::move(op));
+            if (scrolls) {
+                beginPin(pin);
+                clip_stack_.back().scrolls = currentPin();
+            }
         }
         // A containing block: its own clip and those outside it are what its absolutely
         // positioned descendants get.
@@ -6174,6 +6191,10 @@ private:
             }
         }
         if (clips) {
+            if (scrolls) {
+                endPin();
+                max_bottom_ = std::max(outer_bottom, std::min(max_bottom_, y + b.outerHeight()));
+            }
             PaintOp op;
             op.kind = PaintKind::ClipEnd;
             out_->ops.push_back(std::move(op));
@@ -6193,6 +6214,70 @@ private:
         }
         ctx_ops_ = outer_ctx_ops;
         ctx_boxes_ = outer_ctx_boxes;
+    }
+
+    // How large what's in each scrolling box is: as far as the boxes in it reach (not what
+    // one of them cuts off), and its lines, with the box's own padding after them.
+    void measureScrolled(PageLayout& page) const {
+        std::vector<Pin>& pins = page.pins;
+        if (std::ranges::none_of(pins, [](const Pin& p) { return p.scroller != nullptr; })) return;
+        // (A sticky box is in what the box it's in is in.)
+        const auto scrollerOf = [&](int pin) {
+            for (int hops = 0; pin >= 0 && static_cast<size_t>(pin) < pins.size() && hops < 1000; pin = pins[static_cast<size_t>(pin)].parent, ++hops) {
+                if (pins[static_cast<size_t>(pin)].scroller) return pin;
+                if (pins[static_cast<size_t>(pin)].fixed) return -1;
+            }
+            return -1;
+        };
+        std::vector<Point> to(pins.size());   // as far as each's reaches
+        for (size_t i = 0; i < pins.size(); ++i) to[i] = {pins[i].x, pins[i].y};
+        std::unordered_multimap<const Node*, const ElementBox*> at;
+        for (const ElementBox& b : page.boxes)
+            if (scrollerOf(b.pin) >= 0) at.emplace(b.node, &b);
+        for (size_t i = 0; i < pins.size(); ++i) {
+            Pin& p = pins[i];
+            if (!p.scroller) continue;
+            const ComputedStyle* own = styles_.styleOf(p.scroller);
+            const float after_x = own ? own->padding[Right].resolve(p.w) : 0, after_y = own ? own->padding[Bottom].resolve(p.w) : 0;
+            std::vector<const Node*> todo(p.scroller->children.begin(), p.scroller->children.end());
+            while (!todo.empty()) {
+                const Node* n = todo.back();
+                todo.pop_back();
+                const auto [first, last] = at.equal_range(n);
+                for (auto it = first; it != last; ++it) {
+                    const ElementBox& b = *it->second;
+                    if (scrollerOf(b.pin) != static_cast<int>(i) || (b.w <= 0 && b.h <= 0)) continue;
+                    to[i].x = std::max(to[i].x, b.x + b.w + after_x);
+                    to[i].y = std::max(to[i].y, b.y + b.h + after_y);
+                }
+                const ComputedStyle* s = n->isElement() ? styles_.styleOf(n) : nullptr;
+                if (!s || !s->overflow_clip) todo.insert(todo.end(), n->children.begin(), n->children.end());
+            }
+        }
+        // Its lines: those no box in it cuts.
+        std::vector<int> in;       // the pins
+        std::vector<int> cuts{0};  // the clips opened in each of those
+        for (const PaintOp& op : page.ops) {
+            if (op.kind == PaintKind::PinBegin) in.push_back(op.pin), cuts.push_back(0);
+            else if (op.kind == PaintKind::PinEnd) {
+                if (!in.empty()) in.pop_back(), cuts.pop_back();
+            } else if (op.kind == PaintKind::ClipBegin) ++cuts.back();
+            else if (op.kind == PaintKind::ClipEnd) --cuts.back();
+            else if (op.kind == PaintKind::Text && !in.empty() && cuts.back() <= 0) {
+                const int i = scrollerOf(in.back());
+                if (i < 0) continue;
+                const Pin& p = pins[static_cast<size_t>(i)];
+                const ComputedStyle* own = styles_.styleOf(p.scroller);
+                to[static_cast<size_t>(i)].x = std::max(to[static_cast<size_t>(i)].x, op.x + op.w + (own ? own->padding[Right].resolve(p.w) : 0));
+                to[static_cast<size_t>(i)].y = std::max(to[static_cast<size_t>(i)].y, op.y + op.h + (own ? own->padding[Bottom].resolve(p.w) : 0));
+            }
+        }
+        for (size_t i = 0; i < pins.size(); ++i)
+            if (Pin& p = pins[i]; p.scroller) {
+                // (A hair over is rounding.)
+                p.content_w = to[i].x - p.x > p.w + 0.5f ? to[i].x - p.x : p.w;
+                p.content_h = to[i].y - p.y > p.h + 0.5f ? to[i].y - p.y : p.h;
+            }
     }
 
     // overflow: hidden with rounded corners: the clips we hand over are rectangles, so a
@@ -6290,6 +6375,8 @@ private:
                 h = (h ^ bits) * 0x9E3779B97F4A7C15ull;
                 h ^= h >> 29;
             }
+        for (const Rect& c : clips)
+            if (c.pin != -1 || c.scrolls != -1) h = (h ^ (static_cast<uint64_t>(c.pin + 1) << 32 | static_cast<uint32_t>(c.scrolls + 1))) * 0x9E3779B97F4A7C15ull;
         return h;
     }
     static void sizesOf(const Box& b, float (&to)[6]) {
@@ -6543,30 +6630,61 @@ private:
         while (n < clips.size() && n < outer.size() && clips[n] == outer[n]) ++n;
         return n;
     }
+    void openClip(const Rect& c) {
+        PaintOp& op = out_->ops.emplace_back();
+        op.kind = PaintKind::ClipBegin;
+        op.x = c.x;
+        op.y = c.y;
+        op.w = c.w;
+        op.h = c.h;
+        op.radius = c.rx;
+        op.radius_y = c.ry;
+        op.pin = c.pin;
+    }
     ClipsOpened openClips(const std::vector<Rect>& all) {
         const size_t outside = clipsOutsideTransform(all);
         const std::span<const Rect> clips = std::span(all).subspan(outside);
         auto& ops = out_->ops;
+        // In a box that scrolls: opened and closed for this one alone, with what moves it.
+        if (std::ranges::any_of(clips, [](const Rect& c) { return c.scrolls >= 0; })) {
+            ++unsettled_;
+            closed_at_ = ~size_t{0};
+            outer_bottoms_.push_back(max_bottom_);
+            for (const Rect& c : clips) {
+                openClip(c);
+                if (c.scrolls < 0) continue;
+                PaintOp& op = ops.emplace_back();
+                op.kind = PaintKind::PinBegin;
+                op.pin = c.scrolls;
+                pin_stack_.push_back(c.scrolls);
+            }
+            return {ops.size(), 0, below_content_.size(), positioned_.size(), outside};
+        }
         size_t same = 0;
         if (closed_at_ == ops.size())
             while (same < clips.size() && same < closed_.size() && clips[same] == closed_[same]) ++same;
         leaveOpen(same);
         closed_at_ = ~size_t{0};   // (the number may come round again)
-        for (size_t i = same; i < clips.size(); ++i) {
-            PaintOp& op = ops.emplace_back();
-            op.kind = PaintKind::ClipBegin;
-            op.x = clips[i].x;
-            op.y = clips[i].y;
-            op.w = clips[i].w;
-            op.h = clips[i].h;
-            op.radius = clips[i].rx;
-            op.radius_y = clips[i].ry;
-        }
+        for (size_t i = same; i < clips.size(); ++i) openClip(clips[i]);
         return {ops.size(), clips.size() - same, below_content_.size(), positioned_.size(), outside};
     }
     void closeClips(const std::vector<Rect>& all, const ClipsOpened& opened) {
         const std::span<const Rect> clips = std::span(all).subspan(std::min(opened.outside, all.size()));
         auto& ops = out_->ops;
+        if (std::ranges::any_of(clips, [](const Rect& c) { return c.scrolls >= 0; })) {
+            const float outer_bottom = outer_bottoms_.back();
+            outer_bottoms_.pop_back();
+            for (auto c = clips.rbegin(); c != clips.rend(); ++c) {
+                if (c->scrolls >= 0) {
+                    endPin();
+                    max_bottom_ = std::max(outer_bottom, std::min(max_bottom_, c->y + c->h));
+                }
+                ops.emplace_back().kind = PaintKind::ClipEnd;
+            }
+            closed_.clear();
+            closed_at_ = ~size_t{0};
+            return;
+        }
         size_t open = clips.size();
         // (Not where something's to go in between later.)
         if (ops.size() == opened.ops && below_content_.size() == opened.below && positioned_.size() <= opened.positioned) {
@@ -6835,6 +6953,7 @@ private:
     std::vector<Rect> closed_;       // the clips closed last, when that many operations were made
     size_t closed_at_ = ~size_t{0};
     std::vector<Rect> clip_stack_;   // overflow clips around what's being painted
+    std::vector<float> outer_bottoms_;   // max_bottom_ as openClips opened what scrolls
     std::vector<std::shared_ptr<const std::vector<Filter>>> color_filters_;   // the filters of what's being painted in
     std::vector<Matrix> transforms_; // the transforms around what's being painted, composed
     std::vector<std::vector<Rect>> transform_clips_;   // the clips in force where each began
@@ -7253,7 +7372,7 @@ bool Layouter::patchDecorations(PageLayout& page, const std::vector<const Box*>&
         skip_background_ = nullptr;
         paintFrame(*b, b->deco_x, b->deco_y, b->deco_opacity);
         out_ = nullptr;
-        if (!fresh.images_wanted.empty() || !b->decorated) return false;
+        if (!fresh.images_wanted.empty() || !fresh.pins.empty() || !b->decorated) return false;
         r.ops = std::move(fresh.ops);
         runs.push_back(std::move(r));
     }
@@ -7412,6 +7531,7 @@ bool Layouter::patchMoved(PageLayout& page, const std::vector<const Box*>& boxes
                 r.from = *ops_at;
                 r.to = *ops_at + fresh.ops.size() - 1;
             }
+            if (!fresh.pins.empty()) return no("something in it moves as it's scrolled");
             if (!fresh.boxes.empty()) {
                 const std::optional<size_t> boxes_at = onePlace(fresh.boxes.size(), page.boxes.size(), sameBoxes);
                 if (!boxes_at) return no("its places not found once");
@@ -7682,6 +7802,7 @@ void Layouter::endPop(const Box& k, const PopBegun& begun, const ClipsOpened& op
 bool Layouter::paintedAsWas(const Box& b, float x, float y, const Rect& cb, float opacity, const std::vector<Rect>& clips, size_t cb_depth, bool popped,
                             std::vector<Positioned>* outer, uint32_t list, const std::function<bool(const Positioned&, const Positioned&)>& later) {
     if (!taking_ || !b.painted || !b.laid.valid || !plainly()) return false;
+    if (popped && std::ranges::any_of(clips, [](const Rect& c) { return c.scrolls >= 0; })) return false;
     const PaintedBox& p = *b.painted;
     if (p.popped != popped || p.x != x || p.y != y || p.opacity != opacity || p.count != b.boxes_in || p.cb_depth != cb_depth || p.pin != currentPin() || !(p.cb == cb)) return false;
     float size[6];
