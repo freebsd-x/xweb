@@ -269,6 +269,46 @@ TEST(Interfaces, WhatsSelectedInAField) {
     EXPECT_EQ(p.forms.caret, 2u);
 }
 
+TEST(Interfaces, APageIsToldWhenTheSelectionChanges) {
+    Page p("<body><textarea id=t>one two</textarea><input id=i value=abc><button type=button id=go>B</button><script>"
+           "const say = (e) => console.log(e.type, e.target.id, e.target.selectionStart, e.target.selectionEnd);"
+           "document.addEventListener('selectionchange', say); document.addEventListener('select', say);"
+           "i.onselectionchange = () => { console.log('own'); i.setSelectionRange(1, 2); };"
+           "go.onclick = () => { t.setSelectionRange(1, 2); t.setSelectionRange(4, 7); console.log('after'); };</script>");
+    const auto told = [&] {
+        for (int i = 0; i < 4; ++i) p.script->tick(true);
+        return std::exchange(p.console, {});
+    };
+    EXPECT_EQ(told(), "");
+    // By the user: told soon, once for what came together, and not again for the same.
+    p.forms.moveTo(p.byId("t"));
+    p.forms.anchor = 0;
+    p.forms.caret = 2;
+    p.script->selectionMoved();
+    p.forms.caret = 3;
+    p.script->selectionMoved();
+    EXPECT_EQ(p.console, "");
+    EXPECT_EQ(told(), "log:select t 0 3\nlog:selectionchange t 0 3\n");
+    p.script->selectionMoved();
+    EXPECT_EQ(told(), "");
+    p.forms.anchor = 3;   // only the caret now
+    p.script->selectionMoved();
+    EXPECT_EQ(told(), "log:selectionchange t 3 3\n");
+    // The keyboard gone and back, with what was selected: nothing's changed.
+    p.forms.moveTo(nullptr);
+    p.script->selectionMoved();
+    p.forms.moveTo(p.byId("t"));
+    p.script->selectionMoved();
+    EXPECT_EQ(told(), "");
+    // By a script: after it's done.
+    p.script->click(p.byId("go"), 0, 0);
+    EXPECT_EQ(told(), "log:after\nlog:select t 4 7\nlog:selectionchange t 4 7\n");
+    // A page that selects the same each time it's told is told of that once.
+    p.forms.moveTo(p.byId("i"));
+    p.script->selectionMoved();
+    EXPECT_EQ(told(), "log:own\nlog:selectionchange i 1 2\nlog:select i 1 2\nlog:own\nlog:selectionchange i 1 2\n");
+}
+
 TEST(Interfaces, AttributeNodesAreLive) {
     Page p("<body><a id=a href=/q>x</a><script>"
            "const h = a.getAttributeNode('href'); h.value = '/z'; console.log(a.getAttribute('href'), h === a.attributes.href, h.ownerElement === a);"

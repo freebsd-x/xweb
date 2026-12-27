@@ -1435,6 +1435,11 @@ struct PageScript::Impl {
     Object* history_object = nullptr;   // (the global's)
     void fragmentChanged(const std::string& url, bool replace);
     void laterTask(std::function<void()> what);   // (a task of its own)
+    // What's selected in a field may be another: if it is, its page is told, in a task of its own
+    // (once for all that changed before it runs).
+    void selectionMoved(const Node* field);
+    std::unordered_map<const Node*, FormState::Selection> told_selections;
+    std::vector<const Node*> selection_news;
     void firePopState();
     void fireHashChange(const std::string& from, const std::string& to);
     void goTo(const std::string& url, bool replace);

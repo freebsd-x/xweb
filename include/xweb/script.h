@@ -254,6 +254,9 @@ public:
     void focusMoved(Node* from, Node* to);
     bool submit(Node* form, Node* submitter);
     void input(Node* control);
+    // The caret or the selection may have moved in the field typed into: `selectionchange` and
+    // `select` go to it, soon, if so.
+    void selectionMoved();
     void change(Node* control);
     // `evdev`: which key it is on the keyboard (0: not known), whatever it types.
     bool key(Node* target, bool down, const std::string& key, int key_code, uint32_t modifiers, int evdev = 0);

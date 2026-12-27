@@ -866,7 +866,7 @@ void PageScript::Impl::installElement() {
             const std::string was = self->host.forms->value(n);
             self->host.forms->setValue(n, v);
             // (The caret goes to its end, but stays, and what's selected, when it's the same again.)
-            if (const size_t end = self->host.forms->value(n).size(); self->host.forms->value(n) != was) self->host.forms->setSelection(n, {end, end});
+            if (const size_t end = self->host.forms->value(n).size(); self->host.forms->value(n) != was) self->host.forms->setSelection(n, {end, end}), self->selectionMoved(n);
         } else {
             self->setAttr(n, "value", v);
         }
@@ -2202,6 +2202,7 @@ void PageScript::Impl::installWindow() {
         };
         const size_t anchor = bytes(arg(a, 1));
         forms->setSelection(n, {anchor, bytes(arg(a, 2))});
+        self->selectionMoved(n);
         if (forms->focused == n && self->inDocument(n)) self->dirty.attribute(n);
         return Value::undefined();
     });
@@ -2681,6 +2682,9 @@ bool PageScript::submit(Node* form, Node* submitter) {
 }
 
 void PageScript::input(Node* control) { impl_->fire(control, u"input", true, false); }
+void PageScript::selectionMoved() {
+    if (const FormState* f = impl_->host.forms; f && f->focused) impl_->selectionMoved(f->focused);
+}
 void PageScript::change(Node* control) { impl_->fire(control, u"change", true, false); }
 
 namespace {
@@ -2789,6 +2793,24 @@ void PageScript::Impl::laterTask(std::function<void()> what) {
                          return Value::undefined();
                      })),
                      now()});
+}
+void PageScript::Impl::selectionMoved(const Node* field) {
+    if (!host.forms || !isTypedInto(controlKind(field))) return;
+    const auto now = host.forms->selection(field);
+    if (!now) return;
+    FormState::Selection& told = told_selections[field];   // (at first, its start)
+    if (told.anchor == now->anchor && told.caret == now->caret) return;
+    told = *now;
+    if (std::find(selection_news.begin(), selection_news.end(), field) != selection_news.end()) return;
+    selection_news.push_back(field);
+    if (selection_news.size() > 1) return;   // (its task is there already)
+    laterTask([this] {
+        for (const Node* n : std::exchange(selection_news, {})) {
+            const auto s = host.forms ? host.forms->selection(n) : std::nullopt;
+            if (s && s->anchor != s->caret) fire(const_cast<Node*>(n), u"select", true, false);
+            fire(const_cast<Node*>(n), u"selectionchange", true, false);
+        }
+    });
 }
 void PageScript::Impl::firePopState() {
     fire(nullptr, u"popstate", false, false, [&](Object* e) {

@@ -9175,7 +9175,10 @@ private:
     }
 
     void changed() {
-        if (Page* p = inputPage()) ++p->changes;
+        if (Page* p = inputPage()) {
+            ++p->changes;
+            if (p->script) p->script->selectionMoved();
+        }
         // (What blank frames' controls hold is their page's: typed there, or set here.)
         for (const auto& [iframe, child] : node_->framePages())
             if (child->live_in) ++child->changes;
