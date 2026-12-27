@@ -8713,7 +8713,7 @@ public:
                 edit([&](TextEditState& e) {
                     e.anchor = ime_text_.replaceFrom(e.text, e.cursor);   // what it was made from
                     e.insert(ime_text_.text());
-                });
+                }, ime_text_.text() == " " ? EditKind::Boundary : EditKind::Insert);
             return true;
         }
         if (event.type_ == InputEventType::ImeQuery) {
@@ -8730,6 +8730,7 @@ public:
             return true;
         }
         if (ctrl && kc == 30) { edit([](TextEditState& e) { e.selectAll(); }); return true; }
+        if (ctrl && (kc == 44 || kc == 21)) { undo(kc == 44 && !shift); return true; }   // Ctrl+Z; Ctrl+Y, Ctrl+Shift+Z
         // Copy and Cut: what's selected (nothing, with nothing selected); never a password.
         if (ctrl && (kc == 46 || kc == 45)) {
             const bool hidden = web::controlKind(field) == web::ControlKind::Password;
@@ -8750,8 +8751,8 @@ public:
             return true;
         }
         switch (kc) {
-            case 14: edit([](TextEditState& e) { e.backspace(); }); return true;
-            case 111: edit([](TextEditState& e) { e.deleteForward(); }); return true;
+            case 14: edit([](TextEditState& e) { e.backspace(); }, EditKind::Delete); return true;
+            case 111: edit([](TextEditState& e) { e.deleteForward(); }, EditKind::Delete); return true;
             case 105: edit([&](TextEditState& e) { e.moveLeft(shift); }); return true;   // (Shift: selecting)
             case 106: edit([&](TextEditState& e) { e.moveRight(shift); }); return true;
             case 103:                                                        // Up and Down, in a text area
@@ -8787,7 +8788,7 @@ public:
             else if (cp < 0x10000) { utf8 += static_cast<char>(0xE0 | (cp >> 12)); utf8 += static_cast<char>(0x80 | ((cp >> 6) & 0x3F)); utf8 += static_cast<char>(0x80 | (cp & 0x3F)); }
             else { utf8 += static_cast<char>(0xF0 | (cp >> 18)); utf8 += static_cast<char>(0x80 | ((cp >> 12) & 0x3F)); utf8 += static_cast<char>(0x80 | ((cp >> 6) & 0x3F)); utf8 += static_cast<char>(0x80 | (cp & 0x3F)); }
             (void)shift;
-            edit([&](TextEditState& e) { e.insert(utf8); });
+            edit([&](TextEditState& e) { e.insert(utf8); }, utf8 == " " ? EditKind::Boundary : EditKind::Insert);
             return true;
         }
         return true;   // a field being typed into keeps its keys
@@ -9247,7 +9248,7 @@ private:
 
     // An edit to the focused field, through the toolkit's own editing rules.
     template <typename F>
-    void edit(F&& f) {
+    void edit(F&& f, EditKind kind = EditKind::Boundary) {
         Page* page = inputPage();
         if (!page || !web::isTypedInto(web::controlKind(page->forms.focused))) return;
         const web::Node* field = page->forms.focused;
@@ -9255,12 +9256,59 @@ private:
         e.text = page->forms.value(field);
         e.cursor = std::min(page->forms.caret, e.text.size());
         e.anchor = std::min(page->forms.anchor, e.text.size());
+        const EditSnapshot was{e.text, e.cursor, e.anchor};
         f(e);
-        const bool really = page->forms.value(field) != e.text;
-        if (really) page->forms.setValue(field, e.text);
+        const bool really = was.text != e.text;
+        if (really) {
+            const bool kept = remember(page, field, was, kind);
+            page->forms.setValue(field, e.text);
+            if (kept) undo_.left = page->forms.value(field);
+        } else if (was.cursor != e.cursor || was.anchor != e.anchor) {
+            undo_.last = EditKind::Boundary;                 // (the caret moved: what's typed now is another step)
+        }
         page->forms.caret = std::min(e.cursor, page->forms.value(field).size());
         page->forms.anchor = std::min(e.anchor, page->forms.value(field).size());
         if (really && page->script) page->script->input(const_cast<web::Node*>(field));
+        changed();
+    }
+
+    // What can be undone, in the field typed in last: with another field, or once a script has
+    // put something else in it, there's nothing. A password's isn't kept.
+    struct Undo {
+        std::weak_ptr<Page> page;
+        const web::Node* field = nullptr;
+        std::string left;                                    // what's in it since the last edit
+        UndoHistory history;
+        EditKind last = EditKind::Boundary;
+    };
+    Undo undo_;
+    [[nodiscard]] bool undoIsOf(Page* page, const web::Node* field) const {
+        return undo_.field == field && undo_.page.lock().get() == page && undo_.left == page->forms.value(field);
+    }
+    bool remember(Page* page, const web::Node* field, const EditSnapshot& was, EditKind kind) {
+        if (web::controlKind(field) == web::ControlKind::Password) return undo_ = {}, false;
+        if (!undoIsOf(page, field)) {
+            undo_ = {};
+            undo_.page = inputShared();
+            undo_.field = field;
+        }
+        if (kind != undo_.last || kind == EditKind::Boundary) undo_.history.push(was);
+        undo_.last = kind;
+        return true;
+    }
+    void undo(bool back) {
+        Page* page = inputPage();
+        const web::Node* field = page ? page->forms.focused : nullptr;
+        if (!field || !undoIsOf(page, field)) return;
+        const EditSnapshot now{undo_.left, page->forms.caret, page->forms.anchor};
+        EditSnapshot out;
+        if (!(back ? undo_.history.undo(now, out) : undo_.history.redo(now, out))) return;
+        page->forms.setValue(field, out.text);
+        undo_.left = page->forms.value(field);
+        undo_.last = EditKind::Boundary;
+        page->forms.caret = std::min(out.cursor, undo_.left.size());
+        page->forms.anchor = std::min(out.anchor, undo_.left.size());
+        if (page->script) page->script->input(const_cast<web::Node*>(field));
         changed();
     }
 
