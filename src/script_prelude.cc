@@ -7556,15 +7556,20 @@ const char* const kScriptPrelude = R"JS(
     define(P, 'value', function () { return between(number(this, 'value', 0), 0, this.max); }, numberSet('value'));
     define(P, 'position', function () { return this.hasAttribute('value') ? this.value / this.max : -1; });
 
-    // Fields: what's selected in them, and their values as numbers and dates. (There's no
-    // selection drawn in a field yet, only a caret: a range is kept, with the caret at its end.)
+    // Fields: what's selected in them, and their values as numbers and dates. (The browser has
+    // the selection; kept here is the direction a script gave it, and all of it without one.)
     const I = HTMLInputElement.prototype, A = HTMLTextAreaElement.prototype;
     const ranges = new WeakMap();
     const selectable = (el) => el.localName === 'textarea' || /^(text|search|url|tel|password)$/.test(el.type);
     const rangeOf = (el) => {
-      const n = el.value.length, caret = caretOf ? caretOf(el) : null, r = ranges.get(el);
-      if (r && r.end <= n && (caret === null || caret === r.end)) return r;
-      const at = caret ?? (el.value === el.defaultValue ? 0 : n);   // (typed since: what there was is gone)
+      const n = el.value.length, now = caretOf ? caretOf(el) : null, r = ranges.get(el);
+      if (now) {
+        const start = Math.min(now[0], now[1]), end = Math.max(now[0], now[1]);
+        if (r && r.start === start && r.end === end && (start === end || (r.direction === 'backward') === (now[1] < now[0]))) return r;
+        return { start, end, direction: now[1] < now[0] ? 'backward' : now[1] > now[0] ? 'forward' : 'none' };
+      }
+      if (r && r.end <= n) return r;
+      const at = el.value === el.defaultValue ? 0 : n;
       return { start: at, end: at, direction: 'none' };
     };
     const setRange = (el, start, end, direction) => {
@@ -7572,7 +7577,7 @@ const char* const kScriptPrelude = R"JS(
       end = Math.min(end >>> 0, n);
       start = Math.min(start >>> 0, end);
       ranges.set(el, { start, end, direction: direction === 'forward' || direction === 'backward' ? direction : 'none' });
-      if (caretOf) caretOf(el, end);
+      if (caretOf) direction === 'backward' ? caretOf(el, end, start) : caretOf(el, start, end);
     };
     const refuse = (what) => { throw new DOMException("The input element's type does not support " + what + '.', 'InvalidStateError'); };
     for (const proto of [I, A]) {

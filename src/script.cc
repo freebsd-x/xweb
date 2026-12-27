@@ -863,8 +863,10 @@ void PageScript::Impl::installElement() {
                 if (optionValue(opts[i]) == v) { pick = static_cast<int>(i); break; }
             self->host.forms->select(n, pick);
         } else if (isTypedInto(k) && self->host.forms) {
+            const std::string was = self->host.forms->value(n);
             self->host.forms->setValue(n, v);
-            if (self->host.forms->focused == n) self->host.forms->anchor = self->host.forms->caret = self->host.forms->value(n).size();
+            // (The caret goes to its end, but stays, and what's selected, when it's the same again.)
+            if (const size_t end = self->host.forms->value(n).size(); self->host.forms->value(n) != was) self->host.forms->setSelection(n, {end, end});
         } else {
             self->setAttr(n, "value", v);
         }
@@ -2163,8 +2165,6 @@ void PageScript::Impl::installWindow() {
         if (above) c->prototype = rt.get(Value::object(g), above).asObject();
         rt.put(g, name, Value::object(c), js::kWritable | js::kConfigurable);
     }
-    // Where the caret is in a field, in UTF-16 units, or null when it isn't in this one;
-    // with a number, it goes there. (The prelude's selectionStart and the rest.)
     // A DOMTokenList over an element's attribute; the one it had, up to date, if given that.
     method(g, u"__xwebTokens", 3, [self](Runtime& rt, const Value&, Args a) -> Value {
         Object* list = arg(a, 2).isObject() ? arg(a, 2).asObject() : nullptr;
@@ -2181,18 +2181,28 @@ void PageScript::Impl::installWindow() {
         self->showTokens(list);
         return Value::object(list);
     });
-    method(g, u"__xwebCaret", 2, [self](Runtime& rt, const Value&, Args a) -> Value {
+    // What's selected in a field, [anchor, caret] in UTF-16 units, or null when it never had the
+    // caret; with two numbers, that is. (The prelude's selectionStart and the rest.)
+    method(g, u"__xwebCaret", 3, [self](Runtime& rt, const Value&, Args a) -> Value {
         FormState* forms = self->host.forms;
         Node* n = self->node(arg(a, 0));
-        if (!forms || !n || forms->focused != n || !isTypedInto(controlKind(n))) return Value::null();
+        if (!forms || !n || !isTypedInto(controlKind(n))) return Value::null();
         const std::string text = forms->value(n);
-        if (arg(a, 1).isUndefined()) return Value::number(static_cast<double>(js::utf16(text.substr(0, std::min(forms->caret, text.size()))).size()));
-        std::u16string wide = js::utf16(text);
-        size_t at = static_cast<size_t>(std::clamp(rt.toIntegerOrInfinity(arg(a, 1)), 0.0, static_cast<double>(wide.size())));
-        if (at > 0 && at < wide.size() && wide[at] >= 0xDC00 && wide[at] < 0xE000) --at;   // (not inside a pair)
-        wide.resize(at);
-        forms->anchor = forms->caret = js::utf8(wide).size();
-        if (self->inDocument(n)) self->dirty.attribute(n);
+        if (arg(a, 1).isUndefined()) {
+            const auto s = forms->selection(n);
+            if (!s) return Value::null();
+            const auto units = [&](size_t at) { return Value::number(static_cast<double>(js::utf16(text.substr(0, at)).size())); };
+            return Value::object(rt.newArray({units(s->anchor), units(s->caret)}));
+        }
+        const std::u16string wide = js::utf16(text);
+        const auto bytes = [&](const Value& v) {
+            size_t at = static_cast<size_t>(std::clamp(rt.toIntegerOrInfinity(v), 0.0, static_cast<double>(wide.size())));
+            if (at > 0 && at < wide.size() && wide[at] >= 0xDC00 && wide[at] < 0xE000) --at;   // (not inside a pair)
+            return js::utf8(wide.substr(0, at)).size();
+        };
+        const size_t anchor = bytes(arg(a, 1));
+        forms->setSelection(n, {anchor, bytes(arg(a, 2))});
+        if (forms->focused == n && self->inDocument(n)) self->dirty.attribute(n);
         return Value::undefined();
     });
     // Constructors for instanceof checks; they can't be called.

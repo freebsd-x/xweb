@@ -226,11 +226,47 @@ TEST(Interfaces, FieldsSelectionsAndNumbers) {
     EXPECT_EQ(p.console, "log:hXY!lo 1 4\nlog:0 6 9 true true\nlog:5 1 1 null\n");
     // A caret moved by a script is the field's own.
     p.forms.focused = p.byId("i");
-    p.forms.caret = 2;
+    p.forms.anchor = p.forms.caret = 2;
     p.console.clear();
     p.script->click(p.byId("go"), 0, 0);
     EXPECT_EQ(p.console, "log:2\n");
     EXPECT_EQ(p.forms.caret, 4u);
+}
+
+TEST(Interfaces, WhatsSelectedInAField) {
+    // "가" is three bytes and one unit, the emoji four and two.
+    Page p("<body><textarea id=t>가나 bold \xF0\x9F\x98\x80!</textarea><input id=other value=x><button type=button id=go>B</button><script>"
+           "const say = () => console.log(t.selectionStart, t.selectionEnd, t.selectionDirection);"
+           "go.onclick = () => { say(); const a = t.selectionStart, b = t.selectionEnd, v = t.value;"
+           "  t.value = v.slice(0, a) + '**' + v.slice(a, b) + '**' + v.slice(b); say(); t.setSelectionRange(a + 2, b + 2); say(); };"
+           "other.onclick = () => { t.setSelectionRange(3, 7, 'backward'); say(); t.value = t.value; say(); t.setSelectionRange(8, 9); say(); };</script>");
+    const Node* t = p.byId("t");
+    const auto click = [&](const char* id) { p.console.clear(); p.script->click(p.byId(id), 0, 0); return p.console; };
+    // Selected by the user, from its end back; the button takes the keyboard, and it's still known.
+    p.forms.moveTo(t);
+    p.forms.anchor = 11;
+    p.forms.caret = 7;
+    p.forms.moveTo(p.byId("go"));
+    EXPECT_EQ(p.forms.caret, 0u);
+    EXPECT_EQ(click("go"), "log:3 7 backward\nlog:15 15 none\nlog:5 9 none\n");
+    EXPECT_EQ(p.forms.value(t), "가나 **bold** \xF0\x9F\x98\x80!");
+    // What the script selected is what's selected when the field has the keyboard again.
+    p.forms.moveTo(nullptr);
+    p.forms.moveTo(t);
+    EXPECT_EQ(p.forms.anchor, 9u);
+    EXPECT_EQ(p.forms.caret, 13u);
+    // With the keyboard: the ends the right way round, kept by the same value again.
+    EXPECT_EQ(click("other"), "log:3 7 backward\nlog:3 7 backward\nlog:8 9 none\n");
+    EXPECT_EQ(p.forms.anchor, 12u);
+    EXPECT_EQ(p.forms.caret, 13u);
+    // A field of its own: nothing of the other's. One never in has its end.
+    p.forms.moveTo(p.byId("other"));
+    EXPECT_EQ(p.forms.caret, 1u);
+    EXPECT_EQ(p.forms.anchor, 1u);
+    // Shorter since: inside it still.
+    p.forms.setValue(t, "ab");
+    p.forms.moveTo(t);
+    EXPECT_EQ(p.forms.caret, 2u);
 }
 
 TEST(Interfaces, AttributeNodesAreLive) {

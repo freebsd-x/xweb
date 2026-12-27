@@ -301,8 +301,45 @@ void FormState::select(const Node* select, int index) {
 
 void FormState::reset(const Node* form) {
     ++version;
-    for (const Node* c : controlsOf(form)) states_.erase(c);
+    for (const Node* c : controlsOf(form)) {
+        states_.erase(c);
+        selections_.erase(c);
+    }
     if (focused && formOwner(focused) == form) anchor = caret = value(focused).size();
+}
+
+void FormState::moveTo(const Node* control) {
+    if (focused && isTypedInto(controlKind(focused))) selections_[focused] = {anchor, caret};
+    focused = control;
+    anchor = caret = 0;
+    if (!control || !isTypedInto(controlKind(control))) return;
+    const size_t end = value(control).size();
+    anchor = caret = end;
+    if (const auto it = selections_.find(control); it != selections_.end()) {
+        anchor = std::min(it->second.anchor, end);
+        caret = std::min(it->second.caret, end);
+        selections_.erase(it);
+    }
+}
+
+std::optional<FormState::Selection> FormState::selection(const Node* field) const {
+    Selection s{anchor, caret};
+    if (focused != field) {
+        const auto it = selections_.find(field);
+        if (it == selections_.end()) return std::nullopt;
+        s = it->second;
+    }
+    const size_t end = value(field).size();
+    return Selection{std::min(s.anchor, end), std::min(s.caret, end)};
+}
+
+void FormState::setSelection(const Node* field, Selection s) {
+    if (focused != field) {
+        selections_[field] = s;
+        return;
+    }
+    anchor = s.anchor;
+    caret = s.caret;
 }
 
 // ── Submission ────────────────────────────────────────────────────────────────

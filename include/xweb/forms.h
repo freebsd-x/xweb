@@ -70,6 +70,15 @@ public:
     // The selection's other end (a byte offset too): the caret's own when nothing's selected.
     // Whatever moves the caret but to select moves this with it.
     size_t anchor = 0;
+    // The keyboard to `control` (or to none): what's selected in the field it leaves is kept, and
+    // what was in the one it comes to is there again (its end, if it never had the caret).
+    void moveTo(const Node* control);
+    struct Selection {
+        size_t anchor = 0, caret = 0;   // byte offsets into value()
+    };
+    // What's selected in a field, with the keyboard or without; none if it never had the caret.
+    [[nodiscard]] std::optional<Selection> selection(const Node* field) const;
+    void setSelection(const Node* field, Selection s);
     // What the pointer is over, and what it's pressed on: :hover, :active.
     const Node* hovered = nullptr;
     const Node* pressed = nullptr;
@@ -84,6 +93,7 @@ private:
         int selected = -2;   // -2: as the page said
     };
     std::unordered_map<const Node*, State> states_;
+    std::unordered_map<const Node*, Selection> selections_;   // of the fields without the keyboard
 };
 
 struct FormSubmission {

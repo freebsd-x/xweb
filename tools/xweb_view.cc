@@ -7118,17 +7118,16 @@ private:
         host.focus = [this, raw](const web::Node* n) {
             if (!web::isFocusable(n) || raw->forms.focused == n) return;
             auto* from = const_cast<web::Node*>(raw->forms.focused);
-            raw->forms.focused = n;
+            raw->forms.moveTo(n);
             // (The ring, when it was a key that led to it: a menu opened by Enter.)
             const bool ring = g_keys_last && !web::isTypedInto(web::controlKind(n)) && node_->page() == raw;
             node_->setRing(ring ? node_->sharedPage() : nullptr, ring ? n : nullptr);
-            raw->forms.anchor = raw->forms.caret = raw->forms.value(n).size();
             node_->invalidate();
             tellFocus(*raw, from, const_cast<web::Node*>(n));
         };
         host.blur = [this, raw](const web::Node* n) {
             if (!n || raw->forms.focused != n) return;
-            raw->forms.focused = nullptr;
+            raw->forms.moveTo(nullptr);
             node_->setRing(nullptr, nullptr);
             node_->invalidate();
             tellFocus(*raw, const_cast<web::Node*>(n), nullptr);
@@ -9224,7 +9223,7 @@ private:
         Page* page = inputPage();
         if (!page) return;
         auto* from = const_cast<web::Node*>(page->forms.focused);
-        page->forms.focused = tab_from_ = field;
+        page->forms.moveTo(tab_from_ = field);
         node_->setRing(nullptr, nullptr);
         page->forms.anchor = page->forms.caret = std::min(caret, page->forms.value(field).size());
         if (page->script) page->script->focusMoved(from, const_cast<web::Node*>(field));
@@ -9245,7 +9244,7 @@ private:
         Page* page = inputPage();
         if (!page || !page->forms.focused) return;
         auto* from = const_cast<web::Node*>(page->forms.focused);
-        page->forms.focused = nullptr;
+        page->forms.moveTo(nullptr);
         node_->setRing(nullptr, nullptr);
         if (page->script) page->script->focusMoved(from, nullptr);
         if (auto* bus = XApplication::getBus())
@@ -9461,8 +9460,7 @@ private:
             focusField(n, page->forms.value(n).size());
         } else {
             auto* from = const_cast<web::Node*>(page->forms.focused);
-            page->forms.focused = tab_from_ = n;
-            page->forms.anchor = page->forms.caret = 0;
+            page->forms.moveTo(tab_from_ = n);
             node_->setRing(page, n);
             if (page->script) page->script->focusMoved(from, const_cast<web::Node*>(n));
             if (auto* bus = XApplication::getBus())
