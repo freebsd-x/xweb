@@ -1137,6 +1137,22 @@ constexpr const char* kLive = "about:live";
 // A new tab's page (Ctrl+T, the + button): blank, in the window's colour, the address
 // field empty and ready for one.
 constexpr const char* kNewTab = "about:newtab";
+// What a page says in its console, its errors with their addresses, and where the person
+// goes is theirs: the Browser's output is kept in the desktop's log, so none of it is
+// written unless it's asked for (XWEB_PAGE_LOG=1: the tests do, or to look into a page).
+bool pageLog() {
+    static const bool asked = [] {
+        const char* e = std::getenv("XWEB_PAGE_LOG");
+        return e && *e && std::string_view(e) != "0";
+    }();
+    return asked;
+}
+std::string told(const std::string& theirs) { return pageLog() ? ": " + theirs.substr(0, 120) : std::string{}; }
+std::function<void(std::string_view, const std::string&)> consoleTo(const char* whose) {
+    if (!pageLog()) return nullptr;
+    return [whose](std::string_view level, const std::string& text) { std::cerr << "[" << whose << " " << level << "] " << text << "\n"; };
+}
+
 constexpr std::string_view kViewSource = "view-source:";   // before a web page's address: what its server sent, as text
 static Color newTabGround();   // (from the theme: see tabColours)
 
@@ -6128,7 +6144,7 @@ public:
                 std::fprintf(stderr, "[download] no place picked\n");
                 return;
             }
-            std::fprintf(stderr, "[download] %u: %s%s\n", d->id, d->name.c_str(), open ? " (to open)" : "");
+            std::fprintf(stderr, "[download] %u%s%s\n", d->id, open ? " (to open)" : "", told(d->name).c_str());
             downloads_.insert(downloads_.begin(), *d);
             if (open) {
                 to_open_.push_back(d->id);
@@ -7113,7 +7129,7 @@ private:
         const std::string& at = history_[index_].url;
         if (url == at && !push) return;
         if (webOrigin(url) != webOrigin(at) || webOrigin(url) == "null") {
-            std::fprintf(stderr, "[nav] an address of another origin dropped: %s\n", url.substr(0, 120).c_str());
+            std::fprintf(stderr, "[nav] an address of another origin dropped%s\n", told(url).c_str());
             return;
         }
         if (push) {
@@ -7424,14 +7440,14 @@ private:
             return true;
         };
         host.wake = [] { XApplication::post([] {}); };
-        host.console = [](std::string_view level, const std::string& text) { std::cerr << "[page " << level << "] " << text << "\n"; };
+        host.console = consoleTo("page");
         // (Not once something else is being gone to: a page's own redirect, its script's
         // timer, mustn't take over the address the user has just typed, nor a link clicked.)
         host.navigate = [this, mine = generation_.load()](const std::string& url) {
             if (url.starts_with(kViewSource)) return;   // (the user's only, as in Chromium)
             XApplication::post([this, url, mine] {
                 if (generation_.load() == mine) navigate(url, Mode::New);
-                else std::fprintf(stderr, "[nav] a page's own going to %s dropped: another was gone to\n", url.substr(0, 120).c_str());
+                else std::fprintf(stderr, "[nav] a page's own going elsewhere dropped, as another was gone to%s\n", told(url).c_str());
             });
         };
         // Its address changed without loading (history.pushState): the field, the title and
@@ -8112,7 +8128,7 @@ private:
             };
             // Not the page's: where things are on it, its scrolling, its links. (Its media
             // are its own: played as the page's are.)
-            host.console = [](std::string_view level, const std::string& text) { std::cerr << "[frame " << level << "] " << text << "\n"; };
+            host.console = consoleTo("frame");
             host.navigate = nullptr;
             host.address_changed = nullptr;
             host.navigate_instead = nullptr;
