@@ -90,6 +90,9 @@ public:
         // it's to be in, or that nothing of is to be selected.)
         std::function<std::optional<PageSelection>()> page_selection;
         std::function<void(const Node* root, const PageSelection*)> select_page;
+        // A page's own "Copy" button: to the clipboard, with how it looks (html, or empty). False: not
+        // now (it's only for a page that was just clicked or typed in).
+        std::function<bool(const std::string& text, const std::string& html)> copy_text;
         // The element shown at a point of the page (not the window); null if none.
         std::function<Node*(float page_x, float page_y)> element_at;
         // For 2D canvases. Text in a CSS font at `scale` times its size: its coverage (in
@@ -283,6 +286,12 @@ public:
     bool edit(Node* host, const std::string& type, const std::string& data = {}, size_t back = 0, const std::string& html = {});
     // What's selected in the document `root` is of, as HTML: its text, and how that's marked.
     [[nodiscard]] std::string copied(const Node* root);
+    // Ctrl+C (or X, `cut`; or the menu's) with the keyboard at `target`: the page hears of it first. It may
+    // say what's copied instead (nothing, if both are empty), and then nothing's cut; none: as usual.
+    struct Clip { std::string text, html; };
+    [[nodiscard]] std::optional<Clip> copying(Node* target, bool cut);
+    // Text about to be pasted in a field. False: the page does it itself, or doesn't want it.
+    [[nodiscard]] bool pasting(Node* target, const std::string& text);
     // The caret or the selection may have moved in the field typed into: `selectionchange` and
     // `select` go to it, soon, if so.
     void selectionMoved();

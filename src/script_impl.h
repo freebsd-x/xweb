@@ -1384,7 +1384,7 @@ struct PageScript::Impl {
         static const std::unordered_map<std::u16string, const char16_t*> kinds = {
             {u"click", u"PointerEvent"}, {u"auxclick", u"PointerEvent"}, {u"contextmenu", u"PointerEvent"}, {u"dblclick", u"MouseEvent"},
             {u"wheel", u"WheelEvent"}, {u"focus", u"FocusEvent"}, {u"blur", u"FocusEvent"}, {u"focusin", u"FocusEvent"},
-            {u"focusout", u"FocusEvent"}, {u"input", u"InputEvent"}, {u"beforeinput", u"InputEvent"}, {u"submit", u"SubmitEvent"},
+            {u"focusout", u"FocusEvent"}, {u"input", u"InputEvent"}, {u"beforeinput", u"InputEvent"}, {u"submit", u"SubmitEvent"}, {u"copy", u"ClipboardEvent"}, {u"cut", u"ClipboardEvent"}, {u"paste", u"ClipboardEvent"},
             {u"toggle", u"ToggleEvent"}, {u"beforetoggle", u"ToggleEvent"}, {u"unhandledrejection", u"PromiseRejectionEvent"},
             {u"message", u"MessageEvent"}, {u"popstate", u"PopStateEvent"}, {u"hashchange", u"HashChangeEvent"}, {u"resize", u"UIEvent"}};
         if (const auto it = kinds.find(type); it != kinds.end()) return it->second;

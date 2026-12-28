@@ -3642,6 +3642,16 @@ public:
             if (c == '\t') c = ' ';
         return out;
     }
+    // What's selected begins in this (an element); none: the page.
+    [[nodiscard]] const web::Node* selectedIn() {
+        const auto s = pageSelection();
+        const web::Node* n = s ? s->anchor : nullptr;
+        const Page* p = keysPage();
+        if (n && n->type == web::NodeType::Text) n = n->parent;
+        const web::Node* top = n;
+        while (top && top->parent) top = top->parent;
+        return p && p->doc && top == p->doc->root() ? n : nullptr;
+    }
     // The same as HTML, with how it's marked: only where the page has scripts.
     [[nodiscard]] std::string selectedHtml() {
         const Page* p = hasSelection() ? selectionPage() : nullptr;
@@ -7941,6 +7951,26 @@ private:
         });
     }
 
+public:
+    // Ctrl+C or X on a page, or the menu's: `text` (as `html`) to the clipboard, unless the page says
+    // itself what is. True: it went as usual (what's cut may go).
+    bool copyFrom(Page* page, const web::Node* target, bool cut, const std::string& text, const std::string& html = {}) {
+        std::optional<web::PageScript::Clip> own;
+        if (page && page->script && page->doc) {
+            own = page->script->copying(const_cast<web::Node*>(target ? target : page->doc->body()), cut);
+            if (dirtied(page)) { if (page == node_->page()) node_->scriptChanged(); else node_->frameChanged(); }
+        }
+        auto* bus = XApplication::getBus();
+        if (own) {
+            if (bus && !(own->text.empty() && own->html.empty())) toClipboard(*bus, own->text, own->html);
+            return false;
+        }
+        if (bus && !text.empty()) toClipboard(*bus, text, html);
+        return true;
+    }
+
+private:
+
     static std::string sourceHtml(const Resource& got, const std::string& url) {
         return "<!doctype html><title>" + escapeHtml(url) + "</title><body style='margin:8px;background:#fff;color:#000'>"
                "<pre style='margin:0;font-size:13px;white-space:pre-wrap;overflow-wrap:anywhere'>\n" + escapeHtml(web::decodeToUtf8(got.body, got.content_type)) + "</pre>";
@@ -8169,6 +8199,12 @@ private:
             if (!node_->selectionIsFor(raw)) return std::nullopt;
             if (node_->selectionAway()) node_->freshFrames();
             return node_->pageSelection();
+        };
+        host.copy_text = [raw = page.get()](const std::string& text, const std::string& html) {
+            if (!raw->activated || std::chrono::steady_clock::now() - g_last_activation > std::chrono::seconds(5)) return false;
+            auto* bus = XApplication::getBus();
+            if (bus) toClipboard(*bus, text, html);
+            return bus != nullptr;
         };
         host.select_page = [this, raw = page.get()](const web::Node* root, const web::PageScript::Host::PageSelection* s) {
             if (node_->page() != raw) return;
@@ -8792,6 +8828,12 @@ private:
             host.element_at = [this, raw = page.get()](float x, float y) {
                 node_->freshFrame(*raw);
                 return node_->frameElementAt(raw, x, y);
+            };
+            host.copy_text = [raw = page.get()](const std::string& text, const std::string& html) {
+                if (!raw->activated || std::chrono::steady_clock::now() - g_last_activation > std::chrono::seconds(5)) return false;
+                auto* bus = XApplication::getBus();
+                if (bus) toClipboard(*bus, text, html);
+                return bus != nullptr;
             };
             host.select_page = [this, raw = page.get()](const web::Node* root, const web::PageScript::Host::PageSelection* s) {
                 if (s) node_->freshFrame(*raw);
@@ -10005,15 +10047,14 @@ public:
             std::string selected;
             edit([&](TextEditState& e) { selected = e.selectedText(); });
             if (hidden || selected.empty()) return true;
-            if (auto* bus = XApplication::getBus()) toClipboard(*bus, selected);
-            if (kc == 45) edit([](TextEditState& e) { e.deleteSelection(); });
+            if (browser_->copyFrom(inputPage(), field, kc == 45, selected) && kc == 45) edit([](TextEditState& e) { e.deleteSelection(); });
             return true;
         }
         if (ctrl && kc == 47) {
             if (auto* bus = XApplication::getBus()) {
                 std::weak_ptr<Element> self = shared_from_this();
                 Clipboard::getString(*bus, [this, self](const std::string& pasted) {
-                    if (self.lock()) edit([&](TextEditState& e) { e.insert(pasted); });
+                    if (self.lock()) pasteInField(pasted);
                 });
             }
             return true;
@@ -10334,11 +10375,13 @@ private:
             edit([&](TextEditState& e) { selected = e.selectedText(); });
             MenuItem cut{"Cut", [this, self, copy, selected] {
                 if (!self.lock()) return;
-                copy(selected);
-                edit([](TextEditState& e) { e.deleteSelection(); });
+                Page* in = inputPage();
+                if (in && browser_->copyFrom(in, in->forms.focused, true, selected)) edit([](TextEditState& e) { e.deleteSelection(); });
             }};
             cut.disabled = hidden || selected.empty();
-            MenuItem copy_item{"Copy", [copy, selected] { copy(selected); }};
+            MenuItem copy_item{"Copy", [this, self, selected] {
+                if (Page* in = self.lock() ? inputPage() : nullptr) (void)browser_->copyFrom(in, in->forms.focused, false, selected);
+            }};
             copy_item.disabled = hidden || selected.empty();
             items.push_back(std::move(cut));
             items.push_back(std::move(copy_item));
@@ -10346,7 +10389,7 @@ private:
                 auto* bus = XApplication::getBus();
                 if (!bus || !self.lock()) return;
                 Clipboard::getString(*bus, [this, self](const std::string& pasted) {
-                    if (self.lock()) edit([&](TextEditState& e) { e.insert(pasted); });
+                    if (self.lock()) pasteInField(pasted);
                 });
             }});
             items.push_back(MenuItem::sep());
@@ -10358,8 +10401,8 @@ private:
         }
         // Text selected: copied from here (wherever it's right-clicked, as in Edge).
         if (node_->hasSelection()) {
-            items.push_back({"Copy", [text = node_->selectedText(), html = node_->selectedHtml()] {
-                if (auto* bus = XApplication::getBus()) toClipboard(*bus, text, html);
+            items.push_back({"Copy", [this, self, text = node_->selectedText(), html = node_->selectedHtml()] {
+                if (self.lock()) (void)browser_->copyFrom(node_->keysPage(), node_->selectedIn(), false, text, html);
             }});
             items.push_back(MenuItem::sep());
         }
@@ -10599,6 +10642,19 @@ private:
         changed();
     }
     // Something typed in one, pasted or deleted: done to the page, by way of its scripts.
+    // In the field typed into: the page's scripts hear of it first.
+    void pasteInField(const std::string& pasted) {
+        Page* page = inputPage();
+        const web::Node* field = page ? page->forms.focused : nullptr;
+        if (!field || pasted.empty()) return;
+        if (page->script) {
+            const bool go_on = page->script->pasting(const_cast<web::Node*>(field), pasted);
+            if (dirtied(page)) node_->frameChanged();
+            changed();
+            if (!go_on || page->forms.focused != field) return;
+        }
+        edit([&](TextEditState& e) { e.insert(pasted); });
+    }
     void write(Page* page, const web::Node* host, const char* type, const std::string& data = {}, size_t back = 0, const std::string& html = {}) {
         if (!page->script || page->forms.focused != host) return;
         (void)page->script->edit(const_cast<web::Node*>(host), type, data, back, html);
@@ -10649,8 +10705,7 @@ private:
             else if (!shift && (event.value_a_ == kB || event.value_a_ == kI || event.value_a_ == kU))
                 write(page, host, event.value_a_ == kB ? "formatBold" : event.value_a_ == kI ? "formatItalic" : "formatUnderline");
             else if (event.value_a_ == kX && node_->hasSelection()) {
-                if (auto* bus = XApplication::getBus()) toClipboard(*bus, node_->selectedText(), node_->selectedHtml());
-                write(page, host, "deleteByCut");
+                if (browser_->copyFrom(page, host, true, node_->selectedText(), node_->selectedHtml())) write(page, host, "deleteByCut");
             } else if (event.value_a_ == kV) {
                 if (auto* bus = XApplication::getBus()) {
                     std::weak_ptr<Element> self = shared_from_this();
@@ -11785,7 +11840,7 @@ int webViewMain(int argc, char** argv) {
                     return true;
                 }
                 if (browser.node().hasSelection()) {
-                    if (auto* bus = XApplication::getBus()) toClipboard(*bus, browser.node().selectedText(), browser.node().selectedHtml());
+                    (void)browser.copyFrom(browser.node().keysPage(), browser.node().selectedIn(), false, browser.node().selectedText(), browser.node().selectedHtml());
                     return true;
                 }
             }

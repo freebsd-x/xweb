@@ -776,6 +776,11 @@ void PageScript::Impl::installElement() {
         self->host.select_page(root, some ? &s : nullptr);
         return Value::undefined();
     });
+    // __xwebCopy(text, html): to the clipboard; whether it may.
+    method(rt.global(), u"__xwebCopy", 2, [self](Runtime& rt, const Value&, Args a) {
+        const auto said = [&](size_t i) { return arg(a, i).isString() ? js::utf8(rt.toStringValue(arg(a, i))) : std::string{}; };
+        return Value::boolean(self->host.copy_text && self->host.copy_text(said(0), said(1)));
+    });
     method(p, u"getClientRects", 0, [self](Runtime& rt, const Value& t, Args) {
         // None for an element without a box (display:none, or in one): jQuery's :hidden.
         Node* el = self->thisElement(t);
@@ -1752,7 +1757,11 @@ void PageScript::Impl::installWindow() {
     rt.put(g, u"document", wrap(doc.root()), host.worker ? js::kConfigurable : 0);   // (a worker's goes)
     rt.put(g, u"name", str(host.window_name));   // (a frame's: its <iframe>'s name, how SafeFrame hands an ad over)
     rt.put(g, u"closed", Value::boolean(false));
-    rt.put(g, u"isSecureContext", Value::boolean(parseUrl(host.url).scheme == "https"));
+    rt.put(g, u"isSecureContext", Value::boolean([&] {
+        const Url u = parseUrl(host.url);     // (this computer's own pages are too, as in browsers)
+        const std::string at = u.authority.substr(0, u.authority.rfind(':'));
+        return u.scheme == "https" || (u.scheme == "http" && (at == "localhost" || at == "127.0.0.1" || at == "[::1]" || at.ends_with(".localhost")));
+    }()));
     rt.put(g, u"origin", str([&] {
         const Url u = parseUrl(host.url);
         return u.scheme + "://" + u.authority;
@@ -2845,6 +2854,35 @@ std::string PageScript::copied(const Node* root) {
         if (v.isString()) out = js::utf8(s.rt.toStringValue(v));
     });
     return out;
+}
+std::optional<PageScript::Clip> PageScript::copying(Node* target, bool cut) {
+    Impl& s = *impl_;
+    if (!target || !s.connected(target)) return std::nullopt;
+    Value held = Value::null();
+    s.task([&] {
+        const Value make = s.rt.get(Value::object(s.rt.global()), u"__xwebPasted");
+        if (s.rt.isCallable(make)) held = s.rt.call(make, Value::undefined(), std::vector<Value>{});
+    });
+    if (s.fire(target, cut ? u"cut" : u"copy", true, true, [&](Object* e) { s.rt.put(e, u"clipboardData", held, js::kEnumerable | js::kConfigurable); })) return std::nullopt;
+    Clip out;
+    s.task([&] {
+        const Value how = s.rt.get(Value::object(s.rt.global()), u"__xwebHeld");
+        if (!s.rt.isCallable(how)) return;
+        const Value both = s.rt.call(how, Value::undefined(), std::vector<Value>{held});
+        out.text = js::utf8(s.rt.toStringValue(s.rt.get(both, u"text")));
+        out.html = js::utf8(s.rt.toStringValue(s.rt.get(both, u"html")));
+    });
+    return out;
+}
+bool PageScript::pasting(Node* target, const std::string& text) {
+    Impl& s = *impl_;
+    if (!target || !s.connected(target)) return false;
+    Value held = Value::null();
+    s.task([&] {
+        const Value make = s.rt.get(Value::object(s.rt.global()), u"__xwebPasted");
+        if (s.rt.isCallable(make)) held = s.rt.call(make, Value::undefined(), std::vector<Value>{str(text)});
+    });
+    return s.fire(target, u"paste", true, true, [&](Object* e) { s.rt.put(e, u"clipboardData", held, js::kEnumerable | js::kConfigurable); }) && s.connected(target);
 }
 bool PageScript::edit(Node* host, const std::string& type, const std::string& data, size_t back, const std::string& html) {
     Impl& s = *impl_;

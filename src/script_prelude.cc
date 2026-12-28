@@ -499,6 +499,9 @@ const char* const kScriptPrelude = R"JS(
   const pageSelection = global.__xwebPageSelection || (() => undefined), selectPage = global.__xwebSelectPage || (() => {});
   delete global.__xwebPageSelection;
   delete global.__xwebSelectPage;
+  const copyOut = global.__xwebCopy || (() => false);     // (to the clipboard: only just after a click or a key)
+  delete global.__xwebCopy;
+  let picked = null;                                   // the field a script selected in last
   // Two places in the tree, (node, offset) each: -1, 0 or 1 as the first is before the second.
   const comparePlaces = (a, ao, b, bo) => {
     if (a === b) return Math.sign(ao - bo);
@@ -1655,6 +1658,7 @@ const char* const kScriptPrelude = R"JS(
       }
       st.at = p;
       st.range = own;
+      if (p) picked = null;
       const texts = p ? rangeTexts(rangeOf(p)) : [];
       if (texts.length) {
         const [a, from] = texts[0], [b, , to] = texts[texts.length - 1];
@@ -2325,7 +2329,7 @@ const char* const kScriptPrelude = R"JS(
         h.at = paths(host, [to[0], to[1], to[0], to[1]]);
         return true;
       };
-      // Editing by a page's scripts, and by an editor's bar: document.execCommand. (Not the clipboard's.)
+      // Editing by a page's scripts, and by an editor's bar: document.execCommand. (A paste isn't theirs to ask for.)
       const PLAIN = { inserttext: 'insertText', delete: 'deleteContentBackward', forwarddelete: 'deleteContentForward', insertparagraph: 'insertParagraph',
                       insertlinebreak: 'insertLineBreak', undo: 'historyUndo', redo: 'historyRedo' };
       const TYPES = { bold: 'formatBold', italic: 'formatItalic', underline: 'formatUnderline', strikethrough: 'formatStrikeThrough', subscript: 'formatSubscript',
@@ -2333,7 +2337,33 @@ const char* const kScriptPrelude = R"JS(
                       forecolor: 'formatFontColor', backcolor: 'formatBackColor', hilitecolor: 'formatBackColor', fontname: 'formatFontName', fontsize: 'formatFontSize', indent: 'formatIndent', outdent: 'formatOutdent', removeformat: 'formatRemove',
                       justifyleft: 'formatJustifyLeft', justifycenter: 'formatJustifyCenter', justifyright: 'formatJustifyRight', justifyfull: 'formatJustifyFull',
                       inserthtml: 'insertHTML', formatblock: '', unlink: '' };
-      const known = (name) => name in PLAIN || name in TYPES || name === 'selectall' || name === 'stylewithcss' || name === 'defaultparagraphseparator';
+      // Copying by a page's own button: what's selected, in the field that has the keyboard or on the
+      // page; or what the page itself says when it's told ('copy').
+      const copy = (doc, cut) => {
+        // (A field with the keyboard; or one a script has just selected in without giving it that, as many of
+        // these buttons do.)
+        const some = (el) => (el && el.isConnected && el.ownerDocument === doc && /^(INPUT|TEXTAREA)$/.test(el.nodeName) && el.type !== 'password' &&
+          typeof el.selectionStart === 'number' && el.selectionStart < el.selectionEnd ? el : null);
+        const field = some(doc.activeElement) || some(picked);
+        const sel = selectionOf(doc), p = now(sel), at = p && (p[0].nodeType === 1 ? p[0] : p[0].parentElement);
+        const d = new DataTransfer();
+        if (!(field || at || doc.body || doc.documentElement).dispatchEvent(new ClipboardEvent(cut ? 'cut' : 'copy', { bubbles: true, cancelable: true, composed: true, clipboardData: d }))) {
+          if (!d.types.length) return true;
+          const h = held(d);
+          return copyOut(h.text, h.html);
+        }
+        if (field) {
+          if (!copyOut(field.value.slice(field.selectionStart, field.selectionEnd), '')) return false;
+          if (cut && !field.readOnly && !field.disabled) { field.setRangeText(''); field.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteByCut' })); }
+          return true;
+        }
+        const text = String(sel);
+        if (!text || !copyOut(text, copied(doc))) return false;
+        const host = cut ? hostIn(doc) : null;
+        if (host && edit(host, 'deleteByCut')) host.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteByCut' }));
+        return true;
+      };
+      const known = (name) => name === 'copy' || name === 'cut' || name in PLAIN || name in TYPES || name === 'selectall' || name === 'stylewithcss' || name === 'defaultparagraphseparator';
       const hostIn = (doc) => {
         const p = now(selectionOf(doc)), of = (n) => { let e = n && (n.nodeType === 1 ? n : n.parentElement); if (!e || !e.isContentEditable) return null; while (e.parentElement && e.parentElement.isContentEditable) e = e.parentElement; return e; };
         const a = p && of(p[0]);
@@ -2344,6 +2374,11 @@ const char* const kScriptPrelude = R"JS(
       const commands = {
         execCommand(command, _ui = false, value = '') {
           const name = String(command).toLowerCase(), host = known(name) ? hostIn(this) : null;
+          if (name === 'copy' || name === 'cut') {
+            if (deep > 4) return false;
+            ++deep;
+            try { return copy(this, name === 'cut'); } finally { --deep; }
+          }
           if (name === 'stylewithcss' || name === 'defaultparagraphseparator') return true;
           if (name === 'selectall' && host) { set(selectionOf(this), [host, 0, host, host.childNodes.length]); return true; }
           if (!host || deep > 4) return false;
@@ -2355,7 +2390,7 @@ const char* const kScriptPrelude = R"JS(
           return true;
         },
         queryCommandSupported(command) { return known(String(command).toLowerCase()); },
-        queryCommandEnabled(command) { const name = String(command).toLowerCase(); return known(name) && !!hostIn(this); },
+        queryCommandEnabled(command) { const name = String(command).toLowerCase(); if (name === 'copy' || name === 'cut') return true; return known(name) && !!hostIn(this); },
         queryCommandIndeterm() { return false; },
         queryCommandState(command) {
           const name = String(command).toLowerCase(), host = hostIn(this), p = host && caretOf(host, selectionOf(this)), m = MARKS[name];
@@ -2386,7 +2421,9 @@ const char* const kScriptPrelude = R"JS(
       const asked = (host, type, data, html) => (type === 'insertFromPaste' && /</.test(html || '') && (host.getAttribute('contenteditable') || '').toLowerCase() !== 'plaintext-only'
         ? edit(host, 'command', { name: 'inserthtml', value: html, pasted: true }) : FORMATS[type] ? edit(host, 'command', { name: FORMATS[type] }) : type === 'command' ? false : edit(host, type, data));
       Object.defineProperty(global, '__xwebEdit', { value: asked, configurable: true, enumerable: false });
-      Object.defineProperty(global, '__xwebPasted', { value: (text, html) => { const d = new DataTransfer(); d.setData('text/plain', text); if (html) d.setData('text/html', html); return d; }, configurable: true, enumerable: false });
+      Object.defineProperty(global, '__xwebPasted', { value: (text, html) => { const d = new DataTransfer(); if (text !== undefined) d.setData('text/plain', text); if (html) d.setData('text/html', html); return d; }, configurable: true, enumerable: false });
+      const held = (d) => { const text = d.getData('text/plain'), html = d.getData('text/html'); return { text: text || (html ? new DOMParser().parseFromString(html, 'text/html').body.textContent : ''), html: html ? cleaned(html) : '' }; };
+      Object.defineProperty(global, '__xwebHeld', { value: held, configurable: true, enumerable: false });
       Object.defineProperty(global, '__xwebCopied', { value: copied, configurable: true, enumerable: false });
       Object.defineProperty(global, '__xwebCleaned', { value: cleaned, configurable: true, enumerable: false });
     }
@@ -2866,13 +2903,46 @@ const char* const kScriptPrelude = R"JS(
       Object.defineProperty(FileReader, k, { value: v });
       Object.defineProperty(FileReader.prototype, k, { value: v });
     }
+    const kindOf = (type) => { const t = String(type).toLowerCase(); return t === 'text' ? 'text/plain' : t === 'url' ? 'text/uri-list' : t; };
     class DataTransfer {
       constructor() { this._data = new Map(); this.dropEffect = 'none'; this.effectAllowed = 'all'; this.files = new FileList(); this.items = []; }
       get types() { return Array.from(this._data.keys()); }
-      setData(type, value) { this._data.set(String(type).toLowerCase(), String(value)); }
-      getData(type) { return this._data.get(String(type).toLowerCase()) || ''; }
-      clearData(type) { if (type === undefined) this._data.clear(); else this._data.delete(String(type).toLowerCase()); }
+      setData(type, value) { this._data.set(kindOf(type), String(value)); }
+      getData(type) { return this._data.get(kindOf(type)) || ''; }
+      clearData(type) { if (type === undefined) this._data.clear(); else this._data.delete(kindOf(type)); }
       setDragImage() {}
+    }
+    // navigator.clipboard: a page puts text there just after a click or a key in it; it's never read for one.
+    if (global.isSecureContext && typeof navigator === 'object' && !navigator.clipboard) {
+      const no = (what) => Promise.reject(new DOMException(what, 'NotAllowedError'));
+      class ClipboardItem {
+        #items;
+        constructor(items) { this.#items = Object.entries(items || {}); if (!this.#items.length) throw new TypeError('ClipboardItem: nothing in it'); }
+        get types() { return this.#items.map(([t]) => t); }
+        get presentationStyle() { return 'unspecified'; }
+        async getType(type) {
+          const it = this.#items.find(([t]) => t === type);
+          if (!it) throw new DOMException('There is none of that type', 'NotFoundError');
+          const v = await it[1];
+          return v instanceof Blob ? v : new Blob([String(v)], { type });
+        }
+        static supports(type) { return type === 'text/plain' || type === 'text/html'; }
+      }
+      class Clipboard extends EventTarget {
+        writeText(text) { return copyOut(String(text), '') ? Promise.resolve() : no('Only just after a click or a key on the page'); }
+        async write(items) {
+          const item = Array.from(items)[0], text = item && item.types.includes('text/plain') ? await (await item.getType('text/plain')).text() : '';
+          const html = item && item.types.includes('text/html') ? await (await item.getType('text/html')).text() : '';
+          if (!text && !html) return no('Only text can be copied');
+          const h = global.__xwebHeld(global.__xwebPasted(text, html));
+          if (!copyOut(h.text, h.html)) return no('Only just after a click or a key on the page');
+        }
+        readText() { return no("The clipboard isn't read for pages: paste instead"); }
+        read() { return no("The clipboard isn't read for pages: paste instead"); }
+      }
+      const board = new Clipboard();
+      Object.defineProperty(navigator, 'clipboard', { get() { return board; }, configurable: true, enumerable: true });
+      for (const [name, value] of [['Clipboard', Clipboard], ['ClipboardItem', ClipboardItem]]) Object.defineProperty(global, name, { value, writable: true, configurable: true });
     }
     for (const [name, value] of [['FileList', FileList], ['FileReader', FileReader], ['DataTransfer', DataTransfer]])
       if (typeof global[name] !== 'function') Object.defineProperty(global, name, { value, writable: true, configurable: true });
@@ -8409,6 +8479,7 @@ const char* const kScriptPrelude = R"JS(
       const n = el.value.length;
       end = Math.min(end >>> 0, n);
       start = Math.min(start >>> 0, end);
+      picked = start < end ? el : picked === el ? null : picked;
       ranges.set(el, { start, end, direction: direction === 'forward' || direction === 'backward' ? direction : 'none' });
       if (caretOf) direction === 'backward' ? caretOf(el, end, start) : caretOf(el, start, end);
     };

@@ -40,6 +40,8 @@ struct Page {
     }
     std::unique_ptr<PageScript> script;
 
+    std::string clip;
+    bool may_copy = true;
     explicit Page(const std::string& html, const std::string& external = "") {
         doc = parseHtml(html);
         PageScript::Host host;
@@ -61,6 +63,7 @@ struct Page {
             const std::pair<float, float> to{std::min(left, 200.0f), std::min(top, 800.0f)};
             if (n->attr("id") && *n->attr("id") == "scrolls" && std::exchange(box_at, to) != to) script->boxScrolled(n);
         };
+        host.copy_text = [this](const std::string& text, const std::string& html) { clip = text + (html.empty() ? "" : " as " + html); return may_copy; };
         host.select_page = [this](const Node*, const PageScript::Host::PageSelection* s) {
             selected = s ? std::optional(*s) : std::nullopt;
             if (selected) selected->text = "as drawn";
@@ -538,7 +541,50 @@ TEST(Interfaces, AnEditorsBar) {
     EXPECT_EQ(does("<ul><li>a<ul><li>b|</li><li>c</li></ul></li><li>d</li></ul>", "x('outdent')"), "<ul><li>a</li><li>b<ul><li>c</li></ul></li><li>d</li></ul>");
     EXPECT_EQ(does("<ul><li>a</li><li>b|</li></ul>", "x('outdent')"), "<ul><li>a</li></ul><div>b</div>");
     EXPECT_EQ(does("<ul><li>a</li><li>b|</li></ul>", "x('indent'), x('undo')"), "<ul><li>a</li><li>b</li></ul>");
-    EXPECT_EQ(does("a[bc]d", "String(x('copy')), String(document.queryCommandSupported('copy')), String(document.queryCommandSupported('bold')), String(x('nothing'))"), "abcd bc false,false,true,false");
+    EXPECT_EQ(does("a[bc]d", "String(x('copy')), String(document.queryCommandSupported('copy')), String(document.queryCommandSupported('bold')), String(x('nothing'))"), "abcd bc true,true,true,false");
+}
+
+// A page's own "Copy" button, both ways there are; and it hears of the person's copying, cutting and pasting.
+TEST(Interfaces, CopyingByAPagesButton) {
+    const std::string body = "<body><p id=t>a <b>b</b></p><textarea id=f>one two</textarea><script>const $ = (i) => document.getElementById(i), s = getSelection();";
+    {
+        Page p(body + "navigator.clipboard.writeText('hello').then(() => console.log('ok'), (e) => console.log(e.name));"
+                      "navigator.clipboard.readText().catch((e) => console.log(e.name)); console.log(document.queryCommandSupported('copy'), navigator.clipboard instanceof Clipboard);</script>");
+        EXPECT_EQ(p.clip, "hello");
+        EXPECT_NE(p.console.find("log:true true\n"), std::string::npos) << p.console;
+        EXPECT_NE(p.console.find("log:ok\n"), std::string::npos) << p.console;
+        EXPECT_NE(p.console.find("log:NotAllowedError\n"), std::string::npos) << p.console;
+    }
+    {
+        Page p(body + "$('f').focus(); $('f').setSelectionRange(4, 7); console.log(document.execCommand('copy'));</script>");
+        EXPECT_EQ(p.clip, "two");
+        EXPECT_EQ(p.console, "log:true\n");
+    }
+    {
+        Page p(body + "$('f').focus(); $('f').setSelectionRange(3, 7); console.log(document.execCommand('cut'), $('f').value);</script>");
+        EXPECT_EQ(p.clip, " two");
+        EXPECT_EQ(p.console, "log:true one\n");
+    }
+    {
+        Page p(body + "s.selectAllChildren($('t')); console.log(document.execCommand('copy'));</script>");
+        EXPECT_TRUE(p.clip.ends_with(" as a <b>b</b>")) << p.clip;
+    }
+    {
+        Page p(body + "document.addEventListener('copy', (e) => { e.clipboardData.setData('text/plain', 'mine'); e.preventDefault(); console.log(e instanceof ClipboardEvent, e.isTrusted); });"
+                      "console.log(document.execCommand('copy'));</script>");
+        EXPECT_EQ(p.clip, "mine");
+        EXPECT_EQ(p.console, "log:true false\nlog:true\n");
+        const auto own = p.script->copying(p.byId("t"), false);
+        ASSERT_TRUE(own);
+        EXPECT_EQ(own->text, "mine");
+        EXPECT_FALSE(p.script->copying(p.byId("t"), true));   // (cutting is another event)
+    }
+    {
+        Page p(body + "$('f').addEventListener('paste', (e) => { console.log(e.clipboardData.getData('text'), e instanceof ClipboardEvent); if (e.clipboardData.getData('text/plain') === 'no') e.preventDefault(); });</script>");
+        EXPECT_TRUE(p.script->pasting(p.byId("f"), "yes"));
+        EXPECT_FALSE(p.script->pasting(p.byId("f"), "no"));
+        EXPECT_EQ(p.console, "log:yes true\nlog:no true\n");
+    }
 }
 
 // What's copied keeps how it's marked, and is put in as it was; nothing that runs comes along.
