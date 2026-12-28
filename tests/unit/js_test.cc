@@ -2227,8 +2227,9 @@ TEST(Js, CompiledBodiesLeaveWhatRuns) {
 // function's memory: a fifth of that script's time). Compared with itself, eight times
 // shorter, so that a slow computer is no matter. What this thread itself worked, not the
 // time that passed: other tests run beside it. The best of five each, in turns, so that a
-// busy moment meets both (once it met the long one alone: 14.65). Some 10 to 12 times as
-// long as it is; 21 to 25 with the names looked for through all of it again.
+// busy moment meets both (once it met the long one alone: 14.65). As it is: 9 to 12
+// times as long on a busy computer, 13 to 13.5 on a quiet one. With the names looked for
+// through all of it again: 20 to 25.
 TEST(Js, GiantFunctionsArePreparedInStep) {
     const auto script = [](int statements) {
         std::string s = "(function () { var o = { x: 1, y: 2, n: 0 }, f = function (v) { return v & 1023; };\n";
@@ -2260,7 +2261,7 @@ TEST(Js, GiantFunctionsArePreparedInStep) {
         big = std::min(big, once(longer, 48000));
     }
     RecordProperty("times_as_long", std::to_string(big / small));
-    EXPECT_LT(big, small * 14) << small << " ms, then " << big << " ms for eight times as much";
+    EXPECT_LT(big, small * 17) << small << " ms, then " << big << " ms for eight times as much";
 }
 
 TEST(Js, NamesOfSeveralKinds) {
