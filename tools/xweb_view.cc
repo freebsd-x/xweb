@@ -1251,10 +1251,15 @@ public:
     }
     // Scrolled into view, if it's out of it: in each box it's in, then on the page.
     void reveal(const Page* p, const web::Node* n) {
+        revealAt(n, [&] { return placeOf(p, n); }, false);
+    }
+    // Where a caret in an editable box is (its text's node, and where that is now): `nearly`,
+    // scrolled only as far as shows it.
+    void revealAt(const web::Node* n, const std::function<std::optional<std::pair<web::ElementRect, int>>()>& place, bool nearly) {
         const bool whole = scrollerPin(n) >= 0;   // (a box itself, or a frame's page: as much as it shows)
         for (const web::Node* box = n ? around(n) : nullptr; box; box = around(box)) {
             const int pin = scrollerPin(box);
-            const auto at = pin < 0 ? std::nullopt : placeOf(p, n);
+            const auto at = pin < 0 ? std::nullopt : place();
             const auto now = at ? scrolledBox(box) : std::nullopt;
             if (!now) continue;
             const web::ElementRect r = whole ? windowOf(scrollerPin(n)) : at->first, in = windowOf(pin);
@@ -1266,7 +1271,7 @@ public:
             };
             scrollBox(box, now->at.x + by(r.x, r.w, in.x, in.w), now->at.y + by(r.y, r.h, in.y, in.h));
         }
-        auto at = placeOf(p, n);
+        auto at = place();
         if (!at) return;
         for (int pin = at->second; pin >= 0; pin = pinAt(pin) ? pinAt(pin)->parent : -1)
             if (!pinAt(pin) || !pinAt(pin)->scroller) return;   // (fixed or sticky: it's where it is)
@@ -1276,7 +1281,7 @@ public:
         const web::ElementRect& r = at->first;
         if (r.y >= top + 8 && r.y + r.h <= top + view - 8) return;
         if (r.h >= view && r.y < top + view && r.y + r.h > top) return;   // (taller than the window, and in it)
-        scrollTo(std::max(0.0f, r.y - view / 3));
+        scrollTo(std::max(0.0f, !nearly ? r.y - view / 3 : r.y < top + 8 ? r.y - 8 : r.y + r.h + 8 - view));
     }
 
     [[nodiscard]] const web::Node* frameOf(const Page* page) const {
@@ -1859,8 +1864,10 @@ public:
         size_t found = 0;   // the next of find_pieces_ to light
         checkSelection();
         size_t selected = 0;   // and of sel_pieces_
+        const bool caret = caretShown();
         for (size_t i = 0; i < layout_.ops.size(); ++i) {
             const web::PaintOp& op = layout_.ops[i];
+            if (caret && sel_focus_ && sel_focus_->op == i) fill(dl, spotX(*sel_focus_) + at.x_, op.y + at.y_, 1, op.h, op.color);
             // Selected text: lit behind it, in Windows' selection blue.
             while (selected < sel_pieces_.size() && sel_pieces_[selected].op < i) ++selected;
             for (size_t f = selected; f < sel_pieces_.size() && sel_pieces_[f].op == i; ++f)
@@ -1921,9 +1928,30 @@ public:
             clips.clear();
             applyClip();
         }
+        if (caret && sel_empty_) paintEmptyCaret(dl, at);
         if (const auto in = ring_page_.lock(); ring_ && in)
             if (const auto r = seenOf(in.get(), ring_)) paintRing(dl, *r, at);
         if (popup_) paintPopup(dl, at);
+    }
+    // The page the selection's in, and whether there's a caret to draw in it.
+    [[nodiscard]] const Page* selectionPage() const {
+        const auto f = frames_.find(sel_frame_);
+        return f != frames_.end() ? f->second.page.get() : page_.get();
+    }
+    [[nodiscard]] bool caretShown() const {
+        const Page* p = selectionPage();
+        return sel_host_ && p && p->forms.focused == sel_host_ && (sel_empty_ || (sel_anchor_ && sel_focus_ && *sel_anchor_ == *sel_focus_));
+    }
+    void paintEmptyCaret(fbx::xrender::DisplayList& dl, Offset at) {
+        const Page* p = selectionPage();
+        const auto r = seenOf(p, sel_host_);
+        const Frame* f = p == page_.get() ? nullptr : frameFor(p);
+        const web::StyledDocument* styles = f ? f->styles.get() : styles_.get();
+        const web::ComputedStyle* st = styles ? styles->styleOf(sel_host_) : nullptr;
+        if (!r || !st) return;
+        const float x = st->border_width[web::Left] + st->padding[web::Left].resolve(r->w), y = st->border_width[web::Top] + st->padding[web::Top].resolve(r->w);
+        const float h = std::min(st->font_size * 1.2f, r->h - y);
+        if (x < r->w && h > 0) fill(dl, r->x + at.x_ + x, r->y + at.y_ + y, 1, h, st->color);
     }
     // Two lines, dark and light, so it shows on any page.
     static void paintRing(fbx::xrender::DisplayList& dl, const web::ElementRect& r, Offset at) {
@@ -3412,7 +3440,9 @@ public:
         return op_frames_[i];
     }
     // Text that a selection begun in sel_frame_ can have in it: that frame's (or the page's).
-    [[nodiscard]] bool inReach(size_t i) const { return selectable(layout_.ops[i]) && frameOfOp(i) == sel_frame_; }
+    [[nodiscard]] bool inReach(size_t i) const {
+        return selectable(layout_.ops[i]) && frameOfOp(i) == sel_frame_ && (!sel_host_ || web::isOrHolds(sel_host_, layout_.ops[i].node));
+    }
     // Whether what's selected is for a page's scripts to see: it's in it, or in a blank frame
     // they filled.
     [[nodiscard]] bool selectionIsFor(const Page* p) const {
@@ -3427,12 +3457,15 @@ public:
     }
     // A press: `clicks` 1 begins a selection there, 2 a word, 3 its paragraph; 0 none (a link's).
     // In `frame`, only its own text; else only the page's.
-    void beginSelection(float page_x, float page_y, int clicks, const web::Node* frame = nullptr) {
+    // In an editable box (`host`), only what's in that; and a press beside its text is by the nearest.
+    void beginSelection(float page_x, float page_y, int clicks, const web::Node* frame = nullptr, const web::Node* host = nullptr) {
         clearSelection();
         if (clicks <= 0) return;
         sel_frame_ = frame;
-        const auto spot = textSpotAt(page_x, page_y, clicks == 1);
-        if (!spot) return;
+        sel_host_ = host;
+        caret_x_ = -1;
+        const auto spot = textSpotAt(page_x, page_y, clicks == 1 && !host);
+        if (!spot) return caretInEmpty();
         sel_anchor_ = sel_focus_ = *spot;
         if (clicks == 2) wordAround(*spot);
         else if (clicks >= 3) paragraphAround(*spot);
@@ -3451,28 +3484,83 @@ public:
     }
     void selectAllText() {
         clearSelection();
-        sel_frame_ = frameOf(keysPage());
-        std::optional<TextSpot> first, last;
-        for (size_t i = 0; i < layout_.ops.size(); ++i) {
-            const web::PaintOp& op = layout_.ops[i];
-            if (!inReach(i)) continue;
-            if (!first) first = TextSpot{i, 0};
-            last = TextSpot{i, op.text.size()};
-        }
-        if (!first) return;
+        const Page* in = keysPage();
+        sel_frame_ = frameOf(in);
+        // (In an editable box: all of it, and no more.)
+        if (in && in->forms.focused && web::editingHost(in->forms.focused) == in->forms.focused) sel_host_ = in->forms.focused;
+        const auto [first, last] = reachEnds();
+        if (!first) return caretInEmpty();
         sel_anchor_ = first;
         sel_focus_ = last;
         selectionChanged();
         tellSelection();
     }
     void clearSelection() {
-        if (!sel_anchor_ && sel_pieces_.empty()) return;
+        const bool any = sel_anchor_ || !sel_pieces_.empty() || sel_empty_;
         sel_anchor_.reset();
         sel_focus_.reset();
         sel_pieces_.clear();
+        sel_empty_ = false;
+        sel_host_ = nullptr;
+        if (!any) return;
         repaint();
         tellSelection();
         sel_frame_ = nullptr;
+    }
+
+    // The caret in an editable box, which is its selection's moving end: with nothing selected,
+    // drawn while the box has the keyboard.
+    [[nodiscard]] const web::Node* selectionHost() {
+        checkSelection();
+        return sel_anchor_ || sel_empty_ ? sel_host_ : nullptr;
+    }
+    // At the start of `host` (in a frame, that's its <iframe>).
+    void caretAtStart(const web::Node* host, const web::Node* frame) {
+        clearSelection();
+        sel_frame_ = frame;
+        sel_host_ = host;
+        caret_x_ = -1;
+        const auto [first, last] = reachEnds();
+        if (!first) return caretInEmpty();
+        sel_anchor_ = sel_focus_ = first;
+        selectionChanged();
+        tellSelection();
+    }
+    // A key that moves it, in the box that has the keyboard; `extend` (Shift): selecting.
+    void moveCaret(const Page* p, const web::Node* host, int key, bool extend, bool all) {
+        constexpr int kHome = 102, kUp = 103, kLeft = 105, kRight = 106, kEnd = 107, kDown = 108;
+        if (selectionHost() != host) caretAtStart(host, frameOf(p));
+        if (!sel_anchor_ || !sel_focus_) return;
+        const auto [first, last] = reachEnds();
+        if (!first) return;
+        const TextSpot from = std::min(*sel_anchor_, *sel_focus_), upto = std::max(*sel_anchor_, *sel_focus_);
+        const bool some = !(from == upto) && !extend;
+        TextSpot to = *sel_focus_;
+        if (key == kLeft) to = some ? from : spotBefore(to);
+        else if (key == kRight) to = some ? upto : spotAfter(to);
+        else if (key == kHome) to = all ? *first : lineEnd(to, false);
+        else if (key == kEnd) to = all ? *last : lineEnd(to, true);
+        else if (key == kUp || key == kDown) {
+            if (caret_x_ < 0) caret_x_ = spotX(to);
+            to = spotByLine(to, key == kDown, caret_x_).value_or(key == kDown ? *last : *first);
+        }
+        if (key != kUp && key != kDown) caret_x_ = -1;
+        sel_focus_ = to;
+        if (!extend) sel_anchor_ = to;
+        selectionChanged();
+        tellSelection();
+        revealAt(layout_.ops[to.op].node, [&]() -> std::optional<std::pair<web::ElementRect, int>> {
+            if (!sel_focus_ || sel_focus_->op >= layout_.ops.size()) return std::nullopt;
+            const web::PaintOp& op = layout_.ops[sel_focus_->op];
+            std::vector<int> pins;
+            for (size_t i = 0; i < sel_focus_->op; ++i) {
+                if (layout_.ops[i].kind == web::PaintKind::PinBegin) pins.push_back(layout_.ops[i].pin);
+                else if (layout_.ops[i].kind == web::PaintKind::PinEnd && !pins.empty()) pins.pop_back();
+            }
+            const int pin = pins.empty() ? -1 : pins.back();
+            const web::Shift by = pinShift(pin);
+            return std::pair{web::ElementRect{spotX(*sel_focus_) + by.x, op.y + by.y, 1, op.h}, pin};
+        }, true);
     }
     [[nodiscard]] bool hasSelection() {
         checkSelection();
@@ -3516,16 +3604,20 @@ public:
     // which (a list's marker or a ::before is nobody's text: from the next, or to the last).
     using PageSelection = web::PageScript::Host::PageSelection;
     [[nodiscard]] std::optional<PageSelection> pageSelection() {
-        if (!hasSelection()) return std::nullopt;
+        if (!hasSelection()) {
+            // (A caret, in an editable box; in an empty one, the box's start.)
+            if (!selectionHost()) return std::nullopt;
+            if (sel_empty_) return boxShown(sel_host_) ? std::optional(PageSelection{sel_host_, 0, sel_host_, 0, {}}) : std::nullopt;
+            const size_t at = placeOfSpot(*sel_focus_);
+            const web::Node* n = layout_.ops[sel_focus_->op].node;
+            return PageSelection{n, at, n, at, {}};
+        }
         TextSpot from = std::min(*sel_anchor_, *sel_focus_), to = std::max(*sel_anchor_, *sel_focus_);
         const auto has = [&](size_t i) { return inReach(i) && layout_.ops[i].node; };
         while (from.op < to.op && (!has(from.op) || from.byte >= layout_.ops[from.op].text.size())) from = {from.op + 1, 0};
         while (to.op > from.op && (!has(to.op) || to.byte == 0)) to = {to.op - 1, layout_.ops[to.op - 1].text.size()};
         if (!has(from.op) || !has(to.op)) return std::nullopt;
-        const auto place = [&](const TextSpot& s) {
-            const auto [runs, which] = runsOf(layout_.ops[s.op].node, s.op);
-            return web::placeInData(layout_.ops[s.op].node->data, runs, which, s.byte);
-        };
+        const auto place = [&](const TextSpot& s) { return placeOfSpot(s); };
         PageSelection out{layout_.ops[from.op].node, place(from), layout_.ops[to.op].node, place(to), selectedText()};
         if (*sel_focus_ < *sel_anchor_) {
             std::swap(out.anchor, out.focus);
@@ -3544,21 +3636,21 @@ public:
         if (s || sel_frame_ == frame) clearSelection();   // (none: what's selected elsewhere stays)
         if (!s) return;
         sel_frame_ = frame;
-        const auto spot = [&](const web::Node* n, size_t at, bool ends) -> std::optional<TextSpot> {
-            const auto [runs, which] = runsOf(n, 0);
-            if (runs.empty()) return std::nullopt;
-            const auto [run, byte] = web::placeInRuns(n->data, runs, at, ends);
-            for (size_t i = 0, r = 0; i < layout_.ops.size(); ++i)
-                if (inReach(i) && layout_.ops[i].node == n && r++ == run) return TextSpot{i, byte};
-            return std::nullopt;
-        };
+        const web::Node* host = web::editingHost(s->anchor);
+        sel_host_ = host == web::editingHost(s->focus) ? host : nullptr;
+        caret_x_ = -1;
+        const auto spot = [&](const web::Node* n, size_t at, bool ends) { return spotOfPlace(n, at, ends); };
         // (Which is the end isn't known till both are found: as if forwards, then the other way.)
         auto a = spot(s->anchor, s->anchor_at, false), f = spot(s->focus, s->focus_at, true);
         if (a && f && *f < *a) {
             a = spot(s->anchor, s->anchor_at, true);
             f = spot(s->focus, s->focus_at, false);
         }
-        if (!a || !f || *a == *f) return;
+        if (s->anchor == s->focus && s->anchor_at == s->focus_at) f = a;
+        if (!a || !f || (*a == *f && !sel_host_)) {
+            sel_host_ = nullptr;
+            return;
+        }
         sel_anchor_ = a;
         sel_focus_ = f;
         selectionChanged();
@@ -3719,6 +3811,122 @@ private:
         }
     }
 
+    // The first and last places there are for a selection in reach.
+    [[nodiscard]] std::pair<std::optional<TextSpot>, std::optional<TextSpot>> reachEnds() const {
+        std::pair<std::optional<TextSpot>, std::optional<TextSpot>> out;
+        for (size_t i = 0; i < layout_.ops.size(); ++i) {
+            if (!inReach(i)) continue;
+            if (!out.first) out.first = TextSpot{i, 0};
+            out.second = TextSpot{i, layout_.ops[i].text.size()};
+        }
+        return out;
+    }
+    // An editable box without text: the caret's at its start.
+    void caretInEmpty() {
+        if (!sel_host_) return;
+        sel_empty_ = true;
+        sel_gen_ = layout_gen_;
+        repaint();
+        tellSelection();
+    }
+    [[nodiscard]] bool boxShown(const web::Node* n) const {
+        const auto f = frames_.find(sel_frame_);
+        return placeOf(f != frames_.end() ? f->second.page.get() : page_.get(), n).has_value();
+    }
+    [[nodiscard]] size_t placeOfSpot(const TextSpot& s) const {
+        const auto [runs, which] = runsOf(layout_.ops[s.op].node, s.op);
+        return web::placeInData(layout_.ops[s.op].node->data, runs, which, s.byte);
+    }
+    [[nodiscard]] std::optional<TextSpot> spotOfPlace(const web::Node* n, size_t at, bool ends) const {
+        const auto [runs, which] = runsOf(n, 0);
+        if (runs.empty()) return std::nullopt;
+        const auto [run, byte] = web::placeInRuns(n->data, runs, at, ends);
+        for (size_t i = 0, r = 0; i < layout_.ops.size(); ++i)
+            if (inReach(i) && layout_.ops[i].node == n && r++ == run) return TextSpot{i, byte};
+        return std::nullopt;
+    }
+    [[nodiscard]] float spotX(const TextSpot& s) {
+        const web::PaintOp& op = layout_.ops[s.op];
+        return op.x + (s.byte ? measurer_.width(std::string_view(op.text).substr(0, s.byte), op.font) : 0);
+    }
+    // Runs beside each other on a line (their middles near the same height).
+    [[nodiscard]] static bool sameLine(const web::PaintOp& a, const web::PaintOp& b) {
+        return std::abs(a.y + a.h / 2 - b.y - b.h / 2) < std::max(2.0f, std::min(a.h, b.h) / 2);
+    }
+    // Whether the end of run `i` and the start of `j`, the next, are one place in the text: they
+    // touch, or a word's broken there without a space.
+    [[nodiscard]] bool joined(size_t i, size_t j) const {
+        const web::PaintOp &a = layout_.ops[i], &b = layout_.ops[j];
+        if (sameLine(a, b) && std::abs(b.x - a.x - a.w) <= 1) return true;
+        return a.node == b.node && placeOfSpot({i, a.text.size()}) == placeOfSpot({j, 0});
+    }
+    [[nodiscard]] TextSpot spotAfter(TextSpot s) const {
+        TextEditState e;
+        e.text = layout_.ops[s.op].text;
+        if (s.byte < e.text.size()) return {s.op, e.nextIndex(s.byte)};
+        for (size_t j = s.op + 1; j < layout_.ops.size(); ++j) {
+            if (!inReach(j)) continue;
+            if (!joined(s.op, j)) return {j, 0};
+            e.text = layout_.ops[j].text;
+            return {j, e.nextIndex(0)};
+        }
+        return s;
+    }
+    [[nodiscard]] TextSpot spotBefore(TextSpot s) const {
+        TextEditState e;
+        e.text = layout_.ops[s.op].text;
+        if (s.byte > 0) return {s.op, e.prevIndex(s.byte)};
+        for (size_t j = s.op; j-- > 0;) {
+            if (!inReach(j)) continue;
+            e.text = layout_.ops[j].text;
+            return {j, joined(j, s.op) ? e.prevIndex(e.text.size()) : e.text.size()};
+        }
+        return s;
+    }
+    // The end of its line (or the start), in its own block: a table's next column isn't its line's.
+    [[nodiscard]] TextSpot lineEnd(const TextSpot& s, bool end) const {
+        const web::PaintOp& at = layout_.ops[s.op];
+        const web::Node* block = blockOf(at.node);
+        size_t best = s.op;
+        for (size_t i = 0; i < layout_.ops.size(); ++i) {
+            const web::PaintOp& op = layout_.ops[i];
+            if (!inReach(i) || !sameLine(at, op) || blockOf(op.node) != block) continue;
+            if (end ? op.x + op.w > layout_.ops[best].x + layout_.ops[best].w : op.x < layout_.ops[best].x) best = i;
+        }
+        return {best, end ? layout_.ops[best].text.size() : 0};
+    }
+    // A line down (or up), as near `x` along it as can be; none past the last.
+    [[nodiscard]] std::optional<TextSpot> spotByLine(const TextSpot& s, bool down, float x) {
+        const web::PaintOp& at = layout_.ops[s.op];
+        const auto middle = [](const web::PaintOp& op) { return op.y + op.h / 2; };
+        std::optional<size_t> line, best;
+        for (size_t i = 0; i < layout_.ops.size(); ++i) {
+            const web::PaintOp& op = layout_.ops[i];
+            if (!inReach(i) || sameLine(at, op) || (middle(op) > middle(at)) != down) continue;
+            if (!line || std::abs(middle(op) - middle(at)) < std::abs(middle(layout_.ops[*line]) - middle(at))) line = i;
+        }
+        if (!line) return std::nullopt;
+        const auto away = [&](const web::PaintOp& op) { return x < op.x ? op.x - x : std::max(0.0f, x - op.x - op.w); };
+        for (size_t i = 0; i < layout_.ops.size(); ++i)
+            if (inReach(i) && sameLine(layout_.ops[*line], layout_.ops[i]) && (!best || away(layout_.ops[i]) < away(layout_.ops[*best]))) best = i;
+        return TextSpot{*best, byteNear(layout_.ops[*best], x)};
+    }
+    // The character boundary of a run nearest `x`.
+    [[nodiscard]] size_t byteNear(const web::PaintOp& op, float x) {
+        const std::string_view text = op.text;
+        size_t byte = 0;
+        float nearest = std::abs(x - op.x);
+        for (size_t j = 1; j <= text.size(); ++j) {
+            if (j < text.size() && (static_cast<unsigned char>(text[j]) & 0xC0) == 0x80) continue;   // (inside a character)
+            const float d = std::abs(x - op.x - measurer_.width(text.substr(0, j), op.font));
+            if (d < nearest) {
+                nearest = d;
+                byte = j;
+            }
+        }
+        return byte;
+    }
+
     // The run nearest the point (its line first, then along it), and the character
     // boundary nearest it in that run. `within`: only a run the point is on.
     [[nodiscard]] std::optional<TextSpot> textSpotAt(float page_x, float page_y, bool within) {
@@ -3744,19 +3952,7 @@ private:
         }
         if (!best) return std::nullopt;
         const web::PaintOp& op = layout_.ops[*best];
-        page_x -= best_x;   // (as it's laid out)
-        const std::string_view text = op.text;
-        size_t byte = 0;
-        float nearest = std::abs(page_x - op.x);
-        for (size_t j = 1; j <= text.size(); ++j) {
-            if (j < text.size() && (static_cast<unsigned char>(text[j]) & 0xC0) == 0x80) continue;   // (inside a character)
-            const float d = std::abs(page_x - op.x - measurer_.width(text.substr(0, j), op.font));
-            if (d < nearest) {
-                nearest = d;
-                byte = j;
-            }
-        }
-        return TextSpot{*best, byte};
+        return TextSpot{*best, byteNear(op, page_x - best_x)};   // (as it's laid out)
     }
     // A run that's a field's own text (what's typed in it): not the page's, to select.
     static bool fieldText(const web::PaintOp& op) {
@@ -3815,6 +4011,7 @@ private:
             const TextSpot from = std::min(*sel_anchor_, *sel_focus_), to = std::max(*sel_anchor_, *sel_focus_);
             sel_runs_ = {SelRun{layout_.ops[from.op].text, layout_.ops[from.op].x, layout_.ops[from.op].y},
                          SelRun{layout_.ops[to.op].text, layout_.ops[to.op].x, layout_.ops[to.op].y}};
+            if (sel_host_) sel_places_ = {SelPlace{layout_.ops[from.op].node, placeOfSpot(from)}, SelPlace{layout_.ops[to.op].node, placeOfSpot(to)}};
         }
         if (sel_anchor_ && sel_focus_ && !(*sel_anchor_ == *sel_focus_)) {
             const TextSpot from = std::min(*sel_anchor_, *sel_focus_), to = std::max(*sel_anchor_, *sel_focus_);
@@ -3834,7 +4031,16 @@ private:
     // Laid out again (a field let go of, a picture come): the first and last runs selected
     // are found again (the same text, where they were); if one's gone, so is the selection.
     void checkSelection() {
-        if (!sel_anchor_ || sel_gen_ == layout_gen_) return;
+        if (sel_gen_ == layout_gen_) return;
+        if (sel_empty_) {   // (written in since, by a script?)
+            sel_gen_ = layout_gen_;
+            const auto [first, last] = reachEnds();
+            if (!first) return;
+            sel_empty_ = false;
+            sel_anchor_ = sel_focus_ = first;
+            return selectionChanged();
+        }
+        if (!sel_anchor_) return;
         const TextSpot a = *sel_anchor_, b = sel_focus_ ? *sel_focus_ : a;
         const bool forward = !(b < a);
         TextSpot from = std::min(a, b), to = std::max(a, b);
@@ -3855,6 +4061,17 @@ private:
             sel_focus_ = forward ? to : from;
             selectionChanged();
             return;
+        }
+        if (sel_host_) {   // (an editable box's text moves as it's edited: it's found by where it is in that)
+            const auto again = [&](const SelPlace& p, bool ends) { return spotOfPlace(p.node, p.at, ends); };
+            const bool caret = from == to;
+            const auto b0 = again(sel_places_[0], false), e0 = caret ? b0 : again(sel_places_[1], true);
+            if (b0 && e0) {
+                sel_anchor_ = forward ? b0 : e0;
+                sel_focus_ = forward ? e0 : b0;
+                selectionChanged();
+                return;
+            }
         }
         sel_anchor_.reset();
         sel_focus_.reset();
@@ -5690,6 +5907,11 @@ private:
     mutable uint64_t op_frames_gen_ = ~uint64_t{0};
     uint64_t sel_gen_ = 0;
     struct SelRun { std::string text; float x = 0, y = 0; };
+    struct SelPlace { const web::Node* node = nullptr; size_t at = 0; };
+    std::array<SelPlace, 2> sel_places_;     // in an editable box: the same, by where in its text
+    const web::Node* sel_host_ = nullptr;    // the editable box it's in, and stays in (null: none; only ever compared)
+    bool sel_empty_ = false;                 // that has no text: the caret's at its start
+    float caret_x_ = -1;                     // how far along Up and Down go (below 0: where the caret is)
     std::array<SelRun, 2> sel_runs_;   // the first and last runs selected, to know them again
     struct FindPiece {
         size_t op = 0;
@@ -7882,7 +8104,7 @@ private:
             return node_->textRectsOf(n);
         };
         host.page_selection = [this, raw = page.get()]() -> std::optional<web::PageScript::Host::PageSelection> {
-            if (!node_->selectionIsFor(raw) || !node_->hasSelection()) return std::nullopt;
+            if (!node_->selectionIsFor(raw)) return std::nullopt;
             return node_->pageSelection();
         };
         host.select_page = [this, raw = page.get()](const web::Node* root, const web::PageScript::Host::PageSelection* s) {
@@ -8029,9 +8251,18 @@ private:
             auto* from = const_cast<web::Node*>(raw->forms.focused);
             raw->forms.moveTo(n);
             // (The ring, when it was a key that led to it: a menu opened by Enter.)
-            const bool ring = g_keys_last && !web::isTypedInto(web::controlKind(n)) && node_->page() == raw;
+            const bool editable = web::editingHost(n) == n && web::controlKind(n) == web::ControlKind::None;
+            const bool ring = g_keys_last && !editable && !web::isTypedInto(web::controlKind(n)) && node_->page() == raw;
             node_->setRing(ring ? node_->sharedPage() : nullptr, ring ? n : nullptr);
             node_->invalidate();
+            if (editable) {   // (its caret: at its start, if it has none yet)
+                if (raw->script && raw->script->inFrame(n)) (void)node_->liveFrameFor(*raw, n);
+                else freshForScript(raw);
+                if (node_->selectionHost() != n) {
+                    const std::shared_ptr<Page> in = node_->frameOwning(n);
+                    node_->caretAtStart(n, in ? node_->frameOf(in.get()) : nullptr);
+                }
+            }
             tellFocus(*raw, from, const_cast<web::Node*>(n));
         };
         host.blur = [this, raw](const web::Node* n) {
@@ -9488,7 +9719,7 @@ public:
                 }
             }
             const uint8_t shape = node_->cursorOf(node_->nodeAt(x, y));
-            node_->setCursor(shape ? static_cast<CursorShape>(shape) : web::isTypedInto(k) ? CursorShape::Text : (c || node_->linkAt(x, y)) ? CursorShape::Pointer
+            node_->setCursor(shape ? static_cast<CursorShape>(shape) : web::isTypedInto(k) || (!c && web::editingHost(node_->nodeAt(x, y))) ? CursorShape::Text : (c || node_->linkAt(x, y)) ? CursorShape::Pointer
                              : node_->onText(x, y) ? CursorShape::Text : CursorShape::Default);
             if (page && !node_->openPopup()) {
                 web::Node* over = node_->nodeAt(x, y);
@@ -9567,7 +9798,10 @@ public:
             if (down) {
                 pressed_control_ = control;
                 // (Any press: what's selected goes. But a button may be the page's own, for just that.)
-                if (!control || web::isTypedInto(kind)) node_->clearSelection();
+                // An editable box: the caret goes there, and it has the keyboard. (Shift: from where it was.)
+                const web::Node* host = control || !page ? nullptr : web::editingHost(node_->nodeAt(x, y));
+                const bool on = host && (event.modifiers_ & 1) && page->forms.focused == host && node_->selectionHost() == host;
+                if (!on && (!control || web::isTypedInto(kind))) node_->clearSelection();
                 selecting_text_ = false;
                 selecting_field_ = nullptr;
                 // Presses counted: a double and a triple click are near each other in
@@ -9592,6 +9826,16 @@ public:
                             changed();
                         }
                     }
+                    return true;
+                }
+                if (host) {
+                    pressed_.clear();   // (a link in it is text there)
+                    if (!middle) {
+                        if (on) node_->extendSelection(x, y);
+                        else node_->beginSelection(x, y, clicks_, nullptr, host);
+                        selecting_text_ = on || clicks_ == 1;
+                    }
+                    focusHost(host);
                     return true;
                 }
                 blur();
@@ -9682,6 +9926,7 @@ public:
             return true;
         }
         if (!field) return scrollKey(nullptr, event);
+        if (web::controlKind(field) == web::ControlKind::None && web::editingHost(field) == field) return editorKey(page, field, event);
         if (!web::isTypedInto(web::controlKind(field))) return keyOn(page, field, event) || (inputPage() == page && scrollKey(page->forms.focused, event));
         if (event.type_ == InputEventType::ImeCommit) {
             if (!ime_text_.take(event)) return true;   // (more of it follows)
@@ -9973,15 +10218,22 @@ private:
             const web::Node* control = nullptr;
             for (const web::Node* n = hit->node; n && !control; n = n->parent)
                 if (web::controlKind(n) != web::ControlKind::None) control = n;
+            const web::Node* host = control ? nullptr : web::editingHost(hit->node);
+            const bool on = host && (event.modifiers_ & 1) && child.forms.focused == host && node_->selectionHost() == host;
             if (control && web::isTypedInto(web::controlKind(control)) && !web::isDisabled(control)) focusField(control, child.forms.value(control).size());
-            else blur();
+            else if (!host) blur();
             frame_press_.control = control;
             // Its text, as the page's: a drag selects, two presses a word, three the paragraph.
             selecting_field_ = nullptr;
             if (button == 0) countPress(x, y);
-            if (!control) node_->beginSelection(x, y, button != 0 || !hit->link.empty() ? 0 : clicks_, hit->iframe);
+            if (host) {
+                frame_press_.link.clear();
+                if (button == 0 && on) node_->extendSelection(x, y);
+                else if (button == 0) node_->beginSelection(x, y, clicks_, hit->iframe, host);
+                focusHost(host);
+            } else if (!control) node_->beginSelection(x, y, button != 0 || !hit->link.empty() ? 0 : clicks_, hit->iframe);
             else if (web::isTypedInto(web::controlKind(control))) node_->clearSelection();
-            selecting_text_ = !control && button == 0 && hit->link.empty() && clicks_ == 1;
+            selecting_text_ = !control && button == 0 && (host || hit->link.empty()) && (on || clicks_ == 1);
         }
         return true;
     }
@@ -10236,6 +10488,37 @@ private:
         changed();
     }
 
+    // The keyboard to an editable box (where its caret is, the selection says).
+    void focusHost(const web::Node* host) {
+        Page* page = inputPage();
+        if (!page) return;
+        XApplication::requestFocus(shared_from_this());
+        if (page->forms.focused == host) return;
+        auto* from = const_cast<web::Node*>(page->forms.focused);
+        keysFrom(host);
+        page->forms.moveTo(host);
+        node_->setRing(nullptr, nullptr);
+        if (page->script) page->script->focusMoved(from, const_cast<web::Node*>(host));
+        if (auto* bus = XApplication::getBus())
+            bus->Call("com.freebsdx.IME", static_cast<uint32_t>(fbx::shared::IMEOpcode::Deactivate), {}, [](const fbx::shared::XBusMessage&) {});
+        changed();
+    }
+    // A key in one (its scripts have had it): the arrows, Home and End move the caret, with Shift
+    // selecting. What would type something types nothing yet, but doesn't scroll the page either.
+    bool editorKey(Page* page, const web::Node* host, const fbx::shared::InputMessage& event) {
+        if (event.type_ != fbx::shared::InputEventType::KeyPress || event.value_b_ == 0) return event.type_ == fbx::shared::InputEventType::KeyPress;
+        if (event.modifiers_ & (4u | 8u)) return false;
+        const bool shift = event.modifiers_ & 1u, ctrl = event.modifiers_ & 2u;
+        switch (event.value_a_) {
+            case 1: blur(); return true;   // Esc
+            case 102: case 103: case 105: case 106: case 107: case 108:
+                node_->moveCaret(page, host, event.value_a_, shift, ctrl);
+                return true;
+            case 104: case 109: return scrollKey(host, event);   // Page Up and Down
+            default: return !ctrl;
+        }
+    }
+
     void blur() {
         Page* page = inputPage();
         if (!page || !page->forms.focused) return;
@@ -10474,6 +10757,9 @@ private:
     void focusStop(const std::shared_ptr<Page>& page, const web::Node* n) {
         if (web::isTypedInto(web::controlKind(n))) {
             focusField(n, page->forms.value(n).size());
+        } else if (web::controlKind(n) == web::ControlKind::None && web::editingHost(n) == n) {
+            focusHost(n);
+            if (node_->selectionHost() != n) node_->caretAtStart(n, page.get() == node_->page() ? nullptr : node_->frameOf(page.get()));
         } else {
             auto* from = const_cast<web::Node*>(page->forms.focused);
             keysFrom(n);

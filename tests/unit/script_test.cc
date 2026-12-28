@@ -393,6 +393,26 @@ TEST(Interfaces, TextSelectedOnThePage) {
     EXPECT_FALSE(p.selected);
 }
 
+// A caret a script puts in an editable box is put there on the page too; one elsewhere isn't.
+TEST(Interfaces, ACaretInAnEditableBox) {
+    Page p("<body><p id=out>out</p><div id=box contenteditable>one<b id=b>two</b><i id=not contenteditable=false>x</i></div><script>const s = getSelection(), $ = (id) => document.getElementById(id);"
+           "console.log($('box').isContentEditable, $('b').isContentEditable, $('not').isContentEditable, $('out').isContentEditable);"
+           "$('out').onclick = () => { s.collapse($('out').firstChild, 1); console.log(s.type); };"
+           "$('b').onclick = (e) => { e.stopPropagation(); s.collapse($('b').firstChild, 2); console.log(s.type, s.anchorOffset); };"
+           "$('box').onclick = () => { s.collapse($('box'), 2); console.log(s.type, s.anchorNode.id, s.anchorOffset); };</script>");
+    EXPECT_EQ(p.console, "log:true true false false\n");
+    p.script->click(p.byId("out"), 0, 0);
+    EXPECT_FALSE(p.selected);
+    const Node* two = p.byId("b")->children[0];
+    p.script->click(p.byId("b"), 0, 0);
+    ASSERT_TRUE(p.selected);
+    EXPECT_TRUE(p.selected->anchor == two && p.selected->focus == two && p.selected->anchor_at == 2 && p.selected->focus_at == 2);
+    p.script->click(p.byId("box"), 0, 0);            // (before what's in it third: at the start of its text)
+    ASSERT_TRUE(p.selected);
+    EXPECT_TRUE(p.selected->anchor == p.selected->focus && p.selected->anchor == p.byId("not")->children[0] && p.selected->anchor_at == 0);
+    EXPECT_EQ(p.console, "log:true true false false\nlog:Caret\nlog:Caret 2\nlog:Caret box 2\n");
+}
+
 // A box that scrolls by itself: scripts see how far, and scroll it; it's told once a turn,
 // itself only (scroll doesn't bubble from an element).
 TEST(Interfaces, BoxesThatScroll) {

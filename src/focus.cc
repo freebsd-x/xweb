@@ -6,6 +6,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace fbx::xweb {
@@ -52,6 +53,26 @@ bool isSummary(const Node* n) {
 
 }  // namespace
 
+bool isEditable(const Node* n) {
+    for (; n; n = n->parent) {
+        const std::string* v = n->isElement() ? n->attr("contenteditable") : nullptr;
+        if (!v) continue;
+        const auto is = [&](std::string_view what) {
+            return std::ranges::equal(*v, what, [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == b; });
+        };
+        if (v->empty() || is("true") || is("plaintext-only")) return true;
+        if (is("false")) return false;   // (any other word: as what it's in)
+    }
+    return false;
+}
+
+const Node* editingHost(const Node* n) {
+    if (!isEditable(n)) return nullptr;
+    const Node* host = n;
+    while (host->parent && isEditable(host->parent)) host = host->parent;
+    return host;
+}
+
 bool isTabStop(const Node* n) {
     if (!isFocusable(n)) return false;
     const auto index = tabIndex(n);
@@ -64,7 +85,7 @@ bool isFocusable(const Node* n) {
     const ControlKind k = controlKind(n);
     if (k == ControlKind::Hidden) return false;
     if (k != ControlKind::None) return !isDisabled(n);
-    if (index) return true;
+    if (index || editingHost(n) == n) return true;
     return ((n->isHtml("a") || n->isHtml("area")) && n->attr("href")) || n->isHtml("iframe") || isSummary(n);
 }
 

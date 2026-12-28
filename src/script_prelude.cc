@@ -1636,6 +1636,14 @@ const char* const kScriptPrelude = R"JS(
     };
     const ordered = (p) => (comparePlaces(p[0], p[1], p[2], p[3]) > 0 ? [p[2], p[3], p[0], p[1]] : p);
     const rangeOf = (p) => { const r = document.createRange(), [a, ao, b, bo] = ordered(p); r.setStart(a, ao); r.setEnd(b, bo); return r; };
+    // A caret is shown in what's editable only: its place in the text there (none: null).
+    const caretAt = (node, offset) => {
+      if (!(node.nodeType === 1 ? node : node.parentElement)?.isContentEditable) return null;
+      if (node.nodeType === 3) return [node, offset];
+      const end = (n, last) => { while (n && n.nodeType === 1) n = last ? n.lastChild : n.firstChild; return n && n.nodeType === 3 ? n : null; };
+      const after = end(node.childNodes[offset], false), before = end(node.childNodes[offset - 1], true);
+      return after ? [after, 0] : before ? [before, before.data.length] : null;
+    };
     const set = (sel, p, own = null) => {
       const st = states.get(sel), doc = st.doc;
       if (p) {
@@ -1652,7 +1660,8 @@ const char* const kScriptPrelude = R"JS(
         const [a, from] = texts[0], [b, , to] = texts[texts.length - 1];
         if (comparePlaces(p[0], p[1], p[2], p[3]) > 0) selectPage(doc, b, to, a, from); else selectPage(doc, a, from, b, to);
       } else {
-        selectPage(doc);
+        const c = p && p[0] === p[2] && p[1] === p[3] ? caretAt(p[0], p[1]) : null;
+        if (c) selectPage(doc, ...c, ...c); else selectPage(doc);
       }
       st.seen = pageSelection(doc) ?? null;
     };

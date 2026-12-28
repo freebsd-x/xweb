@@ -4,6 +4,7 @@
 
 #include <unistd.h>
 #include <cstdio>
+#include "xweb/focus.h"
 #include "xweb/picture.h"
 #include "xweb/script.h"
 #include "xweb/xml_parser.h"
@@ -1105,7 +1106,7 @@ void PageScript::Impl::installElement() {
         self->setAttr(self->thisElement(t), "class", js::utf8(rt.toStringValue(arg(a, 0))));
         return Value::undefined();
     });
-    accessor(p, u"isContentEditable", [](Runtime&, const Value&, Args) { return Value::boolean(false); });
+    accessor(p, u"isContentEditable", [self](Runtime&, const Value& t, Args) { return Value::boolean(isEditable(self->thisElement(t))); });
     accessor(p, u"tabIndex", [self](Runtime&, const Value& t, Args) {
         Node* el = self->thisElement(t);
         const std::string v = self->attr(el, "tabindex");

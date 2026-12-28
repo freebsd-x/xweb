@@ -11,8 +11,14 @@
 namespace fbx::xweb {
 
 // Whether `n` can be come to by Tab, were it shown: a link, a control that isn't disabled, a
-// <details>' summary, a frame, or what has a tabindex; and none with a tabindex below 0.
+// <details>' summary, a frame, an editing host, or what has a tabindex; and none with a tabindex below 0.
 [[nodiscard]] bool isTabStop(const Node* n);
+
+// Whether what's in `n` can be written in: the nearest contenteditable around it that says.
+[[nodiscard]] bool isEditable(const Node* n);
+// The box of what's written in that `n` is in, or is: the outermost that's editable (null: none).
+// It's what has the keyboard, and a selection begun in it stays in it.
+[[nodiscard]] const Node* editingHost(const Node* n);
 
 // Whether a script's focus() can give it the keyboard: what Tab comes to, and what has a
 // tabindex below 0 (the items of a menu, which the arrows go through).

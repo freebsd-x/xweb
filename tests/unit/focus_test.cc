@@ -115,3 +115,18 @@ TEST(Focus, NextAndPast) {
     EXPECT_EQ(nextTabStop(stops, root, byId(*doc, "q"), true), nullptr);
     EXPECT_EQ(nextTabStop({}, root, a, true), nullptr);
 }
+
+// What can be written in: the box itself is a stop, what's in it isn't one for that; contenteditable
+// is said by the nearest that says true or false.
+TEST(Focus, AnEditableBoxIsAStop) {
+    EXPECT_EQ(stopsOf("<div id=a contenteditable>x <b id=b>y</b><p id=c contenteditable=true>z</p></div><div id=d contenteditable=false>x</div>"
+                      "<div id=e contenteditable=PlainText-Only>x</div><div id=f contenteditable tabindex=-1>x</div><div id=g contenteditable=what>x</div>"),
+              "a e");
+    const auto doc = parseHtml("<div id=a contenteditable><p id=b>x</p><p id=c contenteditable=inherit>x</p><p id=d contenteditable=false>x<i id=e contenteditable>y</i></p></div><p id=f>x</p>");
+    const auto host = [&](const char* id) { const Node* h = editingHost(byId(*doc, id)); return h ? *h->attr("id") : std::string("none"); };
+    EXPECT_EQ(host("a") + host("b") + host("c") + host("d") + host("e") + host("f"), "aaanoneenone");
+    EXPECT_EQ(editingHost(byId(*doc, "b")->children[0]), byId(*doc, "a"));
+    EXPECT_TRUE(isFocusable(byId(*doc, "a")));
+    EXPECT_FALSE(isFocusable(byId(*doc, "b")));
+    EXPECT_EQ(editingHost(nullptr), nullptr);
+}
