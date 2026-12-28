@@ -1933,6 +1933,107 @@ const char* const kScriptPrelude = R"JS(
         return same ? [l.parentNode, back ? i : i + 1] : [l.parentNode, back ? i + 1 : i];
       };
 
+      // How text is marked (the buttons of an editor's bar): the elements that say so, and whether
+      // a text's shown so by them or by the page's styles.
+      const styled = (t) => getComputedStyle(t.nodeType === 1 ? t : t.parentElement);
+      const MARKS = {
+        bold: { tag: 'b', are: /^(B|STRONG)$/, is: (t) => { const w = styled(t).fontWeight; return w ? w === 'bold' || Number(w) >= 600 : null; }, not: 'font-weight:normal' },
+        italic: { tag: 'i', are: /^(I|EM)$/, is: (t) => { const w = styled(t).fontStyle; return w ? /^(italic|oblique)/.test(w) : null; }, not: 'font-style:normal' },
+        underline: { tag: 'u', are: /^(U|INS)$/ }, strikethrough: { tag: 'strike', are: /^(S|STRIKE|DEL)$/ },
+        subscript: { tag: 'sub', are: /^SUB$/ }, superscript: { tag: 'sup', are: /^SUP$/ },
+        createlink: { tag: 'a', are: /^A$/ },
+      };
+      const COLOURS = { forecolor: 'color', backcolor: 'background-color', hilitecolor: 'background-color', fontname: 'font-family' };
+      const holder = (host, t, are) => { for (let n = t.parentNode; n && n !== host; n = n.parentNode) if (are.test(n.nodeName)) return n; return null; };
+      const marked = (host, t, m) => (m.is ? m.is(t) : null) ?? !!holder(host, t, m.are);   // (no style to ask: by the element)
+      const textsIn = (host, p) => rangeTexts(rangeOf(p)).filter(([t]) => host.contains(t) && !between(t) && t.parentElement.isContentEditable);
+      // The part of a text by itself, so it can be marked.
+      const part = ([t, from, to]) => {
+        const cutAt = (n, o) => { const rest = n.cloneNode(false); rest.data = n.data.slice(o); n.data = n.data.slice(0, o); n.parentNode.insertBefore(rest, n.nextSibling); return rest; };
+        if (to < t.data.length) cutAt(t, to);
+        return from > 0 ? cutAt(t, from) : t;
+      };
+      // Out of an element it's in, which stays round what's before and after it.
+      const out = (n, from) => {
+        for (;;) {
+          const up = n.parentNode, last = up === from;
+          const before = up.cloneNode(false), after = up.cloneNode(false);
+          while (n.previousSibling) before.insertBefore(n.previousSibling, before.firstChild);
+          while (n.nextSibling) after.appendChild(n.nextSibling);
+          if (before.firstChild) up.parentNode.insertBefore(before, up);
+          if (after.firstChild) up.parentNode.insertBefore(after, up.nextSibling);
+          if (last) { up.parentNode.replaceChild(n, up); return n; }
+          n = up;
+        }
+      };
+      const wrap = (t, el) => {
+        t.parentNode.insertBefore(el, t);
+        el.appendChild(t);
+        const b = el.previousSibling;                // (beside one just like it: one)
+        if (b && b.nodeType === 1 && b.nodeName === el.nodeName && b.cloneNode(false).outerHTML === el.cloneNode(false).outerHTML) { while (el.firstChild) b.appendChild(el.firstChild); el.remove(); }
+      };
+      // Marks what's from one place to another, or takes the mark off: the places it's at then.
+      const mark = (host, p, name, on, value) => {
+        const m = MARKS[name], pieces = textsIn(host, p);
+        let first = null, last = null;
+        for (const piece of pieces) {
+          let t = part(piece);
+          if (m) {
+            for (let h; (!on || name === 'createlink') && (h = holder(host, t, m.are));) { let top = t; while (top.parentNode !== h) top = top.parentNode; out(t, h); }
+            if (on && !marked(host, t, m)) { const el = document.createElement(m.tag); if (name === 'createlink') el.setAttribute('href', value); wrap(t, el); }
+            else if (!on && m.not && m.is(t)) { const el = document.createElement('span'); el.setAttribute('style', m.not); wrap(t, el); }
+          } else {
+            const el = document.createElement('span');
+            el.style.setProperty(COLOURS[name], value);
+            if (el.getAttribute('style')) wrap(t, el);
+          }
+          first = first || t;
+          last = t;
+        }
+        return first ? [first, 0, last, last.data.length] : p;
+      };
+      // The blocks a selection's in, the innermost; what stands in the box by itself has one put round it.
+      const blocksIn = (host, p) => {
+        const found = [], add = (n) => {
+          let b = n === host ? host : blockIn(host, n);
+          if (b === host) {
+            while (n !== host && n.parentNode !== host) n = n.parentNode;
+            if (n === host) n = host.childNodes[p[1]] || host.lastChild;
+            const line = document.createElement('div');
+            if (!n) { host.appendChild(line); fill(line); }
+            else if (block(n)) return void found.push(n);
+            else {
+              while (n.previousSibling && !block(n.previousSibling) && n.previousSibling.nodeName !== 'BR') n = n.previousSibling;
+              host.insertBefore(line, n);
+              for (let c; (c = line.nextSibling) && !block(c);) { line.appendChild(c); if (c.nodeName === 'BR') { if (line.childNodes.length > 1) c.remove(); break; } }
+            }
+            b = line;
+          }
+          if (!found.includes(b)) found.push(b);
+        };
+        const texts = p[0] === p[2] && p[1] === p[3] ? [] : textsIn(host, p);
+        if (!texts.length) add(p[0]); else for (const [t] of texts) add(t);
+        return found;
+      };
+      const itemOf = (host, b) => { for (let n = b; n !== host; n = n.parentNode) if (n.nodeName === 'LI') return n; return null; };
+      const renamed = (b, tag) => { const c = document.createElement(tag); for (const a of b.attributes) if (a.name !== 'id') c.setAttribute(a.name, a.value); while (b.firstChild) c.appendChild(b.firstChild); b.replaceWith(c); return c; };
+      const listed = (host, p, tag) => {
+        const blocks = blocksIn(host, p), items = blocks.map((b) => itemOf(host, b)), T = tag.toUpperCase();
+        if (items.every((li) => li && li.parentNode.nodeName === T)) {
+          for (const li of new Set(items)) { let n = li; const list = li.parentNode; out(n, list); renamed(li, 'div'); }
+          return;
+        }
+        for (const [i, b] of blocks.entries()) {
+          if (items[i]) { if (items[i].isConnected && items[i].parentNode.nodeName !== T) renamed(items[i].parentNode, tag); continue; }
+          const list = document.createElement(tag), li = document.createElement('li'), keep = /^(TD|TH)$/.test(b.nodeName);
+          if (keep) { while (b.firstChild) li.appendChild(b.firstChild); b.appendChild(list); }
+          else { b.replaceWith(list); while (b.firstChild) li.appendChild(b.firstChild); }
+          list.appendChild(li);
+          const before = list.previousSibling;
+          if (before && before.nodeName === T) { while (list.firstChild) before.appendChild(list.firstChild); list.remove(); }
+        }
+      };
+
       // What's been done, to be undone: the box's contents before each step.
       const done = new WeakMap();
       const paths = (host, p) => [0, 2].map((i) => { const out = [p[i + 1]]; for (let n = p[i]; n !== host; n = n.parentNode) out.unshift(index(n)); return out; });
@@ -1974,13 +2075,79 @@ const char* const kScriptPrelude = R"JS(
         const typed = type === 'insertText', letters = typed && data !== ' ' ? 'typed' : /^deleteContent/.test(type) && !some ? type : '';
         const goes = letters && letters === h.last && h.at && String(h.at) === String(wasAt) || typed && some && h.last === 'typed';
         const before = goes ? null : snap(host, p);
+        const command = type === 'command' ? data.name : '', now2 = h.pending && String(h.pending.at) === String(wasAt) ? h.pending : null;
+        h.pending = null;
         let to;
+        if (command) {
+          const m = MARKS[command];
+          if (m && command !== 'createlink' && !some) {      // (nothing selected: what's typed next is to be so)
+            const marks = now2 ? now2.marks : {};
+            marks[command] = !(command in marks ? marks[command] : marked(host, p[0], m));
+            h.pending = { at: wasAt, marks };
+            return true;
+          }
+          let q = p;
+          if (command === 'insertunorderedlist' || command === 'insertorderedlist') listed(host, p, command === 'insertorderedlist' ? 'ol' : 'ul');
+          else if (command === 'formatblock') {
+            const tag = String(data.value).replace(/[<>]/g, '').toLowerCase();
+            if (!/^(p|div|h[1-6]|pre|blockquote|address)$/.test(tag)) return false;
+            for (const b of blocksIn(host, p)) if (!/^(LI|TD|TH)$/.test(b.nodeName)) { const c = renamed(b, tag); if (q[0] === b) q = [c, q[1], q[2], q[3]]; if (q[2] === b) q = [q[0], q[1], c, q[3]]; }
+          } else if (/^justify/.test(command)) {
+            for (const b of blocksIn(host, p)) b.style.textAlign = command.slice(7) === 'full' ? 'justify' : command.slice(7);
+          } else if (command === 'inserthtml') {
+            to = some ? cut(host, p) : [p[0], p[1]];
+            const r = document.createRange();
+            r.setStart(...to);
+            r.collapse(true);
+            const f = r.createContextualFragment(String(data.value));
+            for (const x of f.querySelectorAll('script')) x.remove();
+            if (Array.from(f.childNodes).some(block) && blockIn(host, to[0]) !== host) {     // (blocks: between what's before and after)
+              const here = blockIn(host, to[0]), next = blockIn(host, paragraph(host, to)[0]), last = f.lastChild;
+              next.parentNode.insertBefore(f, next);
+              if (blank(here)) here.remove();
+              if (blank(next)) next.remove();
+              to = [last.parentNode, index(last) + 1];
+              if (last.nodeType === 1 && !atom(last)) to = [last, last.childNodes.length];
+            } else {
+              const last = f.lastChild, held = to[0].nodeType === 1 && to[0].childNodes[to[1]];
+              r.insertNode(f);
+              if (last && held && held.nodeName === 'BR' && !held.nextSibling) held.remove();
+              if (last) to = last.nodeType === 3 ? [last, last.data.length] : [last.parentNode, index(last) + 1];
+            }
+            q = [...to, ...to];
+          } else if (command === 'unlink') {
+            if (some) q = mark(host, p, 'createlink', false);
+            else { const a = holder(host, p[0], /^A$/); if (!a) return false; while (a.firstChild) a.parentNode.insertBefore(a.firstChild, a); a.remove(); }
+          } else if (command === 'removeformat') {
+            for (const name of ['bold', 'italic', 'underline', 'strikethrough', 'subscript', 'superscript'])
+              if (textsIn(host, q).some(([t]) => holder(host, t, MARKS[name].are))) q = mark(host, q, name, false);
+          } else if (m || COLOURS[command]) {
+            if (!some) return false;
+            q = mark(host, p, command, command === 'createlink' || !m || !textsIn(host, p).every(([t]) => marked(host, t, m)), data.value);
+          } else {
+            return false;
+          }
+          const there = (n) => n !== host && !host.contains(n);
+          if (there(q[0]) || there(q[2])) { const e = document.createRange(); e.selectNodeContents(host); q = [host, e.endOffset, host, e.endOffset]; }
+          h.undo.push(before);
+          h.redo.length = 0;
+          h.last = '';
+          for (const i of [1, 3]) q[i] = Math.min(q[i], lengthOf(q[i - 1]));
+          set(sel, q);
+          h.left = host.innerHTML;
+          return true;
+        }
         if (type === 'insertText' || type === 'insertFromPaste') {
+          const kept = now2 && now2.marks;
           to = some ? cut(host, p) : [p[0], p[1]];
           const lines = String(data).replace(/\r\n?/g, '\n').split('\n');
           lines.forEach((line, i) => {
             if (i) to = plain ? lineBreak(host, to) : paragraph(host, to);
             if (line) to = write(host, to, line);
+            for (const name of kept && line ? Object.keys(kept) : []) {
+              const q = [to[0], to[1] - line.length, to[0], to[1]];
+              if (marked(host, to[0], MARKS[name]) !== kept[name]) to = mark(host, q, name, kept[name]).slice(2);
+            }
           });
         } else if (type === 'insertParagraph' || type === 'insertLineBreak') {
           to = some ? cut(host, p) : [p[0], p[1]];
@@ -2003,7 +2170,62 @@ const char* const kScriptPrelude = R"JS(
         h.at = paths(host, [to[0], to[1], to[0], to[1]]);
         return true;
       };
-      Object.defineProperty(global, '__xwebEdit', { value: edit, configurable: true, enumerable: false });
+      // Editing by a page's scripts, and by an editor's bar: document.execCommand. (Not the clipboard's.)
+      const PLAIN = { inserttext: 'insertText', delete: 'deleteContentBackward', forwarddelete: 'deleteContentForward', insertparagraph: 'insertParagraph',
+                      insertlinebreak: 'insertLineBreak', undo: 'historyUndo', redo: 'historyRedo' };
+      const TYPES = { bold: 'formatBold', italic: 'formatItalic', underline: 'formatUnderline', strikethrough: 'formatStrikeThrough', subscript: 'formatSubscript',
+                      superscript: 'formatSuperscript', insertunorderedlist: 'insertUnorderedList', insertorderedlist: 'insertOrderedList', createlink: 'insertLink',
+                      forecolor: 'formatFontColor', backcolor: 'formatBackColor', hilitecolor: 'formatBackColor', fontname: 'formatFontName', removeformat: 'formatRemove',
+                      justifyleft: 'formatJustifyLeft', justifycenter: 'formatJustifyCenter', justifyright: 'formatJustifyRight', justifyfull: 'formatJustifyFull',
+                      inserthtml: 'insertHTML', formatblock: '', unlink: '' };
+      const known = (name) => name in PLAIN || name in TYPES || name === 'selectall' || name === 'stylewithcss' || name === 'defaultparagraphseparator';
+      const hostIn = (doc) => {
+        const p = now(selectionOf(doc)), of = (n) => { let e = n && (n.nodeType === 1 ? n : n.parentElement); if (!e || !e.isContentEditable) return null; while (e.parentElement && e.parentElement.isContentEditable) e = e.parentElement; return e; };
+        const a = p && of(p[0]);
+        return a && a === of(p[2]) ? a : null;
+      };
+      const run = (host, name, value) => (name in PLAIN ? edit(host, PLAIN[name], value) : edit(host, 'command', { name, value }));
+      let deep = 0;
+      const commands = {
+        execCommand(command, _ui = false, value = '') {
+          const name = String(command).toLowerCase(), host = known(name) ? hostIn(this) : null;
+          if (name === 'stylewithcss' || name === 'defaultparagraphseparator') return true;
+          if (name === 'selectall' && host) { set(selectionOf(this), [host, 0, host, host.childNodes.length]); return true; }
+          if (!host || deep > 4) return false;
+          ++deep;
+          try {
+            if (!run(host, name, String(value))) return false;
+            host.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: PLAIN[name] || TYPES[name], data: name === 'inserttext' ? String(value) : null }));
+          } finally { --deep; }
+          return true;
+        },
+        queryCommandSupported(command) { return known(String(command).toLowerCase()); },
+        queryCommandEnabled(command) { const name = String(command).toLowerCase(); return known(name) && !!hostIn(this); },
+        queryCommandIndeterm() { return false; },
+        queryCommandState(command) {
+          const name = String(command).toLowerCase(), host = hostIn(this), p = host && caretOf(host, selectionOf(this)), m = MARKS[name];
+          if (!p) return false;
+          if (/^insert(un)?orderedlist$/.test(name)) { const li = itemOf(host, p[0] === host ? host : blockIn(host, p[0])); return !!li && li.parentNode.nodeName === (name === 'insertorderedlist' ? 'OL' : 'UL'); }
+          if (/^justify/.test(name)) { const a = styled(p[0]).textAlign, w = name.slice(7); return a === (w === 'full' ? 'justify' : w) || w === 'left' && a === 'start'; }
+          if (!m || name === 'createlink') return false;
+          const h = done.get(host);
+          if (h && h.pending && name in h.pending.marks && String(h.pending.at) === String(paths(host, p))) return h.pending.marks[name];
+          const texts = textsIn(host, p);
+          return texts.length ? texts.every(([t]) => marked(host, t, m)) : marked(host, p[0], m);
+        },
+        queryCommandValue(command) {
+          const name = String(command).toLowerCase(), host = hostIn(this), p = host && caretOf(host, selectionOf(this));
+          if (!p) return '';
+          if (name === 'formatblock') { const b = p[0] === host ? host : blockIn(host, p[0]); return b === host || !/^(P|DIV|H[1-6]|PRE|BLOCKQUOTE|ADDRESS)$/.test(b.nodeName) ? '' : b.localName; }
+          if (COLOURS[name]) return styled(p[0]).getPropertyValue(COLOURS[name]);
+          return '';
+        },
+      };
+      if (typeof Document === 'function')
+        for (const [name, value] of Object.entries(commands)) Object.defineProperty(Document.prototype, name, { value, writable: true, configurable: true, enumerable: true });
+      const FORMATS = { formatBold: 'bold', formatItalic: 'italic', formatUnderline: 'underline' };
+      const asked = (host, type, data) => (FORMATS[type] ? edit(host, 'command', { name: FORMATS[type] }) : type === 'command' ? false : edit(host, type, data));
+      Object.defineProperty(global, '__xwebEdit', { value: asked, configurable: true, enumerable: false });
       Object.defineProperty(global, '__xwebPasted', { value: (text) => { const d = new DataTransfer(); d.setData('text/plain', text); return d; }, configurable: true, enumerable: false });
     }
     Object.defineProperty(global, 'Selection', { value: Selection, writable: true, configurable: true });
@@ -8167,7 +8389,13 @@ const char* const kScriptPrelude = R"JS(
       return two(d.getMonth() + 1) + '/' + two(d.getDate()) + '/' + d.getFullYear() + ' ' + two(d.getHours()) + ':' + two(d.getMinutes()) + ':' + two(d.getSeconds());
     });
     on('dir', function () { return this.documentElement ? this.documentElement.dir : ''; }, function (v) { if (this.documentElement) this.documentElement.dir = v; });
-    on('designMode', function () { return 'off'; }, function () {});
+    // (All of the page can be written in: its body, as if it said so.)
+    const designed = new WeakSet();
+    on('designMode', function () { return designed.has(this) ? 'on' : 'off'; }, function (v) {
+      const is = String(v).toLowerCase();
+      if (is === 'on') { designed.add(this); if (this.body) this.body.contentEditable = 'true'; }
+      else if (is === 'off' && designed.delete(this) && this.body) this.body.contentEditable = 'inherit';
+    });
     for (const [name, what] of [['embeds', 'embed'], ['plugins', 'embed'], ['anchors', 'a[name]'], ['applets', '']])
       on(name, function () { const d = this; return liveList(d, name, () => (what ? Array.from(d.querySelectorAll(what)) : [])); });
     // Full screen: an element by itself on the whole of it. The window's asked for that

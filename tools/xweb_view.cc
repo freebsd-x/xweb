@@ -1709,6 +1709,11 @@ public:
         std::shared_ptr<Page> frame = frameOwning(n);
         return frame && frame->live_in ? frame : nullptr;
     }
+    // The frames as they were last laid out, in the page again.
+    void freshFrames() {
+        finishPainting();
+        if (frames_dirty_) spliceAgain();
+    }
     [[nodiscard]] bool changedSinceDrawn() const { return dirty_ || canvas_drawn_ || frames_dirty_; }
 
     // All that's changed since the last layout is in elements inside a display: none one,
@@ -3496,7 +3501,8 @@ public:
         tellSelection();
     }
     void clearSelection() {
-        const bool any = sel_anchor_ || !sel_pieces_.empty() || sel_empty_;
+        const bool any = sel_anchor_ || !sel_pieces_.empty() || sel_empty_ || sel_away_;
+        sel_away_ = false;
         sel_anchor_.reset();
         sel_focus_.reset();
         sel_pieces_.clear();
@@ -3514,6 +3520,10 @@ public:
         checkSelection();
         return sel_anchor_ || sel_empty_ ? sel_host_ : nullptr;
     }
+    [[nodiscard]] bool selectionAway() {
+        checkSelection();
+        return sel_away_;
+    }
     // At the start of `host` (in a frame, that's its <iframe>).
     void caretAtStart(const web::Node* host, const web::Node* frame) {
         clearSelection();
@@ -3529,6 +3539,7 @@ public:
     // A key that moves it, in the box that has the keyboard; `extend` (Shift): selecting.
     void moveCaret(const Page* p, const web::Node* host, int key, bool extend, bool all) {
         constexpr int kHome = 102, kUp = 103, kLeft = 105, kRight = 106, kEnd = 107, kDown = 108;
+        if (selectionAway()) freshFrames();
         if (selectionHost() != host) caretAtStart(host, frameOf(p));
         if (!sel_anchor_ || !sel_focus_) return;
         const auto [first, last] = reachEnds();
@@ -4052,6 +4063,14 @@ private:
         }
         repaint();
     }
+    // To where sel_places_ are now, if they're shown.
+    bool selectPlaces(bool forward, bool caret) {
+        const auto b = spotOfPlace(sel_places_[0].node, sel_places_[0].at, false), e = caret ? b : spotOfPlace(sel_places_[1].node, sel_places_[1].at, true);
+        if (!b || !e) return false;
+        sel_anchor_ = forward ? b : e;
+        sel_focus_ = forward ? e : b;
+        return true;
+    }
     // Laid out again (a field let go of, a picture come): the first and last runs selected
     // are found again (the same text, where they were); if one's gone, so is the selection.
     void checkSelection() {
@@ -4062,6 +4081,12 @@ private:
             if (!first) return;
             sel_empty_ = false;
             sel_anchor_ = sel_focus_ = first;
+            return selectionChanged();
+        }
+        if (sel_away_) {
+            sel_gen_ = layout_gen_;
+            if (!selectPlaces(sel_forward_, sel_caret_)) return;
+            sel_away_ = false;
             return selectionChanged();
         }
         if (!sel_anchor_) return;
@@ -4087,15 +4112,12 @@ private:
             return;
         }
         if (sel_host_) {   // (an editable box's text moves as it's edited: it's found by where it is in that)
-            const auto again = [&](const SelPlace& p, bool ends) { return spotOfPlace(p.node, p.at, ends); };
-            const bool caret = from == to;
-            const auto b0 = again(sel_places_[0], false), e0 = caret ? b0 : again(sel_places_[1], true);
-            if (b0 && e0) {
-                sel_anchor_ = forward ? b0 : e0;
-                sel_focus_ = forward ? e0 : b0;
-                selectionChanged();
-                return;
-            }
+            sel_forward_ = forward;
+            sel_caret_ = from == to;
+            if (selectPlaces(sel_forward_, sel_caret_)) return selectionChanged();
+            // (Its frame's text isn't put in again yet, or a script's changing it: once it's back.)
+            sel_away_ = true;
+            sel_gen_ = layout_gen_;
         }
         sel_anchor_.reset();
         sel_focus_.reset();
@@ -5934,6 +5956,7 @@ private:
     struct SelPlace { const web::Node* node = nullptr; size_t at = 0; };
     std::array<SelPlace, 2> sel_places_;     // in an editable box: the same, by where in its text
     const web::Node* sel_host_ = nullptr;    // the editable box it's in, and stays in (null: none; only ever compared)
+    bool sel_away_ = false, sel_forward_ = true, sel_caret_ = false;   // its text isn't shown just now: selected when it is
     bool sel_empty_ = false;                 // that has no text: the caret's at its start
     float caret_x_ = -1;                     // how far along Up and Down go (below 0: where the caret is)
     std::array<SelRun, 2> sel_runs_;   // the first and last runs selected, to know them again
@@ -8129,6 +8152,7 @@ private:
         };
         host.page_selection = [this, raw = page.get()]() -> std::optional<web::PageScript::Host::PageSelection> {
             if (!node_->selectionIsFor(raw)) return std::nullopt;
+            if (node_->selectionAway()) node_->freshFrames();
             return node_->pageSelection();
         };
         host.select_page = [this, raw = page.get()](const web::Node* root, const web::PageScript::Host::PageSelection* s) {
@@ -10580,8 +10604,10 @@ private:
             default: break;
         }
         if (ctrl) {
-            constexpr int kZ = 44, kY = 21, kX = 45, kV = 47;
+            constexpr int kZ = 44, kY = 21, kX = 45, kV = 47, kB = 48, kI = 23, kU = 22;
             if (event.value_a_ == kZ || event.value_a_ == kY) write(page, host, event.value_a_ == kZ && !shift ? "historyUndo" : "historyRedo");
+            else if (!shift && (event.value_a_ == kB || event.value_a_ == kI || event.value_a_ == kU))
+                write(page, host, event.value_a_ == kB ? "formatBold" : event.value_a_ == kI ? "formatItalic" : "formatUnderline");
             else if (event.value_a_ == kX && node_->hasSelection()) {
                 if (auto* bus = XApplication::getBus()) Clipboard::setString(*bus, node_->selectedText());
                 write(page, host, "deleteByCut");

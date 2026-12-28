@@ -482,6 +482,51 @@ TEST(Interfaces, WritingInAnEditableBox) {
     EXPECT_EQ(after("ab|", {{"historyUndo", ""}}), "ab|");
 }
 
+// What's in a blank frame's document is that document's, and its editing commands are for what's in it.
+TEST(Interfaces, ABlankFramesDocumentOwnsWhatsInIt) {
+    Page p("<body><p id=a>x</p><iframe id=f></iframe><script>const d = f.contentDocument; d.body.innerHTML = '<div>one</div>';"
+           "const t = d.body.firstChild.firstChild, e = document.createElement('i');"
+           "console.log(t.ownerDocument === d, d.body.ownerDocument === d, a.ownerDocument === document, e.ownerDocument === document, d.ownerDocument);"
+           "d.body.append(e); console.log(e.ownerDocument === d, d.designMode, d.body.isContentEditable); d.designMode = 'on'; console.log(d.designMode, d.body.isContentEditable);"
+           "d.getSelection().collapse(t, 3); console.log(d.execCommand('insertText', false, 'X'), document.execCommand('insertText', false, 'Y'), d.body.innerHTML);</script>");
+    EXPECT_EQ(p.console, "log:true true true true null\nlog:true off false\nlog:on true\nlog:true false <div>oneX</div><i></i>\n");
+}
+
+// An editor's bar: document.execCommand on what's selected ([ ]) or at the caret (|); what's selected after, too.
+TEST(Interfaces, AnEditorsBar) {
+    const auto does = [](const std::string& html, const std::string& commands) {
+        Page p("<body><div id=box contenteditable>" + html + "</div><script>const s = getSelection(), box = document.getElementById('box'), at = [];"
+               "const walk = (n) => { for (const c of [...n.childNodes]) { if (c.nodeType !== 3) { walk(c); continue; }"
+               "  for (let i; (i = c.data.search(/[|\\[\\]]/)) >= 0;) { c.data = c.data.slice(0, i) + c.data.slice(i + 1); at.push([c, i]); }"
+               "  if (!c.data) { const up = c.parentNode, i = [...up.childNodes].indexOf(c); for (const a of at) if (a[0] === c) { a[0] = up; a[1] = i; } c.remove(); } } };"
+               "walk(box); s.setBaseAndExtent(...at[0], ...at[at.length - 1]);"
+               "const x = (c, v) => document.execCommand(c, false, v), is = (c) => document.queryCommandState(c);"
+               "const said = []; for (const r of [" + commands + "]) if (typeof r === 'string') said.push(r);"
+               "console.log(box.innerHTML.replace(/&nbsp;/g, '~') + (s.isCollapsed ? '' : ' ' + s.getRangeAt(0).toString()) + (said.length ? ' ' + said.join() : ''));</script>");
+        return p.console.size() > 5 ? p.console.substr(4, p.console.size() - 5) : p.console;
+    };
+    EXPECT_EQ(does("a[bc]d", "x('bold')"), "a<b>bc</b>d bc");
+    EXPECT_EQ(does("a[bc]d", "x('bold'), String(is('bold')), x('bold'), String(is('bold'))"), "abcd bc true,false");
+    EXPECT_EQ(does("<b>a[b]c</b>", "x('bold')"), "<b>a</b>b<b>c</b> b");
+    EXPECT_EQ(does("<b>a<i>x[b]y</i>c</b>", "x('bold')"), "<b>a<i>x</i></b><i>b</i><b><i>y</i>c</b> b");
+    EXPECT_EQ(does("<p>a[b</p><p>c]d</p>", "x('italic')"), "<p>a<i>b</i></p><p><i>c</i>d</p> bc");
+    EXPECT_EQ(does("<b>a</b>[b]", "x('bold')"), "<b>ab</b> b");
+    EXPECT_EQ(does("a|b", "x('bold'), String(is('bold')), x('insertText', 'X'), x('insertText', 'Y')"), "a<b>XY</b>b true");
+    EXPECT_EQ(does("a[b]c", "x('createLink', '/x')"), "a<a href=\"/x\">b</a>c b");
+    EXPECT_EQ(does("a<a href=\"/x\">b|c</a>", "x('unlink')"), "abc");
+    EXPECT_EQ(does("a[b]c", "x('foreColor', 'red')"), "a<span style=\"color: red;\">b</span>c b");
+    EXPECT_EQ(does("<p>[a</p><p>b]</p><p>c</p>", "x('insertUnorderedList'), String(is('insertUnorderedList'))"), "<ul><li>a</li><li>b</li></ul><p>c</p> ab true");
+    EXPECT_EQ(does("<ul><li>a</li><li>b|</li><li>c</li></ul>", "x('insertUnorderedList')"), "<ul><li>a</li></ul><div>b</div><ul><li>c</li></ul>");
+    EXPECT_EQ(does("<ul><li>a|</li></ul>", "x('insertOrderedList')"), "<ol><li>a</li></ol>");
+    EXPECT_EQ(does("ab|<div>c</div>", "x('insertOrderedList')"), "<ol><li>ab</li></ol><div>c</div>");
+    EXPECT_EQ(does("<p>a|</p>", "x('formatBlock', '<h2>'), document.queryCommandValue('formatBlock')"), "<h2>a</h2> h2");
+    EXPECT_EQ(does("<p>a|</p>", "x('justifyCenter')"), "<p style=\"text-align: center;\">a</p>");
+    EXPECT_EQ(does("<p>a|d</p>", "x('insertHTML', 'b<i>c</i>')"), "<p>ab<i>c</i>d</p>");
+    EXPECT_EQ(does("<p>a|d</p>", "x('insertHTML', '<p>b</p><p>c</p>')"), "<p>a</p><p>b</p><p>c</p><p>d</p>");
+    EXPECT_EQ(does("a[bc]d", "x('bold'), x('undo')"), "abcd bc");
+    EXPECT_EQ(does("a[bc]d", "String(x('copy')), String(document.queryCommandSupported('copy')), String(document.queryCommandSupported('bold')), String(x('nothing'))"), "abcd bc false,false,true,false");
+}
+
 // The page's scripts hear of it first, and may do it themselves; after, that it's done.
 TEST(Interfaces, WritingIsToldToThePage) {
     Page p("<body><div id=box contenteditable>ab</div><p id=no>x</p><script>const box = document.getElementById('box');"

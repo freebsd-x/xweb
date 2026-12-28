@@ -197,7 +197,9 @@ void PageScript::Impl::installNode() {
     accessor(p, u"previousSibling", sibling(-1, false));
     accessor(p, u"ownerDocument", [self](Runtime&, const Value& t, Args) {
         const Node* n = self->thisNode(t);
-        return n->type == NodeType::Document ? Value::null() : self->wrap(self->doc.root());
+        if (n->type == NodeType::Document) return Value::null();
+        const Node* root = Impl::rootOf(n);   // (in a blank frame, that one's document)
+        return self->wrap(root->type == NodeType::Document ? const_cast<Node*>(root) : self->doc.root());
     });
     accessor(p, u"isConnected", [self](Runtime&, const Value& t, Args) { return Value::boolean(self->connected(self->thisNode(t))); });
     // Every node's base URL is its document's (remix.run's import maps read a <script>'s).
