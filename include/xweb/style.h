@@ -313,6 +313,14 @@ struct ComputedStyle {
     bool overflow_clip = false;        // overflow other than visible
     // overflow: auto or scroll, each way: what's in it past its box can be scrolled to.
     bool scrolls_x = false, scrolls_y = false;
+    // scroll-snap-type, across and down: where scrolling it ends is at one of what's in it that
+    // says so (scroll-snap-align), always or only if that's near. The room kept around the
+    // box's inside and around each of those for it, in px: scroll-padding, scroll-margin.
+    enum class Snap : uint8_t { None, Near, Always };
+    enum class SnapTo : uint8_t { None, Start, Center, End };
+    Snap snap_type[2] = {Snap::None, Snap::None};
+    SnapTo snap_align[2] = {SnapTo::None, SnapTo::None};
+    float scroll_padding[4] = {0, 0, 0, 0}, scroll_margin[4] = {0, 0, 0, 0};
     bool scroll_smooth = false;        // scroll-behavior: smooth (what a script scrolls slides there)
     // background-clip: text: the background shows only through the text (in its box and
     // its descendants'), not behind it.

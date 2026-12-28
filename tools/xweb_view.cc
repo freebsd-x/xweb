@@ -1446,6 +1446,7 @@ public:
         // (Nothing of the last page's: its nodes are gone.)
         animator_.clear();
         slides_.clear();
+        settling_.clear();
         container_sizes_.clear();
         styles_unbroken_ = false;
         animate_only_ = states_only_ = paint_only_ = false;
@@ -2494,6 +2495,16 @@ public:
             if (want("overflow")) out["overflow"] = across == down || std::string_view(across) == down ? across : std::string(across) + " " + down;
             if (want("overflow-x")) out["overflow-x"] = across;
             if (want("overflow-y")) out["overflow-y"] = down;
+            if (want("scroll-snap-type")) {
+                using Snap = web::ComputedStyle::Snap;
+                const Snap x = s->snap_type[0], y = s->snap_type[1], any = x != Snap::None ? x : y;
+                out["scroll-snap-type"] = any == Snap::None ? "none" : std::string(x == Snap::None ? "y" : y == Snap::None ? "x" : "both") + (any == Snap::Always ? " mandatory" : "");
+            }
+            if (want("scroll-snap-align")) {
+                static constexpr const char* kTo[] = {"none", "start", "center", "end"};
+                const std::string x = kTo[static_cast<size_t>(s->snap_align[0])], y = kTo[static_cast<size_t>(s->snap_align[1])];
+                out["scroll-snap-align"] = x == y ? y : y + " " + x;
+            }
             if (want("scroll-behavior")) out["scroll-behavior"] = s->scroll_smooth ? "smooth" : "auto";
         }
         // (A number's line height is that many font sizes, in px.)
@@ -2665,7 +2676,8 @@ public:
         if (scrollerPin(n) < 0 && !((left > 0 || top > 0) && layOutToSlide(n))) return;
         const auto now = scrolledBox(n);
         if (!now) return;
-        const web::Shift to{std::clamp(left, 0.0f, std::max(0.0f, now->content_w - now->w)), std::clamp(top, 0.0f, std::max(0.0f, now->content_h - now->h))};
+        std::erase_if(settling_, [n](const Settle& s) { return s.box == n; });
+        const web::Shift to = snapped(n, {std::clamp(left, 0.0f, std::max(0.0f, now->content_w - now->w)), std::clamp(top, 0.0f, std::max(0.0f, now->content_h - now->h))});
         if (!smooth || !animates()) {
             (void)scrollBox(n, to.x, to.y);
         } else if (!(to == now->at)) {
@@ -2693,6 +2705,104 @@ public:
             if (frames_dirty_) spliceAgain();
         }
         return scrollerPin(n) >= 0;
+    }
+    // ── Snapping (scroll-snap-type): a row that comes to rest at one of its pictures ──
+    //
+    // Where scrolling `n` to `to` ends: at what in it says it's to be stopped at, the nearest
+    // there. `from`, for the user's: having gone on from there, not back to it.
+    [[nodiscard]] web::Shift snapped(const web::Node* n, web::Shift to, const web::Shift* from = nullptr) const {
+        using Snap = web::ComputedStyle::Snap;
+        using To = web::ComputedStyle::SnapTo;
+        const int id = scrollerPin(n);
+        if (id < 0) return to;
+        const std::shared_ptr<Page> in = frameOwning(n);
+        const Frame* f = in ? frameFor(in.get()) : nullptr;
+        const web::StyledDocument* styles = in ? (f ? f->styles.get() : nullptr) : styles_.get();
+        const web::ComputedStyle* own = styles ? styles->styleOf(n) : nullptr;
+        if (!own || (own->snap_type[0] == Snap::None && own->snap_type[1] == Snap::None)) return to;
+        const web::Pin& p = *pinAt(id);
+        const float page_x = f ? f->x : 0, page_y = f ? f->y : 0;
+        struct Best { float at = 0, off = std::numeric_limits<float>::infinity(); bool free = false; } best[2];
+        for (const web::ElementBox& b : f ? f->boxes : layout_.boxes) {
+            int pin = b.pin;
+            while (pin >= 0 && pinAt(pin) && !pinAt(pin)->scroller) pin = pinAt(pin)->parent;
+            if (pin != id) continue;
+            const web::ComputedStyle* s = styles->styleOf(b.node);
+            if (!s || (s->snap_align[0] == To::None && s->snap_align[1] == To::None)) continue;
+            for (const int way : {0, 1}) {
+                if (own->snap_type[way] == Snap::None || s->snap_align[way] == To::None) continue;
+                const int before = way == 0 ? 3 : 0, after = way == 0 ? 1 : 2;   // (left and right; top and bottom)
+                const float start = (way == 0 ? b.x + page_x - p.x : b.y + page_y - p.y) - s->scroll_margin[before];
+                const float size = (way == 0 ? b.w : b.h) + s->scroll_margin[before] + s->scroll_margin[after];
+                const float shown = (way == 0 ? p.w : p.h) - own->scroll_padding[before] - own->scroll_padding[after];
+                const float most = way == 0 ? p.maxLeft() : p.maxTop(), want = way == 0 ? to.x : to.y;
+                const float first = start - own->scroll_padding[before], last = first + size - shown;
+                if (size > shown + 1 && want > first && want < last) best[way].free = true;   // (larger than the box: anywhere in it)
+                const float at = std::clamp(s->snap_align[way] == To::Start ? first : s->snap_align[way] == To::End ? last : (first + last) / 2, 0.0f, most);
+                if (from) {
+                    const float was = way == 0 ? from->x : from->y;
+                    if ((want > was + 0.5f && at <= was + 0.5f) || (want < was - 0.5f && at >= was - 0.5f)) continue;
+                }
+                if (const float off = std::abs(at - want); off < best[way].off) best[way].at = at, best[way].off = off;
+            }
+        }
+        // (None further on, and it's to rest at one: the nearest, back.)
+        if (from && ((own->snap_type[0] == Snap::Always && std::isinf(best[0].off)) || (own->snap_type[1] == Snap::Always && std::isinf(best[1].off)))) {
+            const web::Shift any = snapped(n, to);
+            for (const int way : {0, 1})
+                if (own->snap_type[way] == Snap::Always && std::isinf(best[way].off)) best[way].at = way == 0 ? any.x : any.y, best[way].off = 0;
+        }
+        const auto end = [&](int way, float want, float shown) {
+            const Best& b = best[way];
+            if (b.free || std::isinf(b.off) || (own->snap_type[way] == Snap::Near && b.off > shown * 0.3f)) return want;
+            return b.at;
+        };
+        return {end(0, to.x, p.w), end(1, to.y, p.h)};
+    }
+    // Scrolled by the user, from `from`: once that's stopped for a moment (or its bar is let
+    // go of), it slides on to where it's to rest.
+    struct Settle { const web::Node* box = nullptr; web::Shift from; double due = 0; };
+    std::vector<Settle> settling_;   // (their boxes only compared)
+    void settleSoon(const web::Node* n, web::Shift from, double in = 0.15) {
+        const web::ComputedStyle* own = nullptr;
+        if (const std::shared_ptr<Page> page = frameOwning(n)) {
+            if (const Frame* f = frameFor(page.get()); f && f->styles) own = f->styles->styleOf(n);
+        } else if (styles_) {
+            own = styles_->styleOf(n);
+        }
+        if (!own || (own->snap_type[0] == web::ComputedStyle::Snap::None && own->snap_type[1] == web::ComputedStyle::Snap::None)) return;
+        const auto it = std::ranges::find(settling_, n, &Settle::box);
+        if (it != settling_.end()) it->due = seconds() + in;
+        else settling_.push_back({n, from, seconds() + in});
+        XApplication::requestFrame();
+    }
+    void letGoOfBar() {
+        for (Settle& s : settling_) s.due = 0;
+        XApplication::requestFrame();
+    }
+    void slideTo(const web::Node* n, web::Shift to) {
+        const auto now = scrolledBox(n);
+        if (!now || to == now->at) return;
+        std::erase_if(slides_, [n](const Slide& s) { return s.box == n; });
+        if (animates()) slides_.push_back({n, now->at, to, now->at, seconds()});
+        else (void)scrollBox(n, to.x, to.y);
+        XApplication::requestFrame();
+    }
+    // Those that have stopped. In how many ms to look again (none: nothing's to settle).
+    std::optional<double> settle() {
+        for (size_t i = 0; i < settling_.size();) {
+            const Settle s = settling_[i];
+            if (seconds() < s.due) {
+                ++i;
+                continue;
+            }
+            settling_.erase(settling_.begin() + static_cast<std::ptrdiff_t>(i));
+            if (const auto now = scrolledBox(s.box)) slideTo(s.box, snapped(s.box, now->at, &s.from));
+        }
+        double due = std::numeric_limits<double>::infinity();
+        for (const Settle& s : settling_) due = std::min(due, s.due);
+        if (std::isinf(due)) return std::nullopt;
+        return std::max(1.0, (due - seconds()) * 1000);
     }
     // Those sliding, a step on: quick at first, slowing to where they stop. True: more to come.
     // (One that's been scrolled otherwise since, by the wheel, is left where that put it.)
@@ -2740,7 +2850,10 @@ public:
             if (i < 0) continue;
             const web::Pin& p = *pinAt(i);
             const auto now = scrolledBox(n);
-            if (scrollBox(n, now->at.x + (p.across ? dx : 0), now->at.y + (p.down ? dy : 0))) return true;
+            if (scrollBox(n, now->at.x + (p.across ? dx : 0), now->at.y + (p.down ? dy : 0))) {
+                settleSoon(n, now->at);
+                return true;
+            }
         }
         return false;
     }
@@ -2768,7 +2881,9 @@ public:
             if (!now) continue;
             const web::Pin& p = *pinAt(i);
             const float page = std::max(now->h * 0.8f, now->h - kLine);   // (the last lines stay in sight)
-            float x = now->at.x, y = now->at.y;
+            const auto sliding = std::ranges::find(slides_, n, &Slide::box);   // (a key again: on from where it's going)
+            const web::Shift was = sliding != slides_.end() ? sliding->to : now->at;
+            float x = was.x, y = was.y;
             switch (key) {
                 case kUp: y -= kLine; break;
                 case kDown: y += kLine; break;
@@ -2780,7 +2895,16 @@ public:
                 case kEnd: y = p.maxTop(); break;
                 default: return false;
             }
-            if (scrollBox(n, p.across ? x : now->at.x, p.down ? y : now->at.y)) return true;
+            const web::Shift want{p.across ? std::clamp(x, 0.0f, p.maxLeft()) : was.x, p.down ? std::clamp(y, 0.0f, p.maxTop()) : was.y};
+            if (want == was) continue;
+            // (One that snaps: to the next there is that way, not a step and back.)
+            const web::Shift to = snapped(n, want, &was);
+            if (to == was) continue;
+            if (!(to == want) || sliding != slides_.end()) {
+                slideTo(n, to);
+                return true;
+            }
+            if (scrollBox(n, want.x, want.y)) return true;
         }
         auto* view = dynamic_cast<RenderScrollView*>(parentNode());
         if (!view || key == kLeft || key == kRight) return false;
@@ -2880,6 +3004,7 @@ public:
         const float room = d.down ? p.h - t->h : p.w - t->w;
         if (room <= 0) return;
         const float to = d.was + ((d.down ? y : x) - d.from) * (d.down ? p.maxTop() : p.maxLeft()) / room;
+        settleSoon(d.box, now->at, 1e6);   // (not till it's let go of)
         if (d.down) scrollBox(d.box, now->at.x, to);
         else scrollBox(d.box, to, now->at.y);
     }
@@ -6958,6 +7083,7 @@ public:
             runSomeScripts();
         }
         if (const auto again = node_->animate()) XApplication::wakeIn(*again);
+        if (const auto due = node_->settle()) XApplication::wakeIn(std::min(*due, 1000.0));
         if (node_->slideOn()) XApplication::wakeIn(16);
         if (const auto again = node_->sweepRasters()) XApplication::wakeIn(*again);
         if (auto events = node_->takeAnimationEvents(); !events.empty())
@@ -9261,7 +9387,10 @@ public:
         // A scrolling box's bar: pressed, it's dragged, and the page doesn't hear of that.
         if (bar_drag_.box) {
             if (event.type_ == InputEventType::MouseMove) node_->dragBar(bar_drag_, x, y);
-            else if (event.type_ == InputEventType::MouseButton && event.char_value_ == 0) bar_drag_ = {};
+            else if (event.type_ == InputEventType::MouseButton && event.char_value_ == 0) {
+                bar_drag_ = {};
+                node_->letGoOfBar();
+            }
             if (event.type_ == InputEventType::MouseMove || event.type_ == InputEventType::MouseButton) return true;
         }
         if (event.type_ == InputEventType::MouseButton && event.char_value_ != 0 && (event.modifiers_ >> 16) != 274 && page && !node_->openPopup())

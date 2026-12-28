@@ -49,6 +49,23 @@ constexpr Color kRed{255, 0, 0, 255}, kBlue{0, 0, 255, 255};
 
 // cursor: inherited, but not by links and controls (theirs is by what they are); a picture's
 // fallback; what isn't a shape changes nothing.
+TEST(ScrollSnap, WhereARowStopsAndHowFar) {
+    const auto s = style("<div id=a style='scroll-snap-type:x mandatory;scroll-padding:1px 2px 3px 4px;scroll-behavior:smooth'><p id=b style='scroll-snap-align:center'></p>"
+                         "<p id=c style='scroll-snap-align:start end;scroll-margin-inline:5px 6px;scroll-margin-top:-7px'></p></div><p id=d style='scroll-snap-type:both'></p>");
+    using Snap = ComputedStyle::Snap;
+    using To = ComputedStyle::SnapTo;
+    const ComputedStyle &a = s.of("a"), &b = s.of("b"), &c = s.of("c"), &d = s.of("d");
+    EXPECT_TRUE(a.snap_type[0] == Snap::Always && a.snap_type[1] == Snap::None && a.scroll_smooth);
+    EXPECT_FLOAT_EQ(a.scroll_padding[0], 1);
+    EXPECT_FLOAT_EQ(a.scroll_padding[3], 4);
+    EXPECT_TRUE(b.snap_align[0] == To::Center && b.snap_align[1] == To::Center && b.snap_type[0] == Snap::None && !b.scroll_smooth);   // (none of it inherited)
+    EXPECT_TRUE(c.snap_align[0] == To::End && c.snap_align[1] == To::Start);   // (down, then across)
+    EXPECT_FLOAT_EQ(c.scroll_margin[3], 5);
+    EXPECT_FLOAT_EQ(c.scroll_margin[1], 6);
+    EXPECT_FLOAT_EQ(c.scroll_margin[0], -7);
+    EXPECT_TRUE(d.snap_type[0] == Snap::Near && d.snap_type[1] == Snap::Near);
+}
+
 TEST(Cascade, Cursor) {
     const auto s = style("<div id=a style='cursor:grab'><b id=b>x</b><a id=l href=x>l</a><input id=i><a id=m href=x style='cursor:wait'><i id=n>x</i></a></div>"
                          "<p id=c style='cursor:url(x.png) 4 12, url(y.png), crosshair'></p><p id=d style='cursor:none;cursor:bogus'></p>"

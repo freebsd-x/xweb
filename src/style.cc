@@ -5566,6 +5566,10 @@ private:
             if (p != "overflow-x") to.scrolls_y = from.scrolls_y;
         }
         else if (p == "scroll-behavior") to.scroll_smooth = from.scroll_smooth;
+        else if (p == "scroll-snap-type") std::copy(std::begin(from.snap_type), std::end(from.snap_type), to.snap_type);
+        else if (p == "scroll-snap-align") std::copy(std::begin(from.snap_align), std::end(from.snap_align), to.snap_align);
+        else if (p.starts_with("scroll-padding")) std::copy(std::begin(from.scroll_padding), std::end(from.scroll_padding), to.scroll_padding);
+        else if (p.starts_with("scroll-margin")) std::copy(std::begin(from.scroll_margin), std::end(from.scroll_margin), to.scroll_margin);
         else if (p == "container-type") to.container_type = from.container_type;
         else if (p == "container-name") to.container_names = from.container_names;
         else if (p == "container") to.container_type = from.container_type, to.container_names = from.container_names;
@@ -6046,6 +6050,48 @@ private:
         }
         if (p == "scroll-behavior") {
             s.scroll_smooth = kw == "inherit" ? parent.scroll_smooth : kw == "smooth";
+            return;
+        }
+        if (p == "scroll-snap-type" || p == "scroll-snap-align") {
+            if (kw == "inherit") {
+                if (p == "scroll-snap-type") std::copy(std::begin(parent.snap_type), std::end(parent.snap_type), s.snap_type);
+                else std::copy(std::begin(parent.snap_align), std::end(parent.snap_align), s.snap_align);
+                return;
+            }
+            std::vector<std::string> words;
+            for (size_t start : valueStarts(v))
+                if (v[start].type == TokenType::Ident) words.push_back(lower(v[start].text));
+            if (words.empty()) return;
+            if (p == "scroll-snap-type") {
+                // x, y or both; then how strictly (only if near, unless it says).
+                const std::string& way = words[0];
+                const auto how = words.size() > 1 && words[1] == "mandatory" ? ComputedStyle::Snap::Always : ComputedStyle::Snap::Near;
+                s.snap_type[0] = way == "x" || way == "inline" || way == "both" ? how : ComputedStyle::Snap::None;
+                s.snap_type[1] = way == "y" || way == "block" || way == "both" ? how : ComputedStyle::Snap::None;
+            } else {
+                // Down, then across; one is both's.
+                const auto at = [](const std::string& w) {
+                    return w == "start" ? ComputedStyle::SnapTo::Start : w == "center" ? ComputedStyle::SnapTo::Center : w == "end" ? ComputedStyle::SnapTo::End : ComputedStyle::SnapTo::None;
+                };
+                s.snap_align[1] = at(words[0]);
+                s.snap_align[0] = at(words.size() > 1 ? words[1] : words[0]);
+            }
+            return;
+        }
+        if (p.starts_with("scroll-padding") || p.starts_with("scroll-margin")) {
+            const bool inside = p.starts_with("scroll-padding");
+            float* const to = inside ? s.scroll_padding : s.scroll_margin;
+            const std::string_view side = std::string_view(p).substr(inside ? 14 : 13);
+            Length sides[4];
+            setBoxSides(sides, v, c, inside);
+            const auto put = [&](size_t which, const Length& l) { to[which] = inside ? std::max(0.0f, l.resolve(0)) : l.resolve(0); };
+            if (side.empty()) for (size_t i = 0; i < 4; ++i) put(i, sides[i]);
+            else if (side == "-inline") put(Left, sides[Top]), put(Right, sides[Right]);
+            else if (side == "-block") put(Top, sides[Top]), put(Bottom, sides[Right]);
+            else if (side == "-top" || side == "-block-start") put(Top, sides[Top]);
+            else if (side == "-right" || side == "-inline-end") put(Right, sides[Top]);
+            else if (side == "-bottom" || side == "-block-end") put(Bottom, sides[Top]);
+            else if (side == "-left" || side == "-inline-start") put(Left, sides[Top]);
             return;
         }
         if (p == "overflow" || p == "overflow-x" || p == "overflow-y") {
