@@ -2795,8 +2795,18 @@ public:
     // Once a frame: the page scrolled since by the user (the wheel, its bar: the window's own).
     void followPageScroll() {
         const float y = scrollY(), was = std::exchange(seen_scroll_, y);
-        if (y != was && page_ && page_->doc) settleSoon(page_->doc->documentElement(), {0, was});
+        const auto* view = dynamic_cast<const RenderScrollView*>(parentNode());
+        const bool held = view && view->barHeld(), let_go = std::exchange(bar_held_, held) && !held;
+        const web::Node* root = page_ && page_->doc ? page_->doc->documentElement() : nullptr;
+        if (!root) return;
+        if (y != was) settleSoon(root, {0, was});
+        // (While its bar's held it's where that puts it, however long; let go of, it settles.)
+        if (held) std::erase_if(slides_, [root](const Slide& s) { return s.box == root; });
+        if (held || let_go)
+            for (Settle& s : settling_)
+                if (s.box == root) s.due = held ? seconds() + 1e6 : 0;
     }
+    bool bar_held_ = false;
     float seen_scroll_ = 0;   // where the page was then, or was put
     // Scrolled by the user, from `from`: once that's stopped for a moment (or its bar is let
     // go of), it slides on to where it's to rest.
