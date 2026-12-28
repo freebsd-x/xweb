@@ -1,6 +1,7 @@
 #include "xweb/picture.h"
 #include "xweb/layout.h"
 #include "xweb/node_map.h"
+#include "xweb/focus.h"
 #include "xweb/forms.h"
 
 #include <algorithm>
@@ -3897,6 +3898,7 @@ private:
                     InlineItem it;
                     it.kind = InlineItem::Break;
                     it.style = k.style;
+                    it.source = k.node;
                     items.push_back(std::move(it));
                     break;
                 }
@@ -4215,6 +4217,14 @@ private:
                 case InlineItem::Break:
                     flushRun();
                     pending_space_ = false;
+                    // A blank line that can be written on: a run without text, for a caret to be at.
+                    if (line_.empty() && it.source && it.style && isEditable(it.source)) {
+                        Box::Fragment f;
+                        f.x = x_;
+                        f.style = it.style;
+                        f.source = it.source;
+                        line_.push_back(std::move(f));
+                    }
                     endLine(true);
                     break;
                 case InlineItem::Positioned:
@@ -4598,7 +4608,7 @@ private:
             if (l_.line_quirk_ && !line_.empty()) {
                 textless = true;
                 for (const auto& f : line_)
-                    if (!f.atomic && (!f.style || f.text.find_first_not_of(' ') != std::string::npos || hasInlineEdges(*f.style))) {
+                    if (!f.atomic && (!f.style || (f.source && f.source->isHtml("br")) || f.text.find_first_not_of(' ') != std::string::npos || hasInlineEdges(*f.style))) {
                         textless = false;
                         break;
                     }
@@ -5845,6 +5855,7 @@ private:
             if (f.link) addLink(*f.link, fx, fy, f.w, f.box_h);
             if (s.hidden || places_only_) continue;
             if (f.background.visible()) addRect(fx, fy, f.w, f.box_h, faded(f.background, opacity));
+            if (f.text.empty() && f.source && f.source->isHtml("br")) addText(fx, fy, f.text, s, opacity, f.source);
             if (!f.text.empty()) {
                 // In an inline whose background is clipped to its text: filled with that.
                 const ClipText* inline_clip = nullptr;

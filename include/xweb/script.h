@@ -275,6 +275,11 @@ public:
     void focusMoved(Node* from, Node* to);
     bool submit(Node* form, Node* submitter);
     void input(Node* control);
+    // What's typed (or pasted, or deleted) in an editable box, by its InputEvent.inputType: the
+    // page hears of it first (beforeinput) and may keep it from being done. `back`: this many
+    // characters before the caret go for it (an input method's, put together further).
+    // False: it wasn't done.
+    bool edit(Node* host, const std::string& type, const std::string& data = {}, size_t back = 0);
     // The caret or the selection may have moved in the field typed into: `selectionchange` and
     // `select` go to it, soon, if so.
     void selectionMoved();

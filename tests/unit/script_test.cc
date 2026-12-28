@@ -413,6 +413,92 @@ TEST(Interfaces, ACaretInAnEditableBox) {
     EXPECT_EQ(p.console, "log:true true false false\nlog:Caret\nlog:Caret 2\nlog:Caret box 2\n");
 }
 
+// What's written in an editable box, each from a start with its caret (|) or what's selected ([ ]) to
+// what's in it after; ~ is a space that doesn't collapse.
+TEST(Interfaces, WritingInAnEditableBox) {
+    const auto after = [](const std::string& html, const std::vector<std::pair<std::string, std::string>>& steps, const std::string& how = "contenteditable") {
+        Page p("<body><div id=box " + how + ">" + html + "</div><script>const s = getSelection(), box = document.getElementById('box'), at = [];"
+               "const walk = (n) => { for (const c of [...n.childNodes]) { if (c.nodeType !== 3) { walk(c); continue; }"
+               "  for (let i; (i = c.data.search(/[|\\[\\]]/)) >= 0;) { c.data = c.data.slice(0, i) + c.data.slice(i + 1); at.push([c, i]); }"
+               "  if (!c.data) { const up = c.parentNode, i = [...up.childNodes].indexOf(c); for (const a of at) if (a[0] === c) { a[0] = up; a[1] = i; } c.remove(); } } };"
+               "walk(box); if (at.length) s.setBaseAndExtent(...at[0], ...at[at.length - 1]);"
+               "document.body.onclick = () => { const p = [s.focusNode, s.focusOffset], m = document.createTextNode('|');"
+               "  if (p[0].nodeType === 3) p[0].data = p[0].data.slice(0, p[1]) + '|' + p[0].data.slice(p[1]); else p[0].insertBefore(m, p[0].childNodes[p[1]] || null);"
+               "  console.log(box.innerHTML.replace(/&nbsp;/g, '~') + (s.isCollapsed ? '' : ' (selected)')); };</script>");
+        for (const auto& [type, data] : steps) (void)p.script->edit(p.byId("box"), type, data);
+        p.console.clear();
+        p.script->click(p.byId("box")->parent, 0, 0);
+        return p.console.size() > 5 ? p.console.substr(4, p.console.size() - 5) : p.console;
+    };
+    const auto typed = [&](const std::string& html, const std::string& text) { return after(html, {{"insertText", text}}); };
+    const auto does = [&](const std::string& html, const std::string& type) { return after(html, {{type, ""}}); };
+    EXPECT_EQ(typed("ab|c", "X"), "abX|c");
+    EXPECT_EQ(typed("a<b>b|</b>c", "X"), "a<b>bX|</b>c");
+    EXPECT_EQ(typed("a[b<i>c</i>d]e", "X"), "aX|e");
+    EXPECT_EQ(typed("<div>|<br></div>", "X"), "<div>X|</div>");
+    EXPECT_EQ(after("", {{"insertText", "X"}, {"insertText", "Y"}}), "XY|");
+    // Spaces that would collapse don't; between two words it's a plain one.
+    EXPECT_EQ(typed("ab|", " "), "ab~|");
+    EXPECT_EQ(after("ab|", {{"insertText", " "}, {"insertText", "c"}}), "ab c|");
+    EXPECT_EQ(after("ab|c", {{"insertText", " "}, {"insertText", " "}}), "ab ~|c");
+    // Enter: a block of its own for what's after.
+    EXPECT_EQ(does("<p>ab|cd</p>", "insertParagraph"), "<p>ab</p><p>|cd</p>");
+    EXPECT_EQ(does("<p>ab|</p>", "insertParagraph"), "<p>ab</p><p>|<br></p>");
+    EXPECT_EQ(does("<p>|ab</p>", "insertParagraph"), "<p><br></p><p>|ab</p>");
+    EXPECT_EQ(does("<p>a<b>b|c</b>d</p><p>e</p>", "insertParagraph"), "<p>a<b>b</b></p><p><b>|c</b>d</p><p>e</p>");
+    EXPECT_EQ(does("ab|cd", "insertParagraph"), "ab<div>|cd</div>");
+    EXPECT_EQ(does("ab|", "insertParagraph"), "ab<div>|<br></div>");
+    EXPECT_EQ(does("<h1>ab|</h1>", "insertParagraph"), "<h1>ab</h1><div>|<br></div>");
+    EXPECT_EQ(does("<ul><li>ab|</li></ul>", "insertParagraph"), "<ul><li>ab</li><li>|<br></li></ul>");
+    EXPECT_EQ(does("<ul><li>ab</li><li>|<br></li></ul>", "insertParagraph"), "<ul><li>ab</li></ul><div>|<br></div>");
+    EXPECT_EQ(does("<p>ab|cd</p>", "insertLineBreak"), "<p>ab<br>|cd</p>");
+    EXPECT_EQ(does("<p>ab|</p>", "insertLineBreak"), "<p>ab<br>|<br></p>");
+    EXPECT_EQ(after("<p>ab|</p>", {{"insertParagraph", ""}, {"insertText", "c"}, {"insertParagraph", ""}, {"insertText", "d"}}), "<p>ab</p><p>c</p><p>d|</p>");
+    // Backspace and Delete: a character as it's seen, and where two blocks meet, one of them.
+    EXPECT_EQ(does("ab|c", "deleteContentBackward"), "a|c");
+    EXPECT_EQ(does("a\xED\x95\x9C|c", "deleteContentBackward"), "a|c");
+    EXPECT_EQ(does("a\xF0\x9F\x98\x80|", "deleteContentBackward"), "a|");
+    EXPECT_EQ(does("ab|c", "deleteContentForward"), "ab|");
+    EXPECT_EQ(does("a<b>b</b>|c", "deleteContentBackward"), "a|c");
+    EXPECT_EQ(does("<p>ab</p><p>|cd</p>", "deleteContentBackward"), "<p>ab|cd</p>");
+    EXPECT_EQ(does("<p>ab</p>\n<p>|cd</p>", "deleteContentBackward"), "<p>ab|cd</p>");
+    EXPECT_EQ(does("<p>ab|</p><p>cd</p>", "deleteContentForward"), "<p>ab|cd</p>");
+    EXPECT_EQ(does("<p>ab</p><p>|<br></p>", "deleteContentBackward"), "<p>ab|</p>");
+    EXPECT_EQ(does("<p><br></p><p>|cd</p>", "deleteContentBackward"), "<p>|cd</p>");
+    EXPECT_EQ(does("ab<div>|cd</div>", "deleteContentBackward"), "ab|cd");
+    EXPECT_EQ(does("<p>|ab</p>", "deleteContentBackward"), "<p>|ab</p>");
+    EXPECT_EQ(does("<p>a|</p>", "deleteContentBackward"), "<p>|<br></p>");
+    EXPECT_EQ(does("<p>a[b</p><p>c</p><p>d]e</p>", "deleteContentBackward"), "<p>a|e</p>");
+    EXPECT_EQ(does("<p>[ab</p><p>cd]</p>", "deleteByCut"), "<p>|<br></p>");
+    EXPECT_EQ(does("[ab]<div>c</div>", "deleteByCut"), "|<br><div>c</div>");
+    EXPECT_EQ(does("a<br>[b]", "deleteByCut"), "a<br>|<br>");
+    // Pasted: a line's a line; where it's plain text, by line breaks.
+    EXPECT_EQ(after("<p>a|b</p>", {{"insertFromPaste", "x\ny"}}), "<p>ax</p><p>y|b</p>");
+    EXPECT_EQ(after("a|b", {{"insertFromPaste", "x\r\ny"}}, "contenteditable=plaintext-only"), "ax<br>y|b");
+    // Undone in steps: what's typed on end is one.
+    EXPECT_EQ(after("ab|", {{"insertText", "c"}, {"insertText", "d"}, {"historyUndo", ""}}), "ab|");
+    EXPECT_EQ(after("<p>ab|</p>", {{"insertText", "c"}, {"insertParagraph", ""}, {"insertText", "d"}, {"historyUndo", ""}, {"historyUndo", ""}}), "<p>abc|</p>");
+    EXPECT_EQ(after("ab|", {{"insertText", "c"}, {"historyUndo", ""}, {"historyRedo", ""}}), "abc|");
+    EXPECT_EQ(after("ab|", {{"historyUndo", ""}}), "ab|");
+}
+
+// The page's scripts hear of it first, and may do it themselves; after, that it's done.
+TEST(Interfaces, WritingIsToldToThePage) {
+    Page p("<body><div id=box contenteditable>ab</div><p id=no>x</p><script>const box = document.getElementById('box');"
+           "for (const t of ['beforeinput', 'input', 'paste']) box.addEventListener(t, (e) => { console.log(t, e.inputType, e.data, box.textContent, e.isTrusted, e.clipboardData ? e.clipboardData.getData('text/plain') : '-');"
+           "  if (e.data === 'no' || t === 'paste' && e.clipboardData.getData('text/plain') === 'mine') e.preventDefault(); });</script>");
+    EXPECT_TRUE(p.script->edit(p.byId("box"), "insertText", "c"));
+    EXPECT_FALSE(p.script->edit(p.byId("box"), "insertText", "no"));
+    EXPECT_FALSE(p.script->edit(p.byId("box"), "insertFromPaste", "mine"));
+    EXPECT_FALSE(p.script->edit(p.byId("no"), "insertText", "c"));
+    EXPECT_TRUE(p.script->edit(p.byId("box"), "insertText", "\xEA\xB0\x80", 0));
+    EXPECT_TRUE(p.script->edit(p.byId("box"), "insertText", "\xEA\xB0\x81", 1));   // (an input method: one put together further)
+    EXPECT_EQ(p.console,
+              "log:beforeinput insertText c ab true -\nlog:input insertText c abc true -\nlog:beforeinput insertText no abc true -\nlog:paste undefined undefined abc true mine\n"
+              "log:beforeinput insertText \xEA\xB0\x80 abc true -\nlog:input insertText \xEA\xB0\x80 abc\xEA\xB0\x80 true -\n"
+              "log:beforeinput insertText \xEA\xB0\x81 abc\xEA\xB0\x80 true -\nlog:input insertText \xEA\xB0\x81 abc\xEA\xB0\x81 true -\n");
+}
+
 // A box that scrolls by itself: scripts see how far, and scroll it; it's told once a turn,
 // itself only (scroll doesn't bubble from an element).
 TEST(Interfaces, BoxesThatScroll) {

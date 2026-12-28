@@ -3549,18 +3549,39 @@ public:
         if (!extend) sel_anchor_ = to;
         selectionChanged();
         tellSelection();
-        revealAt(layout_.ops[to.op].node, [&]() -> std::optional<std::pair<web::ElementRect, int>> {
-            if (!sel_focus_ || sel_focus_->op >= layout_.ops.size()) return std::nullopt;
-            const web::PaintOp& op = layout_.ops[sel_focus_->op];
-            std::vector<int> pins;
-            for (size_t i = 0; i < sel_focus_->op; ++i) {
-                if (layout_.ops[i].kind == web::PaintKind::PinBegin) pins.push_back(layout_.ops[i].pin);
-                else if (layout_.ops[i].kind == web::PaintKind::PinEnd && !pins.empty()) pins.pop_back();
-            }
-            const int pin = pins.empty() ? -1 : pins.back();
-            const web::Shift by = pinShift(pin);
-            return std::pair{web::ElementRect{spotX(*sel_focus_) + by.x, op.y + by.y, 1, op.h}, pin};
-        }, true);
+        revealCaret();
+    }
+    // Where the caret is now, and the pin it moves with.
+    [[nodiscard]] std::optional<std::pair<web::ElementRect, int>> caretRect() {
+        checkSelection();
+        if (!sel_host_) return std::nullopt;
+        if (sel_empty_) {
+            auto at = placeOf(selectionPage(), sel_host_);
+            if (at) at->first.w = 1, at->first.h = std::min(at->first.h, 24.0f);
+            return at;
+        }
+        if (!sel_focus_ || sel_focus_->op >= layout_.ops.size()) return std::nullopt;
+        const web::PaintOp& op = layout_.ops[sel_focus_->op];
+        std::vector<int> pins;
+        for (size_t i = 0; i < sel_focus_->op; ++i) {
+            if (layout_.ops[i].kind == web::PaintKind::PinBegin) pins.push_back(layout_.ops[i].pin);
+            else if (layout_.ops[i].kind == web::PaintKind::PinEnd && !pins.empty()) pins.pop_back();
+        }
+        const int pin = pins.empty() ? -1 : pins.back();
+        const web::Shift by = pinShift(pin);
+        return std::pair{web::ElementRect{spotX(*sel_focus_) + by.x, op.y + by.y, 1, op.h}, pin};
+    }
+    void revealCaret() {
+        checkSelection();
+        if (!sel_host_ || !sel_focus_ || sel_focus_->op >= layout_.ops.size()) return;
+        revealAt(layout_.ops[sel_focus_->op].node, [&] { return caretRect(); }, true);
+    }
+    // In the window: for an input method's list.
+    [[nodiscard]] std::array<float, 3> caretInWindow() {
+        const Offset at = getAbsoluteOffset();
+        const auto r = caretRect();
+        if (!r) return {at.x_, g_bars, 16.0f};
+        return {at.x_ + r->first.x * g_zoom, at.y_ + r->first.y * g_zoom, r->first.h * g_zoom};
     }
     [[nodiscard]] bool hasSelection() {
         checkSelection();
@@ -3579,7 +3600,7 @@ public:
             if (!inReach(i)) continue;
             const size_t b0 = i == from.op ? std::min(from.byte, op.text.size()) : 0;
             const size_t b1 = i == to.op ? std::min(to.byte, op.text.size()) : op.text.size();
-            if (b1 <= b0) continue;
+            if (b1 <= b0 && !blankLine(op)) continue;
             if (any) {
                 const bool same_line = std::abs(op.y - last_y) < std::max(2.0f, std::min(op.h, last_h) / 2);
                 if (!same_line) {
@@ -3614,8 +3635,9 @@ public:
         }
         TextSpot from = std::min(*sel_anchor_, *sel_focus_), to = std::max(*sel_anchor_, *sel_focus_);
         const auto has = [&](size_t i) { return inReach(i) && layout_.ops[i].node; };
-        while (from.op < to.op && (!has(from.op) || from.byte >= layout_.ops[from.op].text.size())) from = {from.op + 1, 0};
-        while (to.op > from.op && (!has(to.op) || to.byte == 0)) to = {to.op - 1, layout_.ops[to.op - 1].text.size()};
+        // (In an editable box each place is one: a line's end taken along joins two when it's deleted.)
+        while (!sel_host_ && from.op < to.op && (!has(from.op) || from.byte >= layout_.ops[from.op].text.size())) from = {from.op + 1, 0};
+        while (!sel_host_ && to.op > from.op && (!has(to.op) || to.byte == 0)) to = {to.op - 1, layout_.ops[to.op - 1].text.size()};
         if (!has(from.op) || !has(to.op)) return std::nullopt;
         const auto place = [&](const TextSpot& s) { return placeOfSpot(s); };
         PageSelection out{layout_.ops[from.op].node, place(from), layout_.ops[to.op].node, place(to), selectedText()};
@@ -3960,7 +3982,9 @@ private:
             if (n->isHtml("input") || n->isHtml("textarea") || n->isHtml("select")) return true;
         return false;
     }
-    [[nodiscard]] static bool selectable(const web::PaintOp& op) { return op.kind == web::PaintKind::Text && !op.text.empty() && !fieldText(op); }
+    // (A run without text is a blank line of an editable box.)
+    [[nodiscard]] static bool blankLine(const web::PaintOp& op) { return op.text.empty() && op.node && op.node->isHtml("br"); }
+    [[nodiscard]] static bool selectable(const web::PaintOp& op) { return op.kind == web::PaintKind::Text && (!op.text.empty() || blankLine(op)) && !fieldText(op); }
     static bool wordByte(unsigned char c) { return c >= 0x80 || std::isalnum(c) || c == '_' || c == '\''; }
     // A double-click: the word there (or the spaces, or the one mark).
     void wordAround(const TextSpot& at) {
@@ -10451,17 +10475,21 @@ private:
         if (!bus || web::controlKind(field) == web::ControlKind::Password) return;
         const std::string value = page->forms.value(field);
         const size_t to = std::min(page->forms.caret, value.size());
+        const auto [x, y, h] = node_->caretBox(field, value, to);
+        sayToIme(*bus, std::string_view(value).substr(0, to), query, x, y, h);
+    }
+    static void sayToIme(XBusClient& bus, std::string_view value, int32_t query, float x, float y, float h) {
+        const size_t to = value.size();
         fbx::shared::IMEContext c{};
         size_t from = to - std::min(to, sizeof(c.text_));
         while (from < to && (static_cast<unsigned char>(value[from]) & 0xC0) == 0x80) ++from;
         c.query_ = static_cast<uint32_t>(query);
         c.bytes_ = static_cast<uint32_t>(to - from);
         std::memcpy(c.text_, value.data() + from, to - from);
-        const auto [x, y, h] = node_->caretBox(field, value, to);
         c.x_ = x;
         c.y_ = y;
         c.height_ = h;
-        bus->Call("com.freebsdx.IME", static_cast<uint32_t>(fbx::shared::IMEOpcode::Context),
+        bus.Call("com.freebsdx.IME", static_cast<uint32_t>(fbx::shared::IMEOpcode::Context),
                   {reinterpret_cast<const uint8_t*>(&c), sizeof(c)}, [](const fbx::shared::XBusMessage&) {});
     }
     fbx::shared::ImeText ime_text_;
@@ -10499,13 +10527,44 @@ private:
         page->forms.moveTo(host);
         node_->setRing(nullptr, nullptr);
         if (page->script) page->script->focusMoved(from, const_cast<web::Node*>(host));
-        if (auto* bus = XApplication::getBus())
-            bus->Call("com.freebsdx.IME", static_cast<uint32_t>(fbx::shared::IMEOpcode::Deactivate), {}, [](const fbx::shared::XBusMessage&) {});
+        if (auto* bus = XApplication::getBus()) {
+            fbx::shared::IMEActivateRequest req{};
+            bus->Call("com.freebsdx.IME", static_cast<uint32_t>(fbx::shared::IMEOpcode::Activate),
+                      {reinterpret_cast<const uint8_t*>(&req), sizeof(req)}, [](const fbx::shared::XBusMessage&) {});
+        }
         changed();
     }
-    // A key in one (its scripts have had it): the arrows, Home and End move the caret, with Shift
-    // selecting. What would type something types nothing yet, but doesn't scroll the page either.
+    // Something typed in one, pasted or deleted: done to the page, by way of its scripts.
+    void write(Page* page, const web::Node* host, const char* type, const std::string& data = {}, size_t back = 0) {
+        if (!page->script || page->forms.focused != host) return;
+        (void)page->script->edit(const_cast<web::Node*>(host), type, data, back);
+        if (dirtied(page)) node_->frameChanged();
+        changed();
+        node_->revealCaret();
+    }
+    // The text before the caret, in its text node.
+    [[nodiscard]] std::string beforeCaret() {
+        const auto s = node_->pageSelection();
+        return s && s->focus && s->focus->type == web::NodeType::Text ? s->focus->data.substr(0, s->focus_at) : std::string{};
+    }
+    // A key in one (its scripts have had it): what's typed goes in at the caret; the arrows, Home
+    // and End move it, with Shift selecting.
     bool editorKey(Page* page, const web::Node* host, const fbx::shared::InputMessage& event) {
+        if (event.type_ == fbx::shared::InputEventType::ImeCommit) {
+            if (!ime_text_.take(event) || ime_text_.text().empty()) return true;
+            const std::string before = beforeCaret();
+            const size_t from = ime_text_.replaceFrom(before, before.size());
+            const size_t chars = static_cast<size_t>(std::count_if(before.begin() + static_cast<ptrdiff_t>(from), before.end(), [](char c) { return (static_cast<unsigned char>(c) & 0xC0) != 0x80; }));
+            write(page, host, "insertText", ime_text_.text(), node_->hasSelection() ? 0 : chars);
+            return true;
+        }
+        if (event.type_ == fbx::shared::InputEventType::ImeQuery) {
+            if (auto* bus = XApplication::getBus()) {
+                const auto [x, y, h] = node_->caretInWindow();
+                sayToIme(*bus, beforeCaret(), event.value_a_, x, y, h);
+            }
+            return true;
+        }
         if (event.type_ != fbx::shared::InputEventType::KeyPress || event.value_b_ == 0) return event.type_ == fbx::shared::InputEventType::KeyPress;
         if (event.modifiers_ & (4u | 8u)) return false;
         const bool shift = event.modifiers_ & 1u, ctrl = event.modifiers_ & 2u;
@@ -10515,8 +10574,30 @@ private:
                 node_->moveCaret(page, host, event.value_a_, shift, ctrl);
                 return true;
             case 104: case 109: return scrollKey(host, event);   // Page Up and Down
-            default: return !ctrl;
+            case 28: case 96: write(page, host, shift ? "insertLineBreak" : "insertParagraph"); return true;
+            case 14: write(page, host, "deleteContentBackward"); return true;
+            case 111: write(page, host, "deleteContentForward"); return true;
+            default: break;
         }
+        if (ctrl) {
+            constexpr int kZ = 44, kY = 21, kX = 45, kV = 47;
+            if (event.value_a_ == kZ || event.value_a_ == kY) write(page, host, event.value_a_ == kZ && !shift ? "historyUndo" : "historyRedo");
+            else if (event.value_a_ == kX && node_->hasSelection()) {
+                if (auto* bus = XApplication::getBus()) Clipboard::setString(*bus, node_->selectedText());
+                write(page, host, "deleteByCut");
+            } else if (event.value_a_ == kV) {
+                if (auto* bus = XApplication::getBus()) {
+                    std::weak_ptr<Element> self = shared_from_this();
+                    Clipboard::getString(*bus, [this, self, host](const std::string& pasted) {
+                        if (!self.lock() || pasted.empty()) return;
+                        if (Page* in = inputPage(); in && in->forms.focused == host) write(in, host, "insertFromPaste", pasted);
+                    });
+                }
+            } else return false;
+            return true;
+        }
+        if (event.char_value_ > 0) write(page, host, "insertText", utf8Of(static_cast<char32_t>(event.char_value_)));
+        return true;
     }
 
     void blur() {

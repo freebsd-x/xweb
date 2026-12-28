@@ -745,6 +745,10 @@ void PageScript::Impl::installElement() {
                 }
                 return {self->wrap(n->parent), Value::number(static_cast<double>(i))};
             }
+            if (n->isHtml("br") && n->parent) {   // (a blank line's: before it)
+                const auto& in = n->parent->children;
+                return {self->wrap(n->parent), Value::number(static_cast<double>(std::ranges::find(in, n) - in.begin()))};
+            }
             return {self->wrap(const_cast<Node*>(n)), Value::number(static_cast<double>(js::utf16(n->data.substr(0, at)).size()))};
         };
         const auto [from, from_at] = place(s->anchor, s->anchor_at);
@@ -759,7 +763,7 @@ void PageScript::Impl::installElement() {
         if (!root) return Value::undefined();
         const auto place = [&](size_t i, const Node*& n, size_t& at) {
             n = arg(a, i).isObject() ? self->node(arg(a, i)) : nullptr;
-            if (!n || n->type != NodeType::Text || rootOf(n) != root) return false;
+            if (!n || (n->type != NodeType::Text && !n->isHtml("br")) || rootOf(n) != root) return false;
             const std::u16string wide = js::utf16(n->data);
             size_t u = static_cast<size_t>(std::clamp(rt.toIntegerOrInfinity(arg(a, i + 1)), 0.0, static_cast<double>(wide.size())));
             if (u > 0 && u < wide.size() && wide[u] >= 0xDC00 && wide[u] < 0xE000) --u;   // (not inside a pair)
@@ -2827,6 +2831,36 @@ void PageScript::focusMoved(Node* from, Node* to) {
 bool PageScript::submit(Node* form, Node* submitter) {
     Impl& s = *impl_;
     return s.fire(form, u"submit", true, true, [&](Object* e) { s.rt.put(e, u"submitter", s.wrap(submitter), js::kEnumerable | js::kConfigurable); });
+}
+
+bool PageScript::edit(Node* host, const std::string& type, const std::string& data, size_t back) {
+    Impl& s = *impl_;
+    if (!host || !s.connected(host)) return false;
+    const bool pasted = type == "insertFromPaste";
+    bool go_on = true;
+    if (back) s.task([&] { s.callGlobal(u"__xwebEdit", {s.wrap(host), str("back"), Value::number(static_cast<double>(back))}); });
+    if (pasted) {
+        Value held = Value::null();
+        s.task([&] {
+            const Value make = s.rt.get(Value::object(s.rt.global()), u"__xwebPasted");
+            if (s.rt.isCallable(make)) held = s.rt.call(make, Value::undefined(), std::vector<Value>{str(data)});
+        });
+        go_on = s.fire(host, u"paste", true, true, [&](Object* e) { s.rt.put(e, u"clipboardData", held, js::kEnumerable | js::kConfigurable); });
+        if (!go_on || !s.connected(host)) return false;
+    }
+    const auto about = [&](Object* e) {
+        s.rt.put(e, u"inputType", str(type), js::kEnumerable | js::kConfigurable);
+        s.rt.put(e, u"data", type == "insertText" || pasted ? str(data) : Value::null(), js::kEnumerable | js::kConfigurable);
+    };
+    go_on = s.fire(host, u"beforeinput", true, true, about);
+    if (!go_on || !s.connected(host) || !isEditable(host)) return false;
+    bool done = false;
+    s.task([&] {
+        const Value how = s.rt.get(Value::object(s.rt.global()), u"__xwebEdit");
+        if (s.rt.isCallable(how)) done = s.rt.toBoolean(s.rt.call(how, Value::undefined(), std::vector<Value>{s.wrap(host), str(type), str(data)}));
+    });
+    if (done && s.connected(host)) s.fire(host, u"input", true, false, about);
+    return done;
 }
 
 void PageScript::input(Node* control) { impl_->fire(control, u"input", true, false); }
