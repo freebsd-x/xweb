@@ -2718,6 +2718,25 @@ TEST(Scrolling, WhatsInABoxMovesInIt) {
     EXPECT_EQ(by(-5, -5), (Shift{0, 0}));
 }
 
+// How far across a page goes, which a frame scrolls it by: what's wider than it, not what's cut
+// off, in a box of its own that scrolls, or fixed.
+TEST(Scrolling, HowFarAcrossAPageGoes) {
+    const auto reach = [](const std::string& html) {
+        const auto r = layout(html);
+        return reachAcross(r.page, *r.doc, *r.styles);
+    };
+    EXPECT_FLOAT_EQ(reach("<p>short</p>"), 400);
+    EXPECT_FLOAT_EQ(reach("<div style='width:900px;height:10px'></div>"), 900);
+    EXPECT_FLOAT_EQ(reach("<div style='position:absolute;left:500px;width:100px;height:10px'></div>"), 600);
+    EXPECT_FLOAT_EQ(reach("<div style='position:absolute;left:-500px;width:100px;height:10px'></div>"), 400);
+    EXPECT_FLOAT_EQ(reach("<div style='overflow:hidden'><div style='width:900px;height:10px'></div></div>"), 400);
+    EXPECT_FLOAT_EQ(reach("<div style='overflow:auto'><div style='width:900px;height:10px'></div></div>"), 400);
+    EXPECT_FLOAT_EQ(reach("<div style='position:fixed;left:0;top:0;width:900px;height:10px'></div>"), 400);
+    EXPECT_GT(reach("<div style='white-space:nowrap'>" + std::string(200, 'x') + "</div>"), 900);
+    // (The body's own hiding is the window's: a script may still go there.)
+    EXPECT_FLOAT_EQ(reach("<style>body{overflow-x:hidden}</style><div style='width:900px;height:10px'></div>"), 900);
+}
+
 // Which ways: each by its own property; hidden only cuts. What fits needn't scroll.
 TEST(Scrolling, WhichWaysAndWhatFits) {
     const auto r = layout("<div style='overflow-x:hidden;overflow-y:auto;height:50px'><p style='height:90px;margin:0'></p></div>"

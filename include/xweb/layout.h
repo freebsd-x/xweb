@@ -185,6 +185,7 @@ struct ElementBox {
 
 struct PageLayout {
     float width = 0, height = 0;
+    float reach = 0;   // how far across what's in it goes, where that's asked for (reachAcross)
     Color canvas{255, 255, 255, 255};
     bool canvas_given = false;   // the root's or the body's background (not white for want of one)
     std::vector<PaintOp> ops;
@@ -275,5 +276,9 @@ struct StyleChange {
                                     ImageSizes* images, float viewport_width, float viewport_height,
                                     const class FormState* forms = nullptr, LayoutState* state = nullptr, bool places_only = false,
                                     PageLayout* previous = nullptr);
+
+// How far to the right what's on a page goes: past its width, if it's wider than that. Not what a
+// box cuts off or scrolls by itself, nor what's fixed.
+[[nodiscard]] float reachAcross(const PageLayout& page, const Document& doc, const StyledDocument& styles);
 
 }  // namespace fbx::xweb

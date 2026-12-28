@@ -66,6 +66,17 @@ TEST(ScrollSnap, WhereARowStopsAndHowFar) {
     EXPECT_TRUE(d.snap_type[0] == Snap::Near && d.snap_type[1] == Snap::Near);
 }
 
+// Which way a box hides what it's no room for: one way leaves the other as it was.
+TEST(Cascade, OverflowHiddenEachWay) {
+    const auto s = style("<p id=a style='overflow-x:hidden'></p><p id=b style='overflow:hidden auto'></p><p id=c style='overflow:clip;overflow-y:visible'></p>"
+                         "<p id=d style='overflow-y:scroll'></p>");
+    const auto of = [&](const char* id) { return std::pair{s.of(id).hides_x, s.of(id).hides_y}; };
+    EXPECT_EQ(of("a"), (std::pair{true, false}));
+    EXPECT_EQ(of("b"), (std::pair{true, false}));
+    EXPECT_EQ(of("c"), (std::pair{true, false}));
+    EXPECT_EQ(of("d"), (std::pair{false, false}));
+}
+
 TEST(Cascade, Cursor) {
     const auto s = style("<div id=a style='cursor:grab'><b id=b>x</b><a id=l href=x>l</a><input id=i><a id=m href=x style='cursor:wait'><i id=n>x</i></a></div>"
                          "<p id=c style='cursor:url(x.png) 4 12, url(y.png), crosshair'></p><p id=d style='cursor:none;cursor:bogus'></p>"

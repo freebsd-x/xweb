@@ -8177,4 +8177,44 @@ std::optional<PageLayout> repaintPage(const Document& doc, const StyledDocument&
     return page;
 }
 
+float reachAcross(const PageLayout& page, const Document& doc, const StyledDocument& styles) {
+    float to = page.width;
+    // (A sticky box is on the page as anything is.)
+    const auto apart = [&](int pin) {
+        for (int hops = 0; pin >= 0 && static_cast<size_t>(pin) < page.pins.size() && hops < 1000; pin = page.pins[static_cast<size_t>(pin)].parent, ++hops)
+            if (page.pins[static_cast<size_t>(pin)].scroller || page.pins[static_cast<size_t>(pin)].fixed) return true;
+        return false;
+    };
+    // The boxes that go past it, but for those in one that cuts them (the root's own cutting, or
+    // the body's in its place, is the window's).
+    const Node* const root = doc.documentElement();
+    const ComputedStyle* const rs = root ? styles.styleOf(root) : nullptr;
+    const auto cut = [&](const Node* n) {
+        for (n = n->parent ? n->parent : n->shadow_host; n; n = n->parent ? n->parent : n->shadow_host) {
+            if (!n->isElement() || n == root) continue;
+            if (n->isHtml("body") && n->parent == root && rs && !rs->overflow_clip) continue;
+            if (const ComputedStyle* s = styles.styleOf(n); s && s->overflow_clip) return true;
+        }
+        return false;
+    };
+    for (const ElementBox& b : page.boxes)
+        if (b.x + b.w > to && b.w > 0 && b.h > 0 && !apart(b.pin) && !cut(b.node)) to = b.x + b.w;
+    // Lines longer than the box they're in.
+    int cuts = 0, aside = 0, turned = 0;
+    std::vector<char> pins;
+    for (const PaintOp& op : page.ops) {
+        switch (op.kind) {
+            case PaintKind::PinBegin: pins.push_back(apart(op.pin)), aside += pins.back(); break;
+            case PaintKind::PinEnd: if (!pins.empty()) aside -= pins.back(), pins.pop_back(); break;
+            case PaintKind::ClipBegin: ++cuts; break;
+            case PaintKind::ClipEnd: --cuts; break;
+            case PaintKind::TransformBegin: ++turned; break;
+            case PaintKind::TransformEnd: --turned; break;
+            case PaintKind::Text: if (cuts <= 0 && aside <= 0 && turned <= 0) to = std::max(to, op.x + op.w); break;
+            default: break;
+        }
+    }
+    return to;
+}
+
 }  // namespace fbx::xweb

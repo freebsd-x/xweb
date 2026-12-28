@@ -680,15 +680,15 @@ void PageScript::Impl::installElement() {
     };
     method(p, u"getBoundingClientRect", 0, [self, rectOf](Runtime& rt, const Value& t, Args) {
         const ElementRect r = rectOf(t);
-        const float sy = self->scrolledAt(self->thisElement(t));
+        const auto [sx, sy] = self->scrolledAt(self->thisElement(t));
         Object* o = rt.newObject(self->proto_rect);
-        rt.put(o, u"x", Value::number(r.x), js::kDefaultFlags);
+        rt.put(o, u"x", Value::number(r.x - sx), js::kDefaultFlags);
         rt.put(o, u"y", Value::number(r.y - sy), js::kDefaultFlags);
-        rt.put(o, u"left", Value::number(r.x), js::kDefaultFlags);
+        rt.put(o, u"left", Value::number(r.x - sx), js::kDefaultFlags);
         rt.put(o, u"top", Value::number(r.y - sy), js::kDefaultFlags);
         rt.put(o, u"width", Value::number(r.w), js::kDefaultFlags);
         rt.put(o, u"height", Value::number(r.h), js::kDefaultFlags);
-        rt.put(o, u"right", Value::number(r.x + r.w), js::kDefaultFlags);
+        rt.put(o, u"right", Value::number(r.x - sx + r.w), js::kDefaultFlags);
         rt.put(o, u"bottom", Value::number(r.y - sy + r.h), js::kDefaultFlags);
         return Value::object(o);
     });
@@ -703,15 +703,15 @@ void PageScript::Impl::installElement() {
         const std::optional<ElementRect> got = get(n);
         if (!got) return Value::null();
         const ElementRect& r = *got;
-        const float sy = self->scrolledAt(n);
+        const auto [sx, sy] = self->scrolledAt(n);
         Object* o = rt.newObject();
-        rt.put(o, u"x", Value::number(r.x), js::kDefaultFlags);
+        rt.put(o, u"x", Value::number(r.x - sx), js::kDefaultFlags);
         rt.put(o, u"y", Value::number(r.y - sy), js::kDefaultFlags);
-        rt.put(o, u"left", Value::number(r.x), js::kDefaultFlags);
+        rt.put(o, u"left", Value::number(r.x - sx), js::kDefaultFlags);
         rt.put(o, u"top", Value::number(r.y - sy), js::kDefaultFlags);
         rt.put(o, u"width", Value::number(r.w), js::kDefaultFlags);
         rt.put(o, u"height", Value::number(r.h), js::kDefaultFlags);
-        rt.put(o, u"right", Value::number(r.x + r.w), js::kDefaultFlags);
+        rt.put(o, u"right", Value::number(r.x - sx + r.w), js::kDefaultFlags);
         rt.put(o, u"bottom", Value::number(r.y - sy + r.h), js::kDefaultFlags);
         return Value::object(o);
     });
@@ -721,9 +721,9 @@ void PageScript::Impl::installElement() {
         const Value v = arg(a, 0);
         Node* n = v.isObject() ? self->node(v) : nullptr;
         if (n && n->type == NodeType::Text && self->host.text_rects) {
-            const float sy = self->host.scroll_y ? self->host.scroll_y() : 0;
+            const auto [sx, sy] = self->pageScrolled();
             for (const ElementRect& r : self->host.text_rects(n))
-                out.push_back(Value::object(rt.newArray({Value::number(r.x), Value::number(r.y - sy), Value::number(r.w), Value::number(r.h)})));
+                out.push_back(Value::object(rt.newArray({Value::number(r.x - sx), Value::number(r.y - sy), Value::number(r.w), Value::number(r.h)})));
         }
         return Value::object(rt.newArray(std::move(out)));
     });
@@ -871,7 +871,10 @@ void PageScript::Impl::installElement() {
         return isRoot(t) || (el && el == self->doc.body() && !(self->host.scrolled_box && self->host.scrolled_box(el)));
     };
     const auto scrolledTo = [self, isPages](const Value& t) {
-        if (isPages(t)) return std::pair<float, float>{0, self->host.scroll_y ? self->host.scroll_y() : 0};
+        if (isPages(t)) {
+            const auto [left, top] = self->pageScrolled();
+            return std::pair<float, float>{left, top};
+        }
         const Node* el = self->thisElement(t);
         const auto b = el && self->host.scrolled_box ? self->host.scrolled_box(el) : std::nullopt;
         return b ? std::pair<float, float>{b->left, b->top} : std::pair<float, float>{0, 0};
@@ -957,8 +960,10 @@ void PageScript::Impl::installElement() {
             }
         }
         if (self->host.scroll_to) {
-            const float top = self->host.scroll_y ? self->host.scroll_y() : 0;
-            if (const float move = by(down, at.y, at.h, top, static_cast<float>(self->host.viewport_h)); move != 0) self->host.scroll_to(0, std::max(0.0f, top + move));
+            const auto [left, top] = self->pageScrolled();
+            const float x = self->host.scroll_x ? by(across, at.x, at.w, left, static_cast<float>(self->host.viewport_w)) : 0;
+            const float y = by(down, at.y, at.h, top, static_cast<float>(self->host.viewport_h));
+            if (x != 0 || y != 0) self->host.scroll_to(std::max(0.0f, left + x), std::max(0.0f, top + y));
         }
         return Value::undefined();
     });
@@ -1416,8 +1421,8 @@ void PageScript::Impl::installDocument() {
         const double x = rt.toNumber(arg(a, 0)), y = rt.toNumber(arg(a, 1));
         if (!std::isfinite(x) || !std::isfinite(y) || x < 0 || y < 0) return nullptr;
         if (x > self->host.viewport_w || y > self->host.viewport_h) return nullptr;
-        const float sy = self->host.scroll_y ? self->host.scroll_y() : 0;
-        return self->host.element_at(static_cast<float>(x), static_cast<float>(y) + sy);
+        const auto [sx, sy] = self->pageScrolled();
+        return self->host.element_at(static_cast<float>(x) + sx, static_cast<float>(y) + sy);
     };
     method(p, u"elementFromPoint", 2, [self, at_point](Runtime& rt, const Value&, Args a) { return self->wrap(at_point(rt, a)); });
     method(p, u"elementsFromPoint", 2, [self, at_point](Runtime& rt, const Value&, Args a) {
@@ -1750,24 +1755,27 @@ void PageScript::Impl::installWindow() {
     accessor(g, u"outerWidth", [self](Runtime&, const Value&, Args) { return Value::number(self->host.viewport_w); });
     accessor(g, u"outerHeight", [self](Runtime&, const Value&, Args) { return Value::number(self->host.viewport_h); });
     rt.put(g, u"devicePixelRatio", Value::number(1));
-    const auto scrollY = [self](Runtime&, const Value&, Args) { return Value::number(self->host.scroll_y ? self->host.scroll_y() : 0); };
+    const auto scrollY = [self](Runtime&, const Value&, Args) { return Value::number(self->pageScrolled().y); };
+    const auto scrollX = [self](Runtime&, const Value&, Args) { return Value::number(self->pageScrolled().x); };
     accessor(g, u"scrollY", scrollY);
     accessor(g, u"pageYOffset", scrollY);
-    accessor(g, u"scrollX", [](Runtime&, const Value&, Args) { return Value::number(0); });
-    accessor(g, u"pageXOffset", [](Runtime&, const Value&, Args) { return Value::number(0); });
+    accessor(g, u"scrollX", scrollX);
+    accessor(g, u"pageXOffset", scrollX);
     const auto scrollTo = [self](bool by) {
         return [self, by](Runtime& rt, const Value&, Args a) {
-            double x = 0, y = 0;
+            const auto [left, top] = self->pageScrolled();
+            double x = by ? 0 : left, y = by ? 0 : top;   // (what's not given stays)
             if (arg(a, 0).isObject()) {
-                x = rt.toNumber(rt.get(arg(a, 0), u"left"));
-                y = rt.toNumber(rt.get(arg(a, 0), u"top"));
+                if (const Value v = rt.get(arg(a, 0), u"left"); !v.isUndefined()) x = rt.toNumber(v);
+                if (const Value v = rt.get(arg(a, 0), u"top"); !v.isUndefined()) y = rt.toNumber(v);
             } else {
                 x = rt.toNumber(arg(a, 0));
                 y = rt.toNumber(arg(a, 1));
             }
+            if (std::isnan(x)) x = 0;
             if (std::isnan(y)) y = 0;
-            if (by && self->host.scroll_y) y += self->host.scroll_y();
-            if (self->host.scroll_to) self->host.scroll_to(static_cast<float>(std::isnan(x) ? 0 : x), static_cast<float>(y));
+            if (by) x += left, y += top;
+            if (self->host.scroll_to) self->host.scroll_to(static_cast<float>(x), static_cast<float>(y));
             return Value::undefined();
         };
     };
@@ -2629,13 +2637,14 @@ bool PageScript::runSome(double ms) {
 }
 
 bool PageScript::Impl::firePointer(Node* target, const std::u16string& type, bool bubbles, float page_x, float page_y, int buttons, Node* related, bool cancelable) {
-    const float sy = scrolledAt(target);
+    const auto at = scrolledAt(target);
+    const float sx = at.x, sy = at.y;
     const bool is_pointer = type.starts_with(u"pointer") || type == u"gotpointercapture" || type == u"lostpointercapture";
     const bool moves = type == u"pointermove" || type == u"mousemove";
     return fire(target, type, bubbles, cancelable, [&](Object* e) {
         for (auto [k, v] : std::initializer_list<std::pair<const char16_t*, double>>{
-                 {u"clientX", page_x}, {u"clientY", page_y - sy}, {u"x", page_x}, {u"y", page_y - sy}, {u"pageX", page_x}, {u"pageY", page_y},
-                 {u"screenX", page_x}, {u"screenY", page_y - sy}, {u"movementX", moves ? pointer.moved_x : 0}, {u"movementY", moves ? pointer.moved_y : 0},
+                 {u"clientX", page_x - sx}, {u"clientY", page_y - sy}, {u"x", page_x - sx}, {u"y", page_y - sy}, {u"pageX", page_x}, {u"pageY", page_y},
+                 {u"screenX", page_x - sx}, {u"screenY", page_y - sy}, {u"movementX", moves ? pointer.moved_x : 0}, {u"movementY", moves ? pointer.moved_y : 0},
                  {u"button", static_cast<double>(pointer_button < 0 && type.starts_with(u"mouse") ? 0 : pointer_button)}, {u"buttons", static_cast<double>(buttons)}, {u"detail", type == u"click" || type == u"mousedown" || type == u"mouseup" ? 1 : 0}})
             rt.put(e, k, Value::number(v), js::kEnumerable | js::kConfigurable);
         for (auto [k, bit] : std::initializer_list<std::pair<const char16_t*, uint32_t>>{{u"shiftKey", 1}, {u"ctrlKey", 2}, {u"altKey", 4}, {u"metaKey", 8}})
@@ -2698,11 +2707,12 @@ bool PageScript::wheel(Node* target, float page_x, float page_y, float dx, float
     Impl& s = *impl_;
     if (s.pointer.locked) target = s.pointer.locked;
     if (!target) return true;
-    const float sy = s.scrolledAt(target);
+    const auto at = s.scrolledAt(target);
+    const float sx = at.x, sy = at.y;
     return s.fire(target, u"wheel", true, true, [&](Object* e) {
         for (auto [k, v] : std::initializer_list<std::pair<const char16_t*, double>>{
-                 {u"clientX", page_x}, {u"clientY", page_y - sy}, {u"x", page_x}, {u"y", page_y - sy}, {u"pageX", page_x}, {u"pageY", page_y},
-                 {u"screenX", page_x}, {u"screenY", page_y - sy}, {u"buttons", s.pointer.buttons}, {u"deltaX", dx}, {u"deltaY", dy}, {u"deltaMode", 0}})
+                 {u"clientX", page_x - sx}, {u"clientY", page_y - sy}, {u"x", page_x - sx}, {u"y", page_y - sy}, {u"pageX", page_x}, {u"pageY", page_y},
+                 {u"screenX", page_x - sx}, {u"screenY", page_y - sy}, {u"buttons", s.pointer.buttons}, {u"deltaX", dx}, {u"deltaY", dy}, {u"deltaMode", 0}})
             s.rt.put(e, k, Value::number(v), js::kEnumerable | js::kConfigurable);
         for (auto [k, bit] : std::initializer_list<std::pair<const char16_t*, uint32_t>>{{u"shiftKey", 1}, {u"ctrlKey", 2}, {u"altKey", 4}, {u"metaKey", 8}})
             s.rt.put(e, k, Value::boolean(s.pointer.modifiers & bit), js::kEnumerable | js::kConfigurable);
@@ -2715,7 +2725,8 @@ void PageScript::pointerMoved(Node* target, Node* from, float page_x, float page
     s.pointer_button = -1;   // (none changed)
     struct Back { int& b; ~Back() { b = 0; } } back{s.pointer_button};
     if (target || p.buttons) {
-        const float x = page_x, y = page_y - s.scrolledAt(target);
+        const auto at = s.scrolledAt(target);
+        const float x = page_x - at.x, y = page_y - at.y;
         p.moved_x = p.placed ? x - p.x : 0;
         p.moved_y = p.placed ? y - p.y : 0;
         p.x = x;
@@ -3076,10 +3087,11 @@ void PageScript::pointerMotion(float dx, float dy) {
     if (!s.stillThere(p.locked)) return;
     p.moved_x = dx;
     p.moved_y = dy;
-    const float page_y = p.y + s.scrolledAt(p.locked);
+    const auto at = s.scrolledAt(p.locked);
+    const float page_x = p.x + at.x, page_y = p.y + at.y;
     s.pointer_button = -1;
     for (const char16_t* t : {u"pointermove", u"mousemove"})
-        if (s.stillThere(p.locked)) s.firePointer(p.locked, t, true, p.x, page_y, p.buttons, nullptr, true);
+        if (s.stillThere(p.locked)) s.firePointer(p.locked, t, true, page_x, page_y, p.buttons, nullptr, true);
     s.pointer_button = 0;
 }
 

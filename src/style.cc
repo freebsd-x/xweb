@@ -5562,8 +5562,8 @@ private:
         else if (p == "position") { to.position = from.position; to.sticky = from.sticky; }
         else if (p == "overflow" || p == "overflow-x" || p == "overflow-y") {
             to.overflow_clip = from.overflow_clip;
-            if (p != "overflow-y") to.scrolls_x = from.scrolls_x;
-            if (p != "overflow-x") to.scrolls_y = from.scrolls_y;
+            if (p != "overflow-y") to.scrolls_x = from.scrolls_x, to.hides_x = from.hides_x;
+            if (p != "overflow-x") to.scrolls_y = from.scrolls_y, to.hides_y = from.hides_y;
         }
         else if (p == "scroll-behavior") to.scroll_smooth = from.scroll_smooth;
         else if (p == "scroll-snap-type") std::copy(std::begin(from.snap_type), std::end(from.snap_type), to.snap_type);
@@ -6099,26 +6099,27 @@ private:
             // overflow: unset over an earlier hidden, cut its close button in four).
             if (kw == "inherit") {
                 s.overflow_clip = parent.overflow_clip;
-                if (p != "overflow-y") s.scrolls_x = parent.scrolls_x;
-                if (p != "overflow-x") s.scrolls_y = parent.scrolls_y;
+                if (p != "overflow-y") s.scrolls_x = parent.scrolls_x, s.hides_x = parent.hides_x;
+                if (p != "overflow-x") s.scrolls_y = parent.scrolls_y, s.hides_y = parent.hides_y;
                 return;
             }
             const auto starts = valueStarts(v);
             bool clip = false;
-            bool scrolls[2] = {false, false};   // across, down: one value is both's
+            bool scrolls[2] = {false, false}, hides[2] = {false, false};   // across, down: one value is both's
             size_t values = 0;
             for (size_t start : starts)
                 if (v[start].type == TokenType::Ident) {
                     const std::string k = lower(v[start].text);
                     const bool scroll = k == "auto" || k == "scroll" || k == "overlay";
-                    if (values == 0) scrolls[0] = scrolls[1] = scroll;
-                    else if (values == 1) scrolls[1] = scroll;
+                    const bool hide = k == "hidden" || k == "clip";
+                    if (values == 0) scrolls[0] = scrolls[1] = scroll, hides[0] = hides[1] = hide;
+                    else if (values == 1) scrolls[1] = scroll, hides[1] = hide;
                     ++values;
                     if (k != "visible" && k != "initial" && k != "unset" && k != "revert" && k != "revert-layer") clip = true;
                 }
             if (p == "overflow" || clip) s.overflow_clip = clip;
-            if (values && p != "overflow-y") s.scrolls_x = scrolls[0];
-            if (values && p != "overflow-x") s.scrolls_y = scrolls[1];
+            if (values && p != "overflow-y") s.scrolls_x = scrolls[0], s.hides_x = hides[0];
+            if (values && p != "overflow-x") s.scrolls_y = scrolls[1], s.hides_y = hides[1];
             return;
         }
         if (p == "border-radius") {

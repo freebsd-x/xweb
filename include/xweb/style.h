@@ -313,6 +313,7 @@ struct ComputedStyle {
     bool overflow_clip = false;        // overflow other than visible
     // overflow: auto or scroll, each way: what's in it past its box can be scrolled to.
     bool scrolls_x = false, scrolls_y = false;
+    bool hides_x = false, hides_y = false;   // hidden or clip, that way (the other may be as it was)
     // scroll-snap-type, across and down: where scrolling it ends is at one of what's in it that
     // says so (scroll-snap-align), always or only if that's near. The room kept around the
     // box's inside and around each of those for it, in px: scroll-padding, scroll-margin.

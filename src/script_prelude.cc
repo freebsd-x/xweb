@@ -2507,6 +2507,7 @@ const char* const kScriptPrelude = R"JS(
             scrollTo(...a) { frameDocument(frame)?.documentElement?.scrollTo(...a); }, scroll(...a) { this.scrollTo(...a); },
             scrollBy(...a) { frameDocument(frame)?.documentElement?.scrollBy(...a); },
             get scrollY() { return frameDocument(frame)?.documentElement?.scrollTop ?? 0; }, get pageYOffset() { return w.scrollY; },
+            get scrollX() { return frameDocument(frame)?.documentElement?.scrollLeft ?? 0; }, get pageXOffset() { return w.scrollX; },
             get innerWidth() { return frame.clientWidth; }, get innerHeight() { return frame.clientHeight; },
             get frameElement() { return frame; },
           };

@@ -1382,8 +1382,8 @@ public:
                     if (const web::ComputedStyle* st = f->styles->styleOf(b->node); st && (st->hidden || st->pointer_events_none)) continue;
                 return const_cast<web::Node*>(b->node);
             }
-        const float top = pinShift(f->pin).y - pinShift(f->base).y;   // (as it's scrolled)
-        return p->doc && x >= 0 && y >= top && x < f->w && y < top + f->h ? p->doc->documentElement() : nullptr;   // (as in nodeAt)
+        const float left = pinShift(f->pin).x - pinShift(f->base).x, top = pinShift(f->pin).y - pinShift(f->base).y;   // (as it's scrolled)
+        return p->doc && x >= left && y >= top && x < left + f->w && y < top + f->h ? p->doc->documentElement() : nullptr;   // (as in nodeAt)
     }
     [[nodiscard]] std::shared_ptr<const std::unordered_map<std::string, std::string>> frameComputedStyle(const Page* p, const web::Node* n) const {
         const Frame* f = frameFor(p);
@@ -1414,16 +1414,20 @@ public:
             if (in->script) (void)in->script->fragmentChanged(url);
             const std::string name = percentDecoded(to.fragment);
             std::optional<float> top;
+            float left = 0;
             if (name.empty() || name == "top") top = 0;
             for (const web::ElementBox& b : it->second.boxes) {
                 const std::string* id = b.node->attr("id");
                 const std::string* anchor = b.node->isHtml("a") ? b.node->attr("name") : nullptr;
                 if ((id && *id == name) || (anchor && *anchor == name)) {
                     top = b.y;
+                    // (Across, as it is if that's in sight.)
+                    const auto now = scrolledBox(in->doc->documentElement());
+                    left = now && b.x >= now->at.x && b.x < now->at.x + now->w ? now->at.x : b.x;
                     break;
                 }
             }
-            if (top) scrollBox(in->doc->documentElement(), 0, *top);
+            if (top) scrollBox(in->doc->documentElement(), left, *top);
             return;
         }
         it->second.url = url;
@@ -5804,6 +5808,7 @@ private:
                                                                 [this](const web::ComputedStyle& st) { return web::chWidth(measurer_, st); }, &child.forms,
                                                                 f.styles && f.laid_for.page == &child ? f.styles.get() : nullptr);
             inner = web::layoutPage(*child.doc, *styles, measurer_, &images_, w, h, &child.forms);
+            inner.reach = web::reachAcross(inner, *child.doc, *styles);
             f.styles = styles;
             f.laid = inner;
             f.laid_for = laid_for;
@@ -5934,22 +5939,24 @@ private:
             // which scrolls in the frame if it's longer (what's fixed in it doesn't).
             f.pin = f.base = moved_by.empty() ? owner_pin : moved_by.back();
             const web::Node* const root = child.doc->documentElement();
-            const bool longer = root && inner.height > op.h + 1;
+            const bool longer = root && (inner.height > op.h + 1 || inner.reach > op.w + 1);   // (or wider)
             if (longer) {
                 web::Pin all;
                 all.scroller = root;
                 all.parent = f.pin;
                 all.x = ox + op.x, all.y = oy + op.y;
-                all.w = all.content_w = op.w;
+                all.w = op.w;
                 all.h = op.h;
-                all.content_h = inner.height;
-                // By the user, unless it's not to be: scrolling=no, or its page says hidden.
+                all.content_w = inner.reach > op.w + 1 ? inner.reach : op.w;
+                all.content_h = inner.height > op.h + 1 ? inner.height : op.h;
+                // By the user, unless it's not to be: scrolling=no, or its page hides it that way.
                 const std::string* said = op.node->attr("scrolling");
-                const auto cut = [&](const web::Node* n) {
-                    const web::ComputedStyle* st = n && f.styles ? f.styles->styleOf(n) : nullptr;
-                    return st && st->overflow_clip && !st->scrolls_y;
-                };
-                all.down = !(said && (strcasecmp(said->c_str(), "no") == 0 || strcasecmp(said->c_str(), "off") == 0)) && !cut(root) && !cut(child.doc->body());
+                const bool may = !(said && (strcasecmp(said->c_str(), "no") == 0 || strcasecmp(said->c_str(), "off") == 0));
+                const web::ComputedStyle* const st = f.styles ? f.styles->styleOf(root) : nullptr;
+                const web::Node* const body = child.doc->body();
+                const web::ComputedStyle* const sb = f.styles && body ? f.styles->styleOf(body) : nullptr;
+                all.down = may && !(st && st->hides_y) && !(sb && sb->hides_y);
+                all.across = may && !(st && st->hides_x) && !(sb && sb->hides_x);
                 f.base = kFramePins + static_cast<int>(frame_pins_.size());
                 frame_pins_.push_back(all);
             }
@@ -8510,6 +8517,10 @@ private:
             host.scroll_y = [this, raw = page.get()] {
                 const auto b = raw->doc ? node_->scrolledBox(raw->doc->documentElement()) : std::nullopt;
                 return b ? b->at.y : 0.0f;
+            };
+            host.scroll_x = [this, raw = page.get()] {
+                const auto b = raw->doc ? node_->scrolledBox(raw->doc->documentElement()) : std::nullopt;
+                return b ? b->at.x : 0.0f;
             };
             host.scrolled_box = [this, whose](const web::Node* n) {
                 (void)whose(n);   // (laid out as it is now)
