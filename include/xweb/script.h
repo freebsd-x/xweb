@@ -144,7 +144,8 @@ public:
         // it is. None if it's not one.
         struct ScrolledBox { float left = 0, top = 0, content_w = 0, content_h = 0; };
         std::function<std::optional<ScrolledBox>(const Node*)> scrolled_box;
-        std::function<void(const Node*, float left, float top)> scroll_box;
+        // To there, at once or `smooth`: sliding. (One that hides what it's no room for too.)
+        std::function<void(const Node*, float left, float top, bool smooth)> scroll_box;
         // A script the page wants that wasn't fetched ahead (import(), a module's
         // import): fetched now, its text (or nothing) handed back later on this thread.
         // `charset`: what to read it as if the response doesn't say (a script's charset

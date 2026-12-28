@@ -876,11 +876,17 @@ void PageScript::Impl::installElement() {
         const auto b = el && self->host.scrolled_box ? self->host.scrolled_box(el) : std::nullopt;
         return b ? std::pair<float, float>{b->left, b->top} : std::pair<float, float>{0, 0};
     };
-    const auto scrollElement = [self, isPages](const Value& t, double left, double top) {
+    // (Sliding there, if `behavior` or else its style says so.)
+    const auto slides = [self](const Node* el, const Value& options) {
+        std::string how = options.isObject() ? js::utf8(self->rt.toStringValue(self->rt.get(options, u"behavior"))) : "";
+        if (how != "smooth" && how != "instant" && self->host.computed_value) how = self->host.computed_value(el, "scroll-behavior").value_or("");
+        return how == "smooth";
+    };
+    const auto scrollElement = [self, isPages, slides](const Value& t, double left, double top, const Value& options = Value::undefined()) {
         const auto sane = [](double v) { return std::isfinite(v) ? static_cast<float>(std::clamp(v, 0.0, 1e8)) : 0.0f; };
         if (isPages(t)) {
             if (self->host.scroll_to) self->host.scroll_to(sane(left), sane(top));
-        } else if (const Node* el = self->thisElement(t); el && self->host.scroll_box) self->host.scroll_box(el, sane(left), sane(top));
+        } else if (const Node* el = self->thisElement(t); el && self->host.scroll_box) self->host.scroll_box(el, sane(left), sane(top), slides(el, options));
     };
     accessor(p, u"scrollTop", [scrolledTo](Runtime&, const Value& t, Args) { return Value::number(scrolledTo(t).second); },
              [scrolledTo, scrollElement](Runtime& rt, const Value& t, Args a) {
@@ -906,24 +912,54 @@ void PageScript::Impl::installElement() {
                 x = rt.toNumber(arg(a, 0));
                 y = rt.toNumber(arg(a, 1));
             }
-            scrollElement(t, x + (by ? left : 0), y + (by ? top : 0));
+            scrollElement(t, x + (by ? left : 0), y + (by ? top : 0), arg(a, 0));
             return Value::undefined();
         };
     };
     method(p, u"scrollTo", 2, scrollElementTo(false));
     method(p, u"scroll", 2, scrollElementTo(false));
     method(p, u"scrollBy", 2, scrollElementTo(true));
-    method(p, u"scrollIntoView", 0, [self, rectOf](Runtime&, const Value& t, Args) {
-        // Each box around it that scrolls, to it; then the page.
+    method(p, u"scrollIntoView", 0, [self, rectOf, slides](Runtime& rt, const Value& t, Args a) {
+        // Each box around it that scrolls, to it; then the page. (To its start, unless told
+        // otherwise; across, no further than shows it.)
+        const Value how = arg(a, 0);
+        std::string down = how.isObject() ? js::utf8(rt.toStringValue(rt.get(how, u"block"))) : how.isBoolean() && !rt.toBoolean(how) ? "end" : "start";
+        std::string across = how.isObject() ? js::utf8(rt.toStringValue(rt.get(how, u"inline"))) : "nearest";
+        const auto by = [](const std::string& to, float at, float size, float from, float shown) {
+            const float start = at - from, end = at + size - from - shown;
+            if (to == "center") return (start + end) / 2;
+            if (to == "end") return end;
+            if (to != "nearest") return start;
+            if ((start >= 0 && end <= 0) || (start <= 0 && end >= 0)) return 0.0f;   // (all of it seen, or nothing but it)
+            return std::abs(start) < std::abs(end) ? start : end;
+        };
+        if (across != "start" && across != "center" && across != "end") across = "nearest";
         const Node* el = self->thisElement(t);
-        for (const Node* n = el ? el->parent : nullptr; n && self->host.scrolled_box && self->host.scroll_box; n = n->parent ? n->parent : n->shadow_host) {
-            const auto b = n->isElement() ? self->host.scrolled_box(n) : std::nullopt;
-            const auto in = b && self->host.rect ? self->host.rect(n) : std::nullopt;
+        ElementRect at = rectOf(t);
+        for (const Node* n = el ? el->parent : nullptr; n && self->host.scrolled_box && self->host.scroll_box && self->host.rect; n = n->parent ? n->parent : n->shadow_host) {
+            if (!n->isElement() || (n->isHtml("html") && !self->frameHolding(n))) continue;   // (the page's: below)
+            auto b = self->host.scrolled_box(n);
+            if (!b && n->isHtml("body")) continue;
+            const auto in = self->host.rect(n);
             if (!in) continue;
-            const ElementRect at = rectOf(t);
-            self->host.scroll_box(n, at.x < in->x || at.x + at.w > in->x + in->w ? b->left + at.x - in->x : b->left, b->top + at.y - in->y);
+            // (One that hides what it's no room for scrolls too, by scripts: if it's hidden there.)
+            const bool out = at.x < in->x - 0.5f || at.x + at.w > in->x + in->w + 0.5f || at.y < in->y - 0.5f || at.y + at.h > in->y + in->h + 0.5f;
+            if (!b && !(out && self->host.computed_value && self->host.computed_value(n, "overflow").value_or("visible").find("hidden") != std::string::npos)) continue;
+            const float left = b ? b->left : 0, top = b ? b->top : 0;
+            const float x = std::max(0.0f, left + by(across, at.x, at.w, in->x, in->w)), y = std::max(0.0f, top + by(down, at.y, at.h, in->y, in->h));
+            const bool smooth = slides(n, how);
+            self->host.scroll_box(n, x, y, smooth);
+            if (!smooth) {
+                at = rectOf(t);
+            } else if ((b = self->host.scrolled_box(n))) {   // (where it will be)
+                at.x -= std::min(x, std::max(0.0f, b->content_w - in->w)) - left;
+                at.y -= std::min(y, std::max(0.0f, b->content_h - in->h)) - top;
+            }
         }
-        if (self->host.scroll_to) self->host.scroll_to(0, rectOf(t).y);
+        if (self->host.scroll_to) {
+            const float top = self->host.scroll_y ? self->host.scroll_y() : 0;
+            if (const float move = by(down, at.y, at.h, top, static_cast<float>(self->host.viewport_h)); move != 0) self->host.scroll_to(0, std::max(0.0f, top + move));
+        }
         return Value::undefined();
     });
     method(p, u"focus", 0, [self](Runtime&, const Value& t, Args) {

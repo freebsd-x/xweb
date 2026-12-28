@@ -1445,6 +1445,7 @@ public:
         frames_.clear();   // (the last page's, by nodes of its that are gone)
         // (Nothing of the last page's: its nodes are gone.)
         animator_.clear();
+        slides_.clear();
         container_sizes_.clear();
         styles_unbroken_ = false;
         animate_only_ = states_only_ = paint_only_ = false;
@@ -2493,6 +2494,7 @@ public:
             if (want("overflow")) out["overflow"] = across == down || std::string_view(across) == down ? across : std::string(across) + " " + down;
             if (want("overflow-x")) out["overflow-x"] = across;
             if (want("overflow-y")) out["overflow-y"] = down;
+            if (want("scroll-behavior")) out["scroll-behavior"] = s->scroll_smooth ? "smooth" : "auto";
         }
         // (A number's line height is that many font sizes, in px.)
         if (want("line-height"))
@@ -2655,6 +2657,66 @@ public:
         if (!b) return std::nullopt;
         return web::PageScript::Host::ScrolledBox{b->at.x, b->at.y, b->content_w, b->content_h};
     }
+    // By a script: at once, or sliding there (and not where it was sliding to). One that hides
+    // what it's no room for (overflow: hidden, a row of pictures with its own buttons) is
+    // laid out to scroll from the first time on: most never are.
+    void scrollByScript(const web::Node* n, float left, float top, bool smooth) {
+        std::erase_if(slides_, [n](const Slide& s) { return s.box == n; });
+        if (scrollerPin(n) < 0 && !((left > 0 || top > 0) && layOutToSlide(n))) return;
+        const auto now = scrolledBox(n);
+        if (!now) return;
+        const web::Shift to{std::clamp(left, 0.0f, std::max(0.0f, now->content_w - now->w)), std::clamp(top, 0.0f, std::max(0.0f, now->content_h - now->h))};
+        if (!smooth || !animates()) {
+            (void)scrollBox(n, to.x, to.y);
+        } else if (!(to == now->at)) {
+            slides_.push_back({n, now->at, to, now->at, seconds()});
+            XApplication::requestFrame();
+        }
+    }
+    bool layOutToSlide(const web::Node* n) {
+        const std::shared_ptr<Page> in = frameOwning(n);
+        const std::shared_ptr<Page>& whose = in ? in : page_;
+        const Frame* f = in ? frameFor(in.get()) : nullptr;
+        const web::StyledDocument* styles = in ? (f ? f->styles.get() : nullptr) : styles_.get();
+        const web::ComputedStyle* st = styles ? styles->styleOf(n) : nullptr;
+        if (!whose || !st || !st->overflow_clip || laid_out_width_ <= 0 || !whose->forms.slid.insert(n).second) return false;
+        if (in) {
+            ++in->changes;
+            frames_dirty_ = true;
+            spliceAgain();
+        } else {
+            layout_state_.reset();
+            contentCame();
+            relayout(laid_out_width_, laid_out_height_);
+            fresh_gen_ = change_gen_;
+            finishPainting();
+            if (frames_dirty_) spliceAgain();
+        }
+        return scrollerPin(n) >= 0;
+    }
+    // Those sliding, a step on: quick at first, slowing to where they stop. True: more to come.
+    // (One that's been scrolled otherwise since, by the wheel, is left where that put it.)
+    bool slideOn() {
+        constexpr double kFor = 0.35;
+        for (size_t i = 0; i < slides_.size();) {
+            const Slide s = slides_[i];
+            const auto now = scrolledBox(s.box);
+            const double t = std::min(1.0, (seconds() - s.began) / kFor), left = 1 - t;
+            if (!now || std::abs(now->at.x - s.at.x) > 0.5f || std::abs(now->at.y - s.at.y) > 0.5f) {
+                slides_.erase(slides_.begin() + static_cast<std::ptrdiff_t>(i));
+                continue;
+            }
+            const float done = static_cast<float>(1 - left * left * left);
+            const web::Shift to = t >= 1 ? s.to : web::Shift{s.from.x + (s.to.x - s.from.x) * done, s.from.y + (s.to.y - s.from.y) * done};
+            slides_[i].at = to;
+            if (t >= 1) slides_.erase(slides_.begin() + static_cast<std::ptrdiff_t>(i));
+            else ++i;
+            (void)scrollBox(s.box, to.x, to.y);
+        }
+        return !slides_.empty();
+    }
+    struct Slide { const web::Node* box = nullptr; web::Shift from, to, at; double began = 0; };
+    std::vector<Slide> slides_;   // (their boxes only compared: they may be gone)
     // Scrolled to there, as far as it goes. False: it was there already (or isn't one).
     bool scrollBox(const web::Node* n, float left, float top) {
         const auto now = scrolledBox(n);
@@ -6896,6 +6958,7 @@ public:
             runSomeScripts();
         }
         if (const auto again = node_->animate()) XApplication::wakeIn(*again);
+        if (node_->slideOn()) XApplication::wakeIn(16);
         if (const auto again = node_->sweepRasters()) XApplication::wakeIn(*again);
         if (auto events = node_->takeAnimationEvents(); !events.empty())
             if (Page* page = node_->page(); page && page->script) {
@@ -7789,11 +7852,11 @@ private:
             else freshForScript(raw);
             return node_->scrolledFor(n);
         };
-        host.scroll_box = [this, raw = page.get()](const web::Node* n, float left, float top) {
+        host.scroll_box = [this, raw = page.get()](const web::Node* n, float left, float top, bool smooth) {
             if (node_->page() != raw || !raw->script) return;
             if (raw->script->inFrame(n)) (void)node_->liveFrameFor(*raw, n);
             else freshForScript(raw);
-            node_->scrollBox(n, left, top);
+            node_->scrollByScript(n, left, top, smooth);
         };
         // import() and anything else not fetched ahead: off the UI thread, back on it.
         std::weak_ptr<Page> weak = page;
@@ -8262,9 +8325,9 @@ private:
                 (void)whose(n);   // (laid out as it is now)
                 return node_->scrolledFor(n);
             };
-            host.scroll_box = [this, whose](const web::Node* n, float left, float top) {
+            host.scroll_box = [this, whose](const web::Node* n, float left, float top, bool smooth) {
                 (void)whose(n);
-                node_->scrollBox(n, left, top);
+                node_->scrollByScript(n, left, top, smooth);
             };
         }
         page->script = std::make_shared<web::PageScript>(*page->doc, std::move(host));

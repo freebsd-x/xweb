@@ -5565,6 +5565,7 @@ private:
             if (p != "overflow-y") to.scrolls_x = from.scrolls_x;
             if (p != "overflow-x") to.scrolls_y = from.scrolls_y;
         }
+        else if (p == "scroll-behavior") to.scroll_smooth = from.scroll_smooth;
         else if (p == "container-type") to.container_type = from.container_type;
         else if (p == "container-name") to.container_names = from.container_names;
         else if (p == "container") to.container_type = from.container_type, to.container_names = from.container_names;
@@ -6041,6 +6042,10 @@ private:
         }
         if (p == "clear") {
             s.clear = kw == "left" ? Clear::Left : kw == "right" ? Clear::Right : kw == "both" ? Clear::Both : Clear::None;
+            return;
+        }
+        if (p == "scroll-behavior") {
+            s.scroll_smooth = kw == "inherit" ? parent.scroll_smooth : kw == "smooth";
             return;
         }
         if (p == "overflow" || p == "overflow-x" || p == "overflow-y") {

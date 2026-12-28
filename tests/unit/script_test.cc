@@ -57,7 +57,7 @@ struct Page {
             if (!n->attr("id") || *n->attr("id") != "scrolls") return std::nullopt;
             return PageScript::Host::ScrolledBox{box_at.first, box_at.second, 300, 900};
         };
-        host.scroll_box = [this](const Node* n, float left, float top) {
+        host.scroll_box = [this](const Node* n, float left, float top, bool) {
             const std::pair<float, float> to{std::min(left, 200.0f), std::min(top, 800.0f)};
             if (n->attr("id") && *n->attr("id") == "scrolls" && std::exchange(box_at, to) != to) script->boxScrolled(n);
         };

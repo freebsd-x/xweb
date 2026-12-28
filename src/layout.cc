@@ -6091,7 +6091,8 @@ private:
             Pin pin;
             // What's in it scrolls. (Not in a transform, nor under its stacking context, which
             // are painted aside: only cut, there.)
-            scrolls = (s.scrolls_x || s.scrolls_y) && b.node && b.node->isElement() && !b.synthetic && transforms_.empty() && !painting_below_;
+            const bool slid = b.node && !forms().slid.empty() && forms().slid.contains(b.node);   // (hidden, but a script scrolls it)
+            scrolls = (s.scrolls_x || s.scrolls_y || slid) && b.node && b.node->isElement() && !b.synthetic && transforms_.empty() && !painting_below_;
             pin.scroller = b.node;
             pin.x = op.x, pin.y = op.y, pin.w = op.w, pin.h = op.h;
             pin.across = s.scrolls_x, pin.down = s.scrolls_y;

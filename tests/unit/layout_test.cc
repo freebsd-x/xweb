@@ -7,6 +7,7 @@
 #include <string>
 
 #include "xweb/html_parser.h"
+#include "xweb/forms.h"
 #include "xweb/layout.h"
 #include "xweb/picture.h"
 #include "xweb/style.h"
@@ -58,13 +59,21 @@ struct Result {
     }
 };
 
-Result layout(const std::string& html, float width = 400) {
+Result layout(const std::string& html, float width = 400, const char* slid = nullptr) {
     Result r;
     r.doc = parseHtml("<!doctype html><style>body{margin:0;font-size:10px;line-height:10px}</style>" + html);
     r.styles = std::make_unique<StyledDocument>(*r.doc, css::MediaContext{width, 300});
     FixedText text;
     TestImages images;
-    r.page = layoutPage(*r.doc, *r.styles, text, &images, width, 300);
+    FormState forms;
+    if (slid)   // (that element, scrolled by a script)
+        for (std::vector<const Node*> todo{r.doc->root()}; !todo.empty();) {
+            const Node* n = todo.back();
+            todo.pop_back();
+            if (n->isElement() && n->attr("id") && *n->attr("id") == slid) forms.slid.insert(n);
+            todo.insert(todo.end(), n->children.begin(), n->children.end());
+        }
+    r.page = layoutPage(*r.doc, *r.styles, text, &images, width, 300, &forms);
     return r;
 }
 
@@ -2675,6 +2684,15 @@ int pinOfBox(const Result& r, const char* id) {
     return -2;
 }
 }  // namespace
+TEST(Scrolling, ABoxThatHidesTheRestScrollsOnceAScriptDoes) {
+    const char* row = "<div id=row style='overflow:hidden;width:200px;height:100px'><div style='width:600px;height:100px'></div></div>";
+    EXPECT_TRUE(layout(row).page.pins.empty());
+    const auto r = layout(row, 400, "row");
+    ASSERT_EQ(r.page.pins.size(), 1u);
+    EXPECT_FLOAT_EQ(r.page.pins[0].maxLeft(), 400);
+    EXPECT_FALSE(r.page.pins[0].across || r.page.pins[0].down);   // (not by the user)
+    EXPECT_TRUE(layout("<div id=row style='width:200px;height:100px'><div style='width:600px;height:100px'></div></div>", 400, "row").page.pins.empty());
+}
 TEST(Scrolling, WhatsInABoxMovesInIt) {
     const auto r = layout("<div style='height:50px'></div><div id=box style='overflow:auto;width:200px;height:100px;border:5px solid;padding:10px'>"
                           "<div id=in style='height:400px;width:300px'></div></div><div id=after style='height:20px'></div>");

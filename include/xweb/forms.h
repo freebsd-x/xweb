@@ -7,6 +7,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -83,6 +84,9 @@ public:
     const Node* hovered = nullptr;
     const Node* pressed = nullptr;
     uint64_t version = 0;   // of what's in the controls: each change another
+    // Boxes that hide what they've no room for (overflow: hidden) and that a script has scrolled:
+    // laid out to scroll, by scripts only. (Only compared: they may be gone.)
+    std::unordered_set<const Node*> slid;
 
 private:
     struct State {

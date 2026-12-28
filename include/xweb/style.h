@@ -313,6 +313,7 @@ struct ComputedStyle {
     bool overflow_clip = false;        // overflow other than visible
     // overflow: auto or scroll, each way: what's in it past its box can be scrolled to.
     bool scrolls_x = false, scrolls_y = false;
+    bool scroll_smooth = false;        // scroll-behavior: smooth (what a script scrolls slides there)
     // background-clip: text: the background shows only through the text (in its box and
     // its descendants'), not behind it.
     bool background_clip_text = false;
