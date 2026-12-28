@@ -1943,7 +1943,7 @@ const char* const kScriptPrelude = R"JS(
         subscript: { tag: 'sub', are: /^SUB$/ }, superscript: { tag: 'sup', are: /^SUP$/ },
         createlink: { tag: 'a', are: /^A$/ },
       };
-      const COLOURS = { forecolor: 'color', backcolor: 'background-color', hilitecolor: 'background-color', fontname: 'font-family' };
+      const COLOURS = { forecolor: 'color', backcolor: 'background-color', hilitecolor: 'background-color', fontname: 'font-family', fontsize: 'font-size' };
       const holder = (host, t, are) => { for (let n = t.parentNode; n && n !== host; n = n.parentNode) if (are.test(n.nodeName)) return n; return null; };
       const marked = (host, t, m) => (m.is ? m.is(t) : null) ?? !!holder(host, t, m.are);   // (no style to ask: by the element)
       const textsIn = (host, p) => rangeTexts(rangeOf(p)).filter(([t]) => host.contains(t) && !between(t) && t.parentElement.isContentEditable);
@@ -1983,9 +1983,10 @@ const char* const kScriptPrelude = R"JS(
             if (on && !marked(host, t, m)) { const el = document.createElement(m.tag); if (name === 'createlink') el.setAttribute('href', value); wrap(t, el); }
             else if (!on && m.not && m.is(t)) { const el = document.createElement('span'); el.setAttribute('style', m.not); wrap(t, el); }
           } else {
-            const el = document.createElement('span');
-            el.style.setProperty(COLOURS[name], value);
-            if (el.getAttribute('style')) wrap(t, el);
+            const tag = name === 'fontsize' ? 'font' : 'span', up = t.parentNode;
+            const own = up !== host && up.localName === tag && up.childNodes.length === 1, el = own ? up : document.createElement(tag);   // (its own already: that one)
+            if (tag === 'font') el.setAttribute('size', value); else el.style.setProperty(COLOURS[name], value);
+            if (!own && el.attributes.length && el.getAttribute('style') !== '') wrap(t, el);
           }
           first = first || t;
           last = t;
@@ -2033,6 +2034,127 @@ const char* const kScriptPrelude = R"JS(
           if (before && before.nodeName === T) { while (list.firstChild) before.appendChild(list.firstChild); list.remove(); }
         }
       };
+
+      // Further in, or further out: an item into the list of the one before it, a block into a quote's margin.
+      const LISTS = /^(UL|OL)$/;
+      const indented = (host, p) => {
+        const blocks = blocksIn(host, p), seen = new Set();
+        for (const b of blocks) {
+          const li = itemOf(host, b);
+          if (li) {
+            if (seen.has(li) || [...seen].some((s) => s.contains(li))) continue;
+            seen.add(li);
+            const list = li.parentNode, before = li.previousElementSibling;
+            if (!before) continue;
+            let into = LISTS.test(before.nodeName) ? before : before.lastElementChild;
+            if (!into || !LISTS.test(into.nodeName)) { into = document.createElement(list.localName); before.appendChild(into); }
+            into.appendChild(li);
+            continue;
+          }
+          const inner = /^(TD|TH)$/.test(b.nodeName), was = b.previousSibling;
+          if (!inner && was && seen.has(was)) { was.appendChild(b); continue; }
+          const quote = document.createElement('blockquote');
+          quote.setAttribute('style', 'margin: 0 0 0 40px; border: none; padding: 0px;');
+          if (inner) { while (b.firstChild) quote.appendChild(b.firstChild); b.appendChild(quote); }
+          else { b.replaceWith(quote); quote.appendChild(b); }
+          seen.add(quote);
+        }
+      };
+      const outdented = (host, p) => {
+        let q = p, any = false;
+        const plainly = (b) => { const c = renamed(b, 'div'); c.removeAttribute('style'); q = q.map((n) => (n === b ? c : n)); };
+        const seen = new Set();
+        for (const b of blocksIn(host, p)) {
+          const li = itemOf(host, b);
+          if (li) {
+            if (seen.has(li)) continue;
+            seen.add(li);
+            const list = li.parentNode, up = list.parentNode;
+            if (up.nodeName === 'LI') {
+              if (li.nextSibling) {                  // (those after it stay as far in: under it now)
+                const rest = list.cloneNode(false);
+                while (li.nextSibling) rest.appendChild(li.nextSibling);
+                if (rest.querySelector('li')) li.appendChild(rest);
+              }
+              up.parentNode.insertBefore(li, up.nextSibling);
+              if (!list.querySelector('li')) list.remove();
+            } else {
+              out(li, list);
+              if (!LISTS.test(up.nodeName)) plainly(li);
+            }
+            any = true;
+            continue;
+          }
+          let quote = b;
+          while (quote !== host && quote.nodeName !== 'BLOCKQUOTE') quote = quote.parentNode;
+          if (quote === host) continue;
+          if (quote === b) plainly(b); else out(b, quote);
+          any = true;
+        }
+        return any ? q : null;
+      };
+
+      // What's copied from a page with how it looks, and what may be pasted of such: only elements
+      // and attributes known here. Nothing that runs, or takes anything from the page it's put in.
+      const KEPT = /^(A|B|STRONG|I|EM|U|INS|S|STRIKE|DEL|SUB|SUP|CODE|BR|HR|IMG|SPAN|FONT|CENTER|P|DIV|H[1-6]|UL|OL|LI|DL|DT|DD|BLOCKQUOTE|PRE|TABLE|CAPTION|THEAD|TBODY|TFOOT|TR|TD|TH)$/;
+      const LEFT = /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|HEAD|TITLE|META|LINK|BASE|IFRAME|OBJECT|EMBED|INPUT|BUTTON|SELECT|TEXTAREA|CANVAS|VIDEO|AUDIO|SVG|MATH)$/i;
+      const SAID = ['alt', 'title', 'width', 'height', 'colspan', 'rowspan', 'color', 'size', 'face', 'align', 'dir', 'lang', 'start', 'type'];
+      const LOOKS = ['color', 'background-color', 'font-size', 'font-family', 'font-weight', 'font-style', 'text-align', 'text-decoration', 'text-decoration-line'];
+      const address = (v, base, picture) => { try { const u = new URL(v, base).href; return (picture ? /^(https?:|data:image\/)/i : /^(https?|mailto|tel):/i).test(u) ? u : ''; } catch (e) { return ''; } };
+      const under = (n, are) => { for (; n; n = n.parentNode) if (are.test(n.nodeName)) return true; return false; };
+      // `n` (what's in the range of it, if there's one: then it's on a page, and shown somehow) into `into`.
+      const carry = (n, into, r) => {
+        if (r && !r.intersectsNode(n)) return;
+        if (n.nodeType === 3) {
+          const s = n.data.slice(r && n === r.startContainer ? r.startOffset : 0, r && n === r.endContainer ? r.endOffset : undefined);
+          if (!s || between(n)) return;
+          if (r) {
+            if (!under(into, /^(B|STRONG|H[1-6]|TH)$/) && MARKS.bold.is(n)) into = into.appendChild(document.createElement('b'));
+            if (!under(into, /^(I|EM)$/) && MARKS.italic.is(n)) into = into.appendChild(document.createElement('i'));
+          }
+          if (!r || !keeps(n) || under(into, /^PRE$/)) return void into.appendChild(document.createTextNode(s));
+          s.split('\n').forEach((line, i) => {
+            if (i) into.appendChild(document.createElement('br'));
+            if (line) into.appendChild(document.createTextNode(line.replace(/ (?= )|^ | $/g, NB)));
+          });
+          return;
+        }
+        if (n.nodeType !== 1 || LEFT.test(n.nodeName)) return;
+        const display = r ? getComputedStyle(n).display : '';
+        if (display === 'none') return;
+        const wide = /^(block|flex|grid|flow-root)/.test(display);
+        const tag = KEPT.test(n.nodeName) ? (n.nodeName === 'SPAN' && wide ? 'div' : n.localName) : block(n) || wide ? 'div' : 'span';
+        const el = document.createElement(tag);
+        for (const a of SAID) if (n.hasAttribute(a)) el.setAttribute(a, n.getAttribute(a));
+        for (const [a, are] of [['href', 'a'], ['src', 'img']]) {
+          const to = tag === are && n.hasAttribute(a) ? address(n.getAttribute(a), n.baseURI, a === 'src') : '';
+          if (to) el.setAttribute(a, to);
+        }
+        if (tag === 'img' && !el.hasAttribute('src')) return;
+        for (const name of LOOKS) { const v = n.hasAttribute('style') ? n.style.getPropertyValue(name) : ''; if (v && !/[(\\]/.test(v.replace(/\b(rgb|hsl)a?\(/gi, ''))) el.style.setProperty(name, v); }
+        for (const c of Array.from(n.childNodes)) carry(c, el, r);
+        if (/^(br|hr|img)$/.test(tag)) { into.appendChild(el); return; }
+        if (!el.firstChild && !/^(td|th)$/.test(tag)) return;
+        if (/^(span|font|a)$/.test(tag) && !el.attributes.length) while (el.firstChild) into.appendChild(el.firstChild); else into.appendChild(el);
+      };
+      const copied = (doc) => {
+        const p = now(selectionOf(doc));
+        if (!p || p[0] === p[2] && p[1] === p[3]) return '';
+        const r = rangeOf(ordered(p)), box = document.createElement('div');
+        let top = r.commonAncestorContainer;
+        while (top.parentNode && top.nodeType !== 9 && !(top.nodeType === 1 && block(top))) top = top.parentNode;
+        if (/^(TR|THEAD|TBODY|TFOOT)$/.test(top.nodeName)) while (top.parentNode && top.nodeName !== 'TABLE') top = top.parentNode;
+        if (/^(UL|OL|DL|TABLE)$/.test(top.nodeName)) carry(top, box, r); else for (const c of Array.from(top.childNodes)) carry(c, box, r);
+        return box.innerHTML;
+      };
+      const cleaned = (html) => {
+        const box = document.createElement('div');
+        for (const c of Array.from(new DOMParser().parseFromString(html, 'text/html').body.childNodes)) carry(c, box, null);
+        return box.innerHTML;
+      };
+      // A piece's paragraphs, put where text is: the first goes on with the line, and the line's rest with the last.
+      const simple = (n) => !!n && /^(P|DIV)$/.test(n.nodeName) && !Array.from(n.childNodes).some(block);
+      const undone = (n) => { while (n.firstChild) n.parentNode.insertBefore(n.firstChild, n); n.remove(); };
 
       // What's been done, to be undone: the box's contents before each step.
       const done = new WeakMap();
@@ -2092,6 +2214,12 @@ const char* const kScriptPrelude = R"JS(
             const tag = String(data.value).replace(/[<>]/g, '').toLowerCase();
             if (!/^(p|div|h[1-6]|pre|blockquote|address)$/.test(tag)) return false;
             for (const b of blocksIn(host, p)) if (!/^(LI|TD|TH)$/.test(b.nodeName)) { const c = renamed(b, tag); if (q[0] === b) q = [c, q[1], q[2], q[3]]; if (q[2] === b) q = [q[0], q[1], c, q[3]]; }
+          } else if (command === 'indent') {
+            indented(host, p);
+          } else if (command === 'outdent') {
+            const to2 = outdented(host, p);
+            if (!to2) return false;
+            q = to2;
           } else if (/^justify/.test(command)) {
             for (const b of blocksIn(host, p)) b.style.textAlign = command.slice(7) === 'full' ? 'justify' : command.slice(7);
           } else if (command === 'inserthtml') {
@@ -2101,18 +2229,45 @@ const char* const kScriptPrelude = R"JS(
             r.collapse(true);
             const f = r.createContextualFragment(String(data.value));
             for (const x of f.querySelectorAll('script')) x.remove();
-            if (Array.from(f.childNodes).some(block) && blockIn(host, to[0]) !== host) {     // (blocks: between what's before and after)
-              const here = blockIn(host, to[0]), next = blockIn(host, paragraph(host, to)[0]), last = f.lastChild;
+            const at = blockIn(host, to[0]), join = !!data.pasted;
+            if (join && f.childNodes.length === 1 && simple(f.firstChild)) undone(f.firstChild);
+            if (Array.from(f.childNodes).some(block) && at !== host && !/^(TD|TH|PRE)$/.test(at.nodeName)) {     // (blocks: between what's before and after)
+              if (at.nodeName === 'LI') for (const c of Array.from(f.childNodes)) {      // (in a list: its items)
+                if (LISTS.test(c.nodeName)) undone(c);
+                else if (/^(P|DIV)$/.test(c.nodeName)) renamed(c, 'li');
+                else { const li = document.createElement('li'); c.replaceWith(li); li.appendChild(c); }
+              }
+              const starts = !blank(at);
+              let next = paragraph(host, to)[0];
+              next = blockIn(host, next);
+              const goes_on = !blank(next), same = (n) => simple(n) || n.nodeName === 'LI' && at.nodeName === 'LI';
+              let last = f.lastChild, end = null;
+              if (join && goes_on && last !== f.firstChild && same(last)) {
+                end = document.createTextNode('');
+                next.insertBefore(end, next.firstChild);
+                while (last.firstChild) next.insertBefore(last.firstChild, end);
+                last.remove();
+                last = f.lastChild;
+              }
+              if (join && starts && same(f.firstChild)) {
+                const c = f.firstChild;
+                while (c.firstChild) at.appendChild(c.firstChild);
+                if (c === last) last = at;
+                c.remove();
+              }
               next.parentNode.insertBefore(f, next);
-              if (blank(here)) here.remove();
-              if (blank(next)) next.remove();
-              to = [last.parentNode, index(last) + 1];
-              if (last.nodeType === 1 && !atom(last)) to = [last, last.childNodes.length];
+              if (!starts) at.remove();
+              if (!goes_on) next.remove();
+              if (end) { to = [end.parentNode, index(end)]; end.remove(); }
+              else to = last.nodeType === 1 && !atom(last) ? [last, last.childNodes.length] : [last.parentNode, index(last) + 1];
             } else {
               const last = f.lastChild, held = to[0].nodeType === 1 && to[0].childNodes[to[1]];
               r.insertNode(f);
+              // (Text beside text: one. The rest of the line stays a text of its own.)
+              const start = r.startContainer, first = start.nodeType === 3 ? start.nextSibling : null;
+              if (first && first !== last && first.nodeType === 3) { start.data += first.data; first.remove(); }
               if (last && held && held.nodeName === 'BR' && !held.nextSibling) held.remove();
-              if (last) to = last.nodeType === 3 ? [last, last.data.length] : [last.parentNode, index(last) + 1];
+              if (last) to = last.nodeType === 3 ? [last, last.data.length] : simple(last) ? [last, last.childNodes.length] : [last.parentNode, index(last) + 1];
             }
             q = [...to, ...to];
           } else if (command === 'unlink') {
@@ -2122,7 +2277,7 @@ const char* const kScriptPrelude = R"JS(
             for (const name of ['bold', 'italic', 'underline', 'strikethrough', 'subscript', 'superscript'])
               if (textsIn(host, q).some(([t]) => holder(host, t, MARKS[name].are))) q = mark(host, q, name, false);
           } else if (m || COLOURS[command]) {
-            if (!some) return false;
+            if (!some || command === 'fontsize' && !/^[1-7]$/.test(data.value)) return false;
             q = mark(host, p, command, command === 'createlink' || !m || !textsIn(host, p).every(([t]) => marked(host, t, m)), data.value);
           } else {
             return false;
@@ -2175,7 +2330,7 @@ const char* const kScriptPrelude = R"JS(
                       insertlinebreak: 'insertLineBreak', undo: 'historyUndo', redo: 'historyRedo' };
       const TYPES = { bold: 'formatBold', italic: 'formatItalic', underline: 'formatUnderline', strikethrough: 'formatStrikeThrough', subscript: 'formatSubscript',
                       superscript: 'formatSuperscript', insertunorderedlist: 'insertUnorderedList', insertorderedlist: 'insertOrderedList', createlink: 'insertLink',
-                      forecolor: 'formatFontColor', backcolor: 'formatBackColor', hilitecolor: 'formatBackColor', fontname: 'formatFontName', removeformat: 'formatRemove',
+                      forecolor: 'formatFontColor', backcolor: 'formatBackColor', hilitecolor: 'formatBackColor', fontname: 'formatFontName', fontsize: 'formatFontSize', indent: 'formatIndent', outdent: 'formatOutdent', removeformat: 'formatRemove',
                       justifyleft: 'formatJustifyLeft', justifycenter: 'formatJustifyCenter', justifyright: 'formatJustifyRight', justifyfull: 'formatJustifyFull',
                       inserthtml: 'insertHTML', formatblock: '', unlink: '' };
       const known = (name) => name in PLAIN || name in TYPES || name === 'selectall' || name === 'stylewithcss' || name === 'defaultparagraphseparator';
@@ -2217,6 +2372,10 @@ const char* const kScriptPrelude = R"JS(
           const name = String(command).toLowerCase(), host = hostIn(this), p = host && caretOf(host, selectionOf(this));
           if (!p) return '';
           if (name === 'formatblock') { const b = p[0] === host ? host : blockIn(host, p[0]); return b === host || !/^(P|DIV|H[1-6]|PRE|BLOCKQUOTE|ADDRESS)$/.test(b.nodeName) ? '' : b.localName; }
+          if (name === 'fontsize') {
+            const f = holder(host, p[0].nodeType === 3 ? p[0] : p[0].childNodes[p[1]] || p[0], /^FONT$/), px = parseFloat(styled(p[0]).fontSize) || 16;
+            return f && f.getAttribute('size') || String([10, 13, 16, 18, 24, 32, 48].reduce((best, v, i, all) => (Math.abs(v - px) < Math.abs(all[best] - px) ? i : best), 0) + 1);
+          }
           if (COLOURS[name]) return styled(p[0]).getPropertyValue(COLOURS[name]);
           return '';
         },
@@ -2224,9 +2383,12 @@ const char* const kScriptPrelude = R"JS(
       if (typeof Document === 'function')
         for (const [name, value] of Object.entries(commands)) Object.defineProperty(Document.prototype, name, { value, writable: true, configurable: true, enumerable: true });
       const FORMATS = { formatBold: 'bold', formatItalic: 'italic', formatUnderline: 'underline' };
-      const asked = (host, type, data) => (FORMATS[type] ? edit(host, 'command', { name: FORMATS[type] }) : type === 'command' ? false : edit(host, type, data));
+      const asked = (host, type, data, html) => (type === 'insertFromPaste' && /</.test(html || '') && (host.getAttribute('contenteditable') || '').toLowerCase() !== 'plaintext-only'
+        ? edit(host, 'command', { name: 'inserthtml', value: html, pasted: true }) : FORMATS[type] ? edit(host, 'command', { name: FORMATS[type] }) : type === 'command' ? false : edit(host, type, data));
       Object.defineProperty(global, '__xwebEdit', { value: asked, configurable: true, enumerable: false });
-      Object.defineProperty(global, '__xwebPasted', { value: (text) => { const d = new DataTransfer(); d.setData('text/plain', text); return d; }, configurable: true, enumerable: false });
+      Object.defineProperty(global, '__xwebPasted', { value: (text, html) => { const d = new DataTransfer(); d.setData('text/plain', text); if (html) d.setData('text/html', html); return d; }, configurable: true, enumerable: false });
+      Object.defineProperty(global, '__xwebCopied', { value: copied, configurable: true, enumerable: false });
+      Object.defineProperty(global, '__xwebCleaned', { value: cleaned, configurable: true, enumerable: false });
     }
     Object.defineProperty(global, 'Selection', { value: Selection, writable: true, configurable: true });
     Object.defineProperty(global, 'getSelection', { value: function getSelection() { return selectionOf(document); }, writable: true, configurable: true });

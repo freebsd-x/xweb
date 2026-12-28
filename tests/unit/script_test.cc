@@ -524,7 +524,56 @@ TEST(Interfaces, AnEditorsBar) {
     EXPECT_EQ(does("<p>a|d</p>", "x('insertHTML', 'b<i>c</i>')"), "<p>ab<i>c</i>d</p>");
     EXPECT_EQ(does("<p>a|d</p>", "x('insertHTML', '<p>b</p><p>c</p>')"), "<p>a</p><p>b</p><p>c</p><p>d</p>");
     EXPECT_EQ(does("a[bc]d", "x('bold'), x('undo')"), "abcd bc");
+    // Sizes, and one colour after another: one element.
+    EXPECT_EQ(does("a[b]c", "x('fontSize', '5'), document.queryCommandValue('fontSize')"), "a<font size=\"5\">b</font>c b 5");
+    EXPECT_EQ(does("a[b]c", "x('fontSize', '5'), x('fontSize', '2'), x('foreColor', 'red'), x('foreColor', 'blue'), String(x('fontSize', '9'))"),
+              "a<font size=\"2\"><span style=\"color: blue;\">b</span></font>c b false");
+    // Further in, and out.
+    const std::string in = "<blockquote style=\"margin: 0 0 0 40px; border: none; padding: 0px;\">";
+    EXPECT_EQ(does("<p>[a</p><p>b]</p><p>c</p>", "x('indent')"), in + "<p>a</p><p>b</p></blockquote><p>c</p> ab");
+    EXPECT_EQ(does("<p>[a</p><p>b]</p><p>c</p>", "x('indent'), x('outdent')"), "<p>a</p><p>b</p><p>c</p> ab");
+    EXPECT_EQ(does("a|", "x('indent'), x('indent'), x('outdent')"), in + "<div>a</div></blockquote>");
+    EXPECT_EQ(does("<p>a|</p>", "String(x('outdent'))"), "<p>a</p> false");
+    EXPECT_EQ(does("<ul><li>a</li><li>[b</li><li>c]</li><li>d</li></ul>", "x('indent')"), "<ul><li>a<ul><li>b</li><li>c</li></ul></li><li>d</li></ul> bc");
+    EXPECT_EQ(does("<ul><li>a<ul><li>b|</li><li>c</li></ul></li><li>d</li></ul>", "x('outdent')"), "<ul><li>a</li><li>b<ul><li>c</li></ul></li><li>d</li></ul>");
+    EXPECT_EQ(does("<ul><li>a</li><li>b|</li></ul>", "x('outdent')"), "<ul><li>a</li></ul><div>b</div>");
+    EXPECT_EQ(does("<ul><li>a</li><li>b|</li></ul>", "x('indent'), x('undo')"), "<ul><li>a</li><li>b</li></ul>");
     EXPECT_EQ(does("a[bc]d", "String(x('copy')), String(document.queryCommandSupported('copy')), String(document.queryCommandSupported('bold')), String(x('nothing'))"), "abcd bc false,false,true,false");
+}
+
+// What's copied keeps how it's marked, and is put in as it was; nothing that runs comes along.
+TEST(Interfaces, CopiedAndPastedWithHowItLooks) {
+    const auto copied = [](const std::string& html, const std::string& select) {
+        Page p("<body>" + html + "<script>const s = getSelection(), $ = (i) => document.getElementById(i);" + select + "</script>");
+        return p.script->copied(p.byId("box")->parent->parent->parent);
+    };
+    const std::string all = "s.selectAllChildren($('box'));";
+    EXPECT_EQ(copied("<div id=box>a<b>bcd</b></div>", "s.setBaseAndExtent($('box').childNodes[1].firstChild, 1, $('box').childNodes[1].firstChild, 2);"), "<b>c</b>");
+    EXPECT_EQ(copied("<div id=box><p class=k id=z onclick='x()'>a</p><p>b<script>1</script></p></div>", all), "<p>a</p><p>b</p>");
+    EXPECT_EQ(copied("<ul id=box><li>a</li>\n<li>b</li></ul>", all), "<ul><li>a</li><li>b</li></ul>");
+    EXPECT_EQ(copied("<div id=box>a</div>", ""), "");
+    EXPECT_EQ(copied("<p id=box><span>a</span><span>b</span> <a href='https://a.test/x'>c</a></p>", "s.setBaseAndExtent($('box').firstChild.firstChild, 0, $('box').lastChild.firstChild, 1);"),
+              "ab <a href=\"https://a.test/x\">c</a>");
+    const auto pasted = [](const std::string& box, const std::string& html, const std::string& at) {
+        Page p("<body><div id=box contenteditable>" + box + "</div><script>const box = document.getElementById('box'), s = getSelection(); let t = box; while (t.firstChild) t = t.firstChild; s.collapse(t, " + at + ");"
+               "box.addEventListener('paste', (e) => console.log(e.clipboardData.getData('text/html')));</script>");
+        (void)p.script->edit(p.byId("box"), "insertFromPaste", "plain", 0, html);
+        (void)p.script->edit(p.byId("box"), "insertText", "!");
+        const std::string said = p.console;
+        EXPECT_EQ(said.find("onerror"), std::string::npos) << said;
+        return serializeChildren(*p.byId("box"));
+    };
+    EXPECT_EQ(pasted("<p>ad</p>", "b<i>c</i>", "1"), "<p>ab<i>c</i>!d</p>");
+    EXPECT_EQ(pasted("<p>ad</p>", "<p>b<i>c</i></p>", "1"), "<p>ab<i>c</i>!d</p>");
+    EXPECT_EQ(pasted("<p>ad</p>", "<p>b</p><h2>x</h2><p>c</p>", "1"), "<p>ab</p><h2>x</h2><p>c!d</p>");
+    EXPECT_EQ(pasted("<p>ad</p>", "<p>b</p><p>c</p>", "2"), "<p>adb</p><p>c!</p>");
+    EXPECT_EQ(pasted("<ul><li>ad</li></ul>", "<ul><li>b</li><li>c</li></ul>", "1"), "<ul><li>ab</li><li>c!d</li></ul>");
+    EXPECT_EQ(pasted("<table><tbody><tr><td>a</td></tr></tbody></table>", "<p>b</p><p>c</p>", "1"), "<table><tbody><tr><td>a<p>b</p><p>c!</p></td></tr></tbody></table>");
+    EXPECT_EQ(pasted("<p>a</p>", "<b onclick='x()' id=q class=w>b</b><img src=x onerror='x()'><script>x()</script><style>*{}</style><iframe src=/></iframe>"
+                                 "<a href='javascript:x()'>c</a><a href='https://a.test/' target=_top>d</a><span style='color:red;position:fixed;background-image:url(//e.test)'>e</span>", "1").find("position"), std::string::npos);
+    const std::string safe = pasted("<p>a</p>", "<b onclick='x()' id=q class=w>b</b><script>x()</script><iframe src=/></iframe><a href='javascript:x()'>c</a>"
+                                                "<a href='https://a.test/' target=_top>d</a><svg onload='x()'></svg><span style='color:red;position:fixed;background-image:url(//e.test)'>e</span>", "1");
+    EXPECT_EQ(safe, "<p>a<b>b</b>c<a href=\"https://a.test/\">d</a><span style=\"color: red;\">e</span>!</p>");
 }
 
 // The page's scripts hear of it first, and may do it themselves; after, that it's done.

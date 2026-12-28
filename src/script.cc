@@ -2835,17 +2835,33 @@ bool PageScript::submit(Node* form, Node* submitter) {
     return s.fire(form, u"submit", true, true, [&](Object* e) { s.rt.put(e, u"submitter", s.wrap(submitter), js::kEnumerable | js::kConfigurable); });
 }
 
-bool PageScript::edit(Node* host, const std::string& type, const std::string& data, size_t back) {
+std::string PageScript::copied(const Node* root) {
+    Impl& s = *impl_;
+    std::string out;
+    if (root && root->type == NodeType::Document) s.task([&] {
+        const Value how = s.rt.get(Value::object(s.rt.global()), u"__xwebCopied");
+        if (!s.rt.isCallable(how)) return;
+        const Value v = s.rt.call(how, Value::undefined(), std::vector<Value>{s.wrap(const_cast<Node*>(root))});
+        if (v.isString()) out = js::utf8(s.rt.toStringValue(v));
+    });
+    return out;
+}
+bool PageScript::edit(Node* host, const std::string& type, const std::string& data, size_t back, const std::string& html) {
     Impl& s = *impl_;
     if (!host || !s.connected(host)) return false;
     const bool pasted = type == "insertFromPaste";
     bool go_on = true;
     if (back) s.task([&] { s.callGlobal(u"__xwebEdit", {s.wrap(host), str("back"), Value::number(static_cast<double>(back))}); });
+    std::string clean;
     if (pasted) {
         Value held = Value::null();
+        if (!html.empty()) s.task([&] {
+            const Value how = s.rt.get(Value::object(s.rt.global()), u"__xwebCleaned");
+            if (s.rt.isCallable(how)) clean = js::utf8(s.rt.toStringValue(s.rt.call(how, Value::undefined(), std::vector<Value>{str(html)})));
+        });
         s.task([&] {
             const Value make = s.rt.get(Value::object(s.rt.global()), u"__xwebPasted");
-            if (s.rt.isCallable(make)) held = s.rt.call(make, Value::undefined(), std::vector<Value>{str(data)});
+            if (s.rt.isCallable(make)) held = s.rt.call(make, Value::undefined(), std::vector<Value>{str(data), str(clean)});
         });
         go_on = s.fire(host, u"paste", true, true, [&](Object* e) { s.rt.put(e, u"clipboardData", held, js::kEnumerable | js::kConfigurable); });
         if (!go_on || !s.connected(host)) return false;
@@ -2859,7 +2875,7 @@ bool PageScript::edit(Node* host, const std::string& type, const std::string& da
     bool done = false;
     s.task([&] {
         const Value how = s.rt.get(Value::object(s.rt.global()), u"__xwebEdit");
-        if (s.rt.isCallable(how)) done = s.rt.toBoolean(s.rt.call(how, Value::undefined(), std::vector<Value>{s.wrap(host), str(type), str(data)}));
+        if (s.rt.isCallable(how)) done = s.rt.toBoolean(s.rt.call(how, Value::undefined(), std::vector<Value>{s.wrap(host), str(type), str(data), str(clean)}));
     });
     if (done && s.connected(host)) s.fire(host, u"input", true, false, about);
     return done;

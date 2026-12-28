@@ -191,6 +191,7 @@ struct Box {
         const Node* source = nullptr;   // the text node it's of (text only)
         float baseline = 0;             // its line's
         uint32_t line = 0;              // which line of the block
+        const Node* space = nullptr;    // a space by itself, no word beside it: whose it is
     };
     std::vector<Fragment> fragments;
 
@@ -4270,6 +4271,7 @@ private:
             const Box* deco = nullptr;
             const Node* source = nullptr;
             const ComputedStyle* around = nullptr;   // an atomic's: what it's in
+            const Node* space = nullptr;    // (as a Fragment's)
         };
 
         // The free span for a line starting at y_, floats taken out.
@@ -4372,6 +4374,7 @@ private:
             c.kind = Chunk::Space;
             c.text = " ";
             c.style = space_style_;
+            c.space = space_source_;
             c.background = space_background_;
             c.link = space_link_;
             c.deco = space_deco_;
@@ -4423,6 +4426,7 @@ private:
             f.link = c.link;
             f.deco = c.deco;
             f.source = c.source;
+            f.space = c.space;
             if (c.kind == Chunk::Atomic) {
                 f.atomic = c.atomic;
                 line_has_content_ = true;
@@ -4554,6 +4558,7 @@ private:
                         if (!after_space_ || !pending_space_) {
                             pending_space_ = true;
                             space_style_ = it.style;
+                            space_source_ = it.source;
                             space_background_ = it.background;
                             space_link_ = it.link;
                             space_deco_ = it.deco;
@@ -4569,6 +4574,7 @@ private:
                     sp.text = c == '\t' ? std::string("    ") : std::string(" ");
                     sp.width = l_.text_.width(sp.text, fontOf(*it.style));
                     sp.style = it.style;
+                    sp.space = it.source;
                     sp.background = it.background;
                     sp.link = it.link;
                     sp.deco = it.deco;
@@ -4747,6 +4753,7 @@ private:
         bool line_has_content_ = false;
         bool prev_was_word_ = false;
         const ComputedStyle* space_style_ = nullptr;
+        const Node* space_source_ = nullptr;
         Color space_background_{0, 0, 0, 0};
         const Box* space_deco_ = nullptr;
         float tail_spacer_ = -1;   // where a closing spacer after the line's last fragment ends
@@ -5865,10 +5872,10 @@ private:
                 if (inline_clip) {
                     const std::optional<ClipText> was = clip_text_;
                     clip_text_ = *inline_clip;
-                    addText(fx, fy, f.text, s, opacity, f.source);
+                    addText(fx, fy, f.text, s, opacity, f.source ? f.source : f.space);
                     clip_text_ = was;
                 } else {
-                    addText(fx, fy, f.text, s, opacity, f.source);
+                    addText(fx, fy, f.text, s, opacity, f.source ? f.source : f.space);
                 }
             }
             const float thickness = std::max(1.0f, s.font_size / 14.0f);

@@ -278,8 +278,11 @@ public:
     // What's typed (or pasted, or deleted) in an editable box, by its InputEvent.inputType: the
     // page hears of it first (beforeinput) and may keep it from being done. `back`: this many
     // characters before the caret go for it (an input method's, put together further).
-    // False: it wasn't done.
-    bool edit(Node* host, const std::string& type, const std::string& data = {}, size_t back = 0);
+    // False: it wasn't done. `html`: what's pasted, with how it looks (copied()'s: whatever's in it,
+    // nothing that runs is put in the page).
+    bool edit(Node* host, const std::string& type, const std::string& data = {}, size_t back = 0, const std::string& html = {});
+    // What's selected in the document `root` is of, as HTML: its text, and how that's marked.
+    [[nodiscard]] std::string copied(const Node* root);
     // The caret or the selection may have moved in the field typed into: `selectionchange` and
     // `select` go to it, soon, if so.
     void selectionMoved();
