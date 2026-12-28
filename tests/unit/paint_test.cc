@@ -574,6 +574,17 @@ TEST(Svg, GradientFillAndClipPath) {
     EXPECT_EQ(at(r, 75, 5).a, 0);   // clipped away
 }
 
+// Colour and opacity mixed apart, as SVG has it: purple on the way from red to a blue that
+// can't be seen, not red (the numbers are Chromium's).
+TEST(Svg, GradientsMixColourAndOpacityApart) {
+    const Raster r = svgOf("<svg width='100' height='10'><linearGradient id='g'><stop offset='0' stop-color='#f00'/><stop offset='1' stop-color='#00f' stop-opacity='0'/></linearGradient>"
+                           "<rect width='100' height='10' fill='url(#g)'/></svg>", 100, 10);
+    EXPECT_NEAR(at(r, 25, 5).r, 189, 3);
+    EXPECT_NEAR(at(r, 25, 5).b, 64, 3);
+    EXPECT_NEAR(at(r, 25, 5).a, 190, 3);
+    EXPECT_NEAR(at(r, 75, 5).b, 193, 3);
+}
+
 TEST(Svg, Masks) {
     const Raster r = svgOf("<svg width='90' height='10'>"
                            "<mask id='l'><rect width='30' height='10' fill='white'/><rect x='30' width='30' height='10' fill='#808080'/></mask>"

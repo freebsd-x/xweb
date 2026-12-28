@@ -1579,6 +1579,19 @@ TEST(Script, Canvas2dDrawsPixels) {
     EXPECT_EQ(p.console, "log:255,0,0,255 0,0,255,255 0,0,0,0 1,2,3,255 data:image/png;base64, true false true null true 20 10\n") << p.console;
 }
 
+// A canvas's gradient mixes colour and opacity apart (HTML's rule): from red to a blue that
+// can't be seen, it's purple on the way. The numbers are Chromium's, near enough.
+TEST(Script, CanvasGradientsMixColourAndOpacityApart) {
+    Page p(R"(<body><canvas id=c width=100 height=10></canvas><script>
+        const x = document.getElementById('c').getContext('2d');
+        const g = x.createLinearGradient(0, 0, 100, 0); g.addColorStop(0, '#f00'); g.addColorStop(1, 'rgba(0,0,255,0)');
+        x.fillStyle = g; x.fillRect(0, 0, 100, 10);
+        const near = (X, want) => Array.from(x.getImageData(X, 5, 1, 1).data).every((v, i) => Math.abs(v - want[i]) <= 4);
+        console.log(near(25, [189, 0, 64, 190]), near(50, [128, 0, 130, 126]), near(75, [62, 0, 193, 62]));
+        </script>)");
+    EXPECT_EQ(p.console, "log:true true true\n") << p.console;
+}
+
 // A canvas drawn on is no change to any element: the page is drawn again, not laid out.
 TEST(Script, CanvasDrawnChangesNoElement) {
     Page p(R"(<body><canvas id=c width=20 height=10></canvas><p id=t>text</p><script>

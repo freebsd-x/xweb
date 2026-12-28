@@ -103,6 +103,7 @@ bool paintOf(Runtime& rt, const Value& style, const Value& matrix, float alpha, 
     if (style.isString()) return colorOf(js::utf8(style.asString()), out.color);
     if (!style.isObject()) return false;
     auto g = std::make_shared<GradientPaint>();
+    g->apart = true;
     const std::string kind = js::utf8(rt.toStringValue(rt.get(style, u"kind")));
     const std::vector<float> c = floatsOf(rt, rt.get(style, u"coords"), false);
     if (kind == "linear" && c.size() >= 4) {

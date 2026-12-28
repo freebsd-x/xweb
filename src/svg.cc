@@ -1148,6 +1148,7 @@ private:
             if (stops_from) break;
         }
         auto out = std::make_shared<GradientPaint>();
+        out->apart = true;
         if (stops_from) {
             float last = 0;
             for (const Node* c : stops_from->children) {
