@@ -9709,6 +9709,21 @@ public:
     void update(std::shared_ptr<Widget> w) noexcept override { widget_ = std::move(w); }
     void unmount() noexcept override {}
 
+    // One of the Browser's shortcuts, pressed while the page has the keyboard: the page hears of
+    // it first (Ctrl+H is an editor's own Replace). True: it kept it (preventDefault), and the
+    // Browser does nothing. Else it isn't told again, should the key come here after all.
+    bool offerKey(const fbx::shared::InputMessage& key) {
+        told_key_ = 0;
+        if (!node_->page() || node_->openPopup()) return false;   // (a list that's open has the keys)
+        Page* page = inputPage();
+        if (!page || !page->script) return false;
+        g_keys_last = true;
+        const bool go_on = keyToScript(page, key);
+        if (go_on) told_key_ = key.value_a_;
+        return !go_on;
+    }
+    void keyUsed() { told_key_ = 0; }
+
     [[nodiscard]] bool handleEvent(const fbx::shared::InputMessage& event) noexcept override {
         using fbx::shared::InputEventType;
         if (browser_) browser_->touched();
@@ -9948,40 +9963,9 @@ public:
         page = inputPage();
         if (event.type_ == InputEventType::KeyPress && event.value_b_ != 0) g_keys_last = true;
         const web::Node* field = page->forms.focused;
-        if (page->script && event.type_ == InputEventType::KeyPress) {
-            // keydown and keyup, to the field being typed into or the page.
-            const bool down = event.value_b_ != 0;
-            std::string key;
-            switch (event.value_a_) {
-                case 28: case 96: key = "Enter"; break;
-                case 14: key = "Backspace"; break;
-                case 15: key = "Tab"; break;
-                case 1: key = "Escape"; break;
-                case 111: key = "Delete"; break;
-                case 103: key = "ArrowUp"; break;
-                case 108: key = "ArrowDown"; break;
-                case 105: key = "ArrowLeft"; break;
-                case 106: key = "ArrowRight"; break;
-                case 102: key = "Home"; break;
-                case 107: key = "End"; break;
-                case 104: key = "PageUp"; break;
-                case 109: key = "PageDown"; break;
-                case 57: key = " "; break;
-                default:
-                    if (event.char_value_ > 0 && event.char_value_ < 0x80) key = std::string(1, static_cast<char>(event.char_value_));
-                    else if (event.char_value_ >= 0x80) key = utf8Of(static_cast<char32_t>(event.char_value_));
-                    else key = "Unidentified";
-            }
-            int code = event.char_value_ >= 'a' && event.char_value_ <= 'z' ? event.char_value_ - 32 : event.char_value_;
-            if (key == "Enter") code = 13;
-            else if (key == "Escape") code = 27;
-            else if (key == "Backspace") code = 8;
-            else if (key == "Tab") code = 9;
-            else if (key.starts_with("Arrow")) code = key == "ArrowLeft" ? 37 : key == "ArrowUp" ? 38 : key == "ArrowRight" ? 39 : 40;
-            if (down) g_last_activation = std::chrono::steady_clock::now();
-            if (down) page->activated = true;
-            const bool go_on = page->script->key(field ? const_cast<web::Node*>(field) : page->live_in ? page->doc->body() : nullptr, down, key, code, event.modifiers_, event.value_a_);
-            if (dirtied(page)) changed();
+        const bool told = std::exchange(told_key_, 0) == event.value_a_ && event.type_ == InputEventType::KeyPress && event.value_b_ != 0;
+        if (page->script && event.type_ == InputEventType::KeyPress && !told) {   // (told: offerKey did)
+            const bool go_on = keyToScript(page, event);
             if (!go_on && (field || event.value_a_ == 15 || isScrollKey(event))) return true;   // (Tab: a page's dialog keeps it)
         }
         if (event.type_ == InputEventType::KeyPress && event.value_b_ != 0 && event.value_a_ == 15 && !(event.modifiers_ & (2u | 4u | 8u))) {
@@ -10493,6 +10477,45 @@ private:
         node_->invalidate();
     }
 
+    // keydown and keyup, to the field being typed into or the page. False: a script kept it.
+    bool keyToScript(Page* page, const fbx::shared::InputMessage& event) {
+        const std::shared_ptr<Page> kept = key_frame_.lock();   // (a frame whose script takes it out of the page)
+        const bool down = event.value_b_ != 0;
+        std::string key;
+        switch (event.value_a_) {
+            case 28: case 96: key = "Enter"; break;
+            case 14: key = "Backspace"; break;
+            case 15: key = "Tab"; break;
+            case 1: key = "Escape"; break;
+            case 111: key = "Delete"; break;
+            case 103: key = "ArrowUp"; break;
+            case 108: key = "ArrowDown"; break;
+            case 105: key = "ArrowLeft"; break;
+            case 106: key = "ArrowRight"; break;
+            case 102: key = "Home"; break;
+            case 107: key = "End"; break;
+            case 104: key = "PageUp"; break;
+            case 109: key = "PageDown"; break;
+            case 57: key = " "; break;
+            default:
+                if (event.char_value_ > 0 && event.char_value_ < 0x80) key = std::string(1, static_cast<char>(event.char_value_));
+                else if (event.char_value_ >= 0x80) key = utf8Of(static_cast<char32_t>(event.char_value_));
+                else key = "Unidentified";
+        }
+        int code = event.char_value_ >= 'a' && event.char_value_ <= 'z' ? event.char_value_ - 32 : event.char_value_;
+        if (key == "Enter") code = 13;
+        else if (key == "Escape") code = 27;
+        else if (key == "Backspace") code = 8;
+        else if (key == "Tab") code = 9;
+        else if (key.starts_with("Arrow")) code = key == "ArrowLeft" ? 37 : key == "ArrowUp" ? 38 : key == "ArrowRight" ? 39 : 40;
+        if (down) g_last_activation = std::chrono::steady_clock::now();
+        if (down) page->activated = true;
+        const web::Node* field = page->forms.focused;
+        const bool go_on = page->script->key(field ? const_cast<web::Node*>(field) : page->live_in ? page->doc->body() : nullptr, down, key, code, event.modifiers_, event.value_a_);
+        if (dirtied(page)) changed();
+        return go_on;
+    }
+
     // Keyboard focus to a field, and the input method with it (but not for a password).
     // The page typed into: the frame last pressed in (while it's still shown), or the page.
     Page* inputPage() {
@@ -10972,12 +10995,13 @@ private:
     RenderWebPage::BarDrag bar_drag_;   // a scrolling box's bar, held
     bool selecting_text_ = false;
     const web::Node* selecting_field_ = nullptr;   // a drag in this field
+    int told_key_ = 0;                             // the page has heard of this one (offerKey)
     int clicks_ = 0;
     std::chrono::steady_clock::time_point last_press_{};
     float last_press_x_ = 0, last_press_y_ = 0;
 };
 
-static std::weak_ptr<Element> g_page_element;   // the page in the window, for the keyboard
+static std::weak_ptr<WebPageElement> g_page_element;   // the page in the window, for the keyboard
 
 class WebPageWidget : public Widget {
 public:
@@ -11715,7 +11739,7 @@ int webViewMain(int argc, char** argv) {
         if (on) XApplication::wakeIn(4050);
         browser.fullScreenChanged(on);
     });
-    XApplication::setOnShortcut([address, find_field, open_find, close_find](const fbx::shared::InputMessage& key) {
+    const auto shortcut = [address, find_field, open_find, close_find](const fbx::shared::InputMessage& key) {
         constexpr int kF5 = 63, kL = 38, kR = 19, kLeft = 105, kRight = 106;
         constexpr int kF = 33, kF3 = 61, kEnter = 28, kEsc = 1;
         constexpr uint32_t kCtrl = 2, kAlt = 4;
@@ -11731,7 +11755,7 @@ int webViewMain(int argc, char** argv) {
         }
         // Find on the page: Ctrl+F opens it (or goes back to it); in it, Enter is the next
         // match and Shift+Enter the one before, as F3 and Shift+F3 are anywhere; Esc closes it.
-        if (key.value_a_ == kF && (key.modifiers_ & kCtrl)) {
+        if (key.value_a_ == kF && (key.modifiers_ & kCtrl) && !(key.modifiers_ & 1)) {
             open_find();
             return true;
         }
@@ -11802,7 +11826,7 @@ int webViewMain(int argc, char** argv) {
         }
         // Downloads: Ctrl+J opens or closes the list, Esc closes it.
         constexpr int kJ = 36;
-        if (key.value_a_ == kJ && (key.modifiers_ & kCtrl)) {
+        if (key.value_a_ == kJ && (key.modifiers_ & kCtrl) && !(key.modifiers_ & 1)) {
             browser.showDownloads(!browser.downloadsOpen());
             return true;
         }
@@ -11833,7 +11857,7 @@ int webViewMain(int argc, char** argv) {
         }
         // The address field: Ctrl+L, Alt+D or F6, as in Edge.
         constexpr int kAddressD = 32, kF6 = 64;
-        if ((key.value_a_ == kL && (key.modifiers_ & kCtrl)) || (key.value_a_ == kAddressD && (key.modifiers_ & kAlt) && !(key.modifiers_ & kCtrl)) ||
+        if ((key.value_a_ == kL && (key.modifiers_ & kCtrl) && !(key.modifiers_ & 1)) || (key.value_a_ == kAddressD && (key.modifiers_ & kAlt) && !(key.modifiers_ & kCtrl)) ||
             (key.value_a_ == kF6 && !(key.modifiers_ & (kCtrl | kAlt)))) {
             if (!XApplication::focusWidget(address)) return false;
             address->selectAll();
@@ -11847,7 +11871,13 @@ int webViewMain(int argc, char** argv) {
             if (key.value_a_ == kT && (key.modifiers_ & kShift)) { browser.reopenClosedTab(); return true; }
             if (key.value_a_ == kT) { browser.newTab(); return true; }
             constexpr int kU = 22;
-            if (key.value_a_ == kU && !(key.modifiers_ & (kShift | kAlt))) { browser.viewSource(); return true; }
+            if (key.value_a_ == kU && !(key.modifiers_ & (kShift | kAlt))) {
+                const Page* in = !focused || focused == g_page_element.lock() ? browser.node().keysPage() : nullptr;
+                const web::Node* at = in ? in->forms.focused : nullptr;
+                if (at && web::controlKind(at) == web::ControlKind::None && web::editingHost(at) == at) return false;   // (underlined)
+                browser.viewSource();
+                return true;
+            }
         }
         if (key.modifiers_ & kAlt) {
             if (key.value_a_ == kLeft) { browser.back(); return true; }
@@ -11858,6 +11888,23 @@ int webViewMain(int argc, char** argv) {
         if (!focused)
             if (const auto page = g_page_element.lock()) XApplication::requestFocus(page);
         return false;
+    };
+    // The page first, as in other browsers, while it has the keyboard: what it keeps isn't the
+    // Browser's. But not a new tab, nor (the desktop's) the others of tabs; and Esc is the
+    // Browser's while there's something of its own to close, and the page's after that.
+    XApplication::setOnShortcut([shortcut](const fbx::shared::InputMessage& key) {
+        constexpr int kT = 20, kF3 = 61, kF5 = 63, kF6 = 64, kF11 = 87;
+        const auto page = g_page_element.lock();
+        if (page) page->keyUsed();
+        const auto focused = XApplication::getFocusedElement();
+        const bool combined = (key.modifiers_ & (2u | 4u)) != 0;
+        const bool offered = page && (!focused || focused == page) && browser.library() == Browser::Library::Closed && !browser.downloadsOpen() &&
+                             !((key.modifiers_ & 2u) && key.value_a_ == kT) &&
+                             (combined || key.value_a_ == kF3 || key.value_a_ == kF5 || key.value_a_ == kF6 || key.value_a_ == kF11);
+        if (offered && page->offerKey(key)) return true;
+        if (!shortcut(key)) return false;
+        if (page) page->keyUsed();
+        return true;
     });
 
     // A page's pictures, scripts and requests go and come apart from its window's traffic,
