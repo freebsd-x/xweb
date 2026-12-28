@@ -20,8 +20,10 @@ namespace fbx::xweb {
 
 // The stops under `root`, in Tab's order: those with a tabindex above 0 first, by it, then the
 // rest as the page has them (its shadow trees too). Not what's inert or not `shown`; and of a
-// group of radio buttons only the one that's on, or else the first.
-[[nodiscard]] std::vector<const Node*> tabStops(const Node* root, const FormState& forms, const std::function<bool(const Node*)>& shown);
+// group of radio buttons only the one that's on, or else the first. What `scrolls` by itself
+// is one too, for the keys to scroll it, unless a stop in it takes them there.
+[[nodiscard]] std::vector<const Node*> tabStops(const Node* root, const FormState& forms, const std::function<bool(const Node*)>& shown,
+                                                const std::function<bool(const Node*)>& scrolls = {});
 
 // The one after `from` (before, not `forward`), or null past the last. `from` needn't be a stop
 // itself (what was pressed with the mouse); null, or gone from the page: from the start.

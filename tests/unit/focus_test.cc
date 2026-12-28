@@ -50,6 +50,17 @@ TEST(Focus, NotWhatTakesNoKeyboard) {
               "ok");
 }
 
+TEST(Focus, WhatScrollsIsOneUnlessAStopInItTakesTheKeysThere) {
+    const auto of = [](const std::string& html) {
+        const auto doc = parseHtml(html);
+        return ids(tabStops(doc->root(), FormState{}, all, [](const Node* n) { return n->attr("scrolls") != nullptr; }));
+    };
+    EXPECT_EQ(of("<button id=a>a</button><div id=b scrolls><p id=p>text</p></div><div id=c scrolls><a id=d href=/x>x</a></div>"), "a b d");
+    EXPECT_EQ(of("<div id=out scrolls><div id=in scrolls>text</div></div><div id=no scrolls tabindex=-1>text</div><div id=yes scrolls tabindex=0><a id=e href=/x>x</a></div>"),
+              "in yes e");
+    EXPECT_EQ(stopsOf("<div id=b scrolls>text</div>"), "");
+}
+
 TEST(Focus, AScriptCanGiveItToMore) {
     const auto doc = parseHtml("<div id=a tabindex=-1>item</div><div id=b>div</div><button id=c disabled tabindex=0>c</button><a id=d href=/x>x</a>");
     EXPECT_TRUE(isFocusable(byId(*doc, "a")));

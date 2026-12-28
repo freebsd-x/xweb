@@ -1227,10 +1227,50 @@ public:
         const web::Shift by = frameShift(frameOf(p));
         return std::pair{web::ElementRect{r->x + f->x + by.x, r->y + f->y + by.y, r->w, r->h}, -1};
     }
-    // Scrolled into view, if it's out of it.
-    void reveal(const Page* p, const web::Node* n) {
+    // The part of the page a scrolling box shows through, where it is now.
+    [[nodiscard]] web::ElementRect windowOf(int pin) const {
+        const web::Pin& p = *pinAt(pin);
+        const web::Shift by = pinShift(p.parent);
+        return {p.x + by.x, p.y + by.y, p.w, p.h};
+    }
+    // What of it isn't scrolled out of the boxes it's in (a frame's whole page: what's shown of it).
+    [[nodiscard]] std::optional<web::ElementRect> seenOf(const Page* p, const web::Node* n) const {
         const auto at = placeOf(p, n);
-        if (!at || at->second >= 0) return;
+        if (!at) return std::nullopt;
+        web::ElementRect r = at->first;
+        for (const web::Node* box = n; box; box = around(box)) {
+            const int pin = scrollerPin(box);
+            if (pin < 0) continue;
+            const web::ElementRect in = windowOf(pin);
+            const float right = std::min(r.x + r.w, in.x + in.w), bottom = std::min(r.y + r.h, in.y + in.h);
+            r.x = std::max(r.x, in.x), r.y = std::max(r.y, in.y);
+            r.w = right - r.x, r.h = bottom - r.y;
+            if (r.w <= 0 || r.h <= 0) return std::nullopt;
+        }
+        return r;
+    }
+    // Scrolled into view, if it's out of it: in each box it's in, then on the page.
+    void reveal(const Page* p, const web::Node* n) {
+        const bool whole = scrollerPin(n) >= 0;   // (a box itself, or a frame's page: as much as it shows)
+        for (const web::Node* box = n ? around(n) : nullptr; box; box = around(box)) {
+            const int pin = scrollerPin(box);
+            const auto at = pin < 0 ? std::nullopt : placeOf(p, n);
+            const auto now = at ? scrolledBox(box) : std::nullopt;
+            if (!now) continue;
+            const web::ElementRect r = whole ? windowOf(scrollerPin(n)) : at->first, in = windowOf(pin);
+            // (As little as shows it; what's larger than the box, from its start.)
+            const auto by = [](float a, float size, float from, float shown) {
+                if (a >= from && a + size <= from + shown) return 0.0f;
+                if (size >= shown) return a < from + shown && a + size > from ? 0.0f : a - from;
+                return a < from ? a - from : a + size - from - shown;
+            };
+            scrollBox(box, now->at.x + by(r.x, r.w, in.x, in.w), now->at.y + by(r.y, r.h, in.y, in.h));
+        }
+        auto at = placeOf(p, n);
+        if (!at) return;
+        for (int pin = at->second; pin >= 0; pin = pinAt(pin) ? pinAt(pin)->parent : -1)
+            if (!pinAt(pin) || !pinAt(pin)->scroller) return;   // (fixed or sticky: it's where it is)
+        if (whole) at->first = windowOf(scrollerPin(n));
         const float view = std::max(100.0f / g_zoom, pageWindowSize().second - viewportTop());
         const float top = scrollY();
         const web::ElementRect& r = at->first;
@@ -1875,7 +1915,7 @@ public:
             applyClip();
         }
         if (const auto in = ring_page_.lock(); ring_ && in)
-            if (const auto r = placeOf(in.get(), ring_)) paintRing(dl, r->first, at);
+            if (const auto r = seenOf(in.get(), ring_)) paintRing(dl, *r, at);
         if (popup_) paintPopup(dl, at);
     }
     // Two lines, dark and light, so it shows on any page.
@@ -2641,6 +2681,57 @@ public:
             if (scrollBox(n, now->at.x + (p.across ? dx : 0), now->at.y + (p.down ? dy : 0))) return true;
         }
         return false;
+    }
+    // What `n` is in, itself the first, out through its frames: what the keys may scroll.
+    [[nodiscard]] std::vector<const web::Node*> outFrom(const web::Node* n) const {
+        std::vector<const web::Node*> out;
+        for (; n; n = around(n)) out.push_back(n);
+        return out;
+    }
+    [[nodiscard]] bool scrollsByKey(const web::Node* n) const {
+        const int i = scrollerPin(n);
+        if (i < 0) return false;
+        const web::Pin& p = *pinAt(i);
+        return (p.down && p.maxTop() > 0) || (p.across && p.maxLeft() > 0);
+    }
+    static constexpr float kLine = 40;   // an arrow key's step
+    // A key that scrolls (Space: a page on, or `back`): the first of `from` that can still go that
+    // way goes, or else the page. Those of `from` are only compared: they may be gone.
+    bool keyBoxes(const std::vector<const web::Node*>& from, int key, bool back) {
+        constexpr int kSpace = 57, kHome = 102, kUp = 103, kPageUp = 104, kLeft = 105, kRight = 106, kEnd = 107, kDown = 108, kPageDown = 109;
+        if (key == kSpace) key = back ? kPageUp : kPageDown;
+        for (const web::Node* n : from) {
+            const int i = scrollerPin(n);
+            const auto now = i < 0 ? std::nullopt : scrolledBox(n);
+            if (!now) continue;
+            const web::Pin& p = *pinAt(i);
+            const float page = std::max(now->h * 0.8f, now->h - kLine);   // (the last lines stay in sight)
+            float x = now->at.x, y = now->at.y;
+            switch (key) {
+                case kUp: y -= kLine; break;
+                case kDown: y += kLine; break;
+                case kLeft: x -= kLine; break;
+                case kRight: x += kLine; break;
+                case kPageUp: y -= page; break;
+                case kPageDown: y += page; break;
+                case kHome: y = 0; break;
+                case kEnd: y = p.maxTop(); break;
+                default: return false;
+            }
+            if (scrollBox(n, p.across ? x : now->at.x, p.down ? y : now->at.y)) return true;
+        }
+        auto* view = dynamic_cast<RenderScrollView*>(parentNode());
+        if (!view || key == kLeft || key == kRight) return false;
+        if (key == kUp || key == kDown) {
+            const float was = view->getScrollY();
+            view->setScrollY(std::clamp(was + (key == kUp ? -kLine : kLine) * g_zoom, 0.0f, std::max(0.0f, view->maxScroll())));
+            view->applyScroll();
+            if (view->getScrollY() == was) return false;
+        } else if (!fbx::xkit::scrollByKey(*view, key)) {
+            return false;
+        }
+        XApplication::requestFrame();
+        return true;
     }
     // How far a frame's page is moved, with what the frame's in and as it's scrolled in it; and
     // what's in it, by a pin, on that page.
@@ -9175,7 +9266,7 @@ public:
             web::Node* pressed_on = page ? const_cast<web::Node*>(page->forms.pressed) : nullptr;
             if (down && !key_frame_.expired()) keysTo(nullptr);
             if (down) g_keys_last = false;
-            if (down) tab_from_ = page ? node_->nodeAt(x, y) : nullptr;      // (Tab goes on from there)
+            if (down) keysFrom(page ? node_->nodeAt(x, y) : nullptr);        // (Tab goes on from there)
             if (page) {
                 page->forms.pressed = down ? node_->nodeAt(x, y) : nullptr;
                 if (page->forms.pressed != pressed_on) node_->stateChanged();
@@ -9317,14 +9408,14 @@ public:
             if (down) page->activated = true;
             const bool go_on = page->script->key(field ? const_cast<web::Node*>(field) : page->live_in ? page->doc->body() : nullptr, down, key, code, event.modifiers_, event.value_a_);
             if (dirtied(page)) changed();
-            if (!go_on && (field || event.value_a_ == 15)) return true;   // (Tab: a page's dialog keeps it)
+            if (!go_on && (field || event.value_a_ == 15 || isScrollKey(event))) return true;   // (Tab: a page's dialog keeps it)
         }
         if (event.type_ == InputEventType::KeyPress && event.value_b_ != 0 && event.value_a_ == 15 && !(event.modifiers_ & (2u | 4u | 8u))) {
             focusNext(event.modifiers_ & 1 ? -1 : 1);   // Tab: the next thing on the page (or the one before)
             return true;
         }
-        if (!field) return false;
-        if (!web::isTypedInto(web::controlKind(field))) return keyOn(page, field, event);
+        if (!field) return scrollKey(nullptr, event);
+        if (!web::isTypedInto(web::controlKind(field))) return keyOn(page, field, event) || (inputPage() == page && scrollKey(page->forms.focused, event));
         if (event.type_ == InputEventType::ImeCommit) {
             if (!ime_text_.take(event)) return true;   // (more of it follows)
             if (!ime_text_.text().empty())
@@ -9419,7 +9510,7 @@ public:
         if (!pressed) {
             keysTo(nullptr);
             blur();
-            tab_from_ = nullptr;
+            keysFrom(nullptr);
         }
         if (!goToStop(forward)) return false;
         XApplication::requestFocus(shared_from_this());
@@ -9609,7 +9700,7 @@ private:
             if (dirtied(&child)) node_->frameChanged();
         }
         keysTo(hit->page);
-        tab_from_ = hit->node;
+        keysFrom(hit->node ? hit->node : child.doc ? child.doc->documentElement() : nullptr);
         selecting_text_ = false;
         if (go_on) {
             const web::Node* control = nullptr;
@@ -9860,7 +9951,8 @@ private:
         Page* page = inputPage();
         if (!page) return;
         auto* from = const_cast<web::Node*>(page->forms.focused);
-        page->forms.moveTo(tab_from_ = field);
+        keysFrom(field);
+        page->forms.moveTo(field);
         node_->setRing(nullptr, nullptr);
         page->forms.anchor = page->forms.caret = std::min(caret, page->forms.value(field).size());
         if (page->script) page->script->focusMoved(from, const_cast<web::Node*>(field));
@@ -10043,12 +10135,31 @@ private:
         browser_->submitAt(*page, form, submitter, std::move(*sub), true);
     }
 
+    // Where the keys go on from: Tab to the next stop, and the arrows in the boxes it's in.
+    void keysFrom(const web::Node* n) {
+        tab_from_ = n;
+        keys_in_boxes_ = node_->outFrom(n);
+    }
+    // The arrows, Space, Page Up and Down, Home and End, as they scroll. (Not with Ctrl or Alt:
+    // those are shortcuts. Shift: Space back.)
+    static bool isScrollKey(const fbx::shared::InputMessage& event) {
+        const int k = event.value_a_;
+        if (event.type_ != fbx::shared::InputEventType::KeyPress || event.value_b_ == 0 || (event.modifiers_ & (2u | 4u | 8u))) return false;
+        return k == 57 || (k >= 102 && k <= 109 && !(event.modifiers_ & 1u));
+    }
+    // One of them, with the keyboard on `n` (none: where the page was last pressed): the box
+    // around it scrolls, and at its end what that's in.
+    bool scrollKey(const web::Node* n, const fbx::shared::InputMessage& event) {
+        if (!isScrollKey(event) || !node_->page()) return false;
+        return node_->keyBoxes(n ? node_->outFrom(n) : keys_in_boxes_, event.value_a_, event.modifiers_ & 1u) || event.value_a_ == 57;
+    }
+
     // Tab and Shift+Tab: the next link, button or field; past the last, the window's own.
     void focusNext(int direction) {
         if (goToStop(direction > 0)) return;
         keysTo(nullptr);
         blur();
-        tab_from_ = nullptr;
+        keysFrom(nullptr);
         XApplication::moveFocus(direction > 0);
     }
 
@@ -10059,7 +10170,8 @@ private:
         const web::Node* from = page->forms.focused ? page->forms.focused : tab_from_;
         for (int moves = 0; moves < 1000; ++moves) {   // (a page of nothing but empty frames)
             const auto shown = node_->shownIn(page.get());
-            const auto stops = web::tabStops(page->doc->root(), page->forms, [&](const web::Node* n) { return shown.contains(n); });
+            const auto stops = web::tabStops(page->doc->root(), page->forms, [&](const web::Node* n) { return shown.contains(n); },
+                                             [&](const web::Node* n) { return node_->scrollsByKey(n); });
             const web::Node* to = web::nextTabStop(stops, page->doc->root(), from, forward);
             if (!to) {
                 const web::Node* iframe = node_->frameOf(page.get());
@@ -10097,7 +10209,8 @@ private:
             focusField(n, page->forms.value(n).size());
         } else {
             auto* from = const_cast<web::Node*>(page->forms.focused);
-            page->forms.moveTo(tab_from_ = n);
+            keysFrom(n);
+            page->forms.moveTo(n);
             node_->setRing(page, n);
             if (page->script) page->script->focusMoved(from, const_cast<web::Node*>(n));
             if (auto* bus = XApplication::getBus())
@@ -10176,6 +10289,7 @@ private:
     size_t line_caret_ = std::string::npos;   // where Up or Down left the caret, and how far along they go
     float line_x_ = -1;
     const web::Node* tab_from_ = nullptr;   // what Tab goes on from (only compared: it may be gone)
+    std::vector<const web::Node*> keys_in_boxes_;   // and all that's in (the same)
     // Selecting text: the button's down and dragging; and the presses counted (a double
     // and a triple click: near each other in place and time).
     RenderWebPage::BarDrag bar_drag_;   // a scrolling box's bar, held

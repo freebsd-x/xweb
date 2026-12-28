@@ -68,12 +68,20 @@ bool isFocusable(const Node* n) {
     return ((n->isHtml("a") || n->isHtml("area")) && n->attr("href")) || n->isHtml("iframe") || isSummary(n);
 }
 
-std::vector<const Node*> tabStops(const Node* root, const FormState& forms, const std::function<bool(const Node*)>& shown) {
-    std::vector<const Node*> stops;
+std::vector<const Node*> tabStops(const Node* root, const FormState& forms, const std::function<bool(const Node*)>& shown,
+                                  const std::function<bool(const Node*)>& scrolls) {
+    std::vector<const Node*> stops, boxes;   // (boxes: stops only as they scroll)
     std::map<Group, const Node*> stands;   // for its group: the one that's on, or else its first
     walk(root, [&](const Node* n) {
         if (n->isElement() && n->attr("inert")) return false;
-        if (!isTabStop(n) || !shown(n)) return true;
+        if (!isTabStop(n)) {
+            if (n->isElement() && scrolls && scrolls(n) && tabIndex(n).value_or(0) >= 0 && shown(n)) {
+                boxes.push_back(n);
+                stops.push_back(n);
+            }
+            return true;
+        }
+        if (!shown(n)) return true;
         stops.push_back(n);
         if (const auto g = groupOf(n)) {
             const auto [it, first] = stands.emplace(*g, n);
@@ -85,6 +93,13 @@ std::vector<const Node*> tabStops(const Node* root, const FormState& forms, cons
         const auto g = groupOf(n);
         return g && stands.at(*g) != n;
     });
+    if (!boxes.empty()) {
+        const std::vector<const Node*> all = stops;
+        std::erase_if(stops, [&](const Node* n) {
+            return std::find(boxes.begin(), boxes.end(), n) != boxes.end() &&
+                   std::any_of(all.begin(), all.end(), [&](const Node* in) { return in != n && isOrHolds(n, in); });
+        });
+    }
     const auto rank = [](const Node* n) {
         const long i = tabIndex(n).value_or(0);
         return std::pair{i <= 0, i};
