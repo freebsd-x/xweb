@@ -2503,6 +2503,10 @@ const char* const kScriptPrelude = R"JS(
             get location() { return frameLocation(frame); }, set location(v) { frameLocation(frame).assign(v); },
             get document() { return frameDocument(frame); },
             getSelection() { return frameDocument(frame)?.getSelection() ?? null; },
+            // (Its own page's scrolling, not this one's.)
+            scrollTo(...a) { frameDocument(frame)?.documentElement?.scrollTo(...a); }, scroll(...a) { this.scrollTo(...a); },
+            scrollBy(...a) { frameDocument(frame)?.documentElement?.scrollBy(...a); },
+            get scrollY() { return frameDocument(frame)?.documentElement?.scrollTop ?? 0; }, get pageYOffset() { return w.scrollY; },
             get innerWidth() { return frame.clientWidth; }, get innerHeight() { return frame.clientHeight; },
             get frameElement() { return frame; },
           };

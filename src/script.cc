@@ -867,6 +867,7 @@ void PageScript::Impl::installElement() {
     // (The body too, unless it's a box of its own.)
     const auto isPages = [self, isRoot](const Value& t) {
         const Node* el = self->thisElement(t);
+        if (el && self->frameHolding(el)) return false;   // (a blank frame's: a box, here)
         return isRoot(t) || (el && el == self->doc.body() && !(self->host.scrolled_box && self->host.scrolled_box(el)));
     };
     const auto scrolledTo = [self, isPages](const Value& t) {
@@ -2923,7 +2924,11 @@ void PageScript::boxScrolled(const Node* box) {
     if (s.scrolled_boxes.size() > 1) return;
     s.laterTask([&s] {
         for (const Node* n : std::exchange(s.scrolled_boxes, {}))
-            if (s.connected(n)) s.fire(const_cast<Node*>(n), u"scroll", false, false);
+            if (s.connected(n)) {
+                // (A page's root, scrolled in its frame: its document hears of it, and the window.)
+                const bool page = n->parent && n->parent->type == NodeType::Document;
+                s.fire(const_cast<Node*>(page ? n->parent : n), u"scroll", page, false);
+            }
     });
 }
 void PageScript::pageSelectionMoved() {

@@ -1876,8 +1876,19 @@ struct PageScript::Impl {
         }
         return false;
     }
-    // How far what's at `n` is scrolled: the page is, what's in a blank frame isn't.
-    float scrolledAt(const Node* n) const { return host.scroll_y && !frameHolding(n) ? host.scroll_y() : 0; }
+    // How far what's at `n` is scrolled: as the page is, or a blank frame's in it.
+    float scrolledAt(const Node* n) const {
+        const FrameScope* f = frameHolding(n);
+        if (!f) return host.scroll_y ? host.scroll_y() : 0;
+        const Node* root = n;
+        while (root->parent || root->shadow_host) root = root->parent ? root->parent : root->shadow_host;
+        for (const Node* el : root->children)
+            if (el->isElement()) {
+                const auto b = host.scrolled_box ? host.scrolled_box(el) : std::nullopt;
+                return b ? b->top : 0;
+            }
+        return 0;
+    }
     std::unordered_map<const Node*, FrameScope> frame_scopes;
     // Whether a frame's scripts may run as this page's: they reach all of it, so a
     // sandbox has to allow both scripts and its origin (else a page's way of showing

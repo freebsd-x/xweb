@@ -35,6 +35,7 @@
 #include <xkit/xbus_client.h>
 
 #include <algorithm>
+#include <strings.h>
 #include <atomic>
 #include <chrono>
 #include <climits>
@@ -1265,7 +1266,8 @@ public:
         const Frame& f = it->second;
         const web::Shift by = frameShift(iframe);
         FrameHit hit{iframe, f.page, page_x - f.x - by.x, page_y - f.y - by.y, nullptr, {}};
-        if (hit.x < 0 || hit.y < 0 || hit.x >= f.w || hit.y >= f.h) return std::nullopt;
+        const web::Shift window = pinShift(f.pin);
+        if (const float wx = page_x - f.x - window.x, wy = page_y - f.y - window.y; wx < 0 || wy < 0 || wx >= f.w || wy >= f.h) return std::nullopt;
         Cuts kept;
         for (auto b = f.boxes.rbegin(); b != f.boxes.rend(); ++b)
             if (const web::Shift m = shiftIn(f, b->pin); hit.x >= b->x + m.x && hit.x < b->x + m.x + b->w && hit.y >= b->y + m.y && hit.y < b->y + m.y + b->h) {
@@ -1324,7 +1326,8 @@ public:
                     if (const web::ComputedStyle* st = f->styles->styleOf(b->node); st && (st->hidden || st->pointer_events_none)) continue;
                 return const_cast<web::Node*>(b->node);
             }
-        return p->doc && x >= 0 && y >= 0 && x < f->w && y < f->h ? p->doc->documentElement() : nullptr;   // (as in nodeAt)
+        const float top = pinShift(f->pin).y - pinShift(f->base).y;   // (as it's scrolled)
+        return p->doc && x >= 0 && y >= top && x < f->w && y < top + f->h ? p->doc->documentElement() : nullptr;   // (as in nodeAt)
     }
     [[nodiscard]] std::shared_ptr<const std::unordered_map<std::string, std::string>> frameComputedStyle(const Page* p, const web::Node* n) const {
         const Frame* f = frameFor(p);
@@ -1347,6 +1350,25 @@ public:
         if (popup_page_ && popup_page_ == it->second.page.get()) {   // (its list goes with it)
             popup_ = nullptr;
             popup_page_ = nullptr;
+        }
+        // To a place on the page it has: that's scrolled to.
+        const web::Url to = web::parseUrl(url);
+        if (const std::shared_ptr<Page> in = it->second.page; in && in->doc && !in->live_in && to.has_fragment && to.withoutFragment() == web::parseUrl(it->second.url).withoutFragment()) {
+            it->second.url = url;
+            if (in->script) (void)in->script->fragmentChanged(url);
+            const std::string name = percentDecoded(to.fragment);
+            std::optional<float> top;
+            if (name.empty() || name == "top") top = 0;
+            for (const web::ElementBox& b : it->second.boxes) {
+                const std::string* id = b.node->attr("id");
+                const std::string* anchor = b.node->isHtml("a") ? b.node->attr("name") : nullptr;
+                if ((id && *id == name) || (anchor && *anchor == name)) {
+                    top = b.y;
+                    break;
+                }
+            }
+            if (top) scrollBox(in->doc->documentElement(), 0, *top);
+            return;
         }
         it->second.url = url;
         it->second.page.reset();
@@ -2604,14 +2626,15 @@ public:
         }
         return false;
     }
-    // How far a frame is moved with what it's in; and what's in it, by a pin, in the frame.
+    // How far a frame's page is moved, with what the frame's in and as it's scrolled in it; and
+    // what's in it, by a pin, on that page.
     [[nodiscard]] web::Shift shiftIn(const auto& f, int pin) const {
-        const web::Shift all = pinShift(pin), its = pinShift(f.pin);
+        const web::Shift all = pinShift(pin), its = pinShift(f.base);
         return {all.x - its.x, all.y - its.y};
     }
     [[nodiscard]] web::Shift frameShift(const web::Node* iframe) const {
         const auto f = frames_.find(iframe);
-        return f != frames_.end() ? pinShift(f->second.pin) : web::Shift{};
+        return f != frames_.end() ? pinShift(f->second.base) : web::Shift{};
     }
     // Those the layout has no more are forgotten (their nodes may be gone).
     void keepScrolled() {
@@ -5345,6 +5368,7 @@ private:
         uint64_t drawn_in = 0;           // the splice it was last drawn in
         float x = 0, y = 0;              // (on the page)
         int pin = -1;                    // what it moves with there (pinAt); its boxes' and links' are such too
+        int base = -1;                   // what its page does: that too, or its own if there's more of it than shows
         std::vector<web::ElementBox> boxes;   // its page's, in the frame's own coordinates
         std::vector<web::LinkArea> links;
         struct TextRun { const web::Node* node; web::ElementRect at; int pin; };
@@ -5438,7 +5462,7 @@ private:
             if (f.drawn_in == splices_ || !f.page || !f.page->doc || f.page->live_in) continue;
             const float w = f.w > 0 ? f.w : f.undrawn_w, h = f.w > 0 ? f.h : f.undrawn_h;
             web::PageLayout inner = layOutFrame(f, f.page, w, h, 0);
-            f.pin = -1;   // (not drawn, nothing in it moves)
+            f.pin = f.base = -1;   // (not drawn, nothing in it moves)
             for (web::ElementBox& b : inner.boxes) b.pin = -1;
             for (web::LinkArea& l : inner.links) l.pin = -1;
             f.texts.clear();
@@ -5549,27 +5573,47 @@ private:
             std::shared_ptr<Page> child_page = f.page;
             Page& child = *child_page;
             web::PageLayout inner = layOutFrame(f, child_page, op.w, op.h, live_changes);
-            // What in it moves by itself, numbered as the page's is; the rest moves with the
-            // frame (which doesn't scroll itself: what's fixed in it stays where it was laid out).
-            f.pin = moved_by.empty() ? owner_pin : moved_by.back();
-            std::vector<int> as(inner.pins.size(), f.pin);
+            // What in it moves by itself, numbered as the page's is; the rest moves with its page,
+            // which scrolls in the frame if it's longer (what's fixed in it doesn't).
+            f.pin = f.base = moved_by.empty() ? owner_pin : moved_by.back();
+            const web::Node* const root = child.doc->documentElement();
+            const bool longer = root && inner.height > op.h + 1;
+            if (longer) {
+                web::Pin all;
+                all.scroller = root;
+                all.parent = f.pin;
+                all.x = ox + op.x, all.y = oy + op.y;
+                all.w = all.content_w = op.w;
+                all.h = op.h;
+                all.content_h = inner.height;
+                // By the user, unless it's not to be: scrolling=no, or its page says hidden.
+                const std::string* said = op.node->attr("scrolling");
+                const auto cut = [&](const web::Node* n) {
+                    const web::ComputedStyle* st = n && f.styles ? f.styles->styleOf(n) : nullptr;
+                    return st && st->overflow_clip && !st->scrolls_y;
+                };
+                all.down = !(said && (strcasecmp(said->c_str(), "no") == 0 || strcasecmp(said->c_str(), "off") == 0)) && !cut(root) && !cut(child.doc->body());
+                f.base = kFramePins + static_cast<int>(frame_pins_.size());
+                frame_pins_.push_back(all);
+            }
+            std::vector<int> as(inner.pins.size(), f.base);
             std::vector<char> in_box(inner.pins.size(), 0);
             for (size_t i = 0; i < inner.pins.size(); ++i) {
                 web::Pin pin = inner.pins[i];
                 const bool within = pin.parent >= 0 && static_cast<size_t>(pin.parent) < i;
                 const size_t up = within ? static_cast<size_t>(pin.parent) : 0;
-                in_box[i] = !pin.fixed && (pin.scroller || (within && in_box[up]));
+                in_box[i] = !pin.fixed && (pin.scroller || (within ? in_box[up] : longer));
                 if (!in_box[i]) {
-                    if (within && !pin.fixed) as[i] = as[up];
+                    as[i] = pin.fixed ? f.pin : within ? as[up] : f.base;
                     continue;
                 }
-                pin.parent = within ? as[up] : f.pin;
+                pin.parent = within ? as[up] : f.base;
                 pin.x += ox + op.x;
                 pin.y += oy + op.y;
                 as[i] = kFramePins + static_cast<int>(frame_pins_.size());
                 frame_pins_.push_back(pin);
             }
-            const auto pinned = [&](int pin) { return pin >= 0 && static_cast<size_t>(pin) < as.size() ? as[static_cast<size_t>(pin)] : f.pin; };
+            const auto pinned = [&](int pin) { return pin >= 0 && static_cast<size_t>(pin) < as.size() ? as[static_cast<size_t>(pin)] : f.base; };
             for (web::ElementBox& b : inner.boxes) b.pin = pinned(b.pin);
             for (web::LinkArea& l : inner.links) l.pin = pinned(l.pin);
             f.texts.clear();
@@ -5579,7 +5623,7 @@ private:
                 else if (k.kind == web::PaintKind::PinEnd && !in.empty()) in.pop_back();
                 else if (k.kind == web::PaintKind::ClipBegin) k.pin = pinned(k.pin);
                 else if (k.kind == web::PaintKind::Text && k.node && f.texts.size() < 20000)
-                    f.texts.push_back({k.node, web::ElementRect{k.x, k.y, k.w, k.h}, in.empty() ? f.pin : in.back()});
+                    f.texts.push_back({k.node, web::ElementRect{k.x, k.y, k.w, k.h}, in.empty() ? f.base : in.back()});
             }
             for (const std::string& want : inner.images_wanted) layout_.images_wanted.push_back(web::resolveUrl(child.base, want));
             // (Where it is on the page: its frame's place in its owner, and its owner's.)
@@ -5591,7 +5635,7 @@ private:
             const bool canvas_given = inner.canvas_given;
             const web::Color canvas = inner.canvas;
             // Its own frames first, in its coordinates (then all of it moved together).
-            std::vector<web::PaintOp> inner_ops = spliceInto(std::move(inner.ops), child_page, dx, dy, depth + 1, frames_drawn, f.pin);
+            std::vector<web::PaintOp> inner_ops = spliceInto(std::move(inner.ops), child_page, dx, dy, depth + 1, frames_drawn, f.base);
             web::PaintOp clip;
             clip.kind = web::PaintKind::ClipBegin;
             clip.node = op.node;   // (whose, for frameOfOp)
@@ -5611,6 +5655,12 @@ private:
                 bg.color = canvas;
                 out.push_back(bg);
             }
+            if (longer) {
+                web::PaintOp moves;
+                moves.kind = web::PaintKind::PinBegin;
+                moves.pin = f.base;
+                out.push_back(std::move(moves));
+            }
             for (web::PaintOp& k : inner_ops) {
                 k.x += op.x;
                 k.y += op.y;
@@ -5618,6 +5668,7 @@ private:
                     k.transform = web::Matrix::translate(op.x, op.y).after(k.transform.after(web::Matrix::translate(-op.x, -op.y)));
                 out.push_back(std::move(k));
             }
+            if (longer) out.emplace_back().kind = web::PaintKind::PinEnd;
             web::PaintOp end;
             end.kind = web::PaintKind::ClipEnd;
             end.node = op.node;
@@ -8091,8 +8142,15 @@ private:
             host.submit = nullptr;
             host.focus = nullptr;
             host.blur = nullptr;
-            host.scroll_to = nullptr;
-            host.scroll_y = nullptr;
+            // Its page scrolls in the frame, if it's longer.
+            host.scroll_to = [this, raw = page.get()](float left, float top) {
+                node_->freshFrame(*raw);
+                if (raw->doc) node_->scrollBox(raw->doc->documentElement(), left, top);
+            };
+            host.scroll_y = [this, raw = page.get()] {
+                const auto b = raw->doc ? node_->scrolledBox(raw->doc->documentElement()) : std::nullopt;
+                return b ? b->at.y : 0.0f;
+            };
             host.scrolled_box = [this, whose](const web::Node* n) {
                 (void)whose(n);   // (laid out as it is now)
                 return node_->scrolledFor(n);
