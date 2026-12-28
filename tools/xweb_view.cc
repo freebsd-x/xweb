@@ -1447,6 +1447,7 @@ public:
         animator_.clear();
         slides_.clear();
         settling_.clear();
+        seen_scroll_ = 0;
         container_sizes_.clear();
         styles_unbroken_ = false;
         animate_only_ = states_only_ = paint_only_ = false;
@@ -2714,19 +2715,23 @@ public:
         using Snap = web::ComputedStyle::Snap;
         using To = web::ComputedStyle::SnapTo;
         const int id = scrollerPin(n);
-        if (id < 0) return to;
+        const bool page = id < 0 && isPages(n);
+        if (id < 0 && !page) return to;
         const std::shared_ptr<Page> in = frameOwning(n);
         const Frame* f = in ? frameFor(in.get()) : nullptr;
         const web::StyledDocument* styles = in ? (f ? f->styles.get() : nullptr) : styles_.get();
         const web::ComputedStyle* own = styles ? styles->styleOf(n) : nullptr;
         if (!own || (own->snap_type[0] == Snap::None && own->snap_type[1] == Snap::None)) return to;
-        const web::Pin& p = *pinAt(id);
+        web::Pin whole;   // (the page itself: from section to section)
+        if (page)
+            if (const auto now = placeNow(n)) whole.w = now->w, whole.h = now->h, whole.content_w = now->w, whole.content_h = now->content_h;
+        const web::Pin& p = page ? whole : *pinAt(id);
         const float page_x = f ? f->x : 0, page_y = f ? f->y : 0;
         struct Best { float at = 0, off = std::numeric_limits<float>::infinity(); bool free = false; } best[2];
         for (const web::ElementBox& b : f ? f->boxes : layout_.boxes) {
             int pin = b.pin;
-            while (pin >= 0 && pinAt(pin) && !pinAt(pin)->scroller) pin = pinAt(pin)->parent;
-            if (pin != id) continue;
+            while (pin >= 0 && pinAt(pin) && !pinAt(pin)->scroller && !pinAt(pin)->fixed) pin = pinAt(pin)->parent;
+            if (pin != (page ? -1 : id)) continue;
             const web::ComputedStyle* s = styles->styleOf(b.node);
             if (!s || (s->snap_align[0] == To::None && s->snap_align[1] == To::None)) continue;
             for (const int way : {0, 1}) {
@@ -2759,6 +2764,40 @@ public:
         };
         return {end(0, to.x, p.w), end(1, to.y, p.h)};
     }
+    // The page's root, when it's the page that scrolls; and where that, or a box, is now.
+    [[nodiscard]] bool isPages(const web::Node* n) const { return n && page_ && page_->doc && n == page_->doc->documentElement(); }
+    [[nodiscard]] std::optional<Scrolled> placeNow(const web::Node* n) const {
+        if (!isPages(n)) return scrolledBox(n);
+        const auto* view = dynamic_cast<const RenderScrollView*>(const_cast<RenderWebPage*>(this)->parentNode());
+        if (!view) return std::nullopt;
+        const float w = laid_out_width_, h = view->getSize().height_ / g_zoom;
+        return Scrolled{{0, view->getScrollY() / g_zoom}, w, h + std::max(0.0f, view->maxScroll()) / g_zoom, w, h};
+    }
+    void moveTo(const web::Node* n, web::Shift to) {
+        if (!isPages(n)) {
+            (void)scrollBox(n, to.x, to.y);
+            return;
+        }
+        scrollTo(to.y);
+        XApplication::requestFrame();
+    }
+    // By a script: where that ends, if the page stops at its sections.
+    void scrollPageByScript(float y) {
+        const web::Node* root = page_ && page_->doc ? page_->doc->documentElement() : nullptr;
+        std::erase_if(slides_, [root](const Slide& s) { return s.box == root; });
+        std::erase_if(settling_, [root](const Settle& s) { return s.box == root; });
+        if (const auto now = root ? placeNow(root) : std::nullopt) {
+            const web::Shift to{0, std::clamp(y, 0.0f, std::max(0.0f, now->content_h - now->h))}, end = snapped(root, to);
+            if (!(end == to)) y = end.y;
+        }
+        scrollTo(y);
+    }
+    // Once a frame: the page scrolled since by the user (the wheel, its bar: the window's own).
+    void followPageScroll() {
+        const float y = scrollY(), was = std::exchange(seen_scroll_, y);
+        if (y != was && page_ && page_->doc) settleSoon(page_->doc->documentElement(), {0, was});
+    }
+    float seen_scroll_ = 0;   // where the page was then, or was put
     // Scrolled by the user, from `from`: once that's stopped for a moment (or its bar is let
     // go of), it slides on to where it's to rest.
     struct Settle { const web::Node* box = nullptr; web::Shift from; double due = 0; };
@@ -2781,11 +2820,11 @@ public:
         XApplication::requestFrame();
     }
     void slideTo(const web::Node* n, web::Shift to) {
-        const auto now = scrolledBox(n);
+        const auto now = placeNow(n);
         if (!now || to == now->at) return;
         std::erase_if(slides_, [n](const Slide& s) { return s.box == n; });
         if (animates()) slides_.push_back({n, now->at, to, now->at, seconds()});
-        else (void)scrollBox(n, to.x, to.y);
+        else moveTo(n, to);
         XApplication::requestFrame();
     }
     // Those that have stopped. In how many ms to look again (none: nothing's to settle).
@@ -2797,7 +2836,7 @@ public:
                 continue;
             }
             settling_.erase(settling_.begin() + static_cast<std::ptrdiff_t>(i));
-            if (const auto now = scrolledBox(s.box)) slideTo(s.box, snapped(s.box, now->at, &s.from));
+            if (const auto now = placeNow(s.box)) slideTo(s.box, snapped(s.box, now->at, &s.from));
         }
         double due = std::numeric_limits<double>::infinity();
         for (const Settle& s : settling_) due = std::min(due, s.due);
@@ -2810,7 +2849,7 @@ public:
         constexpr double kFor = 0.35;
         for (size_t i = 0; i < slides_.size();) {
             const Slide s = slides_[i];
-            const auto now = scrolledBox(s.box);
+            const auto now = placeNow(s.box);
             const double t = std::min(1.0, (seconds() - s.began) / kFor), left = 1 - t;
             if (!now || std::abs(now->at.x - s.at.x) > 0.5f || std::abs(now->at.y - s.at.y) > 0.5f) {
                 slides_.erase(slides_.begin() + static_cast<std::ptrdiff_t>(i));
@@ -2821,7 +2860,7 @@ public:
             slides_[i].at = to;
             if (t >= 1) slides_.erase(slides_.begin() + static_cast<std::ptrdiff_t>(i));
             else ++i;
-            (void)scrollBox(s.box, to.x, to.y);
+            moveTo(s.box, to);
         }
         return !slides_.empty();
     }
@@ -2908,6 +2947,19 @@ public:
         }
         auto* view = dynamic_cast<RenderScrollView*>(parentNode());
         if (!view || key == kLeft || key == kRight) return false;
+        // The page, from section to section.
+        if (const web::Node* root = page_ && page_->doc ? page_->doc->documentElement() : nullptr)
+            if (const auto now = placeNow(root)) {
+                const auto sliding = std::ranges::find(slides_, root, &Slide::box);
+                const web::Shift was = sliding != slides_.end() ? sliding->to : now->at;
+                const float page = std::max(now->h * 0.8f, now->h - kLine), most = now->content_h - now->h;
+                const float y = key == kUp ? was.y - kLine : key == kDown ? was.y + kLine : key == kPageUp ? was.y - page : key == kPageDown ? was.y + page : key == kHome ? 0 : most;
+                const web::Shift want{0, std::clamp(y, 0.0f, std::max(0.0f, most))}, to = snapped(root, want, &was);
+                if (!(to == want) || (sliding != slides_.end() && !(want == was))) {
+                    slideTo(root, to);
+                    return !(to == was);
+                }
+            }
         if (key == kUp || key == kDown) {
             const float was = view->getScrollY();
             view->setScrollY(std::clamp(was + (key == kUp ? -kLine : kLine) * g_zoom, 0.0f, std::max(0.0f, view->maxScroll())));
@@ -3194,6 +3246,7 @@ public:
     // (In the page's pixels; the scroll view's are the window's.)
     void scrollTo(float y) {
         if (auto* scroll = dynamic_cast<RenderScrollView*>(parentNode())) scroll->setScrollY(y * g_zoom);
+        seen_scroll_ = scrollY();
     }
     void scrollBy(float dy) {
         if (auto* scroll = dynamic_cast<RenderScrollView*>(parentNode())) scroll->setScrollY(scroll->getScrollY() + dy * g_zoom);
@@ -7083,6 +7136,7 @@ public:
             runSomeScripts();
         }
         if (const auto again = node_->animate()) XApplication::wakeIn(*again);
+        node_->followPageScroll();
         if (const auto due = node_->settle()) XApplication::wakeIn(std::min(*due, 1000.0));
         if (node_->slideOn()) XApplication::wakeIn(16);
         if (const auto again = node_->sweepRasters()) XApplication::wakeIn(*again);
@@ -7970,7 +8024,7 @@ private:
             node_->invalidate();
             tellFocus(*raw, const_cast<web::Node*>(n), nullptr);
         };
-        host.scroll_to = [this](float, float y) { node_->scrollTo(y); };
+        host.scroll_to = [this](float, float y) { node_->scrollPageByScript(y); };
         host.scroll_y = [this] { return node_->scrollY(); };
         host.scrolled_box = [this, raw = page.get()](const web::Node* n) -> std::optional<web::PageScript::Host::ScrolledBox> {
             if (node_->page() != raw || !raw->script) return std::nullopt;
