@@ -544,6 +544,23 @@ TEST(Interfaces, AnEditorsBar) {
     EXPECT_EQ(does("a[bc]d", "String(x('copy')), String(document.queryCommandSupported('copy')), String(document.queryCommandSupported('bold')), String(x('nothing'))"), "abcd bc true,true,true,false");
 }
 
+// The caret moved by a script, as editors ask for what's before it to delete it.
+TEST(Interfaces, SelectionModify) {
+    Page p(R"(<body><div id=e contenteditable><p id=a>Hello, big <b>wor</b>ld</p><p id=c>한글 👨‍👩‍👧x</p></div><script>
+        getComputedStyle = (e) => ({ display: e.nodeName === 'B' ? 'inline' : 'block' });   // (nothing's laid out here)
+        const s = getSelection(), $ = (i) => document.getElementById(i), out = [], a = $('a'), c = $('c').firstChild;
+        const go = (n, o, ...m) => { s.collapse(n, o); s.modify(...m); out.push(s.getRangeAt(0) + '@' + s.focusNode.data.length + ':' + s.focusOffset); };
+        go(a.lastChild, 1, 'extend', 'backward', 'character'); go(a.lastChild, 0, 'extend', 'backward', 'character');
+        go(a.lastChild, 2, 'extend', 'backward', 'word'); go(a.firstChild, 5, 'extend', 'forward', 'word'); go(a.firstChild, 0, 'extend', 'right', 'word');
+        go(c, 0, 'extend', 'backward', 'character'); go(c, c.data.length - 1, 'extend', 'backward', 'character'); go(c, 2, 'extend', 'left', 'character');
+        go(a.lastChild, 1, 'extend', 'backward', 'lineboundary'); go(a.firstChild, 7, 'extend', 'forward', 'paragraphboundary'); go(c, 1, 'move', 'forward', 'character');
+        s.selectAllChildren(a); s.modify('move', 'forward', 'character'); out.push(s.isCollapsed);
+        console.log(out.join('|')); const g = (t, granularity) => [...new Intl.Segmenter('ko', { granularity }).segment(t)].map((x) => x.segment).join('|');
+        console.log(g('a👨‍👩‍👧🇰🇷é한각', 'grapheme').split('|').length, g("Hello, it's  3.5!", 'word'));
+    </script>)");
+    EXPECT_EQ(p.console, "log:l@2:0|r@3:2|world@3:0|, big@11:10|Hello@11:5|@2:2|👨‍👩‍👧@12:3|글@12:1|Hello, big worl@11:0|big world@2:2|@12:2|true\nlog:6 Hello|,| |it's|  |3.5|!\n");
+}
+
 // element.style where one declaration says several properties, as browsers have it.
 TEST(Interfaces, StylesOfSeveralProperties) {
     const auto style = [](const std::string& css, const std::string& does, const std::string& asks) {

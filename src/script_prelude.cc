@@ -1625,6 +1625,16 @@ const char* const kScriptPrelude = R"JS(
       Object.defineProperty(global, C.name, { value: C, writable: true, configurable: true });
   }
 
+  // What's one character to a reader, from `i` on: a letter with its marks, a syllable of
+  // several Hangul letters, a flag, a family joined of several emoji.
+  const graphemeAt = (text, i) => {
+    if (i + 1 >= text.length) return text.slice(i);
+    if (text.charCodeAt(i) < 0x80 && text.charCodeAt(i + 1) < 0x80 && text.charCodeAt(i) !== 13) return text[i];
+    const re = /\r\n|(?:\p{RI}\p{RI}|[\u1100-\u115F]+[\u1160-\u11A7]*[\u11A8-\u11FF]*|[\uAC00-\uD7A3][\u1160-\u11FF]*|[^])(?:\u200D\p{ExtPict}|[\p{M}\u200C\u200D\p{EMod}\u{E0020}-\u{E007F}])*/uy;
+    re.lastIndex = i;
+    return re.exec(text)[0];
+  };
+
   // getSelection(): what the user selected of the page's text, or a script did (which is then
   // selected on the page too, where there's text in it).
   if (typeof global.getSelection !== 'function') {
@@ -1710,7 +1720,87 @@ const char* const kScriptPrelude = R"JS(
       selectAllChildren(node) { now(this); set(this, [node, 0, node, node.childNodes.length]); }
       setBaseAndExtent(a, ao, f, fo) { now(this); set(this, [a, ao, f, fo]); }
       deleteFromDocument() { const p = now(this); if (p && !this.isCollapsed) { const r = rangeOf(p); r.deleteContents(); set(this, [r.startContainer, r.startOffset, r.startContainer, r.startOffset]); } }
-      modify() {}
+      // The caret, or the selection's moving end, on by a character, a word, or to an end
+      // (of the line, the block, all of it). An editor asks for the character before the
+      // caret so, to delete it. ("line", up and down: not here.)
+      modify(alter, direction, unit) {
+        const p = now(this), extend = String(alter).toLowerCase() === 'extend', way = String(direction).toLowerCase();
+        unit = String(unit).toLowerCase();
+        if (!p || !extend && String(alter).toLowerCase() !== 'move' || !['forward', 'backward', 'left', 'right'].includes(way)) return;
+        if (!['character', 'word', 'lineboundary', 'paragraphboundary', 'sentenceboundary', 'documentboundary'].includes(unit)) return;
+        const forward = way === 'forward' || way === 'right';
+        if (!extend && unit === 'character' && !this.isCollapsed) { this._end(forward ? 2 : 0); return; }
+        const doc = states.get(this).doc, block = (n) => { let e = n.parentElement; while (e && e.parentElement && /^(inline|contents)/.test(getComputedStyle(e).display)) e = e.parentElement; return e; };
+        // The texts it moves through: the editable part it's in, or the page's.
+        let root = p[2].nodeType === 1 ? p[2] : p[2].parentElement;
+        if (root?.isContentEditable) while (root.parentElement?.isContentEditable) root = root.parentElement;
+        else root = doc.body;
+        if (!root) return;
+        const texts = [], walk = doc.createTreeWalker(root, 4);
+        for (let n; (n = walk.nextNode());) if (n.data && (/[^ \t\r\n]/.test(n.data) || !/[\r\n]/.test(n.data)) && n.parentElement.getClientRects().length) texts.push(n);
+        if (!texts.length) return;
+        let i = texts.indexOf(p[2]), at = p[3];
+        if (i < 0) {
+          i = texts.findIndex((t) => comparePlaces(t, 0, p[2], p[3]) >= 0);
+          if (i < 0) { i = texts.length - 1; at = texts[i].data.length; }
+          else if (!forward && i > 0) at = texts[--i].data.length;
+          else at = 0;
+        }
+        const together = (a, b) => { // (no line between them)
+          if (block(a) !== block(b)) return false;
+          const r = doc.createRange();
+          r.setStart(a, a.data.length); r.setEnd(b, 0);
+          return !r.cloneContents().querySelector('br');
+        };
+        // One on, or false at an end of all of it; 'line' where that was only onto the next line.
+        const step = () => {
+          const text = texts[i].data;
+          if (forward) {
+            if (at < text.length) { at += graphemeAt(text, at).length; return true; }
+            if (i + 1 >= texts.length) return false;
+            const joined = together(texts[i], texts[i + 1]);
+            ++i; at = 0;
+            return joined ? step() : 'line';
+          }
+          if (at > 0) {
+            // (Read from a little before: where one begins can't be told from its end.)
+            let from = Math.max(0, at - 40), last = from;
+            if (from && /[\uDC00-\uDFFF]/.test(text[from])) last = --from;
+            while (from < at) { last = from; from += graphemeAt(text, from).length; }
+            at = last;
+            return true;
+          }
+          if (i === 0) return false;
+          const joined = together(texts[i - 1], texts[i]);
+          --i; at = texts[i].data.length;
+          return joined ? step() : 'line';
+        };
+        const passed = (a, b) => { const text = texts[i].data; return forward ? text.slice(b, at) : text.slice(at, a); };
+        if (unit === 'character') step();
+        else if (unit === 'word') {
+          // The spaces and signs first, then the word.
+          for (let inWord = false;;) {
+            const was = [i, at], how = step();
+            if (!how) break;
+            if (how === 'line') { if (inWord) [i, at] = was; if (inWord) break; continue; }
+            const char = passed(was[0] === i ? was[1] : texts[i].data.length, was[0] === i ? was[1] : 0);
+            const word = /[\p{L}\p{N}\p{M}_]/u.test(char);
+            if (inWord && !word) { [i, at] = was; break; }
+            inWord ||= word;
+          }
+        } else if (unit === 'documentboundary') { i = forward ? texts.length - 1 : 0; at = forward ? texts[i].data.length : 0; }
+        else {
+          const top = () => { const r = doc.createRange(), n = texts[i].data.length; r.setStart(texts[i], Math.max(0, Math.min(at, n - 1))); r.setEnd(texts[i], Math.min(n, Math.max(at, 0) + (at < n ? 1 : 0))); const b = r.getClientRects(); return b.length ? b[0].bottom : null; };
+          const line = unit === 'lineboundary' ? top() : null;
+          for (let k = 0; k < 20000; ++k) {
+            const was = [i, at], how = step();
+            if (!how) break;
+            const here = line === null ? null : top();
+            if (how === 'line' || here !== null && Math.abs(here - line) > 4) { [i, at] = was; break; }
+          }
+        }
+        set(this, extend ? [p[0], p[1], texts[i], at] : [texts[i], at, texts[i], at]);
+      }
       containsNode(node, partly = false) {
         const p = now(this);
         if (!p || !node.parentNode) return false;
@@ -3710,9 +3800,10 @@ const char* const kScriptPrelude = R"JS(
       segment(text) {
         text = String(text);
         const out = [];
-        if (this._g === 'word') { const re = /[\p{L}\p{N}_']+|[^\p{L}\p{N}_']+/gu; let m; while ((m = re.exec(text))) out.push({ segment: m[0], index: m.index, input: text, isWordLike: /[\p{L}\p{N}]/u.test(m[0]) }); }
+        // (Beside words, each sign is one of its own; spaces go together.)
+        if (this._g === 'word') { const re = /[\p{L}\p{N}_][\p{L}\p{N}\p{M}_]*(?:['’.][\p{L}\p{N}_][\p{L}\p{N}\p{M}_]*)*|\r\n|[ \t\u00A0]+|[^]\p{M}*/gu; let m; while ((m = re.exec(text))) out.push({ segment: m[0], index: m.index, input: text, isWordLike: /[\p{L}\p{N}]/u.test(m[0]) }); }
         else if (this._g === 'sentence') { const re = /[^.!?]+[.!?]*\s*/g; let m; while ((m = re.exec(text))) out.push({ segment: m[0], index: m.index, input: text }); }
-        else { let i = 0; for (const ch of text) { out.push({ segment: ch, index: i, input: text }); i += ch.length; } }
+        else for (let i = 0; i < text.length;) { const segment = graphemeAt(text, i); out.push({ segment, index: i, input: text }); i += segment.length; }
         out.containing = idx => out.find(s => idx >= s.index && idx < s.index + s.segment.length);
         return out;
       }
