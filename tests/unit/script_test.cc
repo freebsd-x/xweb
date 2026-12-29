@@ -33,6 +33,13 @@ struct Page {
     std::string media_ops;
     std::optional<PageScript::Host::PageSelection> selected;
     std::pair<float, float> box_at;   // how far #scrolls is scrolled   // of the page's text, as a browser has it
+    // What's left over collected, as it is once the page has been quiet for a while.
+    void collected() {
+        for (int i = 0; i < 40 && script->busy(); ++i) script->tick();
+        ASSERT_TRUE(script->rest(60'000).has_value());   // (not right after it has loaded)
+        std::this_thread::sleep_for(std::chrono::milliseconds(3100));
+        EXPECT_FALSE(script->rest(60'000).has_value());
+    }
     void deliver() {
         while (!pending.empty()) {
             auto todo = std::move(pending);
@@ -1349,6 +1356,56 @@ TEST(Script, EventsDispatchAndCancel) {
     EXPECT_EQ(q.console, "log:d\n");
 }
 
+// What a script put on elements goes with them, once they're out of the page and nothing refers
+// to any of what they're in; while something does, all of that tree has what it had.
+TEST(Script, RemovedElementsLetGo) {
+    Page p(R"(<body><div id=page><b id=inpage>x</b></div><button id=go>go</button><script>
+          const refs = {}, held = {}, heard = [];
+          const make = (name, keep) => {
+            const top = document.createElement('div');
+            top.innerHTML = '<p><i>a</i><b>b</b></p><template><u>c</u></template>';
+            const i = top.querySelector('i'), data = {name};
+            i.mine = data; i.addEventListener('ping', () => heard.push(name + i.mine.name));
+            i.style.color = 'red'; i.classList.add('k'); i.attributes.length;
+            const u = top.querySelector('template').content.firstChild; u.mine = data;
+            const shadow = top.querySelector('p').attachShadow({mode: 'closed'});
+            shadow.innerHTML = '<s>d</s>'; shadow.firstChild.mine = data;
+            document.body.append(top); top.remove();
+            refs[name] = new WeakRef(data);
+            if (keep) held[name] = keep(top, i, u, shadow);
+          };
+          make('gone');
+          make('top', top => top);
+          make('style', (top, i) => i.style);
+          make('template', (top, i, u) => u);
+          make('shadow', (top, i, u, shadow) => shadow.firstChild);
+          make('closure', top => () => top);
+          make('timer', top => { setTimeout(() => top, 1e8); });
+          // One that's seen by an observer alone goes, observer and all.
+          (() => {
+            const d = document.createElement('div'), data = {};
+            new MutationObserver(() => [d, data]).observe(d, {childList: true}); refs.watched = new WeakRef(data);
+          })();
+          const inpage = document.getElementById('inpage');
+          (() => { inpage.mine = {}; refs.inpage = new WeakRef(inpage.mine); })();
+          (() => { const c = document.createElement('canvas'); c.width = c.height = 50; c.getContext('2d').fillRect(0, 0, 9, 9); held.context = c.getContext('2d'); })();
+          let list; for (let i = 0; i < 150000; i++) list = {i};
+          document.getElementById('go').onclick = () => {
+            console.log('left', Object.keys(refs).filter(k => refs[k].deref()).join());
+            const i = held.top.querySelector('i');
+            i.dispatchEvent(new Event('ping'));
+            console.log('heard', heard.join(), i.style.color, i.classList.contains('k'), i.mine === refs.top.deref(),
+                        held.top.querySelector('template').content.firstChild.mine === i.mine);
+            console.log('pixel', held.context.getImageData(1, 1, 1, 1).data[3], held.context.canvas.width);
+            document.body.append(held.top); console.log('back', document.querySelector('body > div > p > i') === i);
+          };
+        </script>)");
+    p.collected();
+    (void)p.script->click(p.byId("go"), 1, 1);
+    for (const char* want : {"log:left top,style,template,shadow,closure,timer,inpage\n", "log:heard toptop red true true true\n", "log:pixel 255 50\n", "log:back true\n"})
+        EXPECT_NE(p.console.find(want), std::string::npos) << want << p.console;
+}
+
 TEST(Script, RestFreesWhatsLeftOver) {
     Page p(R"(<body><p id=x></p><script>
         const kept = [];
@@ -1578,14 +1635,12 @@ TEST(Script, MutationObserversLetGo) {
           })();
           setTimeout(() => {
             console.log('told', log.join());
-            let list; for (let i = 0; i < 1300000; i++) list = {i};
-            setTimeout(() => {
-              for (let i = 0; i < 1300000; i++) list = {i};
-              setTimeout(() => console.log('left', gone.deref() === undefined, kept.deref() !== undefined), 0);
-            }, 0);
+            let list; for (let i = 0; i < 150000; i++) list = {i};
           }, 0);
+          a.onclick = () => console.log('left', gone.deref() === undefined, kept.deref() !== undefined);
         </script>)");
-    for (int i = 0; i < 20; ++i) p.script->tick();
+    p.collected();
+    (void)p.script->click(p.byId("a"), 1, 1);
     for (const char* want : {"log:none 0\n", "log:TypeError\nlog:TypeError\nlog:TypeError\nlog:TypeError\n", "log:told first,second1true\n", "log:left true true\n"})
         EXPECT_NE(p.console.find(want), std::string::npos) << want << p.console;
     EXPECT_EQ(p.console.find("wrong"), std::string::npos) << p.console;

@@ -112,11 +112,78 @@ void PageScript::Impl::domRoots(std::vector<Value>& roots) {
     }
     for (auto& [name, p] : when_defined) roots.push_back(Value::object(p));
     for (auto& o : observers) {
-        roots.push_back(Value::object(o->object));
+        if (!o->records.empty()) roots.push_back(Value::object(o->object));   // (else by what it observes: treeTies)
         for (Object* r : o->records) roots.push_back(Value::object(r));
     }
     for (auto& [node, arr] : adopters) roots.push_back(Value::object(arr));
     for (auto& [sheet, text] : sheet_texts) roots.push_back(Value::object(sheet));
+}
+
+void PageScript::Impl::listTrees() {
+    Trees& t = *trees;
+    t.listed = true;
+    const auto keep = [&](const Node* n) { if (n) t.kept.insert(treeTop(n)); };
+    keep(doc.root());
+    for (auto& [d, f] : frame_scopes) keep(d), keep(f.iframe);
+    // Those with something still to come, which nothing of the script's may refer to.
+    for (const Node* n : script_images) keep(n);
+    for (const Node* n : load_scripts) keep(n);
+    for (const Node* n : written_scripts) keep(n);
+    for (const Node* n : to_run) keep(n);
+    for (const Node* n : slot_roots_dirty) keep(n);
+    for (const Node* n : full) keep(n);
+    for (const Node* n : scrolled_boxes) keep(n);
+    for (const Node* n : selection_news) keep(n);
+    for (auto& [n, was] : toggled) keep(n);
+    for (auto& [n, ok] : sheet_events) keep(n);
+    for (auto& [n, text] : made_writes) keep(n);
+    for (auto& [ctor, n] : upgrade_candidates) keep(n);
+    t.objects.reserve(wrappers.size() + style_wrappers.size() + classlist_wrappers.size() + attrmaps.size());
+    for (auto& [n, w] : wrappers) {
+        const Node* const top = treeTop(n);
+        t.objects.emplace_back(top, w);
+        // (A script or a sheet may be on its way, a player playing, out of the page too.)
+        if (n->ns == Namespace::Html && (n->name == "script" || n->name == "link" || n->name == "audio" || n->name == "video" || n->name == "iframe"))
+            t.kept.insert(top);
+    }
+    for (const auto* map : {&style_wrappers, &classlist_wrappers})
+        for (auto& [n, w] : *map) t.objects.emplace_back(treeTop(n), w);
+    for (auto& [n, m] : attrmaps)
+        if (m.map) t.objects.emplace_back(treeTop(n), m.map);
+}
+
+// Any of a tree's objects referred to keeps all of them (its other elements are reached
+// from that one), and what observes the tree.
+void PageScript::Impl::treeTies(std::vector<Value>& more) {
+    if (!trees) return;
+    Trees& t = *trees;
+    if (!t.listed) listTrees();
+    for (auto& [top, o] : t.objects)
+        if (o->marked) t.kept.insert(top);
+    std::erase_if(t.objects, [&](const auto& e) {
+        if (!t.kept.contains(e.first)) return false;
+        more.push_back(Value::object(e.second));
+        return true;
+    });
+    for (auto& [n, list] : registrations)
+        if (t.kept.contains(treeTop(n)))
+            for (const Registration& r : list) more.push_back(Value::object(r.observer->object));
+}
+
+void PageScript::Impl::treeSweep() {
+    if (!trees) return;
+    for (auto* map : {&wrappers, &style_wrappers, &classlist_wrappers})
+        std::erase_if(*map, [](const auto& e) { return !e.second->marked; });
+    std::erase_if(attrmaps, [](const auto& e) { return e.second.map && !e.second.map->marked; });
+    // (A canvas out of the page that nothing can draw on or read again: its pixels.)
+    std::erase_if(canvases, [&](const auto& e) { return !e.second->gl && !wrappers.contains(e.first) && !trees->kept.contains(treeTop(e.first)); });
+    std::erase_if(sheet_rules, [](const auto& e) { return !e.first->marked; });
+    std::erase_if(registrations, [](auto& e) {
+        std::erase_if(e.second, [](const Registration& r) { return !r.observer->object->marked; });
+        return e.second.empty();
+    });
+    std::erase_if(observers, [](const auto& o) { return !o->object->marked; });
+    trees.reset();
 }
 
 Object* PageScript::Impl::protoFor(const Node* n) {
@@ -628,6 +695,7 @@ void PageScript::Impl::installDom() {
         if (!el->template_content) {
             el->template_content = self->doc.make(NodeType::Fragment);
             el->template_content->template_contents = true;
+            el->template_content->template_host = el;
             const std::vector<Node*> kids = el->children;
             for (Node* k : kids) el->template_content->append(k);
         }

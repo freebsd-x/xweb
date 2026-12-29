@@ -979,6 +979,12 @@ public:
     size_t gc_inhibit = 0;
     // The embedder's values (wrappers, timers, pending callbacks), for every collection.
     std::function<void(std::vector<Value>&)> host_roots;
+    // In a collection between scripts, once everything's marked: what else is to be kept for
+    // what is by now (asked again till it's nothing more), then a last look before the rest
+    // goes, to forget what isn't marked. (Not mid-script: C++ may hold what no root shows.)
+    std::function<void(std::vector<Value>&)> host_ties;
+    std::function<void()> host_sweep;
+    bool collecting_mid_script = false;   // for host_roots: whether those two are left out
     // How many collections ran mid-script (for tests), and the smallest heap growth that
     // starts one (lowered by XWEB_GC_STRESS to collect at nearly every safe point).
     size_t mid_script_collections = 0;

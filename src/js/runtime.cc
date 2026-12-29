@@ -1429,6 +1429,8 @@ void Runtime::collectMidScript() {
 
 void Runtime::collect(bool mid_script) {
     ++place_gen;
+    // (Asked for with a script on the stack all the same: as one mid-script, for the embedder.)
+    collecting_mid_script = mid_script || call_depth > 0 || !env_stack.empty();
     // XWEB_DEBUG_GC=1: each collection's heap before and after, the ArrayBuffer bytes
     // since the last, and its time (for telling what a page's memory is).
     static const bool debug = std::getenv("XWEB_DEBUG_GC") != nullptr;
@@ -1700,6 +1702,16 @@ void Runtime::collect(bool mid_script) {
     };
     for (bool changed = true; changed;) {
         changed = false;
+        if (!collecting_mid_script && host_ties) {
+            std::vector<Value> more;
+            host_ties(more);
+            for (const Value& v : more) {
+                if (reached(v)) continue;
+                markValue(v);
+                changed = true;
+            }
+            drain();
+        }
         for (size_t i = 0; i < weak_collections.size(); ++i) {
             for (const auto& [k, v] : weak_collections[i]->rareIf()->entries) {
                 if (k.isEmpty() || !reached(k) || reached(v)) continue;
@@ -1726,6 +1738,7 @@ void Runtime::collect(bool mid_script) {
         auto* o = cells_[i]->cell_kind == Cell::Kind::Object ? static_cast<Object*>(cells_[i]) : nullptr;
         if (o && !o->marked && o->co && o->co->state == CoState::Suspended) unwindCoroutine(*o->co);
     }
+    if (!collecting_mid_script && host_sweep) host_sweep();
     std::vector<Cell*> live;
     live.reserve(cells_.size());
     size_t sorted_kept = 0;

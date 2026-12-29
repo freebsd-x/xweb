@@ -385,6 +385,7 @@ private:
         if (ns == Namespace::Html && n->name == "template") {
             n->template_content = doc_->make(NodeType::Fragment);
             n->template_content->template_contents = true;
+            n->template_content->template_host = n;
         }
         return n;
     }

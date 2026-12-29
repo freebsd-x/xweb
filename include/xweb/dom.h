@@ -45,6 +45,7 @@ public:
     // Shadow DOM: a host's shadow root (a Fragment), and a shadow root's host.
     Node* shadow_root = nullptr;
     Node* shadow_host = nullptr;
+    Node* template_host = nullptr;   // the <template> this fragment is the content of
     bool shadow_open = true;            // a shadow root's mode
     std::vector<SheetText> adopted_css;   // a shadow root's adoptedStyleSheets, as text; a <style>'s or
                                             // <link>'s rules added through its sheet (insertRule)

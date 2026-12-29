@@ -280,14 +280,24 @@ struct PageScript::Impl {
         // What the page holds outside the engine, for every collection (including one
         // mid-script, while an event handler or timer runs).
         rt.host_roots = [this](std::vector<Value>& roots) { hostRoots(roots); };
+        rt.host_ties = [this](std::vector<Value>& more) { treeTies(more); };
+        rt.host_sweep = [this] { treeSweep(); };
     }
 
     void hostRoots(std::vector<Value>& roots) {
-        for (auto& [n, w] : wrappers) roots.push_back(Value::object(w));
-        for (auto& [n, w] : style_wrappers) roots.push_back(Value::object(w));
-        for (auto& [n, w] : classlist_wrappers) roots.push_back(Value::object(w));
-        for (auto& [n, m] : attrmaps)
-            if (m.map) roots.push_back(Value::object(m.map));
+        // (Between scripts, those of trees out of the page are kept only by what refers to
+        // them: treeTies. An event being told, or a script running: all of them.)
+        trees.reset();
+        if (rt.collecting_mid_script || !dispatching.empty()) {
+            for (auto& [n, w] : wrappers) roots.push_back(Value::object(w));
+            for (auto& [n, w] : style_wrappers) roots.push_back(Value::object(w));
+            for (auto& [n, w] : classlist_wrappers) roots.push_back(Value::object(w));
+            for (auto& [n, m] : attrmaps)
+                if (m.map) roots.push_back(Value::object(m.map));
+            for (auto& o : observers) roots.push_back(Value::object(o->object));
+        } else {
+            trees.emplace();
+        }
         domRoots(roots);
         for (const Task& t : tasks) roots.push_back(t.fn);
         for (const Timer& t : timers) {
@@ -316,6 +326,25 @@ struct PageScript::Impl {
     Host host;
     std::chrono::steady_clock::time_point start;
     std::unordered_map<const Node*, Object*> wrappers;
+
+    // What scripts have of elements out of the page (their objects, with the listeners and
+    // whatever else was put on them) goes once nothing refers to any of their tree: it was
+    // all kept till the page went, and a page that puts new elements in the old ones' place
+    // over and over grew for as long as it was open. The elements themselves stay.
+    struct Trees {
+        bool listed = false;
+        std::vector<std::pair<const Node*, Object*>> objects;    // by their tree's top; those of kept ones are taken out
+        std::unordered_set<const Node*> kept;
+    };
+    std::optional<Trees> trees;    // for the collection going on
+    // The top of the tree it's in: a shadow root's goes on to its host's, a template's contents' to the template's.
+    static const Node* treeTop(const Node* n) {
+        while (const Node* up = n->parent ? n->parent : n->shadow_host ? n->shadow_host : n->template_host) n = up;
+        return n;
+    }
+    void listTrees();
+    void treeTies(std::vector<Value>& more);
+    void treeSweep();
     // The window's location: only native accessors hold it (window.location and the
     // page's document.location), which the collector can't see, so it's rooted here.
     Object* location_object = nullptr;
