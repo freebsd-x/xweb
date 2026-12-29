@@ -309,6 +309,7 @@ struct PageScript::Impl {
         for (Object* p : pending_fetches) roots.push_back(Value::object(p));
         for (auto& [id, s] : sockets) roots.push_back(s.on_event);
         roots.push_back(blob_lookup);
+        roots.push_back(look_again);
         if (location_object) roots.push_back(Value::object(location_object));
         for (Object* p : {proto_target, proto_node, proto_element, proto_document, proto_nodelist, proto_text, proto_event, proto_rect, proto_style, proto_classlist, proto_attrmap, proto_attr,
                           proto_html_element, proto_svg_element, proto_unknown, proto_fragment, proto_shadow_root})
@@ -701,6 +702,8 @@ struct PageScript::Impl {
         double at;   // when it was posted
     };
     std::deque<Task> tasks;             // to run as soon as may be, each a task (posted messages)
+    Value look_again;                   // the prelude's, that looks at what's observed; and whether anything is,
+    bool observing = false, looking = false;   // and whether it's among the tasks already
     double last_frames = -1000;         // when the animation frames last ran
     std::vector<std::pair<int, Value>> frames;
     // This round's animation frame callbacks, while they run (the next round's go to

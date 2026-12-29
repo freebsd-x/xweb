@@ -2248,7 +2248,7 @@ TEST(Script, IntersectionObserversLookAgainByTheLastLayout) {
     script.scrolled();
     script.tick();
     EXPECT_EQ(console, "seen a true\nseen a false\n");
-    EXPECT_EQ(laid, 2);
+    EXPECT_GE(laid, 2);
     EXPECT_EQ(forced, 0);
 }
 
@@ -2306,6 +2306,91 @@ TEST(Script, FontsFromScriptsAreThePages) {
     EXPECT_NE(css.find(R"(/f/a.woff2") format("woff2");font-style:normal;font-weight:700;)"), std::string::npos) << css;
     EXPECT_NE(css.find(R"(font-family:"Bytes";src:url("data:font/otf;base64,AQID");)"), std::string::npos) << css;
     EXPECT_EQ(css.find("Gone"), std::string::npos) << css;
+}
+
+// A page with a pretend layout, for what's looked at after each: elements' boxes by id.
+struct LaidOut {
+    std::unique_ptr<Document> doc;
+    std::string console;
+    std::map<std::string, ElementRect> boxes;
+    std::optional<ElementRect> clip;
+    std::unique_ptr<PageScript> script;
+    explicit LaidOut(const char* html, std::map<std::string, ElementRect> at) : doc(parseHtml(html)), boxes(std::move(at)) {
+        PageScript::Host host;
+        host.url = host.base = "https://example.org/";
+        host.console = [this](std::string_view, const std::string& text) { console += text + "\n"; };
+        host.rect = [this](const Node* n) -> std::optional<ElementRect> {
+            const std::string* id = n->attr("id");
+            const auto it = id ? boxes.find(*id) : boxes.end();
+            return it == boxes.end() ? std::nullopt : std::optional(it->second);
+        };
+        host.clip_as_laid_out = [this](const Node*, const Node*) { return clip; };
+        script = std::make_unique<PageScript>(*doc, host);
+        script->run([](const std::string&) { return std::nullopt; });
+        settle();
+    }
+    void settle() {
+        for (int i = 0; i < 4; ++i) {
+            script->tick();
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+    }
+    // Laid out again: what the page had to say of it, by its task alone.
+    std::string after() {
+        console.clear();
+        (void)script->laidOut();
+        script->tick();
+        return console;
+    }
+};
+
+TEST(Script, ResizeObserversSayEachNewSize) {
+    LaidOut p(R"(<body><div id=a></div><div id=b></div><script>
+        const say = es => console.log(es.map(e => e.target.id + e.contentRect.width + 'x' + e.contentRect.height + '/' + e.borderBoxSize[0].inlineSize).join(' '));
+        const bad = new ResizeObserver(() => { throw new Error('mine'); }); bad.observe(document.getElementById('b'));
+        const ro = new ResizeObserver(say); ro.observe(document.getElementById('a')); ro.observe(document.getElementById('b'));
+        document.getElementById('b').onclick = () => { ro.unobserve(document.getElementById('b')); };
+        document.getElementById('a').onclick = () => { ro.disconnect(); bad.disconnect(); };
+        </script>)", {{"a", {0, 0, 100, 20}}, {"b", {0, 20, 50, 30}}});
+    EXPECT_NE(p.console.find("a100x20/100 b50x30/50\n"), std::string::npos) << p.console;
+    EXPECT_EQ(p.after(), "");                    // (as it was)
+    p.boxes["a"] = {0, 5, 200, 20};
+    EXPECT_EQ(p.after(), "a200x20/200\n");
+    p.boxes["a"] = {0, 9, 200, 20};              // (elsewhere, the same size)
+    EXPECT_EQ(p.after(), "");
+    p.boxes["a"] = {0, 0, 400, 40, 0, 0, 200, 20};   // (shown at twice its size by a transform)
+    EXPECT_EQ(p.after(), "");
+    p.boxes["b"] = {0, 0, 60, 30};               // (one that throws keeps none of the others from theirs)
+    EXPECT_NE(p.after().find("b60x30/60\n"), std::string::npos) << p.console;
+    p.boxes.erase("a");                          // (no longer shown)
+    EXPECT_EQ(p.after(), "a0x0/0\n");
+    EXPECT_TRUE(p.script->laidOut());
+}
+
+TEST(Script, IntersectionObserversGoByTheirThresholds) {
+    LaidOut p(R"(<body><div id=box><div id=a></div></div><div id=out></div><script>
+        const a = document.getElementById('a'), box = document.getElementById('box');
+        const say = n => es => es.forEach(e => console.log(n, e.target.id, e.isIntersecting, e.intersectionRatio.toFixed(2)));
+        const parts = new IntersectionObserver(say('parts'), {threshold: [1, 0, .5]}); parts.observe(a);
+        const inbox = new IntersectionObserver(say('inbox'), {root: box, rootMargin: '10% 0px'}); inbox.observe(a); inbox.observe(document.getElementById('out'));
+        console.log(parts.thresholds.join(), Object.isFrozen(parts.thresholds), inbox.rootMargin, inbox.root === box, parts.root);
+        for (const o of [{threshold: 2}, {rootMargin: '1em'}, {root: 5}, {threshold: 'x'}])
+          try { new IntersectionObserver(() => {}, o); console.log('made'); } catch (e) { console.log(e.name); }
+        </script>)", {{"box", {0, 0, 100, 100}}, {"a", {0, 0, 100, 100}}, {"out", {0, 0, 10, 10}}});
+    for (const char* want : {"0,0.5,1 true 10% 0px 10% 0px true null\nRangeError\nSyntaxError\nTypeError\nTypeError\n", "parts a true 1.00\n", "inbox a true 1.00\n", "inbox out false 0.00\n"})
+        EXPECT_NE(p.console.find(want), std::string::npos) << want << p.console;
+    p.boxes["a"] = {0, 20, 100, 100};            // (all of it in the window still; past the box's margin by a tenth)
+    EXPECT_EQ(p.after(), "");
+    p.boxes["a"] = {0, 110, 100, 100};           // touching the box with its margin
+    EXPECT_EQ(p.after(), "");
+    p.boxes["a"] = {0, 111, 100, 100};
+    EXPECT_EQ(p.after(), "inbox a false 0.00\n");
+    p.clip = ElementRect{0, 100, 100, 71};       // cut off by something it's in
+    EXPECT_EQ(p.after(), "parts a true 0.60\n");
+    p.clip = ElementRect{0, 100, 100, 41};
+    EXPECT_EQ(p.after(), "parts a true 0.30\n");
+    p.clip = ElementRect{0, 0, 100, 41};
+    EXPECT_EQ(p.after(), "parts a false 0.00\n");
 }
 
 TEST(Script, DOMParserMakesDocumentsOfItsOwn) {

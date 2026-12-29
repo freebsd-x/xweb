@@ -963,7 +963,7 @@ const char* const kScriptPrelude = R"JS(
   }
   function cancelIdleCallback(id) { clearTimeout(idleTimers.get(id)); idleTimers.delete(id); }
 
-  // IntersectionObserver and ResizeObserver: each target reported once after it's
+  // IntersectionObserver and ResizeObserver: each target reported after it's
   // observed, from its laid-out box (enough for lazy loading and layout code to go on).
   function entryRect(el) {
     const r = el.getBoundingClientRect();
@@ -997,13 +997,18 @@ const char* const kScriptPrelude = R"JS(
     requestAnimationFrame(() => setTimeout(run, 0));
     setTimeout(run, 100);
   }
-  // IntersectionObserver: each target's crossing in or out of the viewport, said when
-  // it's first observed and again whenever it changes (scrolling, or the page moving).
+  // What's observed is looked at again after each layout (the browser says so), and when
+  // something's scrolled or the window's another size.
   const liveObservers = new Set();
+  const observing = global.__xwebObserving || (() => {}), sizeAsLaidOut = global.__xwebSizeAsLaidOut, crossing = global.__xwebCrossing;
+  for (const k of ['__xwebObserving', '__xwebSizeAsLaidOut', '__xwebCrossing']) delete global[k];
   let observerTimer = 0, observerTicks = 0;
-  const checkObservers = () => { for (const o of Array.from(liveObservers)) o._check(false); };
-  // Polled a while after something's observed, for pages that move as they settle; then
-  // only scrolling and resizing look again, so an idle page stays idle.
+  // (One's callback failing is no matter of the next one's.)
+  const tellObserver = (o, entries) => { try { o._cb.call(o, entries, o); } catch (e) { setTimeout(() => { throw e; }, 0); } };
+  const checkObservers = () => { observing(true); for (const o of Array.from(liveObservers)) o._check(false); };
+  observing(checkObservers);
+  const live = (o, on) => { if (on) liveObservers.add(o); else liveObservers.delete(o); observing(liveObservers.size > 0); };
+  // Polled a while after something's observed, for pages that move as they settle.
   const keepChecking = (restart) => {
     if (restart) observerTicks = 0;
     if (observerTimer || !liveObservers.size || observerTicks >= 40) return;
@@ -1019,43 +1024,63 @@ const char* const kScriptPrelude = R"JS(
   const entryClass = () => global.IntersectionObserverEntry;   // (defined further on)
   let ownEntry = null;
   const observerEntry = (init) => new (ownEntry || (ownEntry = entryClass()))(init);
+  const rectOf = (x, y, width, height) => ({ x, y, width, height, top: y, left: x, right: x + width, bottom: y + height });
+  // IntersectionObserver: how much of each target is in view (in its root's box, or the
+  // window, and in every box between that cuts off what it's no room for), said when it's
+  // first observed and again whenever that passes one of the thresholds.
   class IntersectionObserver {
-    constructor(callback, options = {}) {
+    constructor(callback, options) {
       if (typeof callback !== 'function') throw new TypeError('IntersectionObserver needs a callback');
-      this._cb = callback; this._targets = new Set(); this._state = new Map(); this._fresh = new Set();
-      this.root = options.root || null; this.rootMargin = options.rootMargin || '0px';
-      this.thresholds = [].concat(options.threshold ?? 0);
-      const m = /^\s*(-?[\d.]+)px/.exec(this.rootMargin);
-      this._margin = m ? Number(m[1]) : 0;
+      const o = options || {};
+      const set = (k, value) => Object.defineProperty(this, k, { value, enumerable: false, configurable: true, writable: true });
+      set('_cb', callback); set('_targets', new Map());   // each one's threshold passed; -1: not looked at yet
+      const root = o.root === undefined ? null : o.root;
+      if (root !== null && !(root instanceof Element) && !(root instanceof Document)) throw new TypeError("Failed to construct 'IntersectionObserver': member root is not of type (Document or Element).");
+      set('_root', root);
+      const parts = String(o.rootMargin === undefined ? '0px' : o.rootMargin).trim().split(/\s+/).filter(Boolean);
+      const sides = parts.map(p => /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px|%)$/i.exec(p) || (/^[+-]?0+(?:\.0*)?$/.test(p) ? [p, '0', 'px'] : null));
+      if (parts.length > 4 || sides.includes(null)) throw domException("Failed to construct 'IntersectionObserver': rootMargin must be specified in pixels or percent.", 'SyntaxError');
+      if (!sides.length) sides.push(['0px', '0', 'px']);
+      const four = [sides[0], sides[1] || sides[0], sides[2] || sides[0], sides[3] || sides[1] || sides[0]];
+      set('_margin', four.map(m => Number(m[1])).concat(four.map(m => m[2] === '%')));
+      set('_marginText', four.map(m => Number(m[1]) + m[2].toLowerCase()).join(' '));
+      const t = o.threshold;
+      const list = (t === undefined ? [0] : t !== null && typeof t === 'object' && typeof t[Symbol.iterator] === 'function' ? Array.from(t) : [t]).map(Number);
+      if (!list.every(Number.isFinite)) throw new TypeError("Failed to construct 'IntersectionObserver': The provided double value is non-finite.");
+      if (list.some(v => v < 0 || v > 1)) throw new RangeError("Failed to construct 'IntersectionObserver': Threshold values must be numbers between 0 and 1");
+      set('_thresholds', Object.freeze((list.length ? list : [0]).sort((a, b) => a - b)));
     }
+    get root() { return this._root; }
+    get rootMargin() { return this._marginText; }
+    get thresholds() { return this._thresholds; }
     observe(el) {
+      if (!(el instanceof Element)) throw new TypeError("Failed to execute 'observe' on 'IntersectionObserver': parameter 1 is not of type 'Element'.");
       if (this._targets.has(el)) return;
-      this._targets.add(el);
-      this._fresh.add(el);
-      liveObservers.add(this);
+      this._targets.set(el, -1);
+      live(this, true);
       afterLayout(() => this._check(true));
       keepChecking(true);
     }
     _check(firstOnly) {
       if (!this._targets.size) return;
-      const vh = global.innerHeight, vw = global.innerWidth, m = this._margin;
-      const entries = [];
-      for (const target of this._targets) {
-        const fresh = this._fresh.has(target);
-        if (firstOnly && !fresh) continue;
-        const r = entryRectAsLaidOut(target);
-        const visible = (r.width > 0 || r.height > 0) && r.bottom > -m && r.top < vh + m && r.right > -m && r.left < vw + m;
-        if (!fresh && this._state.get(target) === visible) continue;
-        this._fresh.delete(target);
-        this._state.set(target, visible);
-        entries.push(observerEntry({ target, isIntersecting: visible, intersectionRatio: visible ? 1 : 0, boundingClientRect: r,
-                       intersectionRect: visible ? r : { x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 },
-                       rootBounds: { x: 0, y: 0, width: vw, height: vh, top: 0, left: 0, right: vw, bottom: vh }, time: performance.now() }));
+      const root = this._root instanceof Element ? this._root : null, m = this._margin, steps = this._thresholds;
+      let entries = null;
+      for (const [target, was] of this._targets) {
+        if (firstOnly && was !== -1) continue;
+        const ratio = crossing(target, root, false, m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7]);
+        // (In view is having passed the least of them, as browsers have it.)
+        let passed = 0;
+        if (ratio >= 0) while (passed < steps.length && steps[passed] <= ratio) ++passed;
+        if (passed === was) continue;
+        this._targets.set(target, passed);
+        const c = crossing(target, root, true, m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7]);
+        (entries || (entries = [])).push(observerEntry({ target, isIntersecting: passed > 0, intersectionRatio: Math.max(0, ratio), boundingClientRect: entryRectAsLaidOut(target),
+                       intersectionRect: ratio < 0 ? noRect : rectOf(c[1], c[2], c[3], c[4]), rootBounds: rectOf(c[5], c[6], c[7], c[8]), time: performance.now() }));
       }
-      if (entries.length) this._cb(entries, this);
+      if (entries) tellObserver(this, entries);
     }
-    unobserve(el) { this._targets.delete(el); this._state.delete(el); this._fresh.delete(el); if (!this._targets.size) liveObservers.delete(this); }
-    disconnect() { this._targets.clear(); this._state.clear(); this._fresh.clear(); liveObservers.delete(this); }
+    unobserve(el) { this._targets.delete(el); if (!this._targets.size) live(this, false); }
+    disconnect() { this._targets.clear(); live(this, false); }
     takeRecords() { return []; }
   }
   // Its entries are ResizeObserverEntry objects (a page checks `instanceof` or that the
@@ -1081,32 +1106,64 @@ const char* const kScriptPrelude = R"JS(
     constructor(key, inlineSize, blockSize) { if (key !== resizeKey) throw new TypeError('Illegal constructor'); this.inlineSize = inlineSize; this.blockSize = blockSize; }
   }
   class ResizeObserverEntry {
-    constructor(key, target, rect) {
+    constructor(key, target, border, content) {
       if (key !== resizeKey) throw new TypeError('Illegal constructor');
-      const size = Object.freeze([new ResizeObserverSize(resizeKey, rect.width, rect.height)]);
-      this.target = target; this.contentRect = rect;
-      this.borderBoxSize = size; this.contentBoxSize = size; this.devicePixelContentBoxSize = size;
+      const size = (w, h) => Object.freeze([new ResizeObserverSize(resizeKey, w, h)]), ratio = global.devicePixelRatio || 1;
+      this.target = target; this.contentRect = rectOf(content[0], content[1], content[2], content[3]);
+      this.borderBoxSize = size(border[0], border[1]); this.contentBoxSize = size(content[2], content[3]);
+      this.devicePixelContentBoxSize = size(Math.round(content[2] * ratio), Math.round(content[3] * ratio));
     }
   }
+  // What's in an element's border box of that size: x and y (from its padding's edge), width, height.
+  const contentIn = (el, w, h) => {
+    if (!w && !h || (el.namespaceURI === 'http://www.w3.org/2000/svg' && el.localName !== 'svg')) return [0, 0, w, h];
+    const s = getComputedStyle(el), px = (k) => parseFloat(s[k]) || 0;
+    const l = px('paddingLeft'), t = px('paddingTop');
+    return [l, t, Math.max(0, w - l - px('paddingRight') - px('borderLeftWidth') - px('borderRightWidth')),
+            Math.max(0, h - t - px('paddingBottom') - px('borderTopWidth') - px('borderBottomWidth'))];
+  };
+  // ResizeObserver: each target's size, when it's first observed and whenever it's another
+  // (it was said the once: what followed its box's size stayed as it had been at first).
   class ResizeObserver {
     constructor(callback) {
       if (typeof callback !== 'function') throw new TypeError('ResizeObserver needs a callback');
-      this._cb = callback; this._targets = new Set(); this._queued = [];
+      const set = (k, value) => Object.defineProperty(this, k, { value, enumerable: false, configurable: true, writable: true });
+      set('_cb', callback); set('_targets', new Map()); set('_queued', false);
     }
-    observe(el) {
-      if (this._targets.has(el)) return;
-      this._targets.add(el);
-      this._queued.push(el);
-      if (this._queued.length === 1) setTimeout(() => this._flush(), 0);
+    observe(el, options) {
+      if (!(el instanceof Element)) throw new TypeError("Failed to execute 'observe' on 'ResizeObserver': parameter 1 is not of type 'Element'.");
+      const box = options && options.box !== undefined ? String(options.box) : 'content-box';
+      if (!['content-box', 'border-box', 'device-pixel-content-box'].includes(box)) throw new TypeError("Failed to execute 'observe' on 'ResizeObserver': '" + box + "' is not a valid enum value of type ResizeObserverBoxOptions.");
+      const had = this._targets.get(el);
+      if (had && had.box === box) return;
+      this._targets.delete(el);
+      this._targets.set(el, { box, w: -1, h: -1, cw: -1, ch: -1 });
+      live(this, true);
+      keepChecking(true);
+      if (this._queued) return;
+      this._queued = true;
+      setTimeout(() => { this._queued = false; this._check(true); }, 0);
     }
-    _flush() {
-      const els = this._queued.filter(e => this._targets.has(e)); this._queued = [];
-      if (!els.length) return;
-      const entries = els.map(target => new ResizeObserverEntry(resizeKey, target, entryRect(target)));
-      this._cb(entries, this);
+    _check(firstOnly) {
+      let entries = null;
+      for (const [target, was] of this._targets) {
+        const first = was.w < 0;
+        if (firstOnly !== first) continue;   // (a new one waits for its own turn)
+        // (Laid out for the first: it may have been put in just now.)
+        if (first) target.getBoundingClientRect();
+        const now = sizeAsLaidOut(target, was.w, was.h);
+        if (!now) continue;
+        was.w = now[0]; was.h = now[1];
+        const content = contentIn(target, now[0], now[1]);
+        // (Its padding alone grew: another border box, the same content.)
+        if (!first && was.box !== 'border-box' && content[2] === was.cw && content[3] === was.ch) continue;
+        was.cw = content[2]; was.ch = content[3];
+        (entries || (entries = [])).push(new ResizeObserverEntry(resizeKey, target, now, content));
+      }
+      if (entries) tellObserver(this, entries);
     }
-    unobserve(el) { this._targets.delete(el); }
-    disconnect() { this._targets.clear(); this._queued = []; }
+    unobserve(el) { this._targets.delete(el); if (!this._targets.size) live(this, false); }
+    disconnect() { this._targets.clear(); live(this, false); }
   }
 
   // PerformanceObserver and the performance timeline: there are no entries to give, but

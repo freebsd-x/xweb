@@ -3277,9 +3277,54 @@ public:
         return boxOf(n);
     }
     [[nodiscard]] const web::ElementBox* boxOf(const web::Node* n) const {
-        for (const web::ElementBox& b : layout_.boxes)
-            if (b.node == n) return &b;
-        return nullptr;
+        // (By a list made once a layout: pages ask of hundreds after each.)
+        const std::vector<web::ElementBox>& boxes = layout_.boxes;
+        if (box_at_gen_ != layout_gen_ || box_at_of_ != boxes.data() || box_at_size_ != boxes.size()) {
+            box_at_.clear();
+            box_at_.reserve(boxes.size());
+            for (size_t i = 0; i < boxes.size(); ++i) box_at_.try_emplace(boxes[i].node, i);
+            box_at_gen_ = layout_gen_;
+            box_at_of_ = boxes.data();
+            box_at_size_ = boxes.size();
+        }
+        const auto it = box_at_.find(n);
+        return it == box_at_.end() ? nullptr : &boxes[it->second];
+    }
+    // What the boxes that cut off what's in them leave to be seen of `node`, on the page: those
+    // from it out to `root` (that one too; null: all of them). As cutOff has it.
+    [[nodiscard]] std::optional<web::ElementRect> clipOf(const web::Node* node, const web::Node* root) const {
+        using web::Position;
+        if (!styles_) return std::nullopt;
+        const web::ComputedStyle* s = styles_->styleOf(node);
+        Position by = s ? s->position : Position::Static;
+        std::optional<web::ElementRect> left;
+        for (const web::Node* n = node == root ? nullptr : node->parent ? node->parent : node->shadow_host; n; n = n->parent ? n->parent : n->shadow_host) {
+            const web::ComputedStyle* a = n->isElement() ? styles_->styleOf(n) : nullptr;
+            const bool last = n == root;
+            if (a) {
+                const bool transformed = a->linearlyTransformed() || a->transform_list;
+                const bool past = !transformed && (by == Position::Fixed || (by == Position::Absolute && a->position == Position::Static));
+                if (!past) {
+                    by = a->position;
+                    if (a->overflow_clip && !n->isHtml("body") && !n->isHtml("html"))
+                        if (const web::ElementBox* b = boxOf(n)) {
+                            const web::Shift to = pinShift(b->pin);
+                            const float x = b->x + to.x, y = b->y + to.y;
+                            if (!left) {
+                                left = web::ElementRect{x, y, b->w, b->h};
+                            } else {   // (nothing in both: a box of less than no size)
+                                const float r = std::min(left->x + left->w, x + b->w), d = std::min(left->y + left->h, y + b->h);
+                                left->x = std::max(left->x, x);
+                                left->y = std::max(left->y, y);
+                                left->w = r - left->x;
+                                left->h = d - left->y;
+                            }
+                        }
+                }
+            }
+            if (last) break;
+        }
+        return left;
     }
 
     // Where in a field's text a click at this x falls: the nearest character boundary.
@@ -4813,6 +4858,8 @@ private:
         shown_changed_ = false;
         content_as_laid_out_ = true;
         ++layout_gen_;
+        // (What it observes looked at again: when the loop next comes round.)
+        if (page_->script && page_->script->laidOut()) XApplication::wakeIn(0);
         keepScrolled();
         computed_cache_.clear();
         computed_values_.clear();
@@ -6100,6 +6147,11 @@ private:
     mutable std::vector<std::pair<const web::PaintOp*, web::Matrix>> group_shapes_;  // the clip-path groups it's in (not the outermost)
     web::Matrix group_m_;            // screen coordinates to its canvas
     uint64_t layout_gen_ = 0;
+    // boxOf's: where each element's box is among the layout's, and of which that was.
+    mutable std::unordered_map<const web::Node*, size_t> box_at_;
+    mutable uint64_t box_at_gen_ = 0;
+    mutable const web::ElementBox* box_at_of_ = nullptr;
+    mutable size_t box_at_size_ = 0;
     // Find on the page: what's looked for (folded), each match's pieces in their runs (in the
     // order of the ops), which match is current, and the layout they were found in.
     struct SelPiece { size_t op; float x, w; };
@@ -8408,6 +8460,10 @@ private:
                 return web::ElementRect{b->x + by.x, b->y + by.y, b->w, b->h, b->lx + by.x, b->ly + by.y, b->lw, b->lh};
             }
             return std::nullopt;
+        };
+        host.clip_as_laid_out = [this, raw = page.get()](const web::Node* n, const web::Node* root) -> std::optional<web::ElementRect> {
+            if (node_->page() != raw || !raw->script || raw->script->inFrame(n)) return std::nullopt;
+            return node_->clipOf(n, root);
         };
         host.text_rects = [this, raw = page.get()](const web::Node* n) {
             if (raw->script && raw->script->inFrame(n)) {

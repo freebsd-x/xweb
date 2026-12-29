@@ -74,6 +74,10 @@ public:
         // (IntersectionObserver's checks, as a browser's come after a frame's layout).
         // Unset: as `rect`.
         std::function<std::optional<ElementRect>(const Node*)> rect_as_laid_out;
+        // By that layout too: what's left to see of anything there is in the boxes that cut
+        // off what they've no room for, from the element out to `root` (that one too; null:
+        // all but the window). None: nothing cuts it. Unset: never asked.
+        std::function<std::optional<ElementRect>(const Node*, const Node* root)> clip_as_laid_out;
         // A text node's boxes, a line's worth each, on the page (for a Range over it).
         std::function<std::vector<ElementRect>(const Node* text)> text_rects;
         // What's selected of the page's text: from where to where (text nodes, and bytes in
@@ -333,6 +337,9 @@ public:
     // (history.scrollRestoration = "manual").
     bool traversed(size_t entry);
     void scrolled();
+    // Laid out anew: what's observed (ResizeObserver, IntersectionObserver) is looked at
+    // again, as a task. False: there's none, and nothing to come round for.
+    bool laidOut();
     // The window covers the screen now, or no longer does (its asking, or the user's Esc).
     void fullScreenChanged(bool on);
     void pointerLockChanged(bool on);

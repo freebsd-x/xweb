@@ -742,6 +742,76 @@ void PageScript::Impl::installElement() {
         rt.put(o, u"bottom", Value::number(r.y - sy + r.h), js::kDefaultFlags);
         return Value::object(o);
     });
+    // __xwebObserving(look): what to call after a layout. __xwebObserving(bool): whether to.
+    method(rt.global(), u"__xwebObserving", 1, [self](Runtime& rt, const Value&, Args a) {
+        self->looking = false;
+        if (rt.isCallable(arg(a, 0))) self->look_again = arg(a, 0);
+        else self->observing = rt.toBoolean(arg(a, 0));
+        return Value::undefined();
+    });
+    const auto asLaidOut = [self](const Node* n) -> std::optional<ElementRect> {
+        const auto& get = self->host.rect_as_laid_out ? self->host.rect_as_laid_out : self->host.rect;
+        return get ? get(n) : std::nullopt;
+    };
+    // __xwebSizeAsLaidOut(element, w, h): [width, height] of its border box by the last
+    // layout, transforms aside; null if that's what it was.
+    method(rt.global(), u"__xwebSizeAsLaidOut", 3, [self, asLaidOut](Runtime& rt, const Value&, Args a) {
+        const Node* n = arg(a, 0).isObject() ? self->node(arg(a, 0)) : nullptr;
+        if (!n || !n->isElement()) return Value::null();
+        const ElementRect r = asLaidOut(n).value_or(ElementRect{});
+        const double w = r.lw < 0 ? r.w : r.lw, h = r.lw < 0 ? r.h : r.lh;
+        if (w == rt.toNumber(arg(a, 1)) && h == rt.toNumber(arg(a, 2))) return Value::null();
+        return Value::object(rt.newArray({Value::number(w), Value::number(h)}));
+    });
+    // __xwebCrossing(element, root element or null, whole, margins: top, right, bottom, left, then
+    // which of those are of a hundred): how much of it's in view by the last layout, 0 to 1,
+    // or -1: it isn't. `whole`: [that, and in the viewport what of it is seen, and the root's
+    // box], each x, y, width, height.
+    method(rt.global(), u"__xwebCrossing", 3, [self, asLaidOut](Runtime& rt, const Value&, Args a) {
+        const Node* n = arg(a, 0).isObject() ? self->node(arg(a, 0)) : nullptr;
+        const Node* root = arg(a, 1).isObject() ? self->node(arg(a, 1)) : nullptr;
+        if (root && !root->isElement()) root = nullptr;
+        struct Sides { double l = 0, t = 0, r = 0, b = 0; };
+        const auto sides = [](const ElementRect& r) { return Sides{r.x, r.y, static_cast<double>(r.x) + r.w, static_cast<double>(r.y) + r.h}; };
+        Sides view, seen;
+        double ratio = -1;
+        std::optional<ElementRect> at = n && n->isElement() ? asLaidOut(n) : std::nullopt;
+        const auto [sx, sy] = n ? self->scrolledAt(n) : ScrolledTo{};
+        if (root) {
+            if (const auto r = asLaidOut(root)) view = sides(*r);
+            else at.reset();
+            if (at && !isOrHolds(root, n)) at.reset();   // (never seen in what it isn't in)
+        } else {
+            view = {sx, sy, sx + self->host.viewport_w, sy + self->host.viewport_h};
+        }
+        const double w = view.r - view.l, h = view.b - view.t;
+        const auto margin = [&](size_t i, double of) {
+            const double v = a.size() > 3 + i ? rt.toNumber(a[3 + i]) : 0;
+            return a.size() > 7 + i && rt.toBoolean(a[7 + i]) ? v * of / 100 : v;
+        };
+        view = {view.l - margin(3, w), view.t - margin(0, h), view.r + margin(1, w), view.b + margin(2, h)};
+        if (at) {
+            const Sides box = sides(*at);
+            seen = box;
+            const auto cut = [&](const Sides& by) {
+                seen = {std::max(seen.l, by.l), std::max(seen.t, by.t), std::min(seen.r, by.r), std::min(seen.b, by.b)};
+            };
+            cut(view);
+            // (Touching counts: a mark of no size at the end of a list is how pages know it's reached.)
+            if (seen.r >= seen.l && seen.b >= seen.t && self->host.clip_as_laid_out)
+                if (const auto c = self->host.clip_as_laid_out(n, root)) cut(sides(*c));
+            if (seen.r >= seen.l && seen.b >= seen.t) {
+                const double area = (box.r - box.l) * (box.b - box.t);
+                ratio = area > 0 ? std::clamp((seen.r - seen.l) * (seen.b - seen.t) / area, 0.0, 1.0) : 1;
+            }
+        }
+        if (!rt.toBoolean(arg(a, 2))) return Value::number(ratio);
+        if (ratio < 0) seen = {sx, sy, sx, sy};
+        std::vector<Value> out{Value::number(ratio)};
+        for (const Sides& s : {seen, view})
+            for (const double v : {s.l - sx, s.t - sy, s.r - s.l, s.b - s.t}) out.push_back(Value::number(v));
+        return Value::object(rt.newArray(std::move(out)));
+    });
     // __xwebTextRects(text node): its boxes as [x, y, width, height], in the viewport.
     method(rt.global(), u"__xwebTextRects", 1, [self](Runtime& rt, const Value&, Args a) {
         std::vector<Value> out;
@@ -3466,6 +3536,13 @@ void PageScript::cameraSays(const std::string& what, uint32_t width, uint32_t he
 void PageScript::scrolled() {
     Impl& s = *impl_;
     s.fire(s.doc.root(), u"scroll", true, false);   // (at the document, and up to the window)
+}
+
+bool PageScript::laidOut() {
+    Impl& s = *impl_;
+    if (!s.observing || !s.rt.isCallable(s.look_again)) return false;
+    if (!std::exchange(s.looking, true)) s.tasks.push_back({s.look_again, s.now()});
+    return true;
 }
 
 std::shared_ptr<MediaSourceStreams> PageScript::mediaSourceOf(const Node* element) const {
