@@ -3213,10 +3213,11 @@ Value Interpreter::evalNode(Node* n, Env* env, bool strict) {
                 return rt_.get(superObject(env), memberKey(n, env, strict), thisValue(env));
             }
             const Value base = eval(n->a, env, strict);
+            if (cut_) return Value::undefined();
             // Reading from it is what may fail here; its program too, as evaluating the
             // base may have run another's (a getter, a proxy's trap).
             here(n);
-            if ((n->flags & kOptional) && base.isNullish()) throw ShortCircuit{};
+            if ((n->flags & kOptional) && base.isNullish()) return cutShort();
             // An array's element by a number: not by the number's text, made and read back.
             if ((n->flags & kComputed) && base.isObject() && base.asObject()->cls == ObjectClass::Array) {
                 const Value k = eval(n->b, env, strict);
@@ -3233,11 +3234,9 @@ Value Interpreter::evalNode(Node* n, Env* env, bool strict) {
             return rt_.get(base, memberKey(n, env, strict));
         }
         case N::OptionalChain: {
-            try {
-                return eval(n->a, env, strict);
-            } catch (const ShortCircuit&) {
-                return Value::undefined();
-            }
+            Value v = eval(n->a, env, strict);
+            cut_ = false;   // (as far as it goes: v is undefined then)
+            return v;
         }
         case N::Call:
             here(n);
@@ -3649,20 +3648,20 @@ Value Interpreter::evalCall(Node* n, Env* env, bool strict) {
             fn = rt_.get(superObject(env), memberKey(callee, env, strict), this_value);
         } else {
             this_value = eval(callee->a, env, strict);
+            if (cut_) return Value::undefined();
             here(callee);   // (evaluating it may have run another program)
-            if ((callee->flags & kOptional) && this_value.isNullish()) throw ShortCircuit{};
+            if ((callee->flags & kOptional) && this_value.isNullish()) return cutShort();
             fn = rt_.get(this_value, memberKey(callee, env, strict));
         }
     } else if (callee->kind == N::OptionalChain && callee->a->kind == N::Member && !(callee->flags & kParenthesized)) {
-        try {
-            Node* m = callee->a;
-            this_value = eval(m->a, env, strict);
-            here(m);
-            if ((m->flags & kOptional) && this_value.isNullish()) throw ShortCircuit{};
-            fn = rt_.get(this_value, memberKey(m, env, strict));
-        } catch (const ShortCircuit&) {
+        Node* m = callee->a;
+        this_value = eval(m->a, env, strict);
+        if (cut_ || ((m->flags & kOptional) && this_value.isNullish())) {
+            cut_ = false;
             return Value::undefined();
         }
+        here(m);
+        fn = rt_.get(this_value, memberKey(m, env, strict));
     } else if (callee->kind == N::Identifier && !(callee->flags & kParenthesized) && cachedBinding(env, callee)) {
         fn = eval(callee, env, strict);   // where it was last time: no with statement's
     } else if (callee->kind == N::Identifier && !(callee->flags & kParenthesized)) {
@@ -3677,7 +3676,8 @@ Value Interpreter::evalCall(Node* n, Env* env, bool strict) {
     } else {
         fn = eval(callee, env, strict);
     }
-    if ((n->flags & kOptional) && fn.isNullish()) throw ShortCircuit{};
+    if (cut_) return Value::undefined();
+    if ((n->flags & kOptional) && fn.isNullish()) return cutShort();
     const std::vector<Value> args = evalArgs(n->kids, env, strict);
     // eval(...) by that name, meaning the real eval: code in this very scope.
     if (callee->kind == N::Identifier && callee->str == u"eval" && fn.isObject() && fn.asObject() == rt_.eval_function) {
@@ -3720,12 +3720,10 @@ Value Interpreter::evalUnary(Node* n, Env* env, bool strict) {
                 if (t->a->kind == N::Super) rt_.throwError("ReferenceError", "can't delete a super property");
                 // In a chain the base can short-circuit too (delete a?.b.c with a nullish):
                 // then nothing is deleted, and that's true. (Uncaught, it ended the browser.)
-                Value base;
-                try {
-                    base = eval(t->a, env, strict);
-                } catch (const ShortCircuit&) {
-                    if (t != n->a) return Value::boolean(true);
-                    throw;
+                const Value base = eval(t->a, env, strict);
+                if (cut_) {
+                    cut_ = false;
+                    return Value::boolean(true);
                 }
                 if ((t->flags & kOptional) && base.isNullish()) return Value::boolean(true);
                 const PropertyKey key = memberKey(t, env, strict);

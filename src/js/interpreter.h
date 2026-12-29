@@ -55,8 +55,6 @@ struct Completion {
     const std::u16string* label = nullptr;
 };
 
-struct ShortCircuit {};   // an optional chain's nullish link
-
 struct VmCode;
 VmCode* vmCodeForSlow(FunctionInfo* info);   // compiled for the VM, or null (vm.cc)
 inline VmCode* vmCodeFor(FunctionInfo* info) {
@@ -563,6 +561,14 @@ private:
     Value binaryOpSlow(Op op, const Value& l, const Value& r);
 
     Runtime& rt_;
+    // An optional chain's link was nullish: what's left of the chain is stepped out of, to the
+    // chain itself, which is undefined. Set and cleared with no other code run between. (Thrown,
+    // it cost 60 microseconds each: 6,000 of them as bbc.com opened.)
+    bool cut_ = false;
+    Value cutShort() noexcept {
+        cut_ = true;
+        return Value::undefined();
+    }
     const std::shared_ptr<Program>& prog_;
     bool owns_scopes_ = false;
     size_t owned_base_ = 0;   // where this call's own scopes start in rt_.owned_stack

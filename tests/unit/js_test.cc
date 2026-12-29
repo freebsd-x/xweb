@@ -2480,3 +2480,20 @@ TEST(Js, ArraysThatArentPlain) {
     EXPECT_EQ(run(src), "2 7 2 {\"0\":\"d\",\"2\":\"b\",\"3\":\"a\",\"length\":4} {\"0\":\"c\",\"1\":\"b\",\"2\":\"a\",\"length\":3} 3,2,1 "
                         "TypeError TypeError 0 3,3,3,3,3 1,0,0 1,2,9 {\"0\":1,\"1\":1,\"length\":2} TypeError 0,5,3 4,g,4 4 3,2,1 6,6,6");
 }
+
+// An optional chain cut short, in each place it can be, by the VM and by walking the tree
+// (which code with a `with` is run by): what's after it is as ever.
+TEST(Js, OptionalChainsCutShort) {
+    const std::string body = R"JS(var out = [], calls = 0, n = null, u, f = function () { calls++; return null; }, o = { b: { c: 1, m: function (x) { return this.c + (x || 0); } }, f: f };
+        out.push(n?.a, n?.a.b.c, n?.a(f()), n?.[f()], n?.a.b(f()).c[f()], u?.(f()), calls);
+        out.push(o?.b.c, o.x?.y(f()).z, o.b.m?.(o.b.x?.q.w), o?.b.m(n?.z), (o?.b).m(1), o.f()?.x.y, calls);
+        out.push([n?.a.b, 5, o?.b.c].join(), (n?.a.b ?? 'd') + o.b.m(2), typeof n?.a.b(), delete n?.a.b, delete o?.b.zz, `${n?.q.r}`);
+        var e = ''; try { (n?.a).b; } catch (x) { e = x.name; } try { o.b?.c.d.e; } catch (x) { e += x.name; } try { o?.b.nope(n?.a.b); } catch (x) { e += x.name; } out.push(e);
+        for (var i = 0; i < 3; i++) out.push(n?.a.b.c === undefined ? i : 'x', o.b.m(i));
+        out.push((function (a, b) { return arguments.length + ':' + a + b; })(n?.a.b, 1));
+        return out.map(String).join(' ');)JS";
+    const std::string want = "undefined undefined undefined undefined undefined undefined 0 1 undefined 1 1 2 undefined 1 ,5,1 d3 undefined true true undefined "
+                             "TypeErrorTypeErrorTypeError 0 1 1 2 2 3 2:undefined1";
+    EXPECT_EQ(run("(function () {" + body + "})()"), want);
+    EXPECT_EQ(run("(function () { with ({}) {" + body + "} })()"), want);
+}
