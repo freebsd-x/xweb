@@ -64,6 +64,7 @@
 #include "shared/ime_text.h"
 #include "shared/site_storage.h"
 #include "shared/web_socket_stream.h"
+#include "xserver/fetch_policy.h"
 #include "xrender/font_manager.h"
 #include FT_SIZES_H
 #include "xweb/picture.h"
@@ -7950,7 +7951,7 @@ private:
     // entry for Back (push) or this one's address. Only within its own origin, as browsers
     // allow it: a page can't make the field show another site.
     void sameDocument(const std::string& url, bool push, size_t entry, float scroll) {
-        if (index_ >= history_.size() || url.size() > 8192) return;
+        if (index_ >= history_.size() || url.size() >= fbx::xserver::fetch_policy::kWebMaxUrl) return;
         const std::string& at = history_[index_].url;
         if (url == at && !push) return;
         if (webOrigin(url) != webOrigin(at) || webOrigin(url) == "null") {
