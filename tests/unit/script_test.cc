@@ -1406,6 +1406,21 @@ TEST(Script, RemovedElementsLetGo) {
         EXPECT_NE(p.console.find(want), std::string::npos) << want << p.console;
 }
 
+// A canvas is a few objects and a lot of pixels: those count for when to look what's left over.
+TEST(Script, RemovedCanvasesPixelsLetGo) {
+    Page p(R"(<body><button id=go>go</button><script>
+          const refs = [];
+          for (let i = 0; i < 80; i++) (() => {
+            const c = document.createElement('canvas'); c.width = c.height = 256;
+            c.getContext('2d').fillRect(0, 0, 9, 9); document.body.append(c); c.remove(); refs.push(new WeakRef(c));
+          })();
+          document.getElementById('go').onclick = () => console.log('left', refs.filter(r => r.deref()).length);
+        </script>)");
+    p.collected();
+    (void)p.script->click(p.byId("go"), 1, 1);
+    EXPECT_NE(p.console.find("log:left 0\n"), std::string::npos) << p.console;
+}
+
 TEST(Script, RestFreesWhatsLeftOver) {
     Page p(R"(<body><p id=x></p><script>
         const kept = [];

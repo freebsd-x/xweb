@@ -967,6 +967,7 @@ public:
     // a few MB an ArrayBuffer, had piled up to a GB before the cells had doubled.)
     void noteExternal(size_t bytes) noexcept { external_since_gc_ += bytes; }
     static constexpr size_t kExternalGrowth = 64u << 20;
+    [[nodiscard]] size_t externalSinceGc() const noexcept { return external_since_gc_; }
     // While one lives, no collection runs mid-script: a built-in that keeps values in
     // its own heap buffers while calling back into JavaScript holds one.
     struct NoGc {

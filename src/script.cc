@@ -3509,7 +3509,7 @@ std::optional<double> PageScript::rest(double quiet_ms) {
     static const bool never = std::getenv("XWEB_NO_REST") != nullptr;   // (for comparing)
     Impl& s = *impl_;
     const size_t live = s.rt.liveAfterGc();
-    if (never || s.parsing || s.load_waits || s.rt.heapSize() < live + std::max(kGrowth, live / 2)) return std::nullopt;
+    if (never || s.parsing || s.load_waits || (s.rt.heapSize() < live + std::max(kGrowth, live / 2) && s.rt.externalSinceGc() < js::Runtime::kExternalGrowth / 4)) return std::nullopt;
     const double now = s.now();
     if (s.rest_at < 0) s.rest_at = now + kAfterLoad;
     if (const double wait = std::max(s.rest_at - now, kQuiet - quiet_ms); wait > 0) return wait;

@@ -229,6 +229,7 @@ PageScript::Impl::CanvasSurface& PageScript::Impl::surfaceOf(Node* canvas) {
         slot = std::make_unique<CanvasSurface>();
         const auto [w, h] = sizeOf(canvas);
         slot->pixels = std::make_unique<Canvas>(std::max(1u, w), std::max(1u, h));
+        rt.noteExternal(size_t{4} * std::max(1u, w) * std::max(1u, h));
     }
     return *slot;
 }
