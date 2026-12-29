@@ -3046,8 +3046,41 @@ public:
     }
 
     // A scrolling box's bars: a thumb over its right and its bottom edge, if there's more of it.
+    // Under the pointer or held it's wider, as every window's (GrowingBar). Only the thumb is
+    // the bar's: beside it, what's in the page there (a dialog's ✕) can be pressed.
+    struct BarDrag { const web::Node* box = nullptr; bool down = true; float from = 0, was = 0; };
+    struct BoxBar { const web::Node* box = nullptr; bool down = true; GrowingBar bar; };
+    static constexpr float kBarGrab = RenderScrollView::kBarZone;
+    [[nodiscard]] bool overBar(Offset at) const noexcept override { return !openPopup() && barAt(at.x_ / g_zoom, at.y_ / g_zoom).has_value(); }
+    void pointAtBar(const Offset* at) noexcept override {
+        const auto on = at ? barAt(at->x_ / g_zoom, at->y_ / g_zoom) : std::nullopt;
+        bool other = false;
+        for (BoxBar& b : box_bars_) {
+            const bool is = on && b.box == on->box && b.down == on->down;
+            if (std::exchange(b.bar.pointed, is) != is) other = true;
+        }
+        if (on && !look(on->box, on->down)) { box_bars_.push_back({on->box, on->down, {.pointed = true}}); other = true; }
+        if (other) growBars(shared_from_this());
+    }
+    void holdBar(const BarDrag& d, bool held) {
+        for (BoxBar& b : box_bars_) if (b.box == d.box && b.down == d.down) b.bar.held = held;
+        if (held && !look(d.box, d.down)) box_bars_.push_back({d.box, d.down, {.held = true}});
+        growBars(shared_from_this());
+    }
+    bool growBarsBy(float ms) noexcept override {
+        bool more = false;
+        for (BoxBar& b : box_bars_) if (b.bar.grow(ms)) more = true;
+        std::erase_if(box_bars_, [](const BoxBar& b) { return !b.bar.pointed && !b.bar.held && b.bar.wide <= 0; });
+        return more;
+    }
+    // (The box's node is only compared: it may be gone.)
+    [[nodiscard]] const GrowingBar* look(const web::Node* box, bool down) const {
+        for (const BoxBar& b : box_bars_) if (b.box == box && b.down == down) return &b.bar;
+        return nullptr;
+    }
+    std::vector<BoxBar> box_bars_;                               // those that aren't thin
     static constexpr float kBar = 8, kBarMargin = 2;
-    [[nodiscard]] std::optional<web::ElementRect> thumbOf(int pin, bool down) const {
+    [[nodiscard]] std::optional<web::ElementRect> thumbOf(int pin, bool down, float across = kBar) const {
         const web::Pin& p = *pinAt(pin);
         const auto now = p.scroller ? scrolledBox(p.scroller) : std::nullopt;
         if (!now || !(down ? p.down && p.maxTop() > 0 : p.across && p.maxLeft() > 0)) return std::nullopt;
@@ -3056,8 +3089,8 @@ public:
         const float thumb = std::clamp(length * length / all, 20.0f, length);
         const float along = (length - thumb) * (down ? now->at.y / p.maxTop() : now->at.x / p.maxLeft());
         const web::Shift by = pinShift(p.parent);
-        return down ? web::ElementRect{p.x + p.w - kBar + by.x, p.y + along + by.y, kBar, thumb}
-                    : web::ElementRect{p.x + along + by.x, p.y + p.h - kBar + by.y, thumb, kBar};
+        return down ? web::ElementRect{p.x + p.w - across + by.x, p.y + along + by.y, across, thumb}
+                    : web::ElementRect{p.x + along + by.x, p.y + p.h - across + by.y, thumb, across};
     }
     // After which op each one's are drawn: the last of what's in it.
     [[nodiscard]] std::vector<std::pair<size_t, int>> scrollBarsAt() const {
@@ -3082,18 +3115,22 @@ public:
     }
     void drawScrollBars(fbx::xrender::DisplayList& dl, int pin, Offset page_at) {
         for (const bool down : {true, false})
-            if (const auto t = thumbOf(pin, down)) {
-                const web::Color c{110, 110, 110, 150};
-                if (down) fill(dl, t->x + page_at.x_, t->y + kBarMargin + page_at.y_, kBar - kBarMargin, t->h - 2 * kBarMargin, c, (kBar - kBarMargin) / 2);
-                else fill(dl, t->x + kBarMargin + page_at.x_, t->y + page_at.y_, t->w - 2 * kBarMargin, kBar - kBarMargin, c, (kBar - kBarMargin) / 2);
+        {
+            const GrowingBar* const it = look(pinAt(pin)->scroller, down);
+            const GrowingBar bar = it ? *it : GrowingBar{};
+            const float thick = bar.width();
+            if (const auto t = thumbOf(pin, down, thick + kBarMargin)) {
+                const web::Color c{110, 110, 110, static_cast<uint8_t>(bar.held ? 215 : 150 + 35 * bar.wide)};
+                if (down) fill(dl, t->x + page_at.x_, t->y + kBarMargin + page_at.y_, thick, t->h - 2 * kBarMargin, c, thick / 2);
+                else fill(dl, t->x + kBarMargin + page_at.x_, t->y + page_at.y_, t->w - 2 * kBarMargin, thick, c, thick / 2);
             }
+        }
     }
     // The bar pressed at a point, and moved with the pointer from there.
-    struct BarDrag { const web::Node* box = nullptr; bool down = true; float from = 0, was = 0; };
     [[nodiscard]] std::optional<BarDrag> barAt(float x, float y) const {
         for (const int id : scrollers())
             for (const bool down : {true, false})
-                if (const auto t = thumbOf(id, down); t && x >= t->x && x < t->x + t->w && y >= t->y && y < t->y + t->h) {
+                if (const auto t = thumbOf(id, down, kBarGrab); t && x >= t->x && x < t->x + t->w && y >= t->y && y < t->y + t->h) {
                     // (Not one that's covered, or scrolled out of the box it's in.)
                     const web::Node* const box = pinAt(id)->scroller;
                     const web::Node* over = deepestAt(x, y);
@@ -9875,6 +9912,7 @@ public:
         if (bar_drag_.box) {
             if (event.type_ == InputEventType::MouseMove) node_->dragBar(bar_drag_, x, y);
             else if (event.type_ == InputEventType::MouseButton && event.char_value_ == 0) {
+                node_->holdBar(bar_drag_, false);
                 bar_drag_ = {};
                 node_->letGoOfBar();
             }
@@ -9883,6 +9921,7 @@ public:
         if (event.type_ == InputEventType::MouseButton && event.char_value_ != 0 && (event.modifiers_ >> 16) != 274 && page && !node_->openPopup())
             if (const auto bar = node_->barAt(x, y)) {
                 bar_drag_ = *bar;
+                node_->holdBar(bar_drag_, true);
                 XApplication::capturePointerBeyond(shared_from_this());
                 return true;
             }
