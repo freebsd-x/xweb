@@ -5351,7 +5351,8 @@ private:
             return std::make_shared<web::Raster>(web::Raster{img->width, img->height, img->shownPixels()});
         };
         const web::SvgTextResolver& texts = svgTexts();
-        return web::renderSvg(*node, pw, ph, styles, color, nullptr, &external, &pictures, &texts);
+        return web::renderSvg(*node, pw, ph, styles, color, nullptr, &external, &pictures, &texts,
+                              op.w > 0 ? static_cast<float>(pw) / op.w : 1);
     }
 
     // A <canvas>'s pixels as its scripts left them: a new image (a new texture) each

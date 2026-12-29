@@ -175,6 +175,7 @@ struct State {
     float stroke_width = 1, miter = 4, dash_offset = 0, fill_opacity = 1, stroke_opacity = 1;
     bool even_odd = false, hidden = false;
     uint8_t cap = 0, join = 0;
+    bool stroke_first = false, non_scaling = false;   // paint-order; vector-effect (its own alone)
     std::shared_ptr<const std::vector<float>> dashes;
     Color color{0, 0, 0, 255};
     float vp_w = 0, vp_h = 0;   // the nearest viewport, for percentages
@@ -190,6 +191,7 @@ public:
     const SvgUseResolver* external_ = nullptr;
     const SvgImageResolver* images_ = nullptr;
     const SvgTextResolver* texts_ = nullptr;
+    float pixel_ = 1;   // the canvas's pixels to one of the page's
     Renderer(const Node& root, Canvas& canvas, const StyledDocument* styles) : canvas_(canvas), styles_(styles) {
         const Node* top = &root;
         while (top->parent) top = top->parent;
@@ -579,6 +581,8 @@ private:
         if (set & kSetFillRule) s.even_odd = st->fill_evenodd;
         if (set & kSetLinecap) s.cap = st->stroke_linecap;
         if (set & kSetLinejoin) s.join = st->stroke_linejoin;
+        if (set & kSetPaintOrder) s.stroke_first = st->stroke_first;
+        s.non_scaling = st->non_scaling_stroke;
         if (set & kSetDash) s.dashes = st->stroke_dasharray;
         if (set & kSetVisibility) s.hidden = st->hidden;
     }
@@ -603,6 +607,8 @@ private:
         paint("stroke", s.stroke);
         if (auto w = lengthAttr(n, "stroke-width", 100)) s.stroke_width = std::max(0.0f, *w);
         if (const std::string* v = n->attr("fill-rule")) s.even_odd = *v == "evenodd";
+        const std::string* effect = n->attr("vector-effect");
+        s.non_scaling = effect && *effect == "non-scaling-stroke";
     }
 
     float elementOpacity(const Node* n) const {
@@ -1226,6 +1232,7 @@ private:
             for (const Point& p : pts) out.push_back(s.m.apply(p));
             return out;
         };
+        if (s.stroke_first) drawLine(shape, s, into, opacity);
         if (shape.fillable) {
             if (auto paint = paintFor(s.fill, s, shape, s.fill_opacity * opacity)) {
                 Contours c;
@@ -1234,11 +1241,39 @@ private:
                 into.fill(c, s.even_odd, *paint);
             }
         }
+        if (!s.stroke_first) drawLine(shape, s, into, opacity);
+    }
+
+    void drawLine(const Shape& shape, const State& s, Canvas& into, float opacity) const {
+        const auto toCanvas = [&](const std::vector<Point>& pts) {
+            std::vector<Point> out;
+            out.reserve(pts.size());
+            for (const Point& p : pts) out.push_back(s.m.apply(p));
+            return out;
+        };
         if (s.stroke_width > 0) {
             if (auto paint = paintFor(s.stroke, s, shape, s.stroke_opacity * opacity)) {
                 StrokeStyle style{s.stroke_width, s.cap, s.join, s.miter};
                 Contours c;
                 const float scale = s.m.scale();
+                // Drawn where it lands, as wide as it says there (a chart stretched to its box:
+                // its line was as much thicker one way as the other).
+                if (s.non_scaling) {
+                    style.width *= pixel_;
+                    std::vector<float> dashes = s.dashes ? *s.dashes : std::vector<float>{};
+                    for (float& d : dashes) d *= pixel_;
+                    for (const auto& [pts, closed] : shape.contours) {
+                        const std::vector<Point> there = toCanvas(pts);
+                        std::vector<std::vector<Point>> pieces;
+                        if (!dashes.empty()) pieces = dashed(there, closed, dashes, s.dash_offset * pixel_);
+                        const bool whole = pieces.empty();
+                        if (whole) pieces.push_back(there);
+                        for (const auto& piece : pieces)
+                            for (auto& poly : strokeOutline(piece, whole && closed, style, 1)) c.push_back(std::move(poly));
+                    }
+                    into.fill(c, false, *paint);
+                    return;
+                }
                 for (const auto& [pts, closed] : shape.contours) {
                     std::vector<std::vector<Point>> pieces;
                     if (s.dashes && !s.dashes->empty()) pieces = dashed(pts, closed, *s.dashes, s.dash_offset);
@@ -1361,7 +1396,7 @@ const Node* findSvgRoot(const Document& doc) {
 }
 
 Raster renderSvg(const Node& svg, uint32_t width, uint32_t height, const StyledDocument* styles, Color color, const SvgSize* natural,
-                 const SvgUseResolver* external, const SvgImageResolver* images, const SvgTextResolver* texts) {
+                 const SvgUseResolver* external, const SvgImageResolver* images, const SvgTextResolver* texts, float pixel_ratio) {
     if (width == 0 || height == 0 || width > kMaxRasterSide || height > kMaxRasterSide ||
         static_cast<uint64_t>(width) * height > kMaxRasterPixels)
         return {};
@@ -1370,6 +1405,7 @@ Raster renderSvg(const Node& svg, uint32_t width, uint32_t height, const StyledD
     r.external_ = external;
     r.images_ = images;
     r.texts_ = texts;
+    r.pixel_ = natural && natural->width && *natural->width > 0 ? static_cast<float>(width) / *natural->width : pixel_ratio;
     r.drawRoot(svg, static_cast<float>(width), static_cast<float>(height), color, natural);
     return canvas.toRaster();
 }

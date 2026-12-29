@@ -4529,7 +4529,7 @@ private:
             static constexpr const char* kPresentation[] = {
                 "fill", "stroke", "stroke-width", "fill-opacity", "stroke-opacity", "fill-rule", "stroke-linecap",
                 "stroke-linejoin", "stroke-miterlimit", "stroke-dasharray", "stroke-dashoffset", "stop-color",
-                "stop-opacity", "opacity", "color", "display", "visibility", "clip-path"};
+                "stop-opacity", "opacity", "color", "display", "visibility", "clip-path", "vector-effect", "paint-order"};
             for (const char* name : kPresentation) {
                 const std::string* v = el->attr(name);
                 if (!v || v->find_first_of(";{}") != std::string::npos) continue;
@@ -5499,6 +5499,8 @@ private:
         else if (p == "fill-rule") to.fill_evenodd = from.fill_evenodd;
         else if (p == "stroke-linecap") to.stroke_linecap = from.stroke_linecap;
         else if (p == "stroke-linejoin") to.stroke_linejoin = from.stroke_linejoin;
+        else if (p == "paint-order") to.stroke_first = from.stroke_first;
+        else if (p == "vector-effect") to.non_scaling_stroke = from.non_scaling_stroke;
         else return false;
         return true;
     }
@@ -6265,6 +6267,17 @@ private:
         if (p == "fill-rule") { s.fill_evenodd = kw == "evenodd"; s.svg_set |= kSetFillRule; return; }
         if (p == "stroke-linecap") { s.stroke_linecap = kw == "round" ? 1 : kw == "square" ? 2 : 0; s.svg_set |= kSetLinecap; return; }
         if (p == "stroke-linejoin") { s.stroke_linejoin = kw == "round" ? 1 : kw == "bevel" ? 2 : 0; s.svg_set |= kSetLinejoin; return; }
+        if (p == "vector-effect") { s.non_scaling_stroke = kw == "non-scaling-stroke"; return; }
+        if (p == "paint-order") {
+            // (Those not named come after, in their usual order: under the fill only when it's said first.)
+            for (const css::Token& t : v)
+                if (t.type == TokenType::Ident && t.text != "markers") {
+                    s.stroke_first = lower(t.text) == "stroke";
+                    s.svg_set |= kSetPaintOrder;
+                    break;
+                }
+            return;
+        }
         if (p == "stroke-dasharray") {
             s.svg_set |= kSetDash;
             if (kw == "none") { s.stroke_dasharray = nullptr; return; }
@@ -6980,6 +6993,7 @@ private:
         s.fill_evenodd = parent.fill_evenodd;
         s.stroke_linecap = parent.stroke_linecap;
         s.stroke_linejoin = parent.stroke_linejoin;
+        s.stroke_first = parent.stroke_first;
         s.stroke_dasharray = parent.stroke_dasharray;
     }
 

@@ -773,6 +773,36 @@ TEST(Layout, SvgImageWithOnlyAShapeFillsTheWidth) {
     EXPECT_TRUE(found);
 }
 
+// vector-effect: a line as wide as it says however its drawing is stretched; and paint-order:
+// a line under what's filled, not half over it.
+TEST(Svg, LinesThatArentScaledAndLinesUnderTheFill) {
+    const auto alpha = [](const Raster& r, uint32_t x, uint32_t y) { return r.rgba.at((size_t{y} * r.width + x) * 4 + 3); };
+    const auto line = [](const std::string& more) {
+        return svgOf("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 10' preserveAspectRatio='none'>"
+                     "<path d='M0 5H100' stroke='red' stroke-width='2' " + more + "/></svg>", 100, 100);
+    };
+    const Raster scaled = line(""), same = line("vector-effect='non-scaling-stroke'"), css = line("style='vector-effect: non-scaling-stroke'");
+    EXPECT_EQ(alpha(scaled, 50, 56), 255);
+    for (const Raster* r : {&same, &css}) {
+        EXPECT_EQ(alpha(*r, 50, 50), 255);
+        EXPECT_EQ(alpha(*r, 50, 49), 255);
+        EXPECT_EQ(alpha(*r, 50, 52), 0);
+        EXPECT_EQ(alpha(*r, 50, 47), 0);
+    }
+    const Raster dashes = line("stroke-dasharray='10 10' vector-effect='non-scaling-stroke'");
+    EXPECT_EQ(alpha(dashes, 5, 50), 255);
+    EXPECT_EQ(alpha(dashes, 15, 50), 0);
+    const auto box = [](const std::string& order) {
+        return svgOf("<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><g " + order +
+                     "><rect x='5' y='5' width='10' height='10' fill='#00f' stroke='#f00' stroke-width='4'/></g></svg>", 20, 20);
+    };
+    const auto red = [](const Raster& r, uint32_t x, uint32_t y) { return r.rgba.at((size_t{y} * r.width + x) * 4); };
+    EXPECT_EQ(red(box(""), 6, 10), 255);
+    EXPECT_EQ(red(box("paint-order='stroke'"), 6, 10), 0);      // (inherited)
+    EXPECT_EQ(red(box("paint-order='stroke'"), 4, 10), 255);
+    EXPECT_EQ(red(box("style='paint-order: fill stroke'"), 6, 10), 255);
+}
+
 TEST(Fuzz, HostileSvgAndBackgrounds) {
     // None of this may hang, crash or run out of memory.
     std::string deep = "<rect width='1' height='1'/>";

@@ -210,7 +210,7 @@ struct SvgPaint {
 enum SvgSetBits : uint32_t {
     kSetFill = 1, kSetStroke = 2, kSetStrokeWidth = 4, kSetFillOpacity = 8, kSetStrokeOpacity = 16,
     kSetFillRule = 32, kSetLinecap = 64, kSetLinejoin = 128, kSetDash = 256, kSetColor = 512, kSetMiter = 1024,
-    kSetDashOffset = 2048, kSetVisibility = 4096,
+    kSetDashOffset = 2048, kSetVisibility = 4096, kSetPaintOrder = 8192,
 };
 
 // An element's custom properties (--x), in layers: what it set over what it has from
@@ -381,10 +381,14 @@ struct ComputedStyle {
     bool fill_evenodd = false;
     uint8_t stroke_linecap = 0;    // butt, round, square
     uint8_t stroke_linejoin = 0;   // miter, round, bevel
+    bool stroke_first = false;     // paint-order: the line under the fill
     std::shared_ptr<const std::vector<float>> stroke_dasharray;
     // -webkit-text-fill-color, when it isn't currentcolor: what text is filled with.
     bool has_text_fill = false;
     Color text_fill{0, 0, 0, 0};
+
+    // SVG, not inherited: vector-effect, a line as wide on the screen whatever it's scaled by
+    bool non_scaling_stroke = false;
 
     // Not inherited, though underlines reach descendants' text
     Color background{0, 0, 0, 0};

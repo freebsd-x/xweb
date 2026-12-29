@@ -125,7 +125,8 @@ struct SvgTextRun {
 using SvgTextResolver = std::function<std::optional<SvgTextRun>(const std::string& text, const std::string& font, float scale)>;
 [[nodiscard]] Raster renderSvg(const Node& svg, uint32_t width, uint32_t height, const StyledDocument* styles, Color color,
                                const SvgSize* natural = nullptr, const SvgUseResolver* external = nullptr,
-                               const SvgImageResolver* images = nullptr, const SvgTextResolver* texts = nullptr);
+                               const SvgImageResolver* images = nullptr, const SvgTextResolver* texts = nullptr,
+                               float pixel_ratio = 1);
 
 // The first <svg> in a parsed SVG file.
 [[nodiscard]] const Node* findSvgRoot(const Document& doc);
