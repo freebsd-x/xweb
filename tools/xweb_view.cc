@@ -11126,14 +11126,27 @@ void openInChromium(const std::string& url) {
     // A local file goes as its path, which is what the launcher takes for files.
     const std::string target = "chromium:" + (u.scheme == "file" ? percentDecoded(u.path) : url);
     fbx::shared::ShellLaunchRequest req{};
-    if (target.size() >= sizeof(req.file_path_)) {
-        XApplication::setTitle(fbx::xkit::tr("This address is too long to hand to Chromium"));
-        return;
-    }
     std::strncpy(req.app_id_, "com.freebsdx.browser", sizeof(req.app_id_) - 1);
-    std::memcpy(req.file_path_, target.data(), target.size());
+    // One too long for the message goes beside it, in shared memory (as a long path does
+    // from Files): a video's page, or a link with what it was followed from, easily is.
+    // (The shell reads up to 8 KiB of it: core/xshell/src/shell_broadcast.cc.)
+    constexpr size_t kMost = 8192;
+    std::optional<fbx::xserver::UniqueFd> beside;
+    if (target.size() < sizeof(req.file_path_)) {
+        std::memcpy(req.file_path_, target.data(), target.size());
+    } else {
+        const int fd = target.size() < kMost ? shm_open(SHM_ANON, O_RDWR | O_CLOEXEC, 0600) : -1;
+        // (Sized first: a write past a shared memory object's end doesn't grow it.)
+        if (fd < 0 || ::ftruncate(fd, static_cast<off_t>(target.size())) != 0 ||
+            ::pwrite(fd, target.data(), target.size(), 0) != static_cast<ssize_t>(target.size())) {
+            if (fd >= 0) ::close(fd);
+            XApplication::setTitle(fbx::xkit::tr("This address is too long to hand to Chromium"));
+            return;
+        }
+        beside.emplace(fd);
+    }
     g_xbus->Call("com.freebsdx.Shell", static_cast<uint32_t>(fbx::shared::ShellOpcode::LaunchWithFile),
-                 {reinterpret_cast<const uint8_t*>(&req), sizeof(req)}, {});
+                 {reinterpret_cast<const uint8_t*>(&req), sizeof(req)}, {}, std::move(beside));
 }
 
 }  // namespace
