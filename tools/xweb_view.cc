@@ -10287,6 +10287,8 @@ public:
         }
         // Ctrl+wheel: zoom, a step a notch (a touchpad's small moves added up to one).
         if (event.type_ == InputEventType::MouseWheel) {
+            if (event.value_a_ != 0 && event.value_b_ == 0)          // (across, on a touchpad)
+                return !(event.modifiers_ & 2) && wheelToPage(0, event.modifiers_, static_cast<float>(event.value_a_) * 100 / fbx::shared::kWheelNotch / g_zoom);
             if (wheelToPage(static_cast<float>(event.value_b_) * 100 / fbx::shared::kWheelNotch / g_zoom, event.modifiers_)) return true;
             if (!(event.modifiers_ & 2) || !browser_) return false;
             wheel_zoom_ += event.value_b_;
@@ -10684,7 +10686,7 @@ private:
     }
     // The wheel turned `dy` pixels' worth (down: more than 0) where the pointer is. True:
     // the page's scripts, or its frame's, used it.
-    bool wheelToPage(float dy, uint32_t modifiers) {
+    bool wheelToPage(float dy, uint32_t modifiers, float dx = 0) {
         Page* page = node_->page();
         if (!page || node_->openPopup()) return false;
         float cx = 0, cy = 0;
@@ -10699,12 +10701,12 @@ private:
         const auto turn = [&](const web::Node* over) {
             // A box that scrolls by itself, under the pointer. (Ctrl: the page's zoom; Shift: across.)
             if (modifiers & 2) return false;
-            return modifiers & 1 ? node_->wheelBoxes(over, dy, 0) : node_->wheelBoxes(over, 0, dy);
+            return modifiers & 1 ? node_->wheelBoxes(over, dx + dy, 0) : node_->wheelBoxes(over, dx, dy);
         };
         if (const auto hit = frameUnder(x, y); hit && hit->page) {
             if (hit->page->script) {
                 hit->page->script->setModifiers(modifiers);
-                const bool go_on = hit->page->script->wheel(hit->node, hit->x, hit->y, 0, dy);
+                const bool go_on = hit->page->script->wheel(hit->node, hit->x, hit->y, dx, dy);
                 if (dirtied(hit->page)) node_->frameChanged();
                 if (!go_on) return true;
             }
@@ -10713,7 +10715,7 @@ private:
         const web::Node* over = node_->nodeAt(x, y);
         if (page->script) {
             page->script->setModifiers(modifiers);
-            const bool go_on = page->script->wheel(const_cast<web::Node*>(over), x, y, 0, dy);
+            const bool go_on = page->script->wheel(const_cast<web::Node*>(over), x, y, dx, dy);
             if (dirtied(page)) changed();
             if (!go_on) return true;
             over = node_->nodeAt(x, y);   // (what was there may be gone)
