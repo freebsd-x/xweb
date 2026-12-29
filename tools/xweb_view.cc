@@ -29,6 +29,7 @@
 #include <xkit/print_pdf.h>
 #include <xkit/render_node.h>
 #include <xkit/shared_image.h>
+#include <xkit/toast.h>
 #include <xkit/video_decoder.h>
 #include <xkit/web_data.h>
 #include <xkit/widget.h>
@@ -11214,7 +11215,10 @@ void openInChromium(const std::string& url) {
         if (fd < 0 || ::ftruncate(fd, static_cast<off_t>(target.size())) != 0 ||
             ::pwrite(fd, target.data(), target.size(), 0) != static_cast<ssize_t>(target.size())) {
             if (fd >= 0) ::close(fd);
-            XApplication::setTitle(fbx::xkit::tr("This address is too long to hand to Chromium"));
+            // Said on the page, for a few seconds (the window's title, where it used to be
+            // put, isn't looked at, and kept saying it afterwards). In the desktop's language:
+            // the toast translates what it's given.
+            fbx::xkit::Toast::show("This address is too long to hand to Chromium", 4000);
             return;
         }
         beside.emplace(fd);
