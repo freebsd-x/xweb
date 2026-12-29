@@ -2266,8 +2266,8 @@ TEST(Script, CanvasPatternsRepeat) {
         console.log('repeat', at(0, 0), at(1, 0), at(1, 1), at(8, 9), at(9, 8), at(10, 0), x.fillStyle === pattern);
         x.clearRect(0, 0, 20, 20); x.translate(1, 0); x.fillRect(0, 0, 10, 10); x.resetTransform();
         console.log('moved', at(0, 0), at(1, 0), at(2, 0));
-        x.clearRect(0, 0, 20, 20); pattern.setTransform({a: 2, d: 2}); x.fillRect(0, 0, 20, 20);
-        console.log('scaled', at(0, 0).split(',')[3], at(4, 0), at(8, 8).split(',')[0] > 200);
+        x.clearRect(0, 0, 20, 20); pattern.setTransform({a: 3, d: 3}); x.fillRect(0, 0, 20, 20);
+        console.log('scaled', at(1, 1), at(4, 1), at(7, 1));           // (their middles: between them two are mixed)
         x.clearRect(0, 0, 20, 20); t.fillStyle = '#0f0'; t.fillRect(0, 0, 2, 2); x.fillStyle = x.createPattern(tile, 'repeat-x'); x.fillRect(0, 0, 20, 20);
         console.log('across', at(19, 1), at(0, 2));
         x.globalAlpha = .5; x.clearRect(0, 0, 20, 20); x.strokeStyle = x.createPattern(tile, ''); x.lineWidth = 4; x.strokeRect(4, 4, 10, 10);
@@ -2280,7 +2280,7 @@ TEST(Script, CanvasPatternsRepeat) {
         console.log('in stroke', x.isPointInStroke(10, 11), x.isPointInStroke(10, 13), x.isPointInStroke(1, 10), x.isPointInStroke(line, 10, 4), x.isPointInStroke(NaN, 1));
         </script>)");
     for (const char* want : {"log:repeat 255,0,0,255 0,0,255,255 0,0,0,0 255,0,0,255 0,0,255,255 0,0,0,0 true\n", "log:moved 0,0,0,0 255,0,0,255 0,0,255,255\n",
-                             "log:scaled 255 255,0,0,255 true\n", "log:across 0,255,0,255 0,0,0,0\n", "log:stroke 0,255,0,128 0,0,0,0\n",
+                             "log:scaled 255,0,0,255 0,0,255,255 255,0,0,255\n", "log:across 0,255,0,255 0,0,0,0\n", "log:stroke 0,255,0,128 0,0,0,0\n",
                              "log:SyntaxError\nlog:TypeError\nlog:TypeError\n", "log:unloaded null\n", "log:in stroke true false false true false\n"})
         EXPECT_NE(p.console.find(want), std::string::npos) << want << p.console;
 }
@@ -2661,13 +2661,14 @@ TEST(Script, InnerTextIsTheTextAsShown) {
 TEST(Script, DocumentFontsAnswersAtOnce) {
     Page p(R"(<body><script>
         document.fonts.load("italic 700 16px 'Source Sans', serif", 'BESbswy').then(fs => {
-          const f = new FontFace('X', 'url(x.woff2)', { weight: '700' });
+          const f = new FontFace('X', 'url(/api)', { weight: '700' });
           document.fonts.add(f);
           f.load().then(g => console.log(fs.length, fs[0].family, document.fonts.check('16px X'), document.fonts.size, g === f, g.status));
         });
         </script>)");
     for (int i = 0; i < 40 && p.script->busy(); ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        p.deliver();
         p.script->tick();
     }
     EXPECT_EQ(p.console, "log:1 Source Sans true 1 true loaded\n") << p.console;
