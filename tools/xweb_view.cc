@@ -10002,6 +10002,7 @@ public:
                     return true;
                 }
             }
+            if (!down) released_ = linkHere(x, y);   // (before the scripts: one may change the link, or take it away)
             if (!down && page && page->script) {
                 // Scripts hear the click first, and may cancel what it would do. It's at what
                 // both the press and the letting go were on.
@@ -10012,7 +10013,7 @@ public:
                 if (dirtied(page)) changed();
                 if (!go_on) {
                     pressed_control_ = nullptr;
-                    pressed_.clear();
+                    pressed_ = {};
                     return true;
                 }
             }
@@ -10050,7 +10051,7 @@ public:
                     return true;
                 }
                 if (host) {
-                    pressed_.clear();   // (a link in it is text there)
+                    pressed_ = {};   // (a link in it is text there)
                     if (!middle) {
                         if (on) node_->extendSelection(x, y);
                         else node_->beginSelection(x, y, clicks_, nullptr, host);
@@ -10354,7 +10355,15 @@ private:
                 return true;
             }
             if (go_on && hit && !hit->link.empty() && hit->link == press.link) {
-                followInFrame(press.iframe, target, hit->link);
+                // (To where it says now, as in the page: a script may have changed it.)
+                std::string href = hit->link;
+                if (target && child->doc && isOn(child->doc->documentElement(), target))
+                    for (const web::Node* a = target; a; a = a->parent ? a->parent : a->shadow_host)
+                        if (const std::string* h = a->isHtml("a") ? a->attr("href") : nullptr) {
+                            href = web::resolveUrl(child->base, *h);
+                            break;
+                        }
+                followInFrame(press.iframe, target, href);
             }
             return true;
         }
@@ -10542,21 +10551,64 @@ private:
         Menu::showAt(wx, wy, std::move(items));
     }
 
-    bool handleLinkClick(bool down, float x, float y, uint32_t modifiers) {
-        // A click: pressed and released on the same link.
-        const std::string* link = node_->linkAt(x, y);
-        if (down) {
-            pressed_ = link ? *link : std::string{};
-            return link != nullptr;
+    // A link under the pointer: the <a>, and what it says.
+    struct LinkOn {
+        const web::Node* node = nullptr;   // (compared, and read only once it's known to be on the page still)
+        std::string href, target;
+        std::optional<std::string> download;   // <a download>: kept, not gone to
+    };
+    static void readLink(const web::Node* a, LinkOn& link) {
+        link.node = a;
+        const std::string *h = a->attr("href"), *t = a->attr("target"), *d = a->attr("download");
+        link.href = h ? *h : std::string{};
+        link.target = t ? *t : std::string{};
+        link.download = d ? std::optional(*d) : std::nullopt;
+    }
+    [[nodiscard]] LinkOn linkHere(float x, float y) const {
+        LinkOn link;
+        const std::string* href = node_->linkAt(x, y);
+        if (!href) return link;
+        for (const web::Node* a = node_->nodeAt(x, y); a; a = a->parent ? a->parent : a->shadow_host)
+            if ((a->isHtml("a") || a->isHtml("area")) && a->attr("href")) {
+                readLink(a, link);
+                return link;
+            }
+        link.href = *href;
+        return link;
+    }
+    // Whether `n` is on the page still: looked for, as one that isn't may be gone altogether.
+    [[nodiscard]] static bool isOn(const web::Node* top, const web::Node* n) {
+        std::vector<const web::Node*> todo{top};
+        while (!todo.empty()) {
+            const web::Node* at = todo.back();
+            todo.pop_back();
+            if (!at) continue;
+            if (at == n) return true;
+            for (const auto& c : at->children) todo.push_back(&*c);
+            if (at->shadow_root) todo.push_back(&*at->shadow_root);
         }
-        if (link && *link == pressed_) {
-            const std::string href = *link;
-            pressed_.clear();
-            followLink(node_->nodeAt(x, y), href, modifiers);
-            return true;
-        }
-        pressed_.clear();
         return false;
+    }
+
+    bool handleLinkClick(bool down, float x, float y, uint32_t modifiers) {
+        // A click: pressed and let go on the same link. It's the link that's the same, not
+        // where it goes: a page may change that as it's clicked (Naver's search results, each
+        // to its counter first), and it's gone to where it says then, as in Chrome.
+        if (down) {
+            pressed_ = linkHere(x, y);
+            return !pressed_.href.empty();
+        }
+        LinkOn link = std::exchange(released_, {});
+        const LinkOn from = std::exchange(pressed_, {});
+        if (link.href.empty() || from.href.empty()) return false;
+        // (Or another to the same place: the page made its links anew in between.)
+        if (!(link.node && link.node == from.node) && link.href != from.href) return false;
+        // Taken off the page meanwhile (a menu that closes): to where it said.
+        const Page* page = node_->page();
+        if (link.node && page && page->doc && isOn(page->doc->documentElement(), link.node)) readLink(link.node, link);
+        if (link.href.empty()) return false;
+        followLink(link, modifiers);
+        return true;
     }
 
     // And one in a frame's page.
@@ -10578,26 +10630,20 @@ private:
             XApplication::post([this, iframe, href] { node_->navigateFrame(iframe, href); });
         }
     }
-    // A link of the page's followed: `on`, or what's round it, is the link.
-    void followLink(const web::Node* on, const std::string& href, uint32_t modifiers) {
+    // A link of the page's followed.
+    void followLink(const LinkOn& link, uint32_t modifiers) {
         // A new tab: the link's target says so (_blank, or a window by a name), or Ctrl
         // or the middle button. Not from inside the event: following it replaces what's
         // being clicked on.
-        std::string where;
-        const std::string* download_as = nullptr;   // <a download>: kept, not gone to
-        for (const web::Node* a = on; a; a = a->parent)
-            if (a->isHtml("a") || a->isHtml("area")) {
-                if (const std::string* t = a->attr("target")) where = *t;
-                download_as = a->attr("download");
-                break;
-            }
-        if (Page* page = node_->page(); download_as && page && browser_) {
+        const std::string& href = link.href;
+        std::string where = link.target;
+        if (Page* page = node_->page(); link.download && page && browser_) {
             // (Only for its own site's files, as browsers have it; another's is gone to,
             // and downloaded then if it's a file.)
             const std::string url = web::resolveUrl(page->base, href);
             if (web::sameSite(page->url, url)) {
                 Browser* browser = browser_;
-                XApplication::post([browser, url, name = *download_as] { browser->download(url, name); });
+                XApplication::post([browser, url, name = *link.download] { browser->download(url, name); });
                 return;
             }
         }
@@ -11129,8 +11175,11 @@ private:
             if (!go_on || inputPage() != page) return;
         }
         if (const std::string* href = n->isHtml("a") || n->isHtml("area") ? n->attr("href") : nullptr) {
-            if (page == node_->page()) followLink(n, *href, modifiers);
-            else followInFrame(node_->frameOf(page), n, web::resolveUrl(page->base, *href));
+            if (page == node_->page()) {
+                LinkOn link;
+                readLink(n, link);
+                followLink(link, modifiers);
+            } else followInFrame(node_->frameOf(page), n, web::resolveUrl(page->base, *href));
         } else if (web::controlKind(n) != web::ControlKind::None) {
             activate(n);
         } else if (browser_ && page == node_->page() && browser_->toggleDetails(const_cast<web::Node*>(n))) {
@@ -11140,7 +11189,7 @@ private:
 
     std::shared_ptr<RenderWebPage> node_;
     Browser* browser_;
-    std::string pressed_;
+    LinkOn pressed_, released_;   // the link pressed on, and the one let go on
     const web::Node* pressed_control_ = nullptr;
     size_t line_caret_ = std::string::npos;   // where Up or Down left the caret, and how far along they go
     float line_x_ = -1;
