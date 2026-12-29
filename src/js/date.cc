@@ -336,6 +336,7 @@ double parseLoose(const std::string& in) {
                     dayn = b;
                     if (c2 >= 0) year = c2 < 100 ? (c2 < 50 ? 2000 + c2 : 1900 + c2) : c2;
                 }
+                if (month < 0 || month > 11 || dayn < 1 || dayn > 31) return NAN;
             } else {
                 numbers.push_back(v);
             }
@@ -375,6 +376,26 @@ double parseLoose(const std::string& in) {
     return has_zone ? t - offset : utcFromLocal(t);
 }
 
+// A day written with points ("2026.12.29", and as toLocaleDateString('ko-KR') has it:
+// "2026. 12. 29."), with a time or not, by slashes instead; "" if it isn't one.
+std::string slashesForPoints(const std::string& s) {
+    std::string day;
+    size_t i = 0;
+    for (int part = 0; part < 3; ++part) {
+        const size_t from = i;
+        while (i < s.size() && i - from < 4 && s[i] >= '0' && s[i] <= '9') ++i;
+        if (i == from) return {};
+        day += (part ? "/" : "") + s.substr(from, i - from);
+        const bool point = i < s.size() && s[i] == '.';
+        if (point) ++i;
+        else if (part < 2) return {};
+        if (part < 2)
+            while (i < s.size() && s[i] == ' ') ++i;
+    }
+    if (i < s.size() && s[i] != ' ') return {};
+    return day + s.substr(i);
+}
+
 double parseDate(const std::u16string& text) {
     std::string s = utf8(text);
     while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
@@ -385,6 +406,7 @@ double parseDate(const std::u16string& text) {
     if (!std::isnan(iso)) return timeClip(iso);
     // What looks like the ISO form and isn't valid (a year of -000000) isn't guessed at.
     if (s.size() > 7 && (s[0] == '+' || s[0] == '-') && std::isdigit(static_cast<unsigned char>(s[1]))) return NAN;
+    if (const std::string slashed = slashesForPoints(s); !slashed.empty()) return timeClip(parseLoose(slashed));
     return timeClip(parseLoose(s));
 }
 

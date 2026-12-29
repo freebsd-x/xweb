@@ -43,6 +43,8 @@ class FormState;
 [[nodiscard]] std::optional<bool> controlState(std::string_view pseudo, const Node* el, const FormState* forms);
 // Disabled itself, or inside a disabled <fieldset> (but not in its first <legend>).
 [[nodiscard]] bool isDisabled(const Node* control);
+// Whether that's a number as a number's field has it: digits, a sign, a point, an exponent.
+[[nodiscard]] bool isFormNumber(std::string_view text);
 // The form it belongs to: its form="" attribute's, or the nearest <form> around it.
 [[nodiscard]] const Node* formOwner(const Node* control);
 // A <select>'s options, optgroups looked into, in order.

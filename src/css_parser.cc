@@ -717,7 +717,9 @@ private:
             }
             if (ss.value.empty()) return false;
         } else if (ss.name == "lang" || ss.name == "dir") {
-            if (arg_begin < arg_end && arg_begin < tokens.size()) ss.value = tokens[arg_begin].text;
+            // (Several, a comma between: any of them.)
+            for (size_t i = arg_begin; i < arg_end && i < tokens.size(); ++i)
+                if (tokens[i].type == TokenType::Ident || tokens[i].type == TokenType::String) ss.value += (ss.value.empty() ? "" : ",") + tokens[i].text;
         } else {
             return false;   // :has() and anything else we can't evaluate: drop the rule
         }

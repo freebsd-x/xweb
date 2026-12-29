@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <algorithm>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -34,6 +35,19 @@ struct Token {
 };
 
 [[nodiscard]] std::vector<Token> tokenize(std::string_view css);
+// Whether `lang` ("ko-KR") is one that :lang() names ("ja,ko"): it, or a kind of it.
+[[nodiscard]] inline bool langIs(std::string_view lang, std::string_view named) {
+    const auto same = [](char a, char b) { return (a >= 'A' && a <= 'Z' ? a + 32 : a) == (b >= 'A' && b <= 'Z' ? b + 32 : b); };
+    while (!named.empty()) {
+        const std::string_view one = named.substr(0, named.find(','));
+        named.remove_prefix(std::min(one.size() + 1, named.size()));
+        if (one.empty() || lang.size() < one.size() || (lang.size() > one.size() && lang[one.size()] != '-')) continue;
+        bool all = true;
+        for (size_t i = 0; i < one.size() && all; ++i) all = same(lang[i], one[i]);
+        if (all) return true;
+    }
+    return false;
+}
 
 struct Declaration {
     std::string name;            // lower case, except custom properties

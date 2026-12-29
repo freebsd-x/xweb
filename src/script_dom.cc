@@ -88,18 +88,6 @@ void newSheet(Node* style) {
     style->own_rules = false;
 }
 
-[[noreturn]] void domError(Runtime& rt, const char* name, const std::string& message) {
-    // A DOMException (the prelude's), or an Error by that name before it's there.
-    const Value ctor = rt.get(Value::object(rt.global()), u"DOMException");
-    if (rt.isConstructor(ctor)) {
-        const Value args[2] = {str(message), str(name)};
-        throw js::Thrown{rt.construct(ctor, args)};
-    }
-    Object* e = rt.newError("Error", message);
-    rt.put(e, u"name", Value::string(js::utf16(name)), js::kWritable | js::kConfigurable);
-    throw js::Thrown{Value::object(e)};
-}
-
 // Every element under `root` (itself too), shadow trees included, in tree order.
 void shadowIncluding(Node* root, std::vector<Node*>& out) {
     std::vector<Node*> todo{root};
@@ -311,6 +299,9 @@ void PageScript::Impl::afterAttr(Node* n, const std::string& name, const std::st
     if (names_known && (name == "id" || name == "name"))
         if (const std::string* v = n->attr(name)) names_ever.insert(*v);
     ++dom_version;
+    if (name == "open" && n->isHtml("details") && !old != !n->attr(name) && toggled.size() < 10000 &&
+        std::ranges::find(toggled, n, &std::pair<Node*, bool>::first) == toggled.end())
+        toggled.emplace_back(n, old != nullptr);
     queueMutation(u"attributes", n, {}, {}, nullptr, nullptr, &name, old);
     if (name == "slot" && n->parent && n->parent->shadow_root) noteSlots(n->parent->shadow_root);
     if (name == "name" && n->isHtml("slot")) noteSlots(const_cast<Node*>(n->containingShadowRoot()));
@@ -651,8 +642,10 @@ void PageScript::Impl::installDom() {
             if (!self->fire(el, u"beforetoggle", false, open)) return;   // (showing may be called off)
             el->popover_open = open;
             self->dirty = true;   // (which selectors care isn't known to the partial restyles)
-            self->fire(el, u"toggle", false, false);
-            (void)rt;
+            self->fire(el, u"toggle", false, false, [&](Object* e) {
+                rt.put(e, u"oldState", Value::string(open ? u"closed" : u"open"), js::kEnumerable | js::kConfigurable);
+                rt.put(e, u"newState", Value::string(open ? u"open" : u"closed"), js::kEnumerable | js::kConfigurable);
+            });
         };
         method(h, u"showPopover", 0, [self, setOpen](Runtime& rt, const Value& t, Args) {
             Node* el = self->thisElement(t);

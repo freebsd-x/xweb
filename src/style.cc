@@ -4340,7 +4340,7 @@ private:
         if (const auto state = controlState(n, el, out_.forms_)) return *state;
         if (n == "lang") {
             for (const Node* p = el; p; p = p->parent)
-                if (const std::string* v = p->attr("lang")) return lower(*v).starts_with(lower(s.value));
+                if (const std::string* v = p->attr("lang")) return css::langIs(*v, s.value);
             return false;
         }
         if (stateOf(s.name)) {

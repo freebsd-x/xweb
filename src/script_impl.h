@@ -55,6 +55,18 @@ inline constexpr int kMaxCloneDepth = 512;
 inline Value arg(Args a, size_t i) { return i < a.size() ? a[i] : Value::undefined(); }
 inline Value str(const std::string& s) { return Value::string(js::utf16(s)); }
 
+[[noreturn]] inline void domError(Runtime& rt, const char* name, const std::string& message) {
+    // A DOMException (the prelude's), or an Error by that name before it's there.
+    const Value ctor = rt.get(Value::object(rt.global()), u"DOMException");
+    if (rt.isConstructor(ctor)) {
+        const Value args[2] = {str(message), str(name)};
+        throw js::Thrown{rt.construct(ctor, args)};
+    }
+    Object* e = rt.newError("Error", message);
+    rt.put(e, u"name", Value::string(js::utf16(name)), js::kWritable | js::kConfigurable);
+    throw js::Thrown{Value::object(e)};
+}
+
 inline std::string lower(std::string s) {
     for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return s;
@@ -1795,6 +1807,20 @@ struct PageScript::Impl {
         const std::string* as = n->attr("as");
         if (r.find("stylesheet") == std::string::npos && !(r.find("preload") != std::string::npos && as && lower(*as) == "style")) return;
         if (const std::optional<bool> st = host.sheet_state(resolveUrl(host.base, *href))) sheet_events.emplace_back(n, *st);
+    }
+
+    // <details> opened or closed since ("toggle", once, as a task), and whether each was open.
+    std::vector<std::pair<Node*, bool>> toggled;
+    void fireToggles() {
+        if (toggled.empty()) return;
+        std::vector<std::pair<Node*, bool>> all;
+        all.swap(toggled);
+        for (const auto& [n, was] : all)
+            fire(n, u"toggle", false, false, [&, was = was, n = n](Object* e) {
+                rt.put(e, u"oldState", Value::string(was ? u"open" : u"closed"), js::kEnumerable | js::kConfigurable);
+                rt.put(e, u"newState", Value::string(n->attr("open") ? u"open" : u"closed"), js::kEnumerable | js::kConfigurable);
+            });
+        drainMicrotasks();
     }
 
     // ── Setting up ──

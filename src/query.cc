@@ -200,6 +200,16 @@ private:
             return el->attr("checked") || el->attr("selected");
         }
         if (n == "placeholder-shown") return placeholderShown(el, queryForms());
+        if (n == "lang") {
+            for (const Node* p = el; p; p = p->parent)
+                if (const std::string* v = p->attr("lang")) return css::langIs(*v, s.value);
+            return false;
+        }
+        if (n == "dir") {
+            for (const Node* p = el; p; p = p->parent)
+                if (const std::string* v = p->attr("dir"); v && (lower(*v) == "rtl" || lower(*v) == "ltr")) return lower(*v) == lower(s.value);
+            return lower(s.value) == "ltr";
+        }
         if (n == "hover" || n == "active" || n == "focus" || n == "focus-visible" || n == "focus-within") {
             const FormState* f = queryForms();
             if (!f) return false;

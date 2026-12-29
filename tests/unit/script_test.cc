@@ -211,6 +211,102 @@ TEST(Navigator, SaysTheBrowsersOneName) {
     EXPECT_EQ(p.console, "log:" + std::string(fbx::shared::kWebUserAgent) + "\nlog:true\n");
 }
 
+// What a script may leave out, get wrong or do before the page is there, and what it gets:
+// each line says what it is, and only what's wrong is told.
+TEST(Script, StylesFieldsAndMarkupAsBrowsersHaveThem) {
+    Page p(R"HTML(<!DOCTYPE html><body><div id=d style="color:red;width:10px;margin:1px !important">t</div><details id=de><summary>s</summary>x</details><input id=nn type=number value=3>
+<script>const L=(n,f,w)=>{let v;try{v=f()}catch(e){v='! '+e}const S=(x)=>typeof x==='object'&&x?JSON.stringify(x):String(x);if(S(v)!==S(w))console.log(n+' = '+S(v)+' want '+S(w))};
+const d=document.getElementById('d'),s=d.style,de=document.getElementById('de'),nn=document.getElementById('nn');
+L('NaNpx',()=>{s.width=NaN+'px';return s.width},'10px');
+        L('undefinedpx',()=>{s.width='undefinedpx';return s.width},'10px');
+        L('bare',()=>{s.width=5;return s.width},'10px');
+        L('0',()=>{s.width=0;return s.width},'0');
+        L('auto',()=>{s.width='auto';return s.width},'auto');
+        L('calc',()=>{s.width='calc(100% - 5px)';return s.width},'calc(100% - 5px)');
+        L('fit',()=>{s.width='fit-content';return s.width},'fit-content');
+        L('empty',()=>{s.width='';return s.width},'');
+        L('var',()=>{s.width='var(--x)';return s.width},'var(--x)');
+        L('bare margin',()=>{s.margin='1 2';return s.margin},'1px');
+        L('semi',()=>{s.height='5px;';return s.height},'');
+        L('pct',()=>{s.height='50%';return s.height},'50%');
+        L('minus',()=>{s.left='-5px';return s.left},'-5px');
+L('zork',()=>{s.color='zork';return s.color},'red');for(const c of ['blue','#abc','rgb(1,2,3)','hsl(1 2% 3%)','oklch(0.5 0.1 20)','currentColor','transparent','inherit','color-mix(in srgb, red, blue)','var(--q)','rebeccapurple','Canvas','ButtonText','light-dark(red, blue)','#12345678'])L('color '+c,()=>{s.color='red';s.color=c;return s.color},c);
+L('hash bad',()=>{s.color='red';s.color='#12';return s.color},'red');
+L('important',()=>{s.setProperty('display','none','important');return s.display+s.getPropertyPriority('display')+s.getPropertyValue('display')},'noneimportantnone');
+        L('attr',()=>/display: none !important;/.test(d.getAttribute('style')),true);
+        L('prio margin',()=>s.getPropertyPriority('margin')+s.marginLeft,'important1px');
+        L('remove side',()=>{s.marginLeft='';return s.marginTop+s.getPropertyPriority('margin-top')+s.marginLeft},'1pximportant');
+        L('! in value',()=>{s.display='block !important';return s.display},'none');
+        L('odd priority',()=>{s.setProperty('display','block','x');return s.display},'none');
+        L('replace',()=>{s.display='block';return s.display+s.getPropertyPriority('display')},'block');
+        L('undefined priority',()=>{s.setProperty('display','flex',undefined);return s.display},'flex');
+        L('custom any',()=>{s.setProperty('--k','{a:1}');return s.getPropertyValue('--k')},'{a:1}');
+        L('bg url',()=>{s.backgroundImage='url(data:image/png;base64,AA!)';return s.backgroundImage},'url(data:image/png;base64,AA!)');
+        L('font-size',()=>{s.fontSize='12';return s.fontSize},'');
+        L('line-height',()=>{s.lineHeight='1.5';return s.lineHeight},'1.5');
+        L('zIndex',()=>{s.zIndex=5;return s.zIndex},'5');
+        L('opacity',()=>{s.opacity=.5;return s.opacity},'0.5');
+L('outer',()=>{const p=document.createElement('div');p.innerHTML='<b>1</b><u>3</u>';p.firstChild.outerHTML='<i>2</i>x';return p.innerHTML},'<i>2</i>x<u>3</u>');
+        L('outer tr',()=>{const p=document.createElement('table');p.innerHTML='<tbody><tr><td>1</table>';p.rows[0].outerHTML='<tr><td>9</td></tr>';return p.rows[0].textContent},'9');
+        L('outer top',()=>{try{document.documentElement.outerHTML='x'}catch(e){return e.name}},'NoModificationAllowedError');
+        L('outer none',()=>{const p=document.createElement('p');p.outerHTML='x';return p.outerHTML},'<p></p>');
+L('normalize',()=>{const p=document.createElement('p');p.append('a','b','',document.createElement('b'),'','c','d');p.childNodes[3].append('x','y');p.normalize();return p.childNodes.length+p.innerHTML+p.childNodes[1].childNodes.length},'3ab<b>xy</b>cd1');
+for(const [v,w] of [['abc',''],['12','12'],['-1.5e3','-1.5e3'],['1.',''],['.5','.5'],['1,000',''],['','']])L('number '+v,()=>{nn.value=v;return nn.value},w);
+L('detached form',()=>{const f=document.createElement('form');f.innerHTML='<input name=k value=5><input type=radio name=z value=1><input type=radio name=z value=2 checked>';return [f.k.value,f.z.value,f.elements.length,new URLSearchParams(new FormData(f))].join()},'5,2,3,k=5&z=2');
+for(const [n,l,w,o] of [[950,'en','950'],[1234,'en','1.2K'],[12345,'en','12K'],[999999,'en','1M'],[1500000,'en','1.5M'],[12345,'ko','1.2만'],[1234,'ko','1.2천'],[12345678,'ko','1235만'],[123456789,'ko','1.2억'],[12345,'en','12.3K',{maximumFractionDigits:1}],[9.96,'en','10'],[-1234,'en','-1.2K']])L('compact '+n+l,()=>new Intl.NumberFormat(l,{notation:'compact',...o}).format(n),w);
+L('canvas',()=>{const c=document.createElement('canvas').getContext('2d');c.fillStyle='#F0a';return c.fillStyle+(c.measureText('a') instanceof TextMetrics)+c.measureText('ab').width},'#ff00aatrue10');
+
+        console.log('done');</script>)HTML");
+    EXPECT_EQ(p.console, "log:done\n");
+}
+
+TEST(Script, LinksSelectorsFilesAndShapesAsBrowsersHaveThem) {
+    Page p(R"HTML(<!DOCTYPE html><html lang=ko-KR><body><p id=p>x</p><map name=m><area></map><button id=b disabled>b</button><input type=file id=fi>
+<svg id=s width=200 height=100 viewBox="0 0 200 100"><rect id=r x=5 y=6 width=20 height=10 /><circle id=c cx=50 cy=50 r=10 /><g id=g transform="translate(10,20) scale(2)"><line x1=0 y1=0 x2=5 y2=5 /><g transform="rotate(90)"><rect width=4 height=2 /></g></g><text id=t x=10 y=30 text-anchor=middle style="font-size:10px">abcd</text><path id=pa d="M0 0 C 0 10 10 10 10 0"/><g id=e></g><rect id=pc width="50%" height=5 /></svg>
+<script>const L=(n,f,w)=>{let v;try{v=f()}catch(e){v='! '+e}const S=(x)=>typeof x==='object'&&x?JSON.stringify(x):String(x);if(S(v)!==S(w))console.log(n+' = '+S(v)+' want '+S(w))};
+const $=(x)=>document.getElementById(x),R=x=>Math.round(x*10)/10,B=e=>{const b=$(e).getBBox();return [R(b.x),R(b.y),R(b.width),R(b.height)]};
+L('a text',()=>{const a=document.createElement('a');a.href='/z';return ''+a+`${a}`},'https://example.org/zhttps://example.org/z');
+        L('disabled',()=>{let e=0;$('b').onclick=()=>e++;$('b').click();return e},0);
+        L('enabled',()=>{let e=0;$('b').disabled=false;$('b').onclick=()=>e++;$('b').click();return e},1);
+for(const [q,w] of [['ko',true],['ko-KR',true],['k',false],['en',false],['en,ko',true],['KO',true],['"ko"',true]])L('lang '+q,()=>$('p').matches(`:lang(${q})`),w);
+        L('dir',()=>[$('p').matches(':dir(ltr)'),$('p').matches(':dir(rtl)')],[true,false]);
+for(const [v,w] of [['a','InvalidCharacterError'],['YQ','a'],['YQ==','a'],['Y*','InvalidCharacterError'],['','']])L('atob '+v,()=>{try{return atob(v)}catch(e){return e.name}},w);
+L('removeChild',()=>{try{$('p').removeChild(document.body)}catch(e){return e.name+(e instanceof DOMException)}},'NotFoundErrortrue');
+        L('areas',()=>document.querySelector('map').areas.length,1);
+L('transfer',()=>{const t=new DataTransfer;t.items.add(new File(['a'],'b.txt',{type:'text/plain'}));t.items.add('q','text/plain');$('fi').files=t.files;return [$('fi').files.length,$('fi').files[0].name,t.items.length,t.items[0].kind,t.getData('text'),t.items[0].getAsFile().size]},[1,'b.txt',2,'file','q',1]);
+        L('clear',()=>{const t=new DataTransfer;t.items.add(new File([''],'a'));t.items.clear();return [t.items.length,t.files.length]},[0,0]);
+L('rect',()=>B('r'),[5,6,20,10]);
+        L('circle',()=>B('c'),[40,40,20,20]);
+        L('g',()=>B('g'),[-2,0,7,5]);
+        L('path',()=>B('pa').slice(0,3),[0,0,10]);
+        L('text',()=>B('t'),[0,22,20,10]);
+        L('empty',()=>B('e'),[0,0,0,0]);
+        L('svg',()=>{const b=B('s');return b.length},4);
+        L('baseVal',()=>[$('s').width.baseVal.value,$('c').r.baseVal.value,$('r').x.baseVal.value],[200,10,5]);
+        L('set baseVal',()=>{$('r').x.baseVal.value=9;return $('r').getAttribute('x')},'9');
+        L('canvas system',()=>{$('p').style.color='Canvas';return $('p').style.color},'Canvas');
+
+        console.log('done');</script>)HTML");
+    EXPECT_EQ(p.console, "log:done\n");
+}
+
+// A <details> opened by a script says so, once, as a task; and a module may be written into its address.
+TEST(Script, DetailsSaysItOpenedOnce) {
+    Page p(R"HTML(<!DOCTYPE html><body><details id=de>x</details><script>
+        const de = document.getElementById('de');
+        de.addEventListener('toggle', (e) => console.log(e.oldState + '>' + e.newState, e instanceof ToggleEvent));
+        de.open = true; de.open = false; de.open = true;
+        import('data:text/javascript,export default 7').then((m) => console.log(m.default));
+        console.log('first');</script>)HTML");
+    EXPECT_TRUE(p.console.starts_with("log:first\n")) << p.console;
+    p.script->tick();
+    EXPECT_NE(p.console.find("log:7\n"), std::string::npos) << p.console;
+    EXPECT_NE(p.console.find("log:closed>open true\n"), std::string::npos) << p.console;
+    const std::string once = p.console;
+    p.script->tick();
+    EXPECT_EQ(p.console, once);
+}
+
 TEST(Interfaces, GettersAreOnThePrototypes) {
     Page p("<!DOCTYPE html><body><p id=a title=t>x</p><script>"
            "const has = (t, k) => !!Object.getOwnPropertyDescriptor(t.prototype, k)?.get;"
@@ -1686,7 +1782,7 @@ TEST(Script, CryptoAndIntl) {
         console.log(rtf.format(-1, 'day'), '|', rtf.format(3, 'hours'), '|', rtf.format(-2, 'month'), '|', new Intl.ListFormat('en').format(['a', 'b', 'c']),
                     '|', new Intl.PluralRules('en', {type: 'ordinal'}).select(22), ['b', 'a', 'C'].sort(new Intl.Collator('en').compare).join(''));
         </script>)");
-    for (const char* want : {"log:random true true\n", "log:1,234,567.891 -$3.50 12.5K 26%\n",
+    for (const char* want : {"log:random true true\n", "log:1,234,567.891 -$3.50 13K 26%\n",
                              "log:11/8/2026 | Nov 8, 2026 | November 8, 2026, 3:04 PM\n", "log:yesterday | in 3 hours | 2 months ago | a, b, and c | two abC\n"})
         EXPECT_NE(p.console.find(want), std::string::npos) << want << "\n" << p.console;
 }

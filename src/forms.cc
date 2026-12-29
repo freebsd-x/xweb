@@ -158,6 +158,29 @@ bool isDisabled(const Node* control) {
     return false;
 }
 
+bool isFormNumber(std::string_view text) {
+    size_t i = 0;
+    const auto digits = [&] {
+        const size_t from = i;
+        while (i < text.size() && text[i] >= '0' && text[i] <= '9') ++i;
+        return i - from;
+    };
+    if (i < text.size() && text[i] == '-') ++i;
+    const size_t whole = digits();
+    if (i < text.size() && text[i] == '.') {
+        ++i;
+        if (!digits()) return false;
+    } else if (!whole) {
+        return false;
+    }
+    if (i < text.size() && (text[i] == 'e' || text[i] == 'E')) {
+        ++i;
+        if (i < text.size() && (text[i] == '-' || text[i] == '+')) ++i;
+        if (!digits()) return false;
+    }
+    return i == text.size();
+}
+
 static std::optional<double> numberOf(const std::string* text) {
     if (!text || text->empty()) return std::nullopt;
     char* end = nullptr;

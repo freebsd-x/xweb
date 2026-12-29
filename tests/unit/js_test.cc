@@ -602,6 +602,10 @@ TEST(Js, Date) {
     EXPECT_EQ(run("new Date(Date.UTC(2026, 10, 8, 4, 5, 6, 789)).toISOString()"), "2026-11-08T04:05:06.789Z");
     EXPECT_EQ(run("Date.parse('2026-11-08T04:05:06.789+09:00')"), "1794078306789");
     EXPECT_EQ(run("Date.parse('2026-11-08')"), "1794096000000");
+    // With points, as toLocaleDateString('ko-KR') writes a day.
+    EXPECT_EQ(run("['2026. 12. 29.', '2026.12.29 10:20', '12.29.2026', '2026/1/2'].map((s) => { const d = new Date(s); return [d.getFullYear(), d.getMonth() + 1, d.getDate(), d.getHours()].join('-'); }).join()"),
+              "2026-12-29-0,2026-12-29-10,2026-12-29-0,2026-1-2-0");
+    EXPECT_EQ(run("['2026.13.1', '2026/13/1', '2026.12.29T10:00', '1.2.3.4'].map((s) => isNaN(Date.parse(s))).join()"), "true,true,true,true");
     EXPECT_EQ(run("const d = new Date(1794110706789); Date.parse(d.toUTCString()) === 1794110706000 && Date.parse(String(d)) === 1794110706000"), "true");
     EXPECT_EQ(run("new Date(2024, 1, 29, 12).getDate() + ',' + new Date(2024, 0, 31).getMonth()"), "29,0");
     EXPECT_EQ(run("const e = new Date(2024, 1, 29); e.setFullYear(2025); [e.getMonth(), e.getDate()].join()"), "2,1");

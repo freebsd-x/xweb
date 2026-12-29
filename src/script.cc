@@ -13,6 +13,7 @@
 #include "shared/web_identity.h"
 
 #include "inline_style.h"
+#include "style_check.h"
 #include "script_impl.h"
 #include "script_idb.h"
 
@@ -224,7 +225,7 @@ void PageScript::Impl::installNode() {
     });
     method(p, u"removeChild", 1, [self](Runtime& rt, const Value& t, Args a) {
         Node* c = self->node(arg(a, 0));
-        if (!c || c->parent != self->thisNode(t)) rt.throwError("Error", "NotFoundError: not a child of this node");
+        if (!c || c->parent != self->thisNode(t)) domError(rt, "NotFoundError", "not a child of this node");
         self->detach(c);
         return arg(a, 0);
     });
@@ -232,7 +233,7 @@ void PageScript::Impl::installNode() {
         Node* parent = self->thisNode(t);
         Node* fresh = self->node(arg(a, 0));
         Node* old = self->node(arg(a, 1));
-        if (!fresh || !old || old->parent != parent) rt.throwError("Error", "NotFoundError: not a child of this node");
+        if (!fresh || !old || old->parent != parent) domError(rt, "NotFoundError", "not a child of this node");
         if (fresh != old) {
             self->insert(parent, fresh, old);
             self->detach(old);
@@ -1010,6 +1011,7 @@ void PageScript::Impl::installElement() {
     });
     method(p, u"click", 0, [self](Runtime&, const Value& t, Args) {
         Node* n = self->thisElement(t);
+        if (controlKind(n) != ControlKind::None && isDisabled(n)) return Value::undefined();   // (one that's off can't be)
         if (self->fire(n, u"click", true, true) && self->host.activate) self->host.activate(n);
         return Value::undefined();
     });
@@ -1038,7 +1040,9 @@ void PageScript::Impl::installElement() {
             self->host.forms->select(n, pick);
         } else if (isTypedInto(k) && self->host.forms) {
             const std::string was = self->host.forms->value(n);
-            self->host.forms->setValue(n, v);
+            // (A number's field takes nothing else: it's emptied.)
+            const bool wrong = !v.empty() && n->isHtml("input") && lower(self->attr(n, "type")) == "number" && !isFormNumber(v);
+            self->host.forms->setValue(n, wrong ? std::string{} : v);
             // (The caret goes to its end, but stays, and what's selected, when it's the same again.)
             if (const size_t end = self->host.forms->value(n).size(); self->host.forms->value(n) != was) self->host.forms->setSelection(n, {end, end}), self->selectionMoved(n);
         } else {
@@ -1083,9 +1087,12 @@ void PageScript::Impl::installElement() {
     });
     accessor(p, u"form", [self](Runtime&, const Value& t, Args) { return self->wrap(formOwner(self->thisElement(t))); });
     accessor(p, u"elements", [self](Runtime&, const Value& t, Args) {
-        const Node* f = self->thisElement(t);
+        Node* f = self->thisElement(t);
         std::vector<Node*> out;
-        std::vector<Node*> todo{self->doc.root()};
+        // (One not in the page yet has its own, too: filled in first, put there after.)
+        Node* top = f;
+        while (top->parent) top = top->parent;
+        std::vector<Node*> todo{top};
         while (!todo.empty()) {
             Node* n = todo.back();
             todo.pop_back();
@@ -1199,12 +1206,15 @@ void PageScript::Impl::installElement() {
         return static_cast<Node*>(t.asObject()->host);
     };
     const auto getProp = [self, styleNode](const Value& t, const std::string& name) {
-        return cssValueText(inlineValue(parseStyle(self->attr(styleNode(t), "style")), name));
+        auto decls = parseStyle(self->attr(styleNode(t), "style"));
+        for (auto& d : decls) (void)takePriority(d.second);
+        return cssValueText(inlineValue(decls, name));
     };
-    const auto setProp = [self, styleNode](const Value& t, const std::string& name, const std::string& value) {
+    const auto setProp = [self, styleNode](const Value& t, const std::string& name, const std::string& value, bool important = false) {
         Node* n = styleNode(t);
+        if (!scriptMaySet(name, value, self->doc.quirks)) return;   // (what's there stays)
         auto decls = parseStyle(self->attr(n, "style"));
-        setInlineValue(decls, name, value);
+        setInlineValue(decls, name, important && !value.empty() ? value + " !important" : value);
         self->setAttr(n, "style", serializeStyle(decls));
     };
     for (const char* prop : kStyleProperties) {
@@ -1226,12 +1236,18 @@ void PageScript::Impl::installElement() {
     method(st, u"getPropertyValue", 1, [getProp, propName](Runtime& rt, const Value& t, Args a) { return str(getProp(t, propName(js::utf8(rt.toStringValue(arg(a, 0)))))); });
     method(st, u"setProperty", 2, [setProp](Runtime& rt, const Value& t, Args a) {
         const std::string name = js::utf8(rt.toStringValue(arg(a, 0)));
-        setProp(t, name.starts_with("--") ? name : lower(name), arg(a, 1).isNullish() ? "" : js::utf8(rt.toStringValue(arg(a, 1))));
+        const std::string priority = arg(a, 2).isNullish() ? "" : lower(js::utf8(rt.toStringValue(arg(a, 2))));
+        if (!priority.empty() && priority != "important") return Value::undefined();   // (as browsers: nothing is set)
+        setProp(t, name.starts_with("--") ? name : lower(name), arg(a, 1).isNullish() ? "" : js::utf8(rt.toStringValue(arg(a, 1))), !priority.empty());
         return Value::undefined();
     });
-    // Inline declarations here keep no priority (an !important set through setProperty
-    // is kept as its value): "" as for a declaration without one.
-    method(st, u"getPropertyPriority", 1, [](Runtime&, const Value&, Args) { return str(""); });
+    method(st, u"getPropertyPriority", 1, [self, styleNode, propName](Runtime& rt, const Value& t, Args a) {
+        const std::string name = propName(js::utf8(rt.toStringValue(arg(a, 0))));
+        auto decls = parseStyle(self->attr(styleNode(t), "style"));
+        for (auto d = decls.rbegin(); d != decls.rend(); ++d)
+            if (d->first == name || styleCovers(d->first, name)) return str(takePriority(d->second) ? "important" : "");
+        return str("");
+    });
     accessor(st, u"length", [self, styleNode](Runtime&, const Value& t, Args) {
         return Value::number(static_cast<double>(parseStyle(self->attr(styleNode(t), "style")).size()));
     });
@@ -2243,6 +2259,7 @@ void PageScript::Impl::installWindow() {
         std::u16string out;
         uint32_t acc = 0;
         int bits = 0;
+        size_t read = 0;
         for (char16_t c : s) {
             int v;
             if (c >= u'A' && c <= u'Z') v = c - u'A';
@@ -2251,7 +2268,8 @@ void PageScript::Impl::installWindow() {
             else if (c == u'+') v = 62;
             else if (c == u'/') v = 63;
             else if (c == u'=' || c == u' ' || c == u'\n' || c == u'\t' || c == u'\r') continue;
-            else rt.throwError("Error", "InvalidCharacterError: not base64");
+            else domError(rt, "InvalidCharacterError", "not base64");
+            ++read;
             acc = (acc << 6) | static_cast<uint32_t>(v);
             bits += 6;
             if (bits >= 8) {
@@ -2259,6 +2277,7 @@ void PageScript::Impl::installWindow() {
                 out += static_cast<char16_t>((acc >> bits) & 0xFF);
             }
         }
+        if (read % 4 == 1) domError(rt, "InvalidCharacterError", "not base64");   // (one letter over says nothing)
         return Value::string(std::move(out));
     });
     // Storage: per origin (see Impl::stored).
@@ -2612,6 +2631,13 @@ void PageScript::Impl::install() {
                 done(std::move(src));
                 return;
             }
+        }
+        if (std::string body, type; decodeDataUrl(url, body, type)) {   // (written into its address)
+            js::ModuleSource src;
+            src.ok = true;
+            src.source = std::move(body);
+            done(std::move(src));
+            return;
         }
         if (!host.fetch_script) {
             done(js::ModuleSource{false, {}, "couldn't fetch it"});
@@ -3403,7 +3429,8 @@ void PageScript::toggle(Node* details) {
     if (!details) return;
     if (details->attr("open")) s.removeAttr(details, "open");
     else s.setAttr(details, "open", "");
-    s.fire(details, u"toggle", false, false);
+    // (As a task, as when a script opens it: afterAttr.)
+    s.fireToggles();
 }
 
 void PageScript::mediaEvent(Node* media, const std::string& type) {
@@ -3451,7 +3478,7 @@ std::shared_ptr<MediaSourceStreams> PageScript::mediaSource(const std::string& u
 
 std::optional<double> PageScript::dueIn() const {
     const Impl& s = *impl_;
-    if (!s.tasks.empty() || !s.sheet_events.empty() || s.inbox->count.load() > 0) return 0;
+    if (!s.tasks.empty() || !s.sheet_events.empty() || !s.toggled.empty() || s.inbox->count.load() > 0) return 0;
     std::optional<double> in;
     const double now = impl_->now();
     for (const Impl::Timer& t : s.timers) in = std::min(in.value_or(1e9), std::max(t.due, s.hidden ? s.hidden_timers_at : 0.0) - now);
@@ -3539,6 +3566,7 @@ void PageScript::tick(bool draw) {
         }
     };
     s.drainInbox();   // (workers' messages, and their answers)
+    s.fireToggles();
     if (!s.sheet_events.empty()) {
         std::vector<std::pair<Node*, bool>> events;
         events.swap(s.sheet_events);
@@ -3602,7 +3630,7 @@ bool PageScript::waitingForScript() const { return !impl_->waiting_for.empty(); 
 
 bool PageScript::busy() const {
     static const bool probing = std::getenv("XWEB_PROBE") != nullptr;
-    return !impl_->timers.empty() || !impl_->tasks.empty() || !impl_->frames.empty() || impl_->load_waits || !impl_->sheet_events.empty() || impl_->inbox->count.load() > 0 ||
+    return !impl_->timers.empty() || !impl_->tasks.empty() || !impl_->frames.empty() || impl_->load_waits || !impl_->sheet_events.empty() || !impl_->toggled.empty() || impl_->inbox->count.load() > 0 ||
            (probing && !impl_->probe_done);
 }
 

@@ -3007,7 +3007,23 @@ const char* const kScriptPrelude = R"JS(
     }
     const kindOf = (type) => { const t = String(type).toLowerCase(); return t === 'text' ? 'text/plain' : t === 'url' ? 'text/uri-list' : t; };
     class DataTransfer {
-      constructor() { this._data = new Map(); this.dropEffect = 'none'; this.effectAllowed = 'all'; this.files = new FileList(); this.items = []; }
+      constructor() {
+        this._data = new Map(); this.dropEffect = 'none'; this.effectAllowed = 'all'; this.files = new FileList();
+        // Files put in by a script: they're its files too (an <input>'s are set so).
+        const t = this, items = [];
+        const files = () => { t.files = new FileList(items.filter((i) => i._file).map((i) => i._file)); };
+        const own = { add(what, type) {
+          const file = what instanceof Blob;
+          if (!file) t.setData(type, what);
+          const i = { kind: file ? 'file' : 'string', type: file ? what.type : kindOf(type), _file: file ? what : null, getAsFile() { return this._file; },
+                      getAsString(f) { if (!file && typeof f === 'function') setTimeout(() => f(String(what)), 0); }, webkitGetAsEntry() { return null; } };
+          items.push(i); if (file) files();
+          return i;
+        }, remove(n) { const [i] = items.splice(n, 1); if (i && i._file) files(); else if (i) t._data.delete(i.type); },
+          clear() { items.length = 0; t._data.clear(); files(); } };
+        for (const [k, value] of Object.entries(own)) Object.defineProperty(items, k, { value, writable: true, configurable: true });
+        this.items = items;
+      }
       get types() { return Array.from(this._data.keys()); }
       setData(type, value) { this._data.set(kindOf(type), String(value)); }
       getData(type) { return this._data.get(kindOf(type)) || ''; }
@@ -3654,6 +3670,7 @@ const char* const kScriptPrelude = R"JS(
         const coins = !cur ? 0 : /^(KRW|JPY|VND|CLP|ISK|PYG|UGX|XAF|XOF|XPF|RWF|KMF|GNF|DJF|BIF|VUV)$/.test(this._o.currency) ? 0 : /^(KWD|BHD|OMR|JOD|TND|IQD|LYD)$/.test(this._o.currency) ? 3 : 2;
         this._min = o.minimumFractionDigits ?? (cur ? Math.min(coins, o.maximumFractionDigits ?? coins) : 0);
         this._max = Math.max(this._min, o.maximumFractionDigits ?? (cur ? coins : this._o.style === 'percent' ? 0 : 3));
+        Object.defineProperty(this, '_digits', { value: o.maximumFractionDigits !== undefined || o.minimumFractionDigits !== undefined });
         if (o.maximumSignificantDigits) this._sig = o.maximumSignificantDigits;
       }
       format(n) { return this._marks ? this.formatToParts(n).map((p) => p.value).join('') : this._text(n); }
@@ -3664,10 +3681,16 @@ const char* const kScriptPrelude = R"JS(
         let suffix = '', prefix = '';
         if (o.style === 'percent') n *= 100;
         if (o.notation === 'compact') {
-          for (const [v, s, l] of this._ko ? [[1e12, '조', '조'], [1e8, '억', '억'], [1e4, '만', '만'], [1e3, '천', '천']] : [[1e12, 'T', ' trillion'], [1e9, 'B', ' billion'], [1e6, 'M', ' million'], [1e3, 'K', ' thousand']]) {
-            if (Math.abs(n) >= v) { n /= v; suffix = o.compactDisplay === 'long' ? l : s; break; }
-          }
-          if (!this._sig) { const r = Math.abs(n) < 100 ? Math.round(n * 10) / 10 : Math.round(n); n = r; }
+          const units = this._ko ? [[1e12, '조', '조'], [1e8, '억', '억'], [1e4, '만', '만'], [1e3, '천', '천']] : [[1e12, 'T', ' trillion'], [1e9, 'B', ' billion'], [1e6, 'M', ' million'], [1e3, 'K', ' thousand']];
+          // Two digits, or all of a whole number's, unless it's said how many ("12K", "1.2K");
+          // and what that makes a thousand of has the next unit ("1M", not "1000K").
+          const round = (x) => this._sig || this._digits ? x : Math.abs(x) < 9.95 ? Math.round(x * 10) / 10 : Math.round(x);
+          let i = units.findIndex(([v]) => Math.abs(n) >= v);
+          if (i < 0) i = units.length;
+          const of = (k) => k < units.length ? units[k][0] : 1;
+          if (i > 0 && Math.abs(round(n / of(i))) * of(i) >= of(i - 1)) --i;
+          if (i < units.length) suffix = units[i][o.compactDisplay === 'long' ? 2 : 1];
+          n = round(n / of(i));
         }
         const neg = n < 0 || Object.is(n, -0) && o.signDisplay === 'negative';
         n = Math.abs(n);
@@ -3679,7 +3702,7 @@ const char* const kScriptPrelude = R"JS(
           if (text.includes('.')) { text = text.replace(/0+$/, ''); const dot = text.indexOf('.'); const have = dot < 0 ? 0 : text.length - dot - 1; if (have < this._min) text = (dot < 0 ? text + '.' : text) + '0'.repeat(this._min - have); if (text.endsWith('.')) text = text.slice(0, -1); }
         }
         const [int, frac] = text.split('.');
-        text = (o.useGrouping ? groupDigits(int) : int) + (frac ? '.' + frac : '');
+        text = (o.useGrouping && (o.notation !== 'compact' || int.length > 4) ? groupDigits(int) : int) + (frac ? '.' + frac : '');
         if (o.style === 'percent') suffix += '%';
         if (o.style === 'currency') {
           const symbols = { USD: '$', EUR: '€', GBP: '£', JPY: '¥', KRW: '₩', CNY: 'CN¥', INR: '₹', CAD: 'CA$', AUD: 'A$' };
@@ -4185,6 +4208,10 @@ const char* const kScriptPrelude = R"JS(
   }
 
   // A link's address in parts, as HTMLAnchorElement and HTMLAreaElement have them.
+  // (And its address, said as text: '' + link.)
+  for (const name of ['HTMLAnchorElement', 'HTMLAreaElement'])
+    if (typeof global[name] === 'function')
+      Object.defineProperty(global[name].prototype, 'toString', { value: { toString() { return this.href; } }.toString, writable: true, enumerable: true, configurable: true });
   for (const name of ['HTMLAnchorElement', 'HTMLAreaElement']) {
     const proto = global[name] && global[name].prototype;
     if (!proto) continue;
@@ -4810,6 +4837,81 @@ const char* const kScriptPrelude = R"JS(
       made.set(e, out);
       return out;
     };
+    // The box round what's drawn, in the element's own units: a chart measures its labels
+    // and its lines by it (d3).
+    const matrixOf = (e) => {
+      let m = [1, 0, 0, 1, 0, 0];
+      const mul = (a, b) => [a[0] * b[0] + a[2] * b[1], a[1] * b[0] + a[3] * b[1], a[0] * b[2] + a[2] * b[3], a[1] * b[2] + a[3] * b[3], a[0] * b[4] + a[2] * b[5] + a[4], a[1] * b[4] + a[3] * b[5] + a[5]];
+      for (const [, what, given] of (e.getAttribute('transform') ?? '').matchAll(/(\w+)\s*\(([^)]*)\)/g)) {
+        const v = (given.match(/[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?/gi) ?? []).map(Number), [a = 0, b, c = 0] = v, r = a * Math.PI / 180;
+        if (what === 'matrix' && v.length === 6) m = mul(m, v);
+        else if (what === 'translate') m = mul(m, [1, 0, 0, 1, a, b ?? 0]);
+        else if (what === 'scale') m = mul(m, [a, 0, 0, b ?? a, 0, 0]);
+        else if (what === 'rotate') m = mul(mul(mul(m, [1, 0, 0, 1, b ?? 0, c]), [Math.cos(r), Math.sin(r), -Math.sin(r), Math.cos(r), 0, 0]), [1, 0, 0, 1, -(b ?? 0), -c]);
+        else if (what === 'skewX') m = mul(m, [1, 0, Math.tan(r), 1, 0, 0]);
+        else if (what === 'skewY') m = mul(m, [1, Math.tan(r), 0, 1, 0, 0]);
+      }
+      return m;
+    };
+    let pen;
+    const around = (points) => {
+      if (!points.length) return null;
+      let [l, t] = points[0], [r, b] = points[0];
+      for (const [x, y] of points) { l = Math.min(l, x); t = Math.min(t, y); r = Math.max(r, x); b = Math.max(b, y); }
+      return [l, t, r, b];
+    };
+    const boxOf = (e, deep = 0) => {
+      const n = (name) => num(e, name);
+      if (e instanceof SVGGeometryElement) {
+        const { list, start } = pieces(e);
+        return asPath(e) ? around([start, ...list.flatMap(([x1, y1, x2, y2]) => [[x1, y1], [x2, y2]])]) : null;
+      }
+      switch (e.localName) {
+        case 'image': case 'foreignObject': return [n('x'), n('y'), n('x') + n('width'), n('y') + n('height')];
+        case 'text': case 'tspan': case 'textPath': {
+          const text = e.textContent.replace(/\s+/g, ' ').trim();
+          if (!text) return null;
+          const style = getComputedStyle(e), size = parseFloat(style.fontSize) || 16;
+          pen ??= document.createElement('canvas').getContext('2d');
+          pen.font = `${style.fontWeight || 'normal'} ${size}px ${style.fontFamily || 'sans-serif'}`;
+          const m = pen.measureText(text), w = m.width, up = m.fontBoundingBoxAscent, down = m.fontBoundingBoxDescent;
+          const anchor = style.textAnchor || e.getAttribute('text-anchor') || 'start', from = e.hasAttribute('x') || !e.parentElement ? e : e.parentElement;
+          const x = num(from, 'x') + n('dx') - (anchor === 'middle' ? w / 2 : anchor === 'end' ? w : 0), y = num(e.hasAttribute('y') ? e : from, 'y') + n('dy');
+          return [x, y - up, x + w, y + down];
+        }
+        case 'defs': case 'clipPath': case 'mask': case 'marker': case 'pattern': case 'symbol': case 'title': case 'desc': case 'style': case 'linearGradient': case 'radialGradient': case 'filter': return null;
+      }
+      if (deep > 64) return null;
+      const points = [];
+      for (const c of e.children) {
+        const b = c instanceof SVGElement && boxOf(c, deep + 1);
+        if (!b) continue;
+        const m = matrixOf(c), dx = c.localName === 'svg' || c.localName === 'use' ? num(c, 'x') : 0, dy = dx || c.localName === 'svg' || c.localName === 'use' ? num(c, 'y') : 0;
+        for (const [x, y] of [[b[0], b[1]], [b[2], b[1]], [b[0], b[3]], [b[2], b[3]]])
+          points.push([m[0] * (x + dx) + m[2] * (y + dy) + m[4], m[1] * (x + dx) + m[3] * (y + dy) + m[5]]);
+      }
+      return around(points);
+    };
+    const drawn = (global.SVGGraphicsElement ?? SVGElement).prototype;
+    if (!drawn.getBBox) Object.defineProperty(drawn, 'getBBox', { value: { getBBox() {
+      const b = boxOf(this) ?? [0, 0, 0, 0];
+      return new DOMRect(b[0], b[1], b[2] - b[0], b[3] - b[1]);
+    } }.getBBox, writable: true, enumerable: true, configurable: true });
+    // width.baseVal.value and its like, of those that have such a length.
+    for (const name of ['x', 'y', 'width', 'height', 'cx', 'cy', 'r', 'rx', 'ry', 'x1', 'y1', 'x2', 'y2'])
+      if (!(name in SVGElement.prototype)) Object.defineProperty(SVGElement.prototype, name, { get() {
+        const e = this, whole = e.localName === 'svg' && (name === 'width' || name === 'height');
+        const length = {
+          get value() {
+            const said = e.getAttribute(name);
+            return whole && (said === null || said.trim().endsWith('%')) ? e.getBoundingClientRect()[name] : parseFloat(said) || 0;
+          },
+          set value(v) { e.setAttribute(name, String(+v || 0)); },
+          get valueInSpecifiedUnits() { return parseFloat(e.getAttribute(name)) || 0; },
+          get valueAsString() { return e.getAttribute(name) ?? '0'; }, set valueAsString(v) { e.setAttribute(name, v); }, unitType: 1,
+        };
+        return { baseVal: length, animVal: length };
+      }, enumerable: true, configurable: true });
     const G = SVGGeometryElement.prototype;
     for (const [name, value] of Object.entries({
       getTotalLength() { return pieces(this).length; },
@@ -4831,6 +4933,31 @@ const char* const kScriptPrelude = R"JS(
       add(P, 'getHTML', function getHTML() { return this.innerHTML; });
       add(P, 'setHTMLUnsafe', function setHTMLUnsafe(html) { this.innerHTML = html; });
     }
+    // An element's own markup set: what it says takes the element's place.
+    const whole = Object.getOwnPropertyDescriptor(Element.prototype, 'outerHTML');
+    if (whole && !whole.set) Object.defineProperty(Element.prototype, 'outerHTML', { get: whole.get, set: { outerHTML(html) {
+      if (!this.parentNode) return;
+      if (this.parentNode.nodeType === 9) throw new DOMException('the document\'s own element can\'t be replaced', 'NoModificationAllowedError');
+      this.insertAdjacentHTML('beforebegin', html === null ? '' : String(html));
+      this.remove();
+    } }.outerHTML, enumerable: true, configurable: true });
+    // Texts beside each other made one, and empty ones taken out (editors do it all the time).
+    Object.defineProperty(Node.prototype, 'normalize', { value: { normalize() {
+      const todo = [this];
+      while (todo.length) {
+        let c = todo.pop().firstChild;
+        while (c) {
+          let next = c.nextSibling;
+          if (c.nodeType === 3 && !c.data) c.remove();
+          else if (c.nodeType === 3) {
+            let more = '';
+            for (let after; next && next.nodeType === 3; next = after) { after = next.nextSibling; more += next.data; next.remove(); }
+            if (more) c.data += more;
+          } else todo.push(c);
+          c = next;
+        }
+      }
+    } }.normalize, writable: true, enumerable: true, configurable: true });
     for (const P of [Element.prototype, Document.prototype, DocumentFragment.prototype])
       add(P, 'moveBefore', function moveBefore(node, before) { this.insertBefore(node, before ?? null); });
   }
@@ -6497,6 +6624,12 @@ const char* const kScriptPrelude = R"JS(
       if (v instanceof CanvasGradient) return { kind: v._kind, coords: new Float32Array(v._coords), stops: v._stops };
       return v instanceof CanvasPattern ? '#000000' : v;
     };
+    // (#F00 is given back as #ff0000.)
+    const said = (v) => typeof v !== 'string' || v[0] !== '#' ? v : (v.length === 4 ? '#' + v[1] + v[1] + v[2] + v[2] + v[3] + v[3] : v).toLowerCase();
+    class TextMetrics {}
+    global.TextMetrics = TextMetrics;
+    Object.defineProperty(global, 'TextMetrics', { enumerable: false });
+    const metrics = (m) => Object.assign(Object.create(TextMetrics.prototype), m);
     const fontSize = (font) => { const m = /(\d*\.?\d+)px/.exec(font); return m ? +m[1] : 10; };
 
     class CanvasRenderingContext2D {
@@ -6536,9 +6669,9 @@ const char* const kScriptPrelude = R"JS(
         return typeof DOMMatrix === 'function' ? new DOMMatrix([a, b, c, d, e, f]) : { a, b, c, d, e, f, is2D: true, isIdentity: a === 1 && !b && !c && d === 1 && !e && !f };
       }
       // Styles.
-      get fillStyle() { return this._s.fill; }
+      get fillStyle() { return said(this._s.fill); }
       set fillStyle(v) { if (typeof v === 'string' || v instanceof CanvasGradient || v instanceof CanvasPattern) this._s.fill = v; }
-      get strokeStyle() { return this._s.stroke; }
+      get strokeStyle() { return said(this._s.stroke); }
       set strokeStyle(v) { if (typeof v === 'string' || v instanceof CanvasGradient || v instanceof CanvasPattern) this._s.stroke = v; }
       get globalAlpha() { return this._s.alpha; }
       set globalAlpha(v) { v = +v; if (v >= 0 && v <= 1) this._s.alpha = v; }
@@ -6745,15 +6878,15 @@ const char* const kScriptPrelude = R"JS(
         if (got) {
           const [w, asc, desc] = got;
           const left = this._s.textAlign === 'center' ? w / 2 : (this._s.textAlign === 'right' || this._s.textAlign === 'end') ? w : 0;
-          return { width: w, actualBoundingBoxLeft: left, actualBoundingBoxRight: w - left, actualBoundingBoxAscent: asc, actualBoundingBoxDescent: desc,
+          return metrics({ width: w, actualBoundingBoxLeft: left, actualBoundingBoxRight: w - left, actualBoundingBoxAscent: asc, actualBoundingBoxDescent: desc,
                    fontBoundingBoxAscent: asc, fontBoundingBoxDescent: desc, emHeightAscent: asc, emHeightDescent: desc,
-                   hangingBaseline: asc * 0.8, alphabeticBaseline: 0, ideographicBaseline: -desc };
+                   hangingBaseline: asc * 0.8, alphabeticBaseline: 0, ideographicBaseline: -desc });
         }
         let w = 0;
         for (const ch of String(text)) w += (ch.codePointAt(0) > 0x2e80 ? 1 : /[il.,:;'|!]/.test(ch) ? 0.28 : /[mwMW@]/.test(ch) ? 0.85 : 0.55) * size;
-        return { width: w, actualBoundingBoxLeft: 0, actualBoundingBoxRight: w, actualBoundingBoxAscent: size * 0.72, actualBoundingBoxDescent: size * 0.2,
+        return metrics({ width: w, actualBoundingBoxLeft: 0, actualBoundingBoxRight: w, actualBoundingBoxAscent: size * 0.72, actualBoundingBoxDescent: size * 0.2,
                  fontBoundingBoxAscent: size * 0.9, fontBoundingBoxDescent: size * 0.25, emHeightAscent: size * 0.8, emHeightDescent: size * 0.2,
-                 hangingBaseline: size * 0.7, alphabeticBaseline: 0, ideographicBaseline: -size * 0.2 };
+                 hangingBaseline: size * 0.7, alphabeticBaseline: 0, ideographicBaseline: -size * 0.2 });
       }
       _text(text, x, y, maxWidth, style) {
         if (!finite(x, y)) return;
@@ -9699,8 +9832,10 @@ const char* const kScriptPrelude = R"JS(
     define(A, 'textLength', function () { return this.value.length; });
     define(HTMLOutputElement.prototype, 'defaultValue', function () { return this.textContent; }, function (v) { this.textContent = String(v); });
     const mixed = new WeakSet();
+    if (global.HTMLMapElement) define(HTMLMapElement.prototype, 'areas', function () { return this.getElementsByTagName('area'); });
     define(I, 'indeterminate', function () { return mixed.has(this); }, function (v) { if (v) mixed.add(this); else mixed.delete(this); });
-    define(I, 'files', function () { return this.type === 'file' && typeof FileList === 'function' ? this._files || (this._files = new FileList()) : null; }, function () {});
+    define(I, 'files', function () { return this.type === 'file' && typeof FileList === 'function' ? this._files || (this._files = new FileList()) : null; },
+      function (v) { if (this.type === 'file' && v instanceof FileList) this._files = v; });   // (a page's own drop zone gives it those dropped)
     const DAY = 86400000;
     const toNumber = { number: Number, range: Number, date: (v) => Date.parse(v + 'T00:00Z'), 'datetime-local': (v) => Date.parse(v + 'Z'),
                        time: (v) => Date.parse('1970-01-01T' + v + 'Z'), week: (v) => {

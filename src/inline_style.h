@@ -128,6 +128,20 @@ using InlineStyle = std::vector<std::pair<std::string, std::string>>;
     return v[1] != v[0] ? v[0] + " " + v[1] : v[0];
 }
 
+// Takes its priority ("!important") off a value; whether it had one.
+inline bool takePriority(std::string& value) {
+    constexpr std::string_view kWord = "important";
+    size_t end = value.find_last_not_of(" \t\n\r\f");
+    if (end == std::string::npos || ++end <= kWord.size()) return false;
+    for (size_t i = 0; i < kWord.size(); ++i)
+        if ((value[end - kWord.size() + i] | 0x20) != kWord[i]) return false;
+    const size_t mark = value.find_last_not_of(" \t\n\r\f", end - kWord.size() - 1);
+    if (mark == std::string::npos || value[mark] != '!') return false;
+    const size_t last = mark ? value.find_last_not_of(" \t\n\r\f", mark - 1) : std::string::npos;
+    value.resize(last == std::string::npos ? 0 : last + 1);
+    return true;
+}
+
 // Sets it, or takes it out (an empty value).
 inline void setInlineValue(InlineStyle& decls, const std::string& name, const std::string& value) {
     std::erase_if(decls, [&](const auto& d) { return styleCovers(name, d.first); });
@@ -137,9 +151,13 @@ inline void setInlineValue(InlineStyle& decls, const std::string& name, const st
             const auto sides = styleCovers(decls[i].first, name) ? sidesOf(decls[i].first) : std::nullopt;
             if (!sides) continue;
             InlineStyle rest;
+            std::string whole = decls[i].second;
+            const bool important = takePriority(whole);
             for (const std::string& side : *sides)
-                if (side != name) rest.emplace_back(side, stylePart(decls[i].first, decls[i].second, side));
+                if (side != name) rest.emplace_back(side, stylePart(decls[i].first, whole, side));
             if (std::ranges::any_of(rest, [](const auto& d) { return d.second.empty(); })) continue;
+            if (important)
+                for (auto& d : rest) d.second += " !important";
             decls.erase(decls.begin() + static_cast<std::ptrdiff_t>(i));
             decls.insert(decls.begin() + static_cast<std::ptrdiff_t>(i), rest.begin(), rest.end());
             i += rest.size() - 1;
