@@ -206,8 +206,7 @@ private:
             if (n == "focus" || n == "focus-visible") return f->focused == el;
             return isOrHolds(el, n == "hover" ? f->hovered : n == "active" ? f->pressed : f->focused);
         }
-        if (n == "disabled") return el->attr("disabled") != nullptr;
-        if (n == "enabled") return (el->isHtml("input") || el->isHtml("button") || el->isHtml("select") || el->isHtml("textarea")) && !el->attr("disabled");
+        if (const auto state = controlState(n, el, queryForms())) return *state;
         if (n == "popover-open") return el->popover_open;
         if (n == "modal") return el->dialog_modal;
         if (n == "fullscreen" || n == "-webkit-full-screen") return el->full_screen == 1;

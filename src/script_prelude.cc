@@ -579,12 +579,13 @@ const char* const kScriptPrelude = R"JS(
   };
   URL.revokeObjectURL = function revokeObjectURL(url) { blobUrls.delete(String(url)); };
   class FormData {
-    constructor(form) {
+    constructor(form, submitter) {
       this._entries = [];
       if (form && form.elements) {
         for (const el of Array.from(form.elements)) {
-          if (!el.name || el.disabled) continue;
+          if (!el.name || el.matches(':disabled')) continue;
           const type = (el.type || '').toLowerCase();
+          if (el === submitter) { this._entries.push([el.name, String(el.value ?? '')]); continue; }
           if ((type === 'checkbox' || type === 'radio') && !el.checked) continue;
           if (type === 'submit' || type === 'button' || type === 'reset' || type === 'file') continue;
           this._entries.push([el.name, String(el.value ?? '')]);
@@ -1272,30 +1273,37 @@ const char* const kScriptPrelude = R"JS(
   // (for (; list.length; ) frag.appendChild(list[0]) must end). Each is a view, kept for
   // its node, whose contents are looked up again once the tree has changed.
   let liveList = (node, key, compute) => compute();
+  // Such lists by name too, and written to (`more`: { named(items, k), set(k, v) }); whether
+  // any element was ever called so (known from Window's part on).
+  let liveNamed = (node, key, compute, more) => compute(), everNamed = () => true;
   if (global.__xwebDomVersion && typeof Node === 'function') {
     const version = global.__xwebDomVersion;
     delete global.__xwebDomVersion;
     const listProto = Object.getPrototypeOf(document.createElement('div').childNodes);
     // (A name that doesn't start with a digit isn't one: no number made of it to find that out.)
     const isIndex = (k) => typeof k === 'string' && k.charCodeAt(0) >= 48 && k.charCodeAt(0) <= 57 && String(k >>> 0) === k;
-    const live = (compute) => {
+    const live = (compute, more) => {
       let cache = null, at = -1;
       const now = () => { const v = version(); if (!cache || v !== at) { cache = compute(); at = v; } return cache; };
-      const target = Object.setPrototypeOf([], listProto);
+      const target = Object.setPrototypeOf([], more ? more.methods : listProto);
       return new Proxy(target, {
         get(t, k, r) {
           if (k === 'length') return now().length;
           if (isIndex(k)) return now()[+k];
+          if (more && typeof k === 'string' && !Object.hasOwn(listProto, k) && !Object.hasOwn(more.methods, k) && k !== 'constructor' && everNamed(k)) {
+            const v = more.named(now(), k);
+            if (v !== undefined) return v;
+          }
           return Reflect.get(t, k, r);
         },
-        has(t, k) { return k === 'length' || (isIndex(k) ? +k < now().length : Reflect.has(t, k)); },
+        has(t, k) { return k === 'length' || (isIndex(k) ? +k < now().length : Reflect.has(t, k) || !!more && typeof k === 'string' && everNamed(k) && more.named(now(), k) !== undefined); },
         ownKeys() { return Array.from(now().keys(), String).concat(['length']); },
         getOwnPropertyDescriptor(t, k) {
           if (k === 'length') return { value: now().length, writable: true, enumerable: false, configurable: false };
           if (isIndex(k) && +k < now().length) return { value: now()[+k], writable: false, enumerable: true, configurable: true };
           return undefined;
         },
-        set() { return true; },
+        set(t, k, v) { if (more?.set && (k === 'length' || isIndex(k) || k === 'selectedIndex')) more.set(k, v); return true; },
         defineProperty() { return false; },
         deleteProperty() { return false; },
       });
@@ -1308,6 +1316,7 @@ const char* const kScriptPrelude = R"JS(
       if (!l) { l = make(); if (m.size < 64) m.set(key, l); }
       return l;
     };
+    liveNamed = (node, key, compute, more) => keptFor(node, key, () => live(compute, more));
     const liveGetter = (proto, name) => {
       const d = Object.getOwnPropertyDescriptor(proto, name);
       if (!d || !d.get) return;
@@ -3160,8 +3169,37 @@ const char* const kScriptPrelude = R"JS(
   if (typeof global.Storage !== 'function') {
     function Storage() { throw new TypeError('Illegal constructor'); }
     Object.defineProperty(Storage.prototype, Symbol.toStringTag, { value: 'Storage', configurable: true });
-    for (const name of ['localStorage', 'sessionStorage'])
-      try { if (global[name] && typeof global[name] === 'object') Object.setPrototypeOf(global[name], Storage.prototype); } catch (e) {}
+    // What's kept is also a property of it: localStorage.token = 'x', delete localStorage.token.
+    const kept = new WeakMap(), of = (s) => { const r = kept.get(s); if (!r) throw new TypeError('Illegal invocation'); return r; };
+    for (const [name, length] of [['getItem', 1], ['setItem', 2], ['removeItem', 1], ['clear', 0], ['key', 1]]) {
+      const f = { [name](...a) {
+        if (a.length < length) throw new TypeError(length + (length === 1 ? ' argument' : ' arguments') + ' required, but only ' + a.length + ' present.');
+        return of(this)[name](...a);
+      } }[name];
+      Object.defineProperty(f, 'length', { value: length, configurable: true });
+      Object.defineProperty(Storage.prototype, name, { value: f, writable: true, enumerable: true, configurable: true });
+    }
+    Object.defineProperty(Storage.prototype, 'length', { get() { return of(this).length; }, enumerable: true, configurable: true });
+    for (const name of ['localStorage', 'sessionStorage']) {
+      const raw = global[name];
+      if (!raw || typeof raw !== 'object') continue;
+      const own = (t, k) => typeof k !== 'string' || k in t;   // (its methods, and symbols)
+      const s = new Proxy(Object.create(Storage.prototype), {
+        get(t, k, r) { if (own(t, k)) return Reflect.get(t, k, r); const v = raw.getItem(k); return v === null ? undefined : v; },
+        set(t, k, v, r) { if (typeof k !== 'string') return Reflect.set(t, k, v); raw.setItem(k, v); return true; },
+        has(t, k) { return own(t, k) ? k in t : raw.getItem(k) !== null; },
+        deleteProperty(t, k) { if (typeof k !== 'string') return Reflect.deleteProperty(t, k); raw.removeItem(k); return true; },
+        ownKeys(t) { return Array.from({ length: raw.length }, (_, i) => raw.key(i)).concat(Reflect.ownKeys(t)); },
+        getOwnPropertyDescriptor(t, k) {
+          if (typeof k !== 'string') return Reflect.getOwnPropertyDescriptor(t, k);
+          const v = raw.getItem(k);
+          return v === null ? undefined : { value: v, writable: true, enumerable: true, configurable: true };
+        },
+        defineProperty(t, k, d) { if (typeof k !== 'string') return Reflect.defineProperty(t, k, d); raw.setItem(k, d.value); return true; },
+      });
+      kept.set(s, raw);
+      Object.defineProperty(global, name, { value: s, writable: false, enumerable: true, configurable: true });
+    }
     Object.defineProperty(global, 'Storage', { value: Storage, writable: true, configurable: true });
   }
 
@@ -3198,6 +3236,21 @@ const char* const kScriptPrelude = R"JS(
     if (!('getGamepads' in navigator))
       Object.defineProperty(navigator, 'getGamepads', { value: { getGamepads() { return [null, null, null, null]; } }.getGamepads, writable: true, configurable: true });
     // What a sheet's rules are, for `instanceof` (they're plain objects, by their type).
+    // A rule's own parts, read from its text: its declarations, and the rules in a group.
+    // (Written to, they don't change the sheet.)
+    const rule = CSSStyleSheet.prototype['[[rule]]'];
+    if (rule) {
+      const styles = new WeakMap(), inside = (r) => { const t = r.cssText.replace(/\/\*[^]*?\*\//g, ''), i = t.indexOf('{'); return i < 0 ? '' : t.slice(i + 1, t.lastIndexOf('}')); };
+      const once = (r, make) => { let v = styles.get(r); if (!v) styles.set(r, v = make()); return v; };
+      const condition = (r) => { const m = /^@[\w-]+\s*([^{]*)/.exec(r.cssText); return m ? m[1].trim() : ''; };
+      const part = (name, types, get) => Object.defineProperty(rule, name, { get() { return types.includes(this.type) ? get(this) : undefined; }, configurable: true });
+      part('style', [1, 5, 6], (r) => once(r, () => { const e = document.createElement('i'); e.style.cssText = inside(r); return e.style; }));
+      part('cssRules', [4, 7, 12], (r) => once(r, () => { const s = new CSSStyleSheet(); s.replaceSync(inside(r)); return s.cssRules; }));
+      part('conditionText', [4, 12], condition);
+      part('media', [4], (r) => ({ mediaText: condition(r), length: condition(r) ? condition(r).split(',').length : 0, toString() { return this.mediaText; } }));
+      part('name', [7], condition);
+      for (const name of ['parentRule', 'parentStyleSheet']) Object.defineProperty(rule, name, { value: null, writable: true, configurable: true });
+    }
     for (const [name, type] of [['CSSRule', 0], ['CSSStyleRule', 1], ['CSSImportRule', 3], ['CSSMediaRule', 4], ['CSSFontFaceRule', 5], ['CSSPageRule', 6],
                                 ['CSSKeyframesRule', 7], ['CSSNamespaceRule', 10], ['CSSSupportsRule', 12]]) {
       if (typeof global[name] === 'function') continue;
@@ -3441,6 +3494,7 @@ const char* const kScriptPrelude = R"JS(
     const kNamed = 'iframe[name="N"],form[name="N"],img[name="N"],embed[name="N"],object[name="N"]';
     const ever = global.__xwebEverNamed;
     delete global.__xwebEverNamed;
+    if (ever) everNamed = ever;
     const named = (k) => {
       if (typeof k !== 'string' || k === '' || !ever(k) || typeof document === 'undefined' || !document.getElementById) return undefined;
       const byId = document.getElementById(k);
@@ -3479,6 +3533,7 @@ const char* const kScriptPrelude = R"JS(
           unit: o.unit, unitDisplay: o.unitDisplay || 'short', signDisplay: o.signDisplay || 'auto' };
         const asked = String([].concat(locales || [])[0] || (typeof navigator === 'object' && navigator && navigator.language) || locale);
         Object.defineProperty(this, '_ko', { value: /^ko\b/i.test(asked) });
+        Object.defineProperty(this, '_marks', { value: /^(de|it|es|pt|nl|id|tr|da|el|vi)\b(?!-(CH|LI|MX|US))/i.test(asked) ? ['.', ','] : /^(fr|ru|uk|pl|cs|sk|sv|nb|no|fi|bg|hu)\b(?!-CH)/i.test(asked) ? ['\u00A0', ','] : null });
         const cur = this._o.style === 'currency' && o.notation !== 'compact';
         // (Money without a smaller coin: won, yen.)
         const coins = !cur ? 0 : /^(KRW|JPY|VND|CLP|ISK|PYG|UGX|XAF|XOF|XPF|RWF|KMF|GNF|DJF|BIF|VUV)$/.test(this._o.currency) ? 0 : /^(KWD|BHD|OMR|JOD|TND|IQD|LYD)$/.test(this._o.currency) ? 3 : 2;
@@ -3486,7 +3541,8 @@ const char* const kScriptPrelude = R"JS(
         this._max = Math.max(this._min, o.maximumFractionDigits ?? (cur ? coins : this._o.style === 'percent' ? 0 : 3));
         if (o.maximumSignificantDigits) this._sig = o.maximumSignificantDigits;
       }
-      format(n) {
+      format(n) { return this._marks ? this.formatToParts(n).map((p) => p.value).join('') : this._text(n); }
+      _text(n) {
         n = Number(n);
         if (Number.isNaN(n)) return 'NaN';
         const o = this._o;
@@ -3525,7 +3581,7 @@ const char* const kScriptPrelude = R"JS(
       }
       // The same, piece by piece (shops make the won sign or the decimals smaller).
       formatToParts(n) {
-        const m = /^([-+]?)([^\d∞]*)([\d,]+|∞|NaN)(?:\.(\d+))?([^]*)$/.exec(this.format(n)), parts = [], put = (type, value) => { if (value) parts.push({ type, value }); };
+        const m = /^([-+]?)([^\d∞]*)([\d,]+|∞|NaN)(?:\.(\d+))?([^]*)$/.exec(this._text(n)), parts = [], put = (type, value) => { if (value) parts.push({ type, value }); };
         if (!m) return [{ type: 'nan', value: 'NaN' }];
         put(m[1] === '-' ? 'minusSign' : 'plusSign', m[1]);
         const sign = m[2].trimEnd(), unit = m[5].trimStart(), kind = this._o;
@@ -3535,6 +3591,15 @@ const char* const kScriptPrelude = R"JS(
         if (m[4]) { put('decimal', '.'); put('fraction', m[4]); }
         put('literal', m[5].slice(0, m[5].length - unit.length));
         put(kind.style === 'percent' ? 'percentSign' : kind.style === 'unit' ? 'unit' : 'compact', unit);
+        if (!this._marks) return parts;
+        // 1.234,50 €: other marks, and the currency's sign last.
+        const [group, decimal] = this._marks, currency = parts.findIndex((p) => p.type === 'currency');
+        for (const p of parts) { if (p.type === 'group') p.value = group; else if (p.type === 'decimal') p.value = decimal; }
+        if (currency >= 0) {
+          const [c] = parts.splice(currency, 1);
+          if (parts[currency]?.type === 'literal') parts.splice(currency, 1);
+          parts.push({ type: 'literal', value: '\u00A0' }, c);
+        }
         return parts;
       }
       resolvedOptions() { return { locale, numberingSystem: 'latn', ...this._o, minimumFractionDigits: this._min, maximumFractionDigits: this._max }; }
@@ -3649,6 +3714,10 @@ const char* const kScriptPrelude = R"JS(
     class DateTimeFormat {
       constructor(locales, o = {}) {
         this._ko = korean(locales);
+        // How days in numbers and times are written elsewhere: [order, mark, two digits by default, 24 hours].
+        const tag = String([].concat(locales || [])[0] || '');
+        this._way = /^(sv|lt|(en|fr)-CA)\b/i.test(tag) ? ['ymd', '-', true, !/^en/i.test(tag)] : /^(en-(GB|IE)|fr|it|pt)\b/i.test(tag) ? ['dmy', '/', true, true] : /^(es|vi|el)\b/i.test(tag) ? ['dmy', '/', false, true] :
+          /^(de|fi|cs|nb|no|da)\b/i.test(tag) ? ['dmy', '.', false, true] : /^(ru|pl|uk|tr)\b/i.test(tag) ? ['dmy', '.', true, true] : /^(ja|zh)\b/i.test(tag) ? ['ymd', '/', false, true] : /^nl\b/i.test(tag) ? ['dmy', '-', false, true] : null;
         if (this._ko) this._locale = String([].concat(locales)[0]).replace('_', '-');
         if (this._ko && o.dateStyle) {
           // Korean's medium and short are numbers: 2026. 11. 28. and 26. 11. 28.
@@ -3692,12 +3761,17 @@ const char* const kScriptPrelude = R"JS(
           if (o.month) bits.push(['month', o.month === '2-digit' ? pad2(f.m + 1) : f.m + 1]);
           if (o.day) bits.push(['day', o.day === '2-digit' ? pad2(f.d) : f.d]);
           if (o.year) bits.push(['year', o.year === '2-digit' ? pad2(f.y % 100) : f.y]);
+          const way = this._way;
+          if (way) {
+            bits.sort((a, b) => way[0].indexOf(a[0][0]) - way[0].indexOf(b[0][0]));
+            if (way[2]) for (const b of bits) if (b[0] !== 'year') b[1] = pad2(+b[1]);
+          }
           if (parts.length) parts.push({ type: 'literal', value: ', ' });
-          bits.forEach(([t, v], i) => { if (i) parts.push({ type: 'literal', value: '/' }); parts.push({ type: t, value: String(v) }); });
+          bits.forEach(([t, v], i) => { if (i) parts.push({ type: 'literal', value: way ? way[1] : '/' }); parts.push({ type: t, value: String(v) }); });
         }
         if (o.hour || o.minute || o.second) {
-          const h12 = o.hour12 !== false && o.hourCycle !== 'h23';
-          if (parts.length) parts.push({ type: 'literal', value: ', ' });
+          const h12 = o.hour12 !== undefined ? !!o.hour12 : o.hourCycle ? /^h1[12]$/.test(o.hourCycle) : !this._way?.[3];
+          if (parts.length) parts.push({ type: 'literal', value: this._way?.[0] === 'ymd' ? ' ' : ', ' });
           const hv = h12 ? (f.h % 12 || 12) : f.h;
           const tbits = [];
           if (o.hour) tbits.push(['hour', o.hour === '2-digit' || !h12 ? pad2(hv) : hv]);
@@ -3756,15 +3830,16 @@ const char* const kScriptPrelude = R"JS(
       resolvedOptions() { return { locale, type: this._type, pluralCategories: this._type === 'ordinal' ? ['few', 'one', 'two', 'other'] : ['one', 'other'] }; }
     }
     class ListFormat {
-      constructor(locales, o = {}) { this._type = o.type || 'conjunction'; this._style = o.style || 'long'; }
+      constructor(locales, o = {}) { this._type = o.type || 'conjunction'; this._style = o.style || 'long'; this._ko = /^ko\b/i.test(String([].concat(locales || [])[0] || '')); }
       // English (CLDR): "A, B, and C", "A and B"; short conjunctions with "&", narrow ones
       // with commas only; units "A, B, C" or (narrow) "A B C".
       formatToParts(list) {
         const a = Array.from(list, String), parts = [];
         const unit = this._type === 'unit', narrow = this._style === 'narrow';
         let word = this._type === 'disjunction' ? 'or' : this._style === 'short' ? '&' : 'and';
-        const pair = unit ? (narrow ? ' ' : ', ') : (!narrow || this._type === 'disjunction') ? ' ' + word + ' ' : ', ';
-        const end = unit ? (narrow ? ' ' : ', ') : (!narrow || this._type === 'disjunction') ? ', ' + word + ' ' : ', ';
+        const kor = this._type === 'disjunction' ? ' 또는 ' : ' 및 ';
+        const pair = this._ko && !unit ? kor : unit ? (narrow ? ' ' : ', ') : (!narrow || this._type === 'disjunction') ? ' ' + word + ' ' : ', ';
+        const end = this._ko && !unit ? kor : unit ? (narrow ? ' ' : ', ') : (!narrow || this._type === 'disjunction') ? ', ' + word + ' ' : ', ';
         const mid = unit && narrow ? ' ' : ', ';
         a.forEach((v, i) => {
           if (i > 0) parts.push({ type: 'literal', value: a.length === 2 ? pair : i === a.length - 1 ? end : mid });
@@ -3987,8 +4062,28 @@ const char* const kScriptPrelude = R"JS(
     }
     class XMLSerializer {
       serializeToString(node) {
-        if (node && node.nodeType === 9) return (node.documentElement ? node.documentElement.outerHTML : '');
-        if (node && node.nodeType === 1) return node.outerHTML;
+        // As XML: each element closed, a namespace said where it changes.
+        const HTML = 'http://www.w3.org/1999/xhtml', text = (t) => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        const quoted = (v) => text(v).replace(/"/g, '&quot;').replace(/\t/g, '&#9;').replace(/\n/g, '&#10;').replace(/\r/g, '&#13;');
+        const xml = (n, ns) => {
+          if (n.nodeType === 3) return text(n.data);
+          if (n.nodeType === 4) return '<![CDATA[' + n.data + ']]>';
+          if (n.nodeType === 8) return '<!--' + n.data + '-->';
+          if (n.nodeType === 7) return '<?' + n.target + ' ' + n.data + '?>';
+          if (n.nodeType === 10) return '<!DOCTYPE ' + n.name + (n.publicId ? ' PUBLIC "' + n.publicId + '" "' + n.systemId + '"' : n.systemId ? ' SYSTEM "' + n.systemId + '"' : '') + '>';
+          const inside = (now) => Array.from(n.localName === 'template' && n.content ? n.content.childNodes : n.childNodes, (c) => xml(c, now)).join('');
+          if (n.nodeType !== 1) return inside(ns);
+          const own = n.namespaceURI, name = own === HTML ? n.localName : n.nodeName, prefixed = name.includes(':');
+          let out = '<' + name;
+          if (!prefixed && (own || '') !== ns && !n.hasAttribute('xmlns')) out += ' xmlns="' + (own || '') + '"';
+          for (const a of n.attributes) {
+            if (a.name.startsWith('xlink:') && !n.hasAttribute('xmlns:xlink') && !out.includes('xmlns:xlink')) out += ' xmlns:xlink="http://www.w3.org/1999/xlink"';
+            out += ' ' + a.name + '="' + quoted(a.value) + '"';
+          }
+          const now = prefixed ? ns : own || '', body = inside(now);
+          return body || own === HTML && !/^(area|base|br|col|embed|hr|img|input|link|meta|source|track|wbr)$/.test(name) ? out + '>' + body + '</' + name + '>' : out + (own === HTML ? ' />' : '/>');
+        };
+        if (node && node.nodeType) return xml(node, '');
         return node && node.textContent != null ? String(node.textContent) : '';
       }
     }
@@ -4187,6 +4282,7 @@ const char* const kScriptPrelude = R"JS(
       }
       const a = new Animation({ target: this, getKeyframes: () => [], getTiming: () => (typeof options === 'object' ? options : { duration: options }) });
       setTimeout(() => {
+        if (a.playState === 'idle') return;   // (cancelled)
         const e = new Event('finish');
         a.dispatchEvent(e);
         if (typeof a.onfinish === 'function') a.onfinish.call(a, e);
@@ -4221,6 +4317,8 @@ const char* const kScriptPrelude = R"JS(
     });
   }
 
+  const inputNumbers = {};   // what an <input>'s value is as a number, by its type (further on)
+
   // Constraint validation: validity, setCustomValidity, checkValidity, for the form
   // controls, and ElementInternals for form-associated custom elements.
   if (typeof Element === 'function' && typeof HTMLInputElement === 'function' && !HTMLInputElement.prototype.setCustomValidity) {
@@ -4232,7 +4330,7 @@ const char* const kScriptPrelude = R"JS(
       get valid() { return !flagNames.some(n => this[n]); }
     }
     global.ValidityState = ValidityState;
-    const barred = (el) => el.disabled || el.hasAttribute('readonly') && el.localName !== 'select' ||
+    const barred = (el) => el.disabled || el.localName !== 'fieldset' && el.matches(':disabled') || el.hasAttribute('readonly') && el.localName !== 'select' ||
       (el.localName === 'input' && ['hidden', 'reset', 'button'].includes(el.type)) ||
       el.localName === 'button' && el.type !== 'submit' || el.localName === 'fieldset' || el.localName === 'output' ||
       !!el.closest('datalist');
@@ -4263,12 +4361,19 @@ const char* const kScriptPrelude = R"JS(
         const max = el.getAttribute('maxlength'), min = el.getAttribute('minlength');
         if (max !== null && /^\d+$/.test(max) && v.length > +max) f.tooLong = true;
         if (min !== null && /^\d+$/.test(min) && v.length < +min) f.tooShort = true;
-        if (type === 'number' || type === 'range') {
-          const n = Number(v), lo = el.getAttribute('min'), hi = el.getAttribute('max');
+        const number = inputNumbers.of && Object.hasOwn(inputNumbers.of, type) ? inputNumbers.of[type] : null;
+        if (number) {
+          const at = (name) => { const a = el.getAttribute(name); return a ? number(a) : NaN; }, n = number(v), lo = at('min'), hi = at('max');
           if (Number.isNaN(n)) f.badInput = true;
           else {
-            if (lo !== null && lo !== '' && n < Number(lo)) f.rangeUnderflow = true;
-            if (hi !== null && hi !== '' && n > Number(hi)) f.rangeOverflow = true;
+            if (n < lo) f.rangeUnderflow = true;
+            if (n > hi) f.rangeOverflow = true;
+            const given = el.getAttribute('step');
+            if (!given || given.toLowerCase() !== 'any') {
+              const by = (Number(given) > 0 ? Number(given) : inputNumbers.usual[type] || 1) * inputNumbers.unit[type], from = Number.isNaN(lo) ? at('value') || 0 : lo;
+              const off = (n - from) / by;
+              if (Math.abs(off - Math.round(off)) > 1e-7) f.stepMismatch = true;
+            }
           }
         }
       }
@@ -4282,6 +4387,7 @@ const char* const kScriptPrelude = R"JS(
       if (f.tooLong || f.tooShort) return 'Please use the requested length.';
       if (f.rangeUnderflow || f.rangeOverflow) return 'Please enter a value in range.';
       if (f.badInput) return 'Please enter a number.';
+      if (f.stepMismatch) return 'Please enter a valid value.';
       return '';
     };
     const check = (el) => {
@@ -4360,6 +4466,9 @@ const char* const kScriptPrelude = R"JS(
   if (typeof HTMLSelectElement === 'function' && typeof HTMLOptionElement === 'function') {
     const def = (proto, name, get, set) => Object.defineProperty(proto, name, { get, set, configurable: true, enumerable: true });
     const S = HTMLSelectElement.prototype, O = HTMLOptionElement.prototype;
+    let plain = null;
+    for (let p = S; p && !plain; p = Object.getPrototypeOf(p)) plain = Object.getOwnPropertyDescriptor(p, 'options')?.get;
+    const optionsOf = (s) => plain.call(s);
     const ownerSelect = o => {
       let p = o.parentNode;
       if (p && p.localName === 'optgroup') p = p.parentNode;
@@ -4373,7 +4482,7 @@ const char* const kScriptPrelude = R"JS(
         function (v) { this.setAttribute('value', String(v)); });
     def(O, 'defaultSelected', function () { return this.hasAttribute('selected'); },
         function (v) { if (v) this.setAttribute('selected', ''); else this.removeAttribute('selected'); });
-    def(O, 'index', function () { const s = ownerSelect(this); return s ? Array.prototype.indexOf.call(s.options, this) : 0; });
+    def(O, 'index', function () { const s = ownerSelect(this); return s ? optionsOf(s).indexOf(this) : 0; });
     def(O, 'form', function () { const s = ownerSelect(this); return s ? s.form : null; });
     def(O, 'selected', function () {
       const s = ownerSelect(this);
@@ -4384,24 +4493,31 @@ const char* const kScriptPrelude = R"JS(
       if (v) s.selectedIndex = this.index;
       else if (s.selectedIndex === this.index) s.selectedIndex = -1;
     });
-    def(S, 'length', function () { return this.options.length; });
-    def(S, 'selectedOptions', function () { return Array.prototype.filter.call(this.options, o => o.selected); });
-    S.item = function (i) { return this.options[i >>> 0] || null; };
+    def(S, 'length', function () { return optionsOf(this).length; }, function (v) { this.options.length = v; });
+    def(S, 'selectedOptions', function () { return Array.prototype.filter.call(optionsOf(this), o => o.selected); });
+    S.item = function (i) { return optionsOf(this)[i >>> 0] || null; };
     S.namedItem = function (name) {
-      return Array.prototype.find.call(this.options, o => o.id === name || o.getAttribute('name') === name) || null;
+      return Array.prototype.find.call(optionsOf(this), o => o.id === name || o.getAttribute('name') === name) || null;
+    };
+    // (The chosen one stays so where others come or go before it.)
+    const keeping = (select, change) => {
+      const chosen = optionsOf(select)[select.selectedIndex];
+      change();
+      const at = chosen ? optionsOf(select).indexOf(chosen) : -1;
+      if (at >= 0 && at !== select.selectedIndex) select.selectedIndex = at;
     };
     S.add = function (element, before) {
       let ref = null;
-      if (typeof before === 'number') ref = this.options[before] || null;
+      if (typeof before === 'number') ref = optionsOf(this)[before] || null;
       else if (before != null) ref = before;
-      if (ref) ref.parentNode.insertBefore(element, ref);
-      else this.appendChild(element);
+      keeping(this, () => { if (ref) ref.parentNode.insertBefore(element, ref); else this.appendChild(element); });
+      if (element.localName === 'option' && element.hasAttribute('selected')) this.selectedIndex = element.index;
     };
     const removeNode = Element.prototype.remove;
     S.remove = function (index) {
       if (arguments.length === 0) return removeNode.call(this);
-      const o = this.options[index];
-      if (o) o.remove();
+      const o = optionsOf(this)[index];
+      if (o) keeping(this, () => removeNode.call(o));
     };
     global.Option = function Option(text, value, defaultSelected, selected) {
       if (!new.target) throw new TypeError("Constructor Option requires 'new'");
@@ -4413,6 +4529,42 @@ const char* const kScriptPrelude = R"JS(
       return o;
     };
     global.Option.prototype = O;
+    // options: a list that's written to, as pages fill one ("options.length = 0", then
+    // "options[options.length] = new Option(...)").
+    const owners = new WeakMap(), L = Object.create(Object.getPrototypeOf(optionsOf(document.createElement('select'))));
+    for (const [name, value] of Object.entries({
+      add(element, before) { owners.get(this).add(element, before); },
+      remove(index) { owners.get(this).remove(index); },
+      item(i) { return this[i >>> 0] || null; },
+      namedItem(name) { return owners.get(this).namedItem(name); },
+    })) Object.defineProperty(L, name, { value, writable: true, configurable: true });
+    Object.defineProperty(L, 'selectedIndex', { get() { return owners.get(this)?.selectedIndex; }, set(v) { owners.get(this).selectedIndex = v; }, configurable: true });
+    Object.defineProperty(L, Symbol.toStringTag, { value: 'HTMLOptionsCollection', configurable: true });
+    const setOption = (select, k, v) => {
+      if (k === 'selectedIndex') { select.selectedIndex = v; return; }
+      const now = optionsOf(select);
+      if (k === 'length') {
+        v >>>= 0;
+        for (let i = now.length - 1; i >= v; --i) now[i].remove();
+        for (let i = now.length; i < v && i < 100000; ++i) select.appendChild(document.createElement('option'));
+        return;
+      }
+      const old = now[+k];
+      if (v === null || v === undefined) { if (old) select.remove(+k); return; }
+      if (!(v instanceof HTMLOptionElement)) throw new TypeError("That isn't an <option>.");
+      if (old) old.parentNode.replaceChild(v, old);
+      else {
+        for (let i = now.length; i < +k && i < 100000; ++i) select.appendChild(document.createElement('option'));
+        select.appendChild(v);
+      }
+      if (v.hasAttribute('selected')) select.selectedIndex = v.index;
+    };
+    def(S, 'options', function () {
+      const select = this, l = liveNamed(select, 'options', () => optionsOf(select),
+        { methods: L, named: (items, k) => items.find((o) => o.id === k || o.getAttribute('name') === k), set: (k, v) => setOption(select, k, v) });
+      owners.set(l, select);
+      return l;
+    }, function () {});
   }
   if (typeof HTMLImageElement === 'function') {
     global.Image = function Image(width, height) {
@@ -8678,6 +8830,70 @@ const char* const kScriptPrelude = R"JS(
     };
     methodsOn(I, { stepUp(n = 1) { if (n | 0) step(this, n | 0); }, stepDown(n = 1) { if (n | 0) step(this, -(n | 0)); } });
     define(HTMLFormElement.prototype, 'length', function () { return this.elements.length; });
+
+    // What's on the page by its name, as old pages say it: form.email, form.elements.email,
+    // document.forms.login, document.login. Several radio buttons of one name are a list with
+    // the ticked one's value.
+    const listed = Object.getPrototypeOf(document.createElement('div').childNodes);
+    const isCalled = (e, k) => e.id === k || e.getAttribute('name') === k;
+    function RadioNodeList() { throw new TypeError('Illegal constructor'); }
+    RadioNodeList.prototype = Object.create(listed, { constructor: { value: RadioNodeList, writable: true, configurable: true }, [Symbol.toStringTag]: { value: 'RadioNodeList', configurable: true } });
+    const radios = (l) => Array.prototype.filter.call(l, (e) => e.localName === 'input' && e.type === 'radio');
+    define(RadioNodeList.prototype, 'value', function () { const on = radios(this).find((e) => e.checked); return on ? on.value : ''; },
+           function (v) { const e = radios(this).find((x) => x.value === String(v)); if (e) e.checked = true; });
+    const several = (items, k) => {
+      const those = items.filter((e) => isCalled(e, k));
+      return those.length > 1 ? Object.setPrototypeOf(Array.from(those), RadioNodeList.prototype) : those[0];
+    };
+    const collection = (name, named) => {
+      function C() { throw new TypeError('Illegal constructor'); }
+      Object.defineProperty(C, 'name', { value: name });
+      C.prototype = Object.create(listed, { constructor: { value: C, writable: true, configurable: true }, [Symbol.toStringTag]: { value: name, configurable: true },
+        namedItem: { value(k) { return named(Array.from(this), String(k)) ?? null; }, writable: true, configurable: true } });
+      return { C, more: { methods: C.prototype, named } };
+    };
+    const fields = collection('HTMLFormControlsCollection', several), those = collection('HTMLCollection', (items, k) => items.find((e) => isCalled(e, k)));
+    global.HTMLFormControlsCollection = fields.C;
+    global.RadioNodeList = RadioNodeList;
+    const getterOf = (o, name) => { for (; o; o = Object.getPrototypeOf(o)) { const d = Object.getOwnPropertyDescriptor(o, name); if (d) return d.get; } return null; };
+    const elementsOf = getterOf(HTMLFormElement.prototype, 'elements');
+    for (const C of [HTMLFormElement, HTMLFieldSetElement])
+      define(C.prototype, 'elements', function () { return liveNamed(this, 'elements', () => elementsOf.call(this), fields.more); });
+    for (const name of ['forms', 'images', 'links', 'embeds', 'anchors', 'scripts']) {
+      const all = getterOf(Document.prototype, name);
+      if (all) define(Document.prototype, name, function () { return liveNamed(this, name, () => Array.from(all.call(this)), those.more); });
+    }
+    HTMLFormElement.prototype[Symbol.iterator] = function () { return Array.from(this.elements)[Symbol.iterator](); };
+    Object.defineProperty(HTMLFormElement.prototype, Symbol.iterator, { enumerable: false });
+    // Under a type's own properties: asked only for what nothing else has.
+    const under = (proto, find) => {
+      const base = Object.getPrototypeOf(proto);
+      Object.setPrototypeOf(proto, new Proxy(Object.create(base), {
+        get(t, k, r) {
+          if (typeof k !== 'string' || Reflect.has(t, k)) return Reflect.get(t, k, r);
+          return r === proto || r === null || typeof r !== 'object' ? undefined : find(r, k);
+        },
+      }));
+    };
+    const digits = /^\d+$/;
+    under(HTMLFormElement.prototype, (form, k) => {
+      if (digits.test(k)) return form.elements[k];
+      return everNamed(k) && Object.prototype.isPrototypeOf.call(HTMLFormElement.prototype, form) ? several(elementsOf.call(form), k) : undefined;
+    });
+    under(HTMLSelectElement.prototype, (select, k) => (digits.test(k) ? select.options[k] : undefined));
+    // (What's asked of a document most, not by way of that.)
+    for (const name of ['nodeType', 'ownerDocument', 'parentNode', 'childNodes', 'firstChild', 'lastChild', 'nodeName']) {
+      const d = Object.getOwnPropertyDescriptor(Node.prototype, name);
+      if (d && !Object.hasOwn(Document.prototype, name)) Object.defineProperty(Document.prototype, name, d);
+    }
+    under(Document.prototype, (doc, k) => {
+      if (!everNamed(k) || !/^[A-Za-z_][\w-]*$/.test(k) || doc.nodeType !== 9) return undefined;
+      const l = doc.querySelectorAll('form[name="N"],iframe[name="N"],img[name="N"],embed[name="N"],object[name="N"],object[id="N"]'.replaceAll('N', k));
+      return l.length > 1 ? l : l[0]?.localName === 'iframe' ? l[0].contentWindow : l[0];
+    });
+
+    Object.defineProperty(HTMLOutputElement.prototype, 'value', { get() { return this.textContent; }, set(v) { this.textContent = String(v); }, configurable: true, enumerable: true });
+    Object.assign(inputNumbers, { of: toNumber, unit: steps, usual });
     for (const [name, side, by] of [['x', 'left', 'scrollX'], ['y', 'top', 'scrollY']])
       define(HTMLImageElement.prototype, name, function () { return Math.round(this.getBoundingClientRect()[side] + (global[by] || 0)); });
 

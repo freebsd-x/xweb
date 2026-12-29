@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -36,6 +37,10 @@ enum class ControlKind {
 class FormState;
 // :placeholder-shown: a field typed into, with a placeholder, and nothing in it now.
 [[nodiscard]] bool placeholderShown(const Node* control, const FormState* forms);
+// :required, :optional, :valid, :invalid, :in-range, :out-of-range, :read-only, :read-write,
+// :disabled and :enabled, as the control is now; none for any other name. (A pattern="" and
+// what a script said by setCustomValidity aren't asked here: those are valid.)
+[[nodiscard]] std::optional<bool> controlState(std::string_view pseudo, const Node* el, const FormState* forms);
 // Disabled itself, or inside a disabled <fieldset> (but not in its first <legend>).
 [[nodiscard]] bool isDisabled(const Node* control);
 // The form it belongs to: its form="" attribute's, or the nearest <form> around it.

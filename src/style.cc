@@ -4336,8 +4336,7 @@ private:
             return el->attr("checked") != nullptr || el->attr("selected") != nullptr;
         }
         if (n == "placeholder-shown") return placeholderShown(el, out_.forms_);   // (htmx.org's search box, narrow till typed in)
-        if (n == "disabled") return el->attr("disabled") != nullptr;
-        if (n == "enabled") return (el->isHtml("input") || el->isHtml("button") || el->isHtml("select") || el->isHtml("textarea")) && !el->attr("disabled");
+        if (const auto state = controlState(n, el, out_.forms_)) return *state;
         if (n == "lang") {
             for (const Node* p = el; p; p = p->parent)
                 if (const std::string* v = p->attr("lang")) return lower(*v).starts_with(lower(s.value));
@@ -7578,6 +7577,8 @@ private:
             const ControlKind k = controlKind(el);
             if (k == ControlKind::Checkbox || k == ControlKind::Radio) h = mix(h, f->checked(el) ? 2 : 3);
             if (isTypedInto(k) && el->attr("placeholder")) h = mix(h, placeholderShown(el, f) ? 5 : 6);   // (:placeholder-shown)
+            if (k != ControlKind::None && k != ControlKind::Hidden)   // (:invalid, :out-of-range, :disabled)
+                h = mix(h, 0xF0 + (controlState("invalid", el, f).value_or(false) ? 1u : 0u) + (controlState("out-of-range", el, f).value_or(false) ? 2u : 0u) + (isDisabled(el) ? 4u : 0u));
             if (el->isHtml("option")) {
                 const Node* sel = el->parent;
                 if (sel && sel->isHtml("optgroup")) sel = sel->parent;

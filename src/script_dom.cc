@@ -1416,7 +1416,10 @@ void PageScript::Impl::installDom() {
         const std::string* href = n && n->isHtml("link") ? n->attr("href") : nullptr;
         return href ? Value::string(js::utf16(resolveUrl(self->host.base, *href))) : Value::null();
     });
-    accessor(sheet_proto, u"cssRules", [self, owner](Runtime& rt, const Value& t, Args) {
+    // What the prelude gives every rule: style, cssRules.
+    Object* const rule_proto = rt.newObject();
+    rt.put(sheet_proto, u"[[rule]]", Value::object(rule_proto), 0);
+    accessor(sheet_proto, u"cssRules", [self, owner, rule_proto](Runtime& rt, const Value& t, Args) {
         std::vector<Value> rules;
         const auto add = [&](std::u16string_view text) {
             // (Past the comments before it too: they aren't the rule's, and its cssText and
@@ -1429,6 +1432,7 @@ void PageScript::Impl::installDom() {
             }
             if (text.empty() || rules.size() >= 100000) return;
             Object* r = rt.newObject();
+            r->prototype = rule_proto;
             rt.put(r, u"cssText", Value::string(std::u16string(text)), js::kEnumerable);
             // What kind it is, and a style rule's selector (react-native-web reads its own
             // empty "[stylesheet-group=...]{}" rules' selectorText back: zigbang.com's app

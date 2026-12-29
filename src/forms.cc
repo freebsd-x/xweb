@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
+#include <cstdlib>
 #include <random>
 
 #include "xweb/encoding.h"
@@ -150,6 +152,107 @@ bool isDisabled(const Node* control) {
         if (child != first_legend) return true;
     }
     return false;
+}
+
+static std::optional<double> numberOf(const std::string* text) {
+    if (!text || text->empty()) return std::nullopt;
+    char* end = nullptr;
+    const double v = std::strtod(text->c_str(), &end);
+    return end == text->c_str() + text->size() && std::isfinite(v) ? std::optional(v) : std::nullopt;
+}
+
+// Whether what's in it now is refused: nothing where something's required, not a number, or
+// one that's too small, too large or between steps, not an email address or a URL.
+static bool controlInvalid(const Node* el, ControlKind k, const std::string& type, const FormState* forms) {
+    const auto on = [&](const Node* c) { return forms ? forms->checked(c) : c->attr("checked") != nullptr; };
+    const bool required = el->attr("required") != nullptr;
+    if (k == ControlKind::Checkbox) return required && !on(el);
+    if (k == ControlKind::Radio) {
+        if (!required || on(el)) return false;
+        const std::string* name = el->attr("name");
+        if (!name || name->empty()) return true;
+        const Node* owner = formOwner(el);
+        std::vector<const Node*> todo{owner ? owner : topOf(el)};
+        while (!todo.empty()) {
+            const Node* n = todo.back();
+            todo.pop_back();
+            if (controlKind(n) == ControlKind::Radio && on(n))
+                if (const std::string* its = n->attr("name"); its && *its == *name && formOwner(n) == owner) return false;
+            todo.insert(todo.end(), n->children.begin(), n->children.end());
+        }
+        return true;
+    }
+    std::string value;
+    if (forms) value = forms->value(el);
+    else if (const std::string* v = el->attr("value")) value = *v;
+    if (k == ControlKind::Select) {
+        const int at = forms ? forms->selected(el) : 0;
+        const auto options = optionsOf(el);
+        value = at >= 0 && static_cast<size_t>(at) < options.size() ? optionValue(options[static_cast<size_t>(at)]) : std::string{};
+    }
+    if (value.empty()) return required;
+    if (type == "number" || type == "range") {
+        const auto n = numberOf(&value), lo = numberOf(el->attr("min")), hi = numberOf(el->attr("max"));
+        if (!n || (lo && *n < *lo) || (hi && *n > *hi)) return true;
+        const std::string* step = el->attr("step");
+        if (step && lower(*step) == "any") return false;
+        const auto given = numberOf(step), from = lo ? lo : numberOf(el->attr("value"));
+        const double steps = (*n - from.value_or(0)) / (given && *given > 0 ? *given : 1);
+        return std::abs(steps - std::round(steps)) > 1e-7;
+    }
+    if (type == "email") {
+        const size_t at = value.find('@');
+        return at == 0 || at == std::string::npos || at + 1 == value.size() || value.find('@', at + 1) != std::string::npos ||
+               value.find_first_of(" \t") != std::string::npos;
+    }
+    if (type == "url") return parseUrl(value).scheme.empty();
+    return false;
+}
+
+std::optional<bool> controlState(std::string_view n, const Node* el, const FormState* forms) {
+    static constexpr std::string_view kNames[] = {"required", "optional", "valid", "invalid", "in-range", "out-of-range", "read-only", "read-write", "disabled", "enabled"};
+    if (std::ranges::find(kNames, n) == std::end(kNames)) return std::nullopt;
+    const ControlKind k = controlKind(el);
+    if (n == "disabled" || n == "enabled") {
+        const bool off = el->attr("disabled") || (k != ControlKind::None && isDisabled(el));
+        return n == "disabled" ? off : !off && (k != ControlKind::None || el->isHtml("fieldset") || el->isHtml("option") || el->isHtml("optgroup"));
+    }
+    std::string type;
+    if (el->isHtml("input"))
+        if (const std::string* t = el->attr("type")) type = lower(*t);
+    const bool typed = isTypedInto(k);
+    if (n == "read-only" || n == "read-write") {
+        bool write = typed && !el->attr("readonly") && !isDisabled(el);
+        if (k == ControlKind::None)
+            for (const Node* p = el; p && p->isElement(); p = p->parent)
+                if (const std::string* e = p->attr("contenteditable")) {
+                    write = lower(*e) != "false";
+                    break;
+                }
+        return write == (n == "read-write");
+    }
+    // (Controls that take a value.)
+    const bool takes = typed || k == ControlKind::Select || k == ControlKind::Checkbox || k == ControlKind::Radio || k == ControlKind::File || type == "range" || type == "color";
+    if (n == "required" || n == "optional") return takes && (el->attr("required") != nullptr) == (n == "required");
+    if (n == "valid" || n == "invalid") {
+        if (el->isHtml("form") || el->isHtml("fieldset")) {
+            bool bad = false;
+            std::vector<const Node*> todo(el->children.begin(), el->children.end());
+            while (!todo.empty() && !bad) {
+                const Node* c = todo.back();
+                todo.pop_back();
+                if (controlKind(c) != ControlKind::None) bad = controlState("invalid", c, forms).value_or(false);
+                else todo.insert(todo.end(), c->children.begin(), c->children.end());
+            }
+            return bad == (n == "invalid");
+        }
+        if ((!takes && k != ControlKind::Submit) || isDisabled(el) || (typed && el->attr("readonly"))) return false;   // (never checked: neither)
+        return (takes && controlInvalid(el, k, type, forms)) == (n == "invalid");
+    }
+    if ((type != "number" && type != "range") || (!el->attr("min") && !el->attr("max")) || isDisabled(el)) return false;
+    const std::string now = forms ? forms->value(el) : el->attr("value") ? *el->attr("value") : std::string{};
+    const auto v = numberOf(&now), lo = numberOf(el->attr("min")), hi = numberOf(el->attr("max"));
+    return (v && ((lo && *v < *lo) || (hi && *v > *hi))) == (n == "out-of-range");
 }
 
 const Node* formOwner(const Node* control) {

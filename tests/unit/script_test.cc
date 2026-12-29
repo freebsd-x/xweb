@@ -544,6 +544,56 @@ TEST(Interfaces, AnEditorsBar) {
     EXPECT_EQ(does("a[bc]d", "String(x('copy')), String(document.queryCommandSupported('copy')), String(document.queryCommandSupported('bold')), String(x('nothing'))"), "abcd bc true,true,true,false");
 }
 
+// Fields and forms by their names, as older pages say it; and lists of options written to.
+TEST(Interfaces, FieldsByName) {
+    Page p(R"(<body><form name=login id=f><input name=user value=kim><input name=sort value=x><input type=radio name=r value=1><input type=radio name=r value=2 checked>
+        <input name=action value=q><select name=s><option value=a>A<option value=b>B</select><button name=go value=y>Go</button></form><img name=pic><script>
+        const f = document.login, s = f.s, out = (...a) => console.log(a.map(String).join('|'));
+        out(f === document.forms.login, f === document.forms['f'], f.user.value, f.elements.user.value, f.elements.sort.value, f[0].name, typeof f.action, typeof f.none, 'user' in f.elements, document.pic === document.images.pic);
+        f.user.value = 'lee'; out(f.elements['user'].value, f.r.length, f.r.value, f.r instanceof RadioNodeList, [...f].length, f.elements.namedItem('r').value); f.r.value = '1'; out(f.elements.r.value, f.r[0].checked);
+        out(f instanceof HTMLFormElement, f instanceof HTMLElement, f.nodeType, document.nodeType, document.nosuch, new FormData(f, f.go).get('go'), new FormData(f).has('go'));
+        const o = s.options; o.length = 0; out(o.length, s.innerHTML, o === s.options);
+        for (const [t, v] of [['one', 1], ['two', 2]]) s.options[s.options.length] = new Option(t, v, false, v === 2);
+        out(o.length, s.value, s[0].text, s.selectedIndex, o.selectedIndex); o.add(new Option('zero', 0), 0); out(o.length, o[0].text, s.value); o[1] = null; o.remove(0); out(o.length, o[0].value); s.length = 3; out(s.innerHTML);
+    </script>)");
+    EXPECT_EQ(p.console,
+              "log:true|true|kim|kim|x|user|string|undefined|true|true\nlog:lee|2|2|true|7|2\nlog:1|true\nlog:true|true|1|9|undefined|y|false\nlog:0||true\n"
+              "log:2|2|one|1|1\nlog:3|zero|2\nlog:1|2\nlog:<option value=\"2\" selected=\"\">two</option><option></option><option></option>\n");
+}
+
+// What a control's state is to a selector, and what's wrong with it.
+TEST(Interfaces, FormStates) {
+    Page p(R"(<body><form id=f><input id=a required><input id=b type=email value=x><input id=c type=number min=1 max=5 step=2 value=4><input id=d type=date min=2026-02-01 value=2026-01-01>
+        <input id=e readonly value=1><fieldset disabled><legend><input id=l></legend><input id=g required></fieldset><input id=h type=checkbox required checked></form><script>
+        const ids = (q) => Array.from(document.querySelectorAll('input' + q), (e) => e.id).join(''), $ = (i) => document.getElementById(i);
+        console.log([':invalid', ':valid', ':required', ':optional', ':disabled', ':enabled', ':read-only', ':in-range', ':out-of-range'].map(ids).join('|'), document.querySelectorAll('form:invalid').length);
+        $('a').value = 'k'; $('b').value = 'a@b.kr'; $('c').value = '9'; console.log(ids(':invalid'), ids(':out-of-range'), $('c').validity.rangeOverflow, $('d').validity.rangeUnderflow);
+        $('c').value = '4'; console.log($('c').validity.stepMismatch, $('g').willValidate, $('f').checkValidity());
+    </script>)");
+    EXPECT_EQ(p.console, "log:abc|dlh|agh|bcdel|g|abcdelh|egh|c| 1\nlog:c c true true\nlog:true false false\n");
+}
+
+// localStorage's own properties; a style rule's declarations; XML; numbers and days as written elsewhere.
+TEST(Interfaces, StorageRulesAndLanguages) {
+    Page p(R"(<body><script>
+        const l = localStorage, out = (...a) => console.log(a.map(String).join('|'));
+        l.clear(); l.token = 5; out(l.getItem('token'), l.token, typeof l.token, l.length, 'token' in l, l.none, l.hasOwnProperty('token')); l.setItem('b', 'c'); out(Object.keys(l), JSON.stringify(l));
+        delete l.token; out(l.getItem('token'), l.length, l instanceof Storage); const set = Storage.prototype.setItem; Storage.prototype.setItem = function (k, v) { return set.call(this, k, v + '!'); }; l.setItem('q', 'w'); out(l.q); l.clear(); out(l.length);
+        const s = new CSSStyleSheet(); s.replaceSync('a{color:red;margin:1px} @media print{b{top:0}i{left:0}} @keyframes k{from{top:0}}');
+        out(s.cssRules[0].style.color, s.cssRules[0].style.marginTop, s.cssRules[1].cssRules.length, s.cssRules[1].cssRules[1].selectorText, s.cssRules[1].conditionText, s.cssRules[1].media.mediaText, s.cssRules[2].name, s.cssRules[1].style);
+        out(new XMLSerializer().serializeToString(new DOMParser().parseFromString('<r a="1&amp;2"><b/>x&lt;</r>', 'text/xml')), new XMLSerializer().serializeToString(document.createElement('br')));
+        const n = (v, t, o) => v.toLocaleString(t, o).replaceAll('\u00A0', '_'), d = new Date(2026, 0, 2, 15, 4, 5);
+        out(n(1234.5, 'de-DE'), n(1234.5, 'de-DE', { style: 'currency', currency: 'EUR' }), n(1234.5, 'fr-FR'), n(1234.5, 'en-US'), n(1234567, 'ko-KR'));
+        out(...['sv-SE', 'en-CA', 'en-GB', 'de-DE', 'ja-JP', 'en-US', 'ko-KR'].map((t) => d.toLocaleDateString(t))); out(d.toLocaleString('sv-SE'), d.toLocaleTimeString('en-GB'), d.toLocaleTimeString('en-US'));
+        out(new Intl.ListFormat('ko').format(['a', 'b', 'c']), new Intl.ListFormat('en').format(['a', 'b', 'c']));
+    </script>)");
+    EXPECT_EQ(p.console,
+              "log:5|5|string|1|true|undefined|true\nlog:b,token|{\"b\":\"c\",\"token\":\"5\"}\nlog:null|1|true\nlog:w!\nlog:0\nlog:red|1px|2|i|print|print|k|undefined\n"
+              "log:<r a=\"1&amp;2\"><b/>x&lt;</r>|<br xmlns=\"http://www.w3.org/1999/xhtml\" />\n"
+              "log:1.234,5|1.234,50_€|1_234,5|1,234.5|1,234,567\nlog:2026-01-02|2026-01-02|02/01/2026|2.1.2026|2026/1/2|1/2/2026|2026. 1. 2.\n"
+              "log:2026-01-02 15:04:05|15:04:05|3:04:05 PM\nlog:a, b 및 c|a, b, and c\n");
+}
+
 // The caret moved by a script, as editors ask for what's before it to delete it.
 TEST(Interfaces, SelectionModify) {
     Page p(R"(<body><div id=e contenteditable><p id=a>Hello, big <b>wor</b>ld</p><p id=c>한글 👨‍👩‍👧x</p></div><script>
@@ -1618,7 +1668,7 @@ TEST(Script, DOMParserMakesDocumentsOfItsOwn) {
         const svg = new DOMParser().parseFromString('<svg xmlns="http://www.w3.org/2000/svg"><circle r="1"/></svg>', 'image/svg+xml');
         console.log(svg.querySelector('circle') !== null, new XMLSerializer().serializeToString(document.getElementById('x')));
         </script>)");
-    EXPECT_EQ(p.console, "log:T parsedconsole.log(\"ran!\") page true\nlog:true <p id=\"x\">page</p>\n") << p.console;   // its script is text, not run
+    EXPECT_EQ(p.console, "log:T parsedconsole.log(\"ran!\") page true\nlog:true <p xmlns=\"http://www.w3.org/1999/xhtml\" id=\"x\">page</p>\n") << p.console;   // its script is text, not run
 }
 
 TEST(Script, FormMembersStayWithTheControls) {
