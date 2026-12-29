@@ -7,10 +7,13 @@
 #include <openssl/hmac.h>
 #include <openssl/obj_mac.h>
 #include <openssl/param_build.h>
+#include <openssl/rsa.h>
 #include <openssl/x509.h>
 
+#include <array>
 #include <climits>
 #include <memory>
+#include <vector>
 
 namespace fbx::xweb::web_crypto {
 
@@ -368,6 +371,162 @@ std::optional<std::string> ecToPkcs8(std::string_view curve, std::string_view sc
     std::string out(reinterpret_cast<const char*>(der), static_cast<size_t>(n));
     OPENSSL_free(der);
     return out;
+}
+
+// ── RSA ─────────────────────────────────────────────────────────────────────────
+
+namespace {
+
+using Context = std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)>;
+
+constexpr std::array<const char*, 8> kRsaNumbers{OSSL_PKEY_PARAM_RSA_N, OSSL_PKEY_PARAM_RSA_E, OSSL_PKEY_PARAM_RSA_D,
+                                                 OSSL_PKEY_PARAM_RSA_FACTOR1, OSSL_PKEY_PARAM_RSA_FACTOR2,
+                                                 OSSL_PKEY_PARAM_RSA_EXPONENT1, OSSL_PKEY_PARAM_RSA_EXPONENT2,
+                                                 OSSL_PKEY_PARAM_RSA_COEFFICIENT1};
+constexpr size_t numbersOf(bool secret) { return secret ? 8 : 2; }
+
+Key rsaOf(bool secret, std::string_view der) {
+    Key none(nullptr, &EVP_PKEY_free);
+    const unsigned char* at = bytes(der);
+    EVP_PKEY* key = nullptr;
+    if (secret) {
+        const std::unique_ptr<PKCS8_PRIV_KEY_INFO, decltype(&PKCS8_PRIV_KEY_INFO_free)> info(d2i_PKCS8_PRIV_KEY_INFO(nullptr, &at, static_cast<long>(der.size())), &PKCS8_PRIV_KEY_INFO_free);
+        if (info) key = EVP_PKCS82PKEY(info.get());
+    } else {
+        key = d2i_PUBKEY(nullptr, &at, static_cast<long>(der.size()));
+    }
+    Key own(key, &EVP_PKEY_free);
+    if (!own || at != bytes(der) + der.size() || EVP_PKEY_get_base_id(key) != EVP_PKEY_RSA) return none;
+    return own;
+}
+
+std::optional<std::string> rsaDer(bool secret, EVP_PKEY* key) {
+    unsigned char* der = nullptr;
+    int n = 0;
+    if (secret) {
+        const std::unique_ptr<PKCS8_PRIV_KEY_INFO, decltype(&PKCS8_PRIV_KEY_INFO_free)> info(EVP_PKEY2PKCS8(key), &PKCS8_PRIV_KEY_INFO_free);
+        if (info) n = i2d_PKCS8_PRIV_KEY_INFO(info.get(), &der);
+    } else {
+        n = i2d_PUBKEY(key, &der);
+    }
+    if (n <= 0) return std::nullopt;
+    std::string out(reinterpret_cast<const char*>(der), static_cast<size_t>(n));
+    OPENSSL_free(der);
+    return out;
+}
+
+// How it signs: the padding, and PSS's salt.
+bool padded(EVP_PKEY_CTX* ctx, double salt) {
+    if (salt < 0) return EVP_PKEY_CTX_set_rsa_padding(ctx, RSA_PKCS1_PADDING) > 0;
+    return salt <= 1024 && EVP_PKEY_CTX_set_rsa_padding(ctx, RSA_PKCS1_PSS_PADDING) > 0 && EVP_PKEY_CTX_set_rsa_pss_saltlen(ctx, static_cast<int>(salt)) > 0;
+}
+
+}  // namespace
+
+std::optional<std::string> rsaNumbers(bool secret, std::string_view der) {
+    const Key key = rsaOf(secret, der);
+    if (!key) return std::nullopt;
+    std::string out;
+    for (size_t i = 0; i < numbersOf(secret); ++i) {
+        BIGNUM* n = nullptr;
+        if (!EVP_PKEY_get_bn_param(key.get(), kRsaNumbers[i], &n)) return std::nullopt;
+        const Num own(n, &BN_clear_free);
+        const auto size = static_cast<size_t>(BN_num_bytes(n));
+        const auto number = fixed(n, size);
+        if (!number) return std::nullopt;
+        for (int shift = 24; shift >= 0; shift -= 8) out += static_cast<char>(size >> shift & 0xff);
+        out += *number;
+    }
+    return out;
+}
+
+std::optional<std::string> rsaKey(bool secret, std::string_view numbers) {
+    const std::unique_ptr<OSSL_PARAM_BLD, decltype(&OSSL_PARAM_BLD_free)> b(OSSL_PARAM_BLD_new(), &OSSL_PARAM_BLD_free);
+    std::vector<Num> kept;   // (the builder only points at them)
+    for (size_t i = 0; b && i < numbersOf(secret); ++i) {
+        if (numbers.size() < 4) return std::nullopt;
+        const unsigned char* at = bytes(numbers);
+        const size_t size = size_t{at[0]} << 24 | size_t{at[1]} << 16 | size_t{at[2]} << 8 | at[3];
+        if (size == 0 || size > 2048 || size > numbers.size() - 4) return std::nullopt;
+        kept.emplace_back(BN_bin2bn(at + 4, static_cast<int>(size), nullptr), &BN_clear_free);
+        numbers.remove_prefix(4 + size);
+        if (!kept.back() || !OSSL_PARAM_BLD_push_BN(b.get(), kRsaNumbers[i], kept.back().get())) return std::nullopt;
+    }
+    if (!b || !numbers.empty()) return std::nullopt;
+    const std::unique_ptr<OSSL_PARAM, decltype(&OSSL_PARAM_free)> params(OSSL_PARAM_BLD_to_param(b.get()), &OSSL_PARAM_free);
+    const Context ctx(EVP_PKEY_CTX_new_from_name(nullptr, "RSA", nullptr), &EVP_PKEY_CTX_free);
+    EVP_PKEY* made = nullptr;
+    if (!params || !ctx || EVP_PKEY_fromdata_init(ctx.get()) <= 0 ||
+        EVP_PKEY_fromdata(ctx.get(), &made, secret ? EVP_PKEY_KEYPAIR : EVP_PKEY_PUBLIC_KEY, params.get()) <= 0)
+        return std::nullopt;
+    const Key key(made, &EVP_PKEY_free);
+    if (secret) {   // (numbers that don't belong together)
+        const Context check(EVP_PKEY_CTX_new_from_pkey(nullptr, made, nullptr), &EVP_PKEY_CTX_free);
+        if (!check || EVP_PKEY_pairwise_check(check.get()) <= 0) return std::nullopt;
+    }
+    return rsaDer(secret, made);
+}
+
+std::optional<std::string> rsaGenerate(double bits, std::string_view exponent) {
+    if (!(bits >= 1024 && bits <= 4096)) return std::nullopt;
+    const Num e(BN_bin2bn(bytes(exponent), static_cast<int>(exponent.size()), nullptr), &BN_clear_free);
+    const Context ctx(EVP_PKEY_CTX_new_from_name(nullptr, "RSA", nullptr), &EVP_PKEY_CTX_free);
+    EVP_PKEY* made = nullptr;
+    if (!e || !(BN_is_word(e.get(), 65537) || BN_is_word(e.get(), 3)) || !ctx || EVP_PKEY_keygen_init(ctx.get()) <= 0 ||
+        EVP_PKEY_CTX_set_rsa_keygen_bits(ctx.get(), static_cast<int>(bits)) <= 0 ||
+        EVP_PKEY_CTX_set1_rsa_keygen_pubexp(ctx.get(), e.get()) <= 0 || EVP_PKEY_generate(ctx.get(), &made) <= 0)
+        return std::nullopt;
+    const Key key(made, &EVP_PKEY_free);
+    return rsaDer(true, made);
+}
+
+std::optional<std::string> rsaOaep(bool encrypt, std::string_view hash, std::string_view der, std::string_view label, std::string_view data) {
+    const EVP_MD* md = hashNamed(hash);
+    const Key key = rsaOf(!encrypt, der);
+    if (!md || !key) return std::nullopt;
+    const Context ctx(EVP_PKEY_CTX_new_from_pkey(nullptr, key.get(), nullptr), &EVP_PKEY_CTX_free);
+    if (!ctx || (encrypt ? EVP_PKEY_encrypt_init(ctx.get()) : EVP_PKEY_decrypt_init(ctx.get())) <= 0 ||
+        EVP_PKEY_CTX_set_rsa_padding(ctx.get(), RSA_PKCS1_OAEP_PADDING) <= 0 || EVP_PKEY_CTX_set_rsa_oaep_md(ctx.get(), md) <= 0 ||
+        EVP_PKEY_CTX_set_rsa_mgf1_md(ctx.get(), md) <= 0)
+        return std::nullopt;
+    if (!label.empty()) {
+        void* own = OPENSSL_memdup(label.data(), label.size());   // (the context's, once set)
+        if (!own || EVP_PKEY_CTX_set0_rsa_oaep_label(ctx.get(), own, static_cast<int>(label.size())) <= 0) {
+            OPENSSL_free(own);
+            return std::nullopt;
+        }
+    }
+    const auto work = encrypt ? &EVP_PKEY_encrypt : &EVP_PKEY_decrypt;
+    size_t n = 0;
+    if (work(ctx.get(), nullptr, &n, bytes(data), data.size()) <= 0) return std::nullopt;
+    std::string out(n, '\0');
+    if (work(ctx.get(), reinterpret_cast<unsigned char*>(out.data()), &n, bytes(data), data.size()) <= 0) return std::nullopt;
+    out.resize(n);
+    return out;
+}
+
+std::optional<std::string> rsaSign(std::string_view hash, std::string_view der, double salt, std::string_view data) {
+    const EVP_MD* md = hashNamed(hash);
+    const Key key = rsaOf(true, der);
+    const Digest ctx(EVP_MD_CTX_new(), &EVP_MD_CTX_free);
+    EVP_PKEY_CTX* how = nullptr;   // (the digest context's own)
+    size_t n = 0;
+    if (!md || !key || !ctx || EVP_DigestSignInit(ctx.get(), &how, md, nullptr, key.get()) <= 0 || !padded(how, salt) ||
+        EVP_DigestSign(ctx.get(), nullptr, &n, bytes(data), data.size()) <= 0)
+        return std::nullopt;
+    std::string out(n, '\0');
+    if (EVP_DigestSign(ctx.get(), reinterpret_cast<unsigned char*>(out.data()), &n, bytes(data), data.size()) <= 0) return std::nullopt;
+    out.resize(n);
+    return out;
+}
+
+bool rsaVerify(std::string_view hash, std::string_view der, double salt, std::string_view signature, std::string_view data) {
+    const EVP_MD* md = hashNamed(hash);
+    const Key key = rsaOf(false, der);
+    const Digest ctx(EVP_MD_CTX_new(), &EVP_MD_CTX_free);
+    EVP_PKEY_CTX* how = nullptr;
+    return md && key && ctx && EVP_DigestVerifyInit(ctx.get(), &how, md, nullptr, key.get()) > 0 && padded(how, salt) &&
+           EVP_DigestVerify(ctx.get(), bytes(signature), signature.size(), bytes(data), data.size()) == 1;
 }
 
 }  // namespace fbx::xweb::web_crypto

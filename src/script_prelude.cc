@@ -8582,6 +8582,7 @@ const char* const kScriptPrelude = R"JS(
     const native = __xwebSubtle;
     const slots = new WeakMap();
     const canonical = { 'aes-cbc': 'AES-CBC', 'aes-ctr': 'AES-CTR', 'aes-gcm': 'AES-GCM', 'hmac': 'HMAC', 'ecdh': 'ECDH', 'ecdsa': 'ECDSA', 'pbkdf2': 'PBKDF2', 'hkdf': 'HKDF',
+                        'rsa-oaep': 'RSA-OAEP', 'rsassa-pkcs1-v1_5': 'RSASSA-PKCS1-v1_5', 'rsa-pss': 'RSA-PSS',
                         'sha-1': 'SHA-1', 'sha-256': 'SHA-256', 'sha-384': 'SHA-384', 'sha-512': 'SHA-512' };
     const fail = (name, message) => { throw domException(message, name); };
     const algorithm = (a) => {
@@ -8607,6 +8608,7 @@ const char* const kScriptPrelude = R"JS(
     }
     // What keys are made from: a password, or another secret.
     const isKdf = (name) => name === 'PBKDF2' || name === 'HKDF';
+    const isRsa = (name) => name.startsWith('RSA');
     const isEc = (name) => name === 'ECDH' || name === 'ECDSA';
     const makeKey = (alg, raw, extractable, usages) => {
       const k = Object.create(CryptoKey.prototype);
@@ -8616,7 +8618,8 @@ const char* const kScriptPrelude = R"JS(
     };
     const allowed = { 'AES-CBC': ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey'], 'AES-CTR': ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey'],
                       'AES-GCM': ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey'], 'HMAC': ['sign', 'verify'], 'ECDH': ['deriveKey', 'deriveBits'],
-                      'ECDSA': ['sign'], 'PBKDF2': ['deriveKey', 'deriveBits'], 'HKDF': ['deriveKey', 'deriveBits'] };
+                      'ECDSA': ['sign'], 'PBKDF2': ['deriveKey', 'deriveBits'], 'HKDF': ['deriveKey', 'deriveBits'],
+                      'RSA-OAEP': ['decrypt', 'unwrapKey'], 'RSASSA-PKCS1-v1_5': ['sign'], 'RSA-PSS': ['sign'] };
     // ECDH's and ECDSA's keys: a public one is its point (04 || x || y); a private one its scalar, and
     // its point (for jwk). Neither is a secret key's raw bytes.
     const curves = { 'P-256': 32, 'P-384': 48, 'P-521': 66 };
@@ -8639,7 +8642,7 @@ const char* const kScriptPrelude = R"JS(
       try { b = atob(s.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((s.length + 3) % 4)); } catch (e) { fail('DataError', 'The JWK member "' + what + '" is not base64url'); }
       return Uint8Array.from(b, (c) => c.charCodeAt(0));
     };
-    const nativeBytes = (op, curve, key, data) => { const out = native(op, curve, key, data); return out === null ? null : new Uint8Array(out); };
+    const nativeBytes = (...what) => { const out = native(...what); return out === null ? null : new Uint8Array(out); };
     // Usages: ECDH's public key has none, its private one deriveKey/deriveBits; ECDSA's
     // public one verify (or none), its private one sign.
     const ecUsages = (name, type, usages) => {
@@ -8673,6 +8676,70 @@ const char* const kScriptPrelude = R"JS(
       if (!point) fail('DataError', 'The key is not a point of the curve');
       const u = ecUsages(a.name, type, usages);
       return () => makeEcKey(a.name, curve, type, point, scalar, type === 'public' ? true : extractable, u);
+    };
+    // RSA's keys: DER (`der`), and the numbers a JWK has, in this order.
+    const rsaNames = ['n', 'e', 'd', 'p', 'q', 'dp', 'dq', 'qi'];
+    const pack = (list) => {
+      const out = new Uint8Array(list.reduce((n, b) => n + 4 + b.length, 0)), view = new DataView(out.buffer);
+      let at = 0;
+      for (const b of list) { view.setUint32(at, b.length); out.set(b, at + 4); at += 4 + b.length; }
+      return out;
+    };
+    const unpack = (all) => {
+      const out = [], view = new DataView(all.buffer);
+      for (let at = 0; at < all.length;) { const n = view.getUint32(at); out.push(all.slice(at + 4, at + 4 + n)); at += 4 + n; }
+      return out;
+    };
+    const rsaPublicUsages = (name) => name === 'RSA-OAEP' ? ['encrypt', 'wrapKey'] : ['verify'];
+    const rsaUsages = (name, type, usages) => {
+      usages = [...usages];
+      if (type === 'private') return checkUsages(name, usages);
+      if (usages.some((u) => !rsaPublicUsages(name).includes(u))) fail('SyntaxError', 'Cannot create a key using the specified key usages.');
+      return usages;
+    };
+    // (`numbers` packed; null when they're no key's.)
+    const makeRsaKey = (name, hash, type, numbers, extractable, usages) => {
+      const der = numbers && nativeBytes('rsa-key', type, null, numbers);
+      if (!der) fail('DataError', 'The key is not an RSA key');
+      const [n, e] = unpack(numbers), k = Object.create(CryptoKey.prototype);
+      slots.set(k, { type, extractable: !!extractable, usages: Object.freeze([...usages]), hash, der, numbers,
+                     algorithm: Object.freeze({ name, modulusLength: n.length * 8 - Math.clz32(n[0]) + 24, publicExponent: e, hash: { name: hash } }) });
+      return k;
+    };
+    const rsaJwkAlg = (name, hash) => {
+      const size = hash.slice(4);
+      return name === 'RSA-OAEP' ? (size === '1' ? 'RSA-OAEP' : 'RSA-OAEP-' + size) : (name === 'RSA-PSS' ? 'PS' : 'RS') + size;
+    };
+    const importRsa = (format, keyData, a, extractable, usages) => {
+      const hash = hashOf(a);
+      let type = 'public', numbers;
+      if (format === 'spki') numbers = nativeBytes('rsa-numbers', type, null, bytesOf(keyData, 'importKey'));
+      else if (format === 'pkcs8') { type = 'private'; numbers = nativeBytes('rsa-numbers', type, null, bytesOf(keyData, 'importKey')); }
+      else if (format === 'jwk') {
+        if (!keyData || typeof keyData !== 'object' || keyData.kty !== 'RSA') fail('DataError', 'The JWK "kty" member was not "RSA"');
+        if (keyData.alg !== undefined && keyData.alg !== rsaJwkAlg(a.name, hash)) fail('DataError', 'The JWK "alg" member was inconsistent with that specified by the Web Crypto call');
+        if (keyData.d !== undefined) type = 'private';
+        numbers = pack(rsaNames.slice(0, type === 'private' ? 8 : 2).map((m) => unb64url(keyData[m], m)));
+      } else fail('NotSupportedError', 'The key format is not supported');
+      const u = rsaUsages(a.name, type, usages);
+      const key = makeRsaKey(a.name, hash, type, numbers, type === 'public' ? true : extractable, u);
+      return () => key;
+    };
+    const exportRsa = (format, s) => {
+      if (format === 'jwk') {
+        const jwk = { kty: 'RSA', alg: rsaJwkAlg(s.algorithm.name, s.hash), ext: true, key_ops: [...s.usages] };
+        unpack(s.numbers).forEach((b, i) => { jwk[rsaNames[i]] = b64url(b); });
+        return () => jwk;
+      }
+      if (format !== 'spki' && format !== 'pkcs8') fail('NotSupportedError', 'The key format is not supported');
+      if ((format === 'spki') !== (s.type === 'public')) fail('InvalidAccessError', 'The key is not of the correct type');
+      return () => s.der.slice().buffer;
+    };
+    // PSS's salt; below 0 for the older kind of signature.
+    const saltOf = (a) => {
+      if (a.name !== 'RSA-PSS') return -1;
+      if (a.saltLength === undefined) throw new TypeError("RsaPssParams: the 'saltLength' member is required");
+      return Number(a.saltLength) >>> 0;
     };
     // The shared secret's first `length` bits (all of it when null).
     const ecSecret = (a, s, length) => {
@@ -8726,10 +8793,17 @@ const char* const kScriptPrelude = R"JS(
     const later = (f) => new Promise((resolve, reject) => { queueTask(() => { try { resolve(f()); } catch (e) { reject(e); } }); });
     const now = (f) => { try { return f(); } catch (e) { return () => { throw e; }; } };
     const run = (prepare) => { const work = now(prepare); return later(work); };
-    const aes = (op) => function (alg, key, data) {
-      return run(() => {
-        const a = algorithm(alg), d = bytesOf(data, op);
-        const s = keyFor(key, a.name, op);
+    // Encrypting or decrypting (`usage`: what the key must be for): the work to do.
+    const crypt = (op, usage, a, key, d) => {
+        const s = keyFor(key, a.name, usage);
+        if (a.name === 'RSA-OAEP') {
+          const label = a.label === undefined ? null : bytesOf(a.label, op);
+          return () => {
+            const out = native('rsa-' + op, s.hash, s.der, d, label);
+            if (out === null) fail('OperationError', 'The operation failed for an operation-specific reason');
+            return out;
+          };
+        }
         let iv = null, extra = null, tag = 128;
         if (a.name === 'AES-CBC') { iv = bytesOf(a.iv, op); if (iv.length !== 16) fail('OperationError', 'The provided iv must be 16 bytes'); }
         else if (a.name === 'AES-CTR') {
@@ -8746,9 +8820,19 @@ const char* const kScriptPrelude = R"JS(
           if (out === null) fail('OperationError', 'The operation failed for an operation-specific reason');
           return out;
         };
-      });
     };
+    const aes = (op) => function (alg, key, data) { return run(() => { const a = algorithm(alg), d = bytesOf(data, op); return crypt(op, op, a, key, d); }); };
     const subtle = {
+      wrapKey(format, key, wrappingKey, alg) {
+        return subtle.exportKey(format, key).then((out) => run(() =>
+          crypt('encrypt', 'wrapKey', algorithm(alg), wrappingKey, format === 'jwk' ? new TextEncoder().encode(JSON.stringify(out)) : new Uint8Array(out))));
+      },
+      unwrapKey(format, wrapped, unwrappingKey, alg, keyAlg, extractable, usages) {
+        return run(() => { const d = bytesOf(wrapped, 'unwrapKey'); return crypt('decrypt', 'unwrapKey', algorithm(alg), unwrappingKey, d); }).then((out) => {
+          if (format === 'jwk') { try { out = JSON.parse(new TextDecoder().decode(out)); } catch (e) { fail('DataError', 'The unwrapped key is not a JWK'); } }
+          return subtle.importKey(format, out, keyAlg, extractable, usages);
+        });
+      },
       digest(alg, data) {
         return run(() => { const a = algorithm(alg), d = bytesOf(data, 'digest'); if (!a.name.startsWith('SHA-')) fail('NotSupportedError', 'Unrecognized algorithm name');
           return () => native('digest', a.name, null, d); });
@@ -8757,6 +8841,7 @@ const char* const kScriptPrelude = R"JS(
         return run(() => {
           const a = algorithm(alg);
           if (a.name.startsWith('SHA-')) fail('NotSupportedError', 'Unrecognized algorithm name');
+          if (isRsa(a.name)) return importRsa(format, keyData, a, extractable, usages);
           if (isEc(a.name)) return importEc(format, keyData, a, extractable, usages);
           let raw;
           if (format === 'raw') raw = bytesOf(keyData, 'importKey');
@@ -8782,6 +8867,18 @@ const char* const kScriptPrelude = R"JS(
         return run(() => {
           const a = algorithm(alg);
           if (a.name.startsWith('SHA-') || isKdf(a.name)) fail('NotSupportedError', 'Unrecognized algorithm name');
+          if (isRsa(a.name)) {
+            usages = [...usages];
+            const hash = hashOf(a), open = rsaPublicUsages(a.name), e = bytesOf(a.publicExponent, 'generateKey');
+            const u = rsaUsages(a.name, 'private', usages.filter((x) => !open.includes(x)));
+            return () => {
+              const der = nativeBytes('rsa-generate', '', null, e, null, null, a.modulusLength);
+              const all = der && nativeBytes('rsa-numbers', 'private', null, der);
+              if (!all) fail('OperationError', 'The key could not be made');
+              return { publicKey: makeRsaKey(a.name, hash, 'public', pack(unpack(all).slice(0, 2)), true, usages.filter((x) => open.includes(x))),
+                       privateKey: makeRsaKey(a.name, hash, 'private', all, extractable, u) };
+            };
+          }
           if (isEc(a.name)) {
             usages = [...usages];
             const verify = a.name === 'ECDSA' && usages.includes('verify') ? ['verify'] : [];
@@ -8806,6 +8903,7 @@ const char* const kScriptPrelude = R"JS(
           if (!s) throw new TypeError("parameter 2 is not of type 'CryptoKey'.");
           if (isKdf(s.algorithm.name)) fail('NotSupportedError', 'The operation is not supported for this key');
           if (!s.extractable) fail('InvalidAccessError', 'key is not extractable');
+          if (isRsa(s.algorithm.name)) return exportRsa(format, s);
           if (isEc(s.algorithm.name)) {
             if (format === 'jwk') {
               const size = curves[s.curve];
@@ -8845,7 +8943,7 @@ const char* const kScriptPrelude = R"JS(
         return run(() => {
           const a = algorithm(alg);
           const d = algorithm(derivedKeyType);
-          if (d.name.startsWith('SHA-') || isEc(d.name)) fail('NotSupportedError', 'The derived key type is not supported');
+          if (d.name.startsWith('SHA-') || isEc(d.name) || isRsa(d.name)) fail('NotSupportedError', 'The derived key type is not supported');
           const full = d.name === 'HMAC' ? Object.assign({}, d, { hash: hashOf(d) }) : d;
           const bits = d.name === 'HMAC' ? (d.length || { 'SHA-1': 512, 'SHA-256': 512, 'SHA-384': 1024, 'SHA-512': 1024 }[full.hash]) : d.length;
           if (d.name !== 'HMAC' && !isKdf(d.name) && ![128, 192, 256].includes(bits)) fail('OperationError', 'AES key length must be 128, 192 or 256 bits');
@@ -8857,6 +8955,10 @@ const char* const kScriptPrelude = R"JS(
       },
       sign(alg, key, data) {
         return run(() => { const a = algorithm(alg), d = bytesOf(data, 'sign'); const s = keyFor(key, a.name, 'sign');
+          if (isRsa(a.name)) {
+            const salt = saltOf(a);
+            return () => { const out = native('rsa-sign', s.hash, s.der, d, null, null, salt); if (out === null) fail('OperationError', 'The operation failed for an operation-specific reason'); return out; };
+          }
           if (a.name === 'ECDSA') {
             const hash = hashOf(a);
             return () => { const out = native('ecdsa-sign', s.curve, s.scalar, d, null, null, hash); if (out === null) fail('OperationError', 'The operation failed for an operation-specific reason'); return out; };
@@ -8867,6 +8969,7 @@ const char* const kScriptPrelude = R"JS(
         return run(() => {
           const a = algorithm(alg), sig = bytesOf(signature, 'verify'), d = bytesOf(data, 'verify');
           const s = keyFor(key, a.name, 'verify');
+          if (isRsa(a.name)) { const salt = saltOf(a); return () => native('rsa-verify', s.hash, s.der, d, sig, null, salt) !== null; }
           if (a.name === 'ECDSA') { const hash = hashOf(a); return () => native('ecdsa-verify', s.curve, s.point, d, sig, null, hash) !== null; }
           return () => {
             const mac = new Uint8Array(native('hmac', s.hash, s.raw, d));

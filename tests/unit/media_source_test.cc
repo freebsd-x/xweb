@@ -212,8 +212,9 @@ TEST(MediaStream, ProtectedMediaSaysItsKeys) {
     for (const auto& [type, before] : {std::pair{"encv", size_t{78}}, std::pair{"enca", size_t{28}}}) {
         MediaStream s("video/mp4");
         ASSERT_TRUE(s.append(segment(entry(type, before), pssh)));
-        ASSERT_EQ(s.keyIds().size(), 1u) << type;
-        EXPECT_EQ(std::string(s.keyIds()[0].begin(), s.keyIds()[0].end()), id);
+        const auto ids = s.keyIds();
+        ASSERT_EQ(ids.size(), 1u) << type;
+        EXPECT_EQ(std::string(ids[0].begin(), ids[0].end()), id);
         const auto told = s.takeProtection();
         ASSERT_TRUE(told);
         EXPECT_EQ(told->pssh, pssh);

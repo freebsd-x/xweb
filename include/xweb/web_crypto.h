@@ -1,7 +1,7 @@
 #pragma once
 
 // The cryptography under a page's crypto.subtle (Web Cryptography): hashes, AES, HMAC,
-// PBKDF2, HKDF, ECDH and ECDSA, by OpenSSL's libcrypto. The SubtleCrypto interface itself (keys, promises, the checks on
+// PBKDF2, HKDF, ECDH, ECDSA and RSA, by OpenSSL's libcrypto. The SubtleCrypto interface itself (keys, promises, the checks on
 // what's asked) is the script prelude's; this is only the arithmetic, on bytes.
 
 #include <optional>
@@ -50,5 +50,18 @@ namespace fbx::xweb::web_crypto {
 // A private key in PKCS #8 (DER): the scalar, then the public point, as ecGenerate(); and back.
 [[nodiscard]] std::optional<std::string> ecFromPkcs8(std::string_view curve, std::string_view der);
 [[nodiscard]] std::optional<std::string> ecToPkcs8(std::string_view curve, std::string_view scalar);
+
+// RSA. A key is DER: a public one SubjectPublicKeyInfo, a private one PKCS #8. Its numbers
+// (n, e; and of a private one d, p, q, dp, dq, qi) are given one after the other, each
+// big-endian after its length in 4 bytes. nullopt for what isn't such a key.
+[[nodiscard]] std::optional<std::string> rsaNumbers(bool secret, std::string_view der);
+[[nodiscard]] std::optional<std::string> rsaKey(bool secret, std::string_view numbers);
+// A new private key (1024 to 4096 bits), its public exponent big-endian.
+[[nodiscard]] std::optional<std::string> rsaGenerate(double bits, std::string_view exponent);
+// RSA-OAEP, the hash for the mask as well.
+[[nodiscard]] std::optional<std::string> rsaOaep(bool encrypt, std::string_view hash, std::string_view der, std::string_view label, std::string_view data);
+// Signatures: PKCS #1 v1.5 (`salt` below 0), or PSS with that many bytes of salt.
+[[nodiscard]] std::optional<std::string> rsaSign(std::string_view hash, std::string_view der, double salt, std::string_view data);
+[[nodiscard]] bool rsaVerify(std::string_view hash, std::string_view der, double salt, std::string_view signature, std::string_view data);
 
 }  // namespace fbx::xweb::web_crypto

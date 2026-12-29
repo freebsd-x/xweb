@@ -1094,6 +1094,9 @@ void PageScript::Impl::installDom() {
     //   | ('ecdsa-sign', curve, private scalar, data, _, _, hash)
     //   | ('ecdsa-verify', curve, public point, data, signature, _, hash): empty when it's good
     //   | ('pbkdf2', hash, password, salt, _, _, rounds, length) | ('hkdf', hash, secret, salt, info, _, _, length)
+    //   | ('rsa-numbers'|'rsa-key', 'private'|'public', _, der|numbers) | ('rsa-generate', _, _, exponent, _, _, bits)
+    //   | ('rsa-encrypt'|'rsa-decrypt', hash, der, data, label) | ('rsa-sign', hash, der, data, _, _, salt)
+    //   | ('rsa-verify', hash, der, data, signature, _, salt): empty when it's good
     method(rt.global(), u"__xwebSubtle", 8, [](Runtime& rt, const Value&, Args a) {
         const std::string op = js::utf8(rt.toStringValue(arg(a, 0)));
         const std::string name = js::utf8(rt.toStringValue(arg(a, 1)));
@@ -1121,6 +1124,12 @@ void PageScript::Impl::installDom() {
             if (web_crypto::ecdsaVerify(name, js::utf8(rt.toStringValue(arg(a, 6))), key, iv, data)) out = "";
         } else if (op == "pbkdf2") out = web_crypto::pbkdf2(name, key, data, rt.toNumber(arg(a, 6)), rt.toNumber(arg(a, 7)));
         else if (op == "hkdf") out = web_crypto::hkdf(name, key, data, iv, rt.toNumber(arg(a, 7)));
+        else if (op == "rsa-numbers") out = web_crypto::rsaNumbers(name == "private", data);
+        else if (op == "rsa-key") out = web_crypto::rsaKey(name == "private", data);
+        else if (op == "rsa-generate") out = web_crypto::rsaGenerate(rt.toNumber(arg(a, 6)), data);
+        else if (op == "rsa-encrypt" || op == "rsa-decrypt") out = web_crypto::rsaOaep(op == "rsa-encrypt", name, key, iv, data);
+        else if (op == "rsa-sign") out = web_crypto::rsaSign(name, key, rt.toNumber(arg(a, 6)), data);
+        else if (op == "rsa-verify" && web_crypto::rsaVerify(name, key, rt.toNumber(arg(a, 6)), iv, data)) out = "";
         if (!out) return Value::null();
         return Value::object(rt.newArrayBuffer(*out));
     });

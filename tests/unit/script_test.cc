@@ -4858,6 +4858,124 @@ TEST(Script, WebCryptoDerivesAndSigns) {
               "SyntaxError\n");
 }
 
+// crypto.subtle's RSA (OAEP, both kinds of signature, all key formats), and keys wrapped by
+// others: what Chrome's engine answers to the same script. The key was made for this test.
+TEST(Script, WebCryptoRsa) {
+    auto doc = parseHtml(R"(<body><script>
+        const P8 = 'MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDiiIpvXBiQB3kfjPmASupfxTSyh2bikTQGQSJxSaUJhtk41TfBQBSJ0Hp4NNLiypZ9UYqE' +
+            'wMIe0AJT8kLZznXkyu8C5E8qi5AT5GdH5rGHQE6JvI+PBUdApUtu1CRnWJp4glX36tmnz+vJwH2X6QYGKnlhYuBYfa6oT0UioguZITb6dRQE8kF8SEBsGN2W' +
+            '+upCq3UnvwmRXm12F2S6Vx0M5b3K2mfjJdW6GmIIcyfNWcjV/nCN9GdYx2gUe0IA9VHwMvadnJSdDdTmkIb4ifn9MwI0VT+0h6+llY7gWTBhN+x1L3JTSTbt' +
+            'A/TRSmAHCctNZwSq3H7sUq6GYnrluh2pAgMBAAECggEAAhNC5GYFNhWRcR3tH7Uf/Ehd1RhbM45lufxxBLVqYQHWndgLMpakEYaixpTiTTBSrFt5v8FVzes1' +
+            'KEB3BxCGgTXwNlgx1veQFnSQUybsf6sRxR6AeKyRVGjnPeDM5BL6WEoGYFbrD0fe9rpQFDsO4nHTapZZrInbNqDCRwDRxyFzuVmwsP97UQLWoALnJJ3QXFGX' +
+            'uwY99zjaNcViQO4GM1x7M83hkyd6dYjrabBF0axwYGuivRCxt2craN5v9mpkxT1LeniG96wCb0WOuJXLb4LPxCGan/8+2D7oUx6PjmDnSRAH1t/wmUc63akU' +
+            'ZRfywrZOsv6WWXkTAWPh9O3UYQKBgQD7CfG2iYc51HMC1Am1A6VdmThb3uuUozQ7s1djC9GxXCvkZSi7MClZ4HolOErB447WZIDrl8/WPavbQA/h/5oJzP7Z' +
+            'V5WoxSD8qXAjtPcEjjrgkHVTpzUMtW1zc2kXSOQ9tBbBStpzsCCOhX/ByUTjNf0iVwkFHcIWGemHgiBqIQKBgQDnAp5RMjd2GKgJlX0oP1oJU9D+DTHom067' +
+            '3J0jSXPUUFXUzF4ZM/Mbo0/G3gsUcL64TLVBt8HXeUi4yS9gtSVDSKVItNXbtxooVdxu7dxltn/EtZKHHKzVk64gbJ0WnaW/gUSnDYl6LVgr+rEroCywzeJF' +
+            '+fJZiOGDmT0o+4sSiQKBgQCFWNboW01VTqB5FCDD4lfozAa/5j3FCpwoSi9VEWYljAxUmdd09zQ/5Zl8Q9aR/0pUX7aLbmycJM4w/GpzZc5w/k8xK/D3YR8Q' +
+            'lwBWNz4vUU29E37/HIZ1Zbnp5ZghIjr6+7pKmnRHl3rzub4PNdY9yuPXZdwIt7HtA36k2F5XgQKBgCa0BZpM84XRs7WHWiS4GHmflVA7HbV+774BxEH5OHLF' +
+            '0tuIMeu/DGgBAIitAuY1zX5LO8L66nsTUt/CtTFaqBeRwD9iLMJW9wby+6+KInbYEKgAU8BXSY2u5GmCSP9VAkQHgF0Mo4/YsQENS0mn2FT26YYXzka57C6E' +
+            'Kf8HxdEhAoGBAPJ2GFTEJq9Bq4d+61SqG6mjpslrR4hsJpc5vUVKdjYe4Jde3AKM5+Ojw9hXJCnK0I3zThsbm++3JmL1UNGtCK2O0dxB03t+PEfzk3EZPcas' +
+            'te95e+XyPEj3WOb5hJDEMX7iMdE+uOPRMtCRD6H+e0bfnnYnKFuiqxVvRN0uEyRz',
+          SPKI = 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA4oiKb1wYkAd5H4z5gErqX8U0sodm4pE0BkEicUmlCYbZONU3wUAUidB6eDTS4sqWfVGKhMDCHtAC' +
+            'U/JC2c515MrvAuRPKouQE+RnR+axh0BOibyPjwVHQKVLbtQkZ1iaeIJV9+rZp8/rycB9l+kGBip5YWLgWH2uqE9FIqILmSE2+nUUBPJBfEhAbBjdlvrqQqt1' +
+            'J78JkV5tdhdkulcdDOW9ytpn4yXVuhpiCHMnzVnI1f5wjfRnWMdoFHtCAPVR8DL2nZyUnQ3U5pCG+In5/TMCNFU/tIevpZWO4FkwYTfsdS9yU0k27QP00Upg' +
+            'BwnLTWcEqtx+7FKuhmJ65bodqQIDAQAB',
+          SEALED = 'IN55A7oXrNdm6yZdko9bg8XKwIcCwCwHqUMOy61SdvxJ5T4VRAfn4BU8fNthnqLqnGIzdnVQKLcxP7ZtNqKm38Binrcaa1epFmr9aH3+ARuY8C12kgCCGuVf' +
+            '1U+3GFeCO8TPJotj9V/MAhiQ/qeP0byrhxkcpTxpgMCbKbMpipDtFJxQumO0VhLwEoKVMDRXnWzl4KxBL0oLGOi92Yct6+ozHKP7JhLFDGZk6FT9++ZrWh+w' +
+            '8UskUsdLB4+gKzxm7anYDc0BTYh2vHyD0JEVHc29rX9uFiMBW6evdyXo4i6tU6M63++yU+JQxvJoxrPkiTNL50yY7vsMK93ReAX5ZA==',
+          PSS = 'k8NQrsw52wKUDmWG8mtt/t/JcGay0zUdDql5kbLmoKOnYwRmiBpqtGk1FgEZ9Ia0+8/3+hswbIpubDOGWftz5L/gq3Vc+bweBHiQseIbDpLCsxySc/fJNUea' +
+            'AFU8UAvAwxL1qEcdsNZjjFsGJXDVRJjspMzrbekgQdknwYSRTGzib694ad3f4oMRM86X1uKZyBIkERzVM85RaVVSzi+vDbRgmcCTCCIDZiro4QiHvO7BSPyu' +
+            'gSSdElgmfZtrsFGCAZJZ7tU+h2bIaYnoIPIGCicP8aT/93LPTj5kdHD5DGd/Z0ypovIq1i9Ey9EWbmQIZVbbapsGdVZuU4dOLCeDyA==';
+        const hex = (b) => [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join('');
+        const from = (t) => Uint8Array.from(atob(t), (c) => c.charCodeAt(0));
+        const te = new TextEncoder(), td = new TextDecoder(), s = crypto.subtle;
+        (async () => {
+          const out = [], text = te.encode('signed'), oaep = { name: 'RSA-OAEP', hash: 'SHA-256' }, rs = { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, pss = { name: 'RSA-PSS', hash: 'SHA-256' };
+          const open = await s.importKey('spki', from(SPKI), oaep, true, ['encrypt', 'wrapKey']), own = await s.importKey('pkcs8', from(P8), oaep, true, ['decrypt', 'unwrapKey']);
+          out.push(open.type + ' ' + own.type + ' ' + open.algorithm.modulusLength + ' ' + hex(open.algorithm.publicExponent) + ' ' + open.algorithm.hash.name + ' ' + open.usages.join());
+          out.push(td.decode(await s.decrypt({ name: 'RSA-OAEP', label: te.encode('L') }, own, from(SEALED))));
+          const c = await s.encrypt('RSA-OAEP', open, te.encode('password'));
+          out.push(c.byteLength + ' ' + td.decode(await s.decrypt('RSA-OAEP', own, c)));
+          const sign = await s.importKey('pkcs8', from(P8), rs, false, ['sign']), check = await s.importKey('spki', from(SPKI), rs, true, ['verify']);
+          const sig = await s.sign('RSASSA-PKCS1-v1_5', sign, text);
+          out.push(hex(await crypto.subtle.digest('SHA-256', sig)), await s.verify('RSASSA-PKCS1-v1_5', check, sig, text), await s.verify('RSASSA-PKCS1-v1_5', check, sig, te.encode('x')));
+          const pv = await s.importKey('spki', from(SPKI), pss, true, ['verify']), ps = await s.importKey('pkcs8', from(P8), pss, true, ['sign']);
+          out.push(await s.verify({ name: 'RSA-PSS', saltLength: 32 }, pv, from(PSS), text), await s.verify({ name: 'RSA-PSS', saltLength: 20 }, pv, from(PSS), text));
+          out.push(await s.verify({ name: 'RSA-PSS', saltLength: 0 }, pv, await s.sign({ name: 'RSA-PSS', saltLength: 0 }, ps, text), text));
+          const jwk = await s.exportKey('jwk', own), pub = await s.exportKey('jwk', open);
+          out.push(Object.keys(jwk).sort().join() + ' ' + jwk.alg + ' ' + jwk.e + ' ' + hex(await s.digest('SHA-256', te.encode(['n', 'd', 'p', 'q', 'dp', 'dq', 'qi'].map((m) => jwk[m]).join()))));
+          const again = await s.importKey('jwk', jwk, oaep, true, ['decrypt']);
+          out.push(hex(await s.exportKey('pkcs8', again)) === hex(from(P8)), hex(await s.exportKey('spki', await s.importKey('jwk', pub, oaep, true, []))) === hex(from(SPKI)));
+          const pair = await s.generateKey({ ...rs, modulusLength: 1024, publicExponent: new Uint8Array([1, 0, 1]) }, false, ['sign', 'verify']);
+          out.push(pair.publicKey.usages + ' ' + pair.privateKey.usages + ' ' + pair.privateKey.extractable + ' ' + pair.privateKey.algorithm.modulusLength + ' ' + await s.verify(rs, pair.publicKey, await s.sign(rs, pair.privateKey, text), text));
+          const aes = await s.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'wrapKey', 'unwrapKey']);
+          const raw = hex(await s.exportKey('raw', aes)), wrapped = await s.wrapKey('raw', aes, open, 'RSA-OAEP');
+          out.push(hex(await s.exportKey('raw', await s.unwrapKey('raw', wrapped, own, 'RSA-OAEP', 'AES-GCM', true, ['encrypt']))) === raw);
+          const gcm = { name: 'AES-GCM', iv: new Uint8Array(12) }, w2 = await s.wrapKey('jwk', own, aes, gcm);
+          out.push((await s.exportKey('jwk', await s.unwrapKey('jwk', w2, aes, gcm, oaep, true, ['decrypt']))).d === jwk.d);
+          const tries = [
+            () => s.importKey('spki', new Uint8Array(30), oaep, true, ['encrypt']),
+            () => s.importKey('spki', from(SPKI), oaep, true, ['decrypt']),
+            () => s.importKey('pkcs8', from(P8), oaep, true, []),
+            () => s.importKey('raw', new Uint8Array(30), oaep, true, ['encrypt']),
+            () => s.importKey('jwk', { ...pub, alg: 'RS256' }, oaep, true, ['encrypt']),
+            () => s.importKey('jwk', { kty: 'RSA', e: 'AQAB' }, oaep, true, ['encrypt']),
+            () => s.encrypt('RSA-OAEP', open, new Uint8Array(191)),
+            () => s.decrypt('RSA-OAEP', own, from(SEALED)),
+            () => s.encrypt('RSA-OAEP', own, text),
+            () => s.sign('RSA-PSS', ps, text),
+            () => s.exportKey('spki', own),
+            () => s.exportKey('pkcs8', sign),
+            () => s.sign('RSASSA-PKCS1-v1_5', ps, text),
+            () => s.wrapKey('raw', aes, check, 'RSA-OAEP'),
+          ];
+          for (const t of tries) { try { await t(); out.push('ok'); } catch (e) { out.push(e.name); } }
+          console.log('got ' + out.join('; '));
+        })().catch((e) => console.log('got ' + e + (e.stack || '')));
+        </script>)");
+    std::string console;
+    PageScript::Host host;
+    host.url = "https://example.org/page.html";
+    host.base = host.url;
+    host.console = [&console](std::string_view, const std::string& text) { console += text + "\n"; };
+    PageScript script(*doc, host);
+    script.run([](const std::string&) { return std::nullopt; });
+    for (int i = 0; i < 5000 && console.find("got") == std::string::npos; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        script.tick();
+    }
+    EXPECT_EQ(console,
+              "got public private 2048 010001 SHA-256 encrypt,wrapKey; "
+              "from chrome; "
+              "256 password; "
+              "7beb1d15563c1c4daa11621ddf2447f5b38ed1798bdd5f69bc37de8dbf3c2b96; "
+              "true; "
+              "false; "
+              "true; "
+              "false; "
+              "true; "
+              "alg,d,dp,dq,e,ext,key_ops,kty,n,p,q,qi RSA-OAEP-256 AQAB 1e86c5eea28b81f2181d73f556b297183f57554cbe96de9f667d26eabde355b5; "
+              "true; "
+              "true; "
+              "verify sign false 1024 true; "
+              "true; "
+              "true; "
+              "DataError; "
+              "SyntaxError; "
+              "SyntaxError; "
+              "NotSupportedError; "
+              "DataError; "
+              "DataError; "
+              "OperationError; "
+              "OperationError; "
+              "InvalidAccessError; "
+              "TypeError; "
+              "InvalidAccessError; "
+              "InvalidAccessError; "
+              "InvalidAccessError; "
+              "InvalidAccessError\n");
+}
+
 // navigator.mediaSession: handlers kept, the checks pages hit (chzzk.naver.com's live player
 // stopped at setActionHandler without it).
 TEST(Script, MediaSession) {
