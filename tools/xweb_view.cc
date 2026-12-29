@@ -6912,11 +6912,16 @@ public:
             home_page_ = url;
             if (on_library) on_library();
         });
-        AppSettings::load("start-with", [this](const std::string& v) {
+        const auto known = [this] {
+            start_known_ = true;
+            if (auto then = std::exchange(once_start_known_, {})) then();
+        };
+        AppSettings::load("start-with", [this, known](const std::string& v) {
+            const struct Then { const decltype(known)& f; ~Then() { f(); } } then{known};
             if ((v == "home") == start_home_) return;
             start_home_ = v == "home";
             if (on_library) on_library();
-        });
+        }, known);
     }
     [[nodiscard]] const std::string& homePage() const { return home_page_; }
     [[nodiscard]] bool startsHome() const { return start_home_; }
@@ -7038,6 +7043,23 @@ public:
     // first is this one.
     void restoreSession(bool here) {
         fbx::xkit::restoreSession([this, here](std::vector<std::string> states) {
+            // Which way it starts is another service's to say, and may come after the tabs
+            // (someone who starts with the home page had the old ones too, now and then).
+            if (!start_known_) {
+                once_start_known_ = [this, here, states = std::move(states)] { restoreTabs(here, states); };
+                fbx::aside([this] {   // (never said: as if nothing was chosen)
+                    std::this_thread::sleep_for(std::chrono::seconds(2));
+                    XApplication::post([this] {
+                        if (auto then = std::exchange(once_start_known_, {})) then();
+                    });
+                });
+                return;
+            }
+            restoreTabs(here, std::move(states));
+        });
+    }
+    void restoreTabs(bool here, std::vector<std::string> states) {
+        {
             // Only what restore() would take (saved by a version that kept more, or damaged).
             std::erase_if(states, [](const std::string& st) {
                 std::vector<std::string> lines;
@@ -7055,7 +7077,6 @@ public:
                 const std::string url = space == std::string::npos ? std::string{} : entry.substr(space + 1);
                 return !keepable(url) && url != kNewTab;
             });
-            // (Asked for before the session was, so known by now.)
             if (start_home_) states.clear();
             size_t first = 0;
             if (here && start_home_ && !home_page_.empty()) {
@@ -7082,7 +7103,7 @@ public:
             };
             pending_restore_ = next;
             (*next)();
-        });
+        }
     }
     std::shared_ptr<std::function<void()>> pending_restore_;
 
@@ -9489,6 +9510,8 @@ private:
     bool ask_where_ = false;
     std::string home_page_;     // none: the New tab page
     bool start_home_ = false;   // starts with the home page, not the tabs it had
+    bool start_known_ = false;  // that's been read
+    std::function<void()> once_start_known_;
     std::optional<std::string> zoom_site_shown_;   // the site whose zoom is shown
     std::string site_url_;            // the first page's: this process's site
     bool handing_off_ = false;
