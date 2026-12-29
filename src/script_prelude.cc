@@ -3387,9 +3387,13 @@ const char* const kScriptPrelude = R"JS(
         this._o = { style: o.style || 'decimal', currency: (o.currency || 'USD').toUpperCase(), currencyDisplay: o.currencyDisplay || 'symbol',
           notation: o.notation || 'standard', compactDisplay: o.compactDisplay || 'short', useGrouping: o.useGrouping !== false,
           unit: o.unit, unitDisplay: o.unitDisplay || 'short', signDisplay: o.signDisplay || 'auto' };
-        const cur = this._o.style === 'currency';
-        this._min = o.minimumFractionDigits ?? (cur ? 2 : 0);
-        this._max = Math.max(this._min, o.maximumFractionDigits ?? (cur ? 2 : this._o.style === 'percent' ? 0 : 3));
+        const asked = String([].concat(locales || [])[0] || (typeof navigator === 'object' && navigator && navigator.language) || locale);
+        Object.defineProperty(this, '_ko', { value: /^ko\b/i.test(asked) });
+        const cur = this._o.style === 'currency' && o.notation !== 'compact';
+        // (Money without a smaller coin: won, yen.)
+        const coins = !cur ? 0 : /^(KRW|JPY|VND|CLP|ISK|PYG|UGX|XAF|XOF|XPF|RWF|KMF|GNF|DJF|BIF|VUV)$/.test(this._o.currency) ? 0 : /^(KWD|BHD|OMR|JOD|TND|IQD|LYD)$/.test(this._o.currency) ? 3 : 2;
+        this._min = o.minimumFractionDigits ?? (cur ? Math.min(coins, o.maximumFractionDigits ?? coins) : 0);
+        this._max = Math.max(this._min, o.maximumFractionDigits ?? (cur ? coins : this._o.style === 'percent' ? 0 : 3));
         if (o.maximumSignificantDigits) this._sig = o.maximumSignificantDigits;
       }
       format(n) {
@@ -3399,7 +3403,7 @@ const char* const kScriptPrelude = R"JS(
         let suffix = '', prefix = '';
         if (o.style === 'percent') n *= 100;
         if (o.notation === 'compact') {
-          for (const [v, s, l] of [[1e12, 'T', ' trillion'], [1e9, 'B', ' billion'], [1e6, 'M', ' million'], [1e3, 'K', ' thousand']]) {
+          for (const [v, s, l] of this._ko ? [[1e12, '조', '조'], [1e8, '억', '억'], [1e4, '만', '만'], [1e3, '천', '천']] : [[1e12, 'T', ' trillion'], [1e9, 'B', ' billion'], [1e6, 'M', ' million'], [1e3, 'K', ' thousand']]) {
             if (Math.abs(n) >= v) { n /= v; suffix = o.compactDisplay === 'long' ? l : s; break; }
           }
           if (!this._sig) { const r = Math.abs(n) < 100 ? Math.round(n * 10) / 10 : Math.round(n); n = r; }
@@ -3420,11 +3424,29 @@ const char* const kScriptPrelude = R"JS(
           const symbols = { USD: '$', EUR: '€', GBP: '£', JPY: '¥', KRW: '₩', CNY: 'CN¥', INR: '₹', CAD: 'CA$', AUD: 'A$' };
           prefix = o.currencyDisplay === 'code' ? o.currency + ' ' : symbols[o.currency] || o.currency + ' ';
         }
-        if (o.style === 'unit' && o.unit) suffix += (o.unitDisplay === 'long' ? ' ' + o.unit + (n === 1 ? '' : 's') : ' ' + o.unit);
+        if (o.style === 'unit' && o.unit) {
+          const short = { kilometer: 'km', meter: 'm', centimeter: 'cm', millimeter: 'mm', mile: 'mi', foot: 'ft', inch: 'in', yard: 'yd', kilogram: 'kg', gram: 'g', pound: 'lb', ounce: 'oz',
+            liter: 'L', milliliter: 'mL', byte: 'byte', kilobyte: 'kB', megabyte: 'MB', gigabyte: 'GB', terabyte: 'TB', hour: 'hr', minute: 'min', second: 'sec', millisecond: 'ms',
+            'kilometer-per-hour': 'km/h', 'mile-per-hour': 'mph', 'meter-per-second': 'm/s', percent: '%', celsius: '°C', fahrenheit: '°F' }[o.unit];
+          suffix += o.unitDisplay === 'long' || !short ? ' ' + o.unit + (n === 1 || o.unitDisplay !== 'long' ? '' : 's') : (/^[%°]/.test(short) || o.unitDisplay === 'narrow' ? '' : ' ') + short;
+        }
         const sign = neg ? '-' : (o.signDisplay === 'always' || (o.signDisplay === 'exceptZero' && n !== 0)) ? '+' : '';
         return sign + prefix + text + suffix;
       }
-      formatToParts(n) { return [{ type: 'literal', value: this.format(n) }]; }
+      // The same, piece by piece (shops make the won sign or the decimals smaller).
+      formatToParts(n) {
+        const m = /^([-+]?)([^\d∞]*)([\d,]+|∞|NaN)(?:\.(\d+))?([^]*)$/.exec(this.format(n)), parts = [], put = (type, value) => { if (value) parts.push({ type, value }); };
+        if (!m) return [{ type: 'nan', value: 'NaN' }];
+        put(m[1] === '-' ? 'minusSign' : 'plusSign', m[1]);
+        const sign = m[2].trimEnd(), unit = m[5].trimStart(), kind = this._o;
+        put('currency', sign);
+        put('literal', m[2].slice(sign.length));
+        if (m[3] === '∞') put('infinity', m[3]); else m[3].split(',').forEach((g, i) => { if (i) put('group', ','); put('integer', g); });
+        if (m[4]) { put('decimal', '.'); put('fraction', m[4]); }
+        put('literal', m[5].slice(0, m[5].length - unit.length));
+        put(kind.style === 'percent' ? 'percentSign' : kind.style === 'unit' ? 'unit' : 'compact', unit);
+        return parts;
+      }
       resolvedOptions() { return { locale, numberingSystem: 'latn', ...this._o, minimumFractionDigits: this._min, maximumFractionDigits: this._max }; }
       static supportedLocalesOf(l) { return [].concat(l || []).length ? [locale] : []; }
     }

@@ -9,6 +9,7 @@
 #include "xweb/script.h"
 #include "xweb/xml_parser.h"
 
+#include "inline_style.h"
 #include "script_impl.h"
 
 #include <set>
@@ -629,7 +630,23 @@ void PageScript::Impl::installElement() {
     accessor(p, u"outerHTML", [self](Runtime&, const Value& t, Args) { return str(self->outerHtml(self->thisElement(t))); });
     accessor(p, u"innerText", [self](Runtime&, const Value& t, Args) { return str(renderedText(self->thisElement(t))); },
              [self](Runtime& rt, const Value& t, Args a) {
-                 self->setText(self->thisElement(t), js::utf8(rt.toStringValue(arg(a, 0))));
+                 // (Its line ends are lines there, too: a <br> each.)
+                 Node* n = self->thisElement(t);
+                 const std::string text = js::utf8(rt.toStringValue(arg(a, 0)));
+                 if (text.find_first_of("\r\n") == std::string::npos) {
+                     self->setText(n, text);
+                     return Value::undefined();
+                 }
+                 std::string html;
+                 for (size_t i = 0; i < text.size(); ++i) {
+                     const char c = text[i];
+                     if (c == '\r' && i + 1 < text.size() && text[i + 1] == '\n') continue;
+                     if (c == '\r' || c == '\n') html += "<br>";
+                     else if (c == '<') html += "&lt;";
+                     else if (c == '&') html += "&amp;";
+                     else html += c;
+                 }
+                 self->setInnerHtml(n, html);
                  return Value::undefined();
              });
     method(p, u"insertAdjacentHTML", 2, [self](Runtime& rt, const Value& t, Args a) {
@@ -1139,21 +1156,12 @@ void PageScript::Impl::installElement() {
         return static_cast<Node*>(t.asObject()->host);
     };
     const auto getProp = [self, styleNode](const Value& t, const std::string& name) {
-        for (const auto& [n, v] : parseStyle(self->attr(styleNode(t), "style")))
-            if (n == name) return cssValueText(v);
-        return std::string{};
+        return cssValueText(inlineValue(parseStyle(self->attr(styleNode(t), "style")), name));
     };
     const auto setProp = [self, styleNode](const Value& t, const std::string& name, const std::string& value) {
         Node* n = styleNode(t);
         auto decls = parseStyle(self->attr(n, "style"));
-        const auto it = std::find_if(decls.begin(), decls.end(), [&](const auto& d) { return d.first == name; });
-        if (value.empty()) {
-            if (it != decls.end()) decls.erase(it);
-        } else if (it != decls.end()) {
-            it->second = value;
-        } else {
-            decls.emplace_back(name, value);
-        }
+        setInlineValue(decls, name, value);
         self->setAttr(n, "style", serializeStyle(decls));
     };
     for (const char* prop : kStyleProperties) {
@@ -1181,6 +1189,14 @@ void PageScript::Impl::installElement() {
     // Inline declarations here keep no priority (an !important set through setProperty
     // is kept as its value): "" as for a declaration without one.
     method(st, u"getPropertyPriority", 1, [](Runtime&, const Value&, Args) { return str(""); });
+    accessor(st, u"length", [self, styleNode](Runtime&, const Value& t, Args) {
+        return Value::number(static_cast<double>(parseStyle(self->attr(styleNode(t), "style")).size()));
+    });
+    method(st, u"item", 1, [self, styleNode](Runtime& rt, const Value& t, Args a) {
+        const auto decls = parseStyle(self->attr(styleNode(t), "style"));
+        const double i = rt.toIntegerOrInfinity(arg(a, 0));
+        return str(i >= 0 && i < static_cast<double>(decls.size()) ? decls[static_cast<size_t>(i)].first : std::string{});
+    });
     method(st, u"removeProperty", 1, [getProp, setProp, propName](Runtime& rt, const Value& t, Args a) {
         const std::string name = propName(js::utf8(rt.toStringValue(arg(a, 0))));
         const std::string old = getProp(t, name);

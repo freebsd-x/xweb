@@ -544,6 +544,35 @@ TEST(Interfaces, AnEditorsBar) {
     EXPECT_EQ(does("a[bc]d", "String(x('copy')), String(document.queryCommandSupported('copy')), String(document.queryCommandSupported('bold')), String(x('nothing'))"), "abcd bc true,true,true,false");
 }
 
+// element.style where one declaration says several properties, as browsers have it.
+TEST(Interfaces, StylesOfSeveralProperties) {
+    const auto style = [](const std::string& css, const std::string& does, const std::string& asks) {
+        Page p("<body><p id=x style='" + css + "'></p><script>const s = document.getElementById('x').style;" + does + ";console.log([" + asks + "].join('|'), '/', s.cssText);</script>");
+        return p.console.size() > 5 ? p.console.substr(4, p.console.size() - 5) : p.console;
+    };
+    EXPECT_EQ(style("margin:1px 2px", "", "s.marginTop, s.marginLeft, s.margin"), "1px|2px|1px 2px / margin: 1px 2px;");
+    EXPECT_EQ(style("background-color:red", "s.background = ''", "s.backgroundColor"), " / ");
+    EXPECT_EQ(style("background:red", "", "s.backgroundColor"), "red / background: red;");
+    EXPECT_EQ(style("margin:5px;margin-top:1px", "s.margin = '9px'", "s.marginTop"), "9px / margin: 9px;");
+    EXPECT_EQ(style("margin-top:1px;margin:5px", "s.marginTop = '2px'", "s.marginTop, s.margin"), "2px|2px 5px 5px / margin: 5px; margin-top: 2px;");
+    EXPECT_EQ(style("margin:1px 2px 3px 4px", "s.marginLeft = ''", "s.marginLeft, s.marginRight"), "|2px / margin-top: 1px; margin-right: 2px; margin-bottom: 3px;");
+    EXPECT_EQ(style("border:1px solid rgb(1, 2, 3)", "", "s.borderTopWidth, s.borderLeftStyle, s.borderBottomColor"), "1px|solid|rgb(1, 2, 3) / border: 1px solid rgb(1, 2, 3);");
+    EXPECT_EQ(style("border-radius:4px;border:0;border-collapse:collapse", "s.border = ''", "s.borderRadius"), "4px / border-radius: 4px; border-collapse: collapse;");
+    EXPECT_EQ(style("overflow:hidden;color:red", "s.color = 'blue'", "s.overflowX, s.length, s.item(1)"), "hidden|2|color / overflow: hidden; color: blue;");
+    EXPECT_EQ(style("margin:var(--a)", "", "s.marginTop"), " / margin: var(--a);");
+}
+
+// Text with line ends in it, put in by a script; and amounts as they're written.
+TEST(Interfaces, LinesAndAmounts) {
+    Page p("<body><p id=x></p><script>const x = document.getElementById('x'), n = (v, o, l = 'ko-KR') => new Intl.NumberFormat(l, o).format(v);"
+           "x.innerText = 'a<b\\nc\\r\\nd'; console.log(x.innerHTML, x.childNodes.length); x.innerText = 'e & f'; console.log(x.innerHTML);"
+           "console.log(n(1234567, { style: 'currency', currency: 'KRW' }), n(1234.5, { style: 'currency', currency: 'USD' }, 'en-US'), n(1000, { style: 'currency', currency: 'USD', maximumFractionDigits: 0 }, 'en-US'));"
+           "console.log(n(1234567, { notation: 'compact' }), n(12345, { notation: 'compact' }), n(1234567, { notation: 'compact' }, 'en-US'), n(5, { style: 'unit', unit: 'kilometer' }));"
+           "console.log(new Intl.NumberFormat('ko-KR', { style: 'currency', currency: 'KRW' }).formatToParts(-1234).map((p) => p.type + ':' + p.value).join(' '));</script>");
+    EXPECT_EQ(p.console, "log:a&lt;b<br>c<br>d 5\nlog:e &amp; f\nlog:\xE2\x82\xA9" "1,234,567 $1,234.50 $1,000\nlog:123\xEB\xA7\x8C 1.2\xEB\xA7\x8C 1.2M 5 km\n"
+                         "log:minusSign:- currency:\xE2\x82\xA9 integer:1 group:, integer:234\n");
+}
+
 // A page's own "Copy" button, both ways there are; and it hears of the person's copying, cutting and pasting.
 TEST(Interfaces, CopyingByAPagesButton) {
     const std::string body = "<body><p id=t>a <b>b</b></p><textarea id=f>one two</textarea><script>const $ = (i) => document.getElementById(i), s = getSelection();";
