@@ -9502,6 +9502,7 @@ struct TabStrip {
     std::function<void(size_t)> close;
     std::function<void()> add;
     std::function<void(size_t from, size_t to)> move;   // a tab dragged along the row
+    std::function<void(size_t, float x, float y)> menu;  // the right button on a tab: its menu, there (in the window)
     bool dragged = false;                               // (the press became a drag: no click)
     static constexpr int kAdd = -2;
 
@@ -9712,10 +9713,14 @@ public:
         if (event.type_ == InputEventType::MouseMove || tab == -1) return inside && tab != -1;
         const bool down = event.char_value_ != 0;
         const uint32_t button = event.modifiers_ >> 16;
-        constexpr uint32_t kLeftButton = 272, kMiddleButton = 274;
+        constexpr uint32_t kLeftButton = 272, kRightButton = 273, kMiddleButton = 274;
         if (down) {
             s_->pressed = button == kLeftButton || button == kMiddleButton ? tab : -1;
             s_->dragged = false;
+            return true;
+        }
+        if (button == kRightButton) {
+            if (tab >= 0 && s_->menu) s_->menu(static_cast<size_t>(tab), static_cast<float>(event.value_a_), static_cast<float>(event.value_b_));
             return true;
         }
         const bool dragged = std::exchange(s_->dragged, false);
@@ -11259,6 +11264,31 @@ int webViewMain(int argc, char** argv) {
         if (i < tabs->ids.size()) fbx::xkit::closeTab(tabs->ids[i], [](bool) { refresh_tabs(); });
     };
     tabs->add = [] { browser.newTab(); };
+    // The right button on a tab. Closing the others: this process's own last, as it ends with it.
+    tabs->menu = [](size_t i, float x, float y) {
+        if (i >= tabs->ids.size()) return;
+        const uint32_t id = tabs->ids[i];
+        std::vector<MenuItem> items;
+        items.push_back({"New tab", [] { XApplication::post([] { browser.newTab(); }); }});
+        items.push_back({"Reopen closed tab", [] { XApplication::post([] { browser.reopenClosedTab(); }); }});
+        items.push_back(MenuItem::sep());
+        items.push_back({"Close tab", [id] {
+            XApplication::post([id] {
+                const auto at = std::ranges::find(tabs->ids, id);
+                if (at != tabs->ids.end() && tabs->close) tabs->close(static_cast<size_t>(at - tabs->ids.begin()));
+            });
+        }});
+        if (tabs->ids.size() > 1)
+            items.push_back({"Close other tabs", [id] {
+                XApplication::post([id] {
+                    const uint32_t own = tabs->shown < tabs->ids.size() ? tabs->ids[tabs->shown] : 0;
+                    for (const uint32_t other : tabs->ids)
+                        if (other != id && other != own) fbx::xkit::closeTab(other, [](bool) { refresh_tabs(); });
+                    if (own != id) fbx::xkit::closeTab(own, [](bool) {});
+                });
+            }});
+        Menu::showBelow({x, y, 1, 1}, std::move(items));
+    };
     tabs->move = [](size_t from, size_t to) {
         // Here at once, and in the group (each tab asks for its row again).
         auto& t = tabs->titles;
