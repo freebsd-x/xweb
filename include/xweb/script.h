@@ -245,6 +245,11 @@ public:
         };
         std::function<void(const Node* media, const std::string& op, double value)> media_control;
         std::function<std::optional<MediaState>(const Node* media)> media_state;
+        // The page's camera (navigator.mediaDevices.getUserMedia): asked for, and answered by
+        // PageScript::cameraSays() once the user has said and its pictures come; let go of
+        // when nothing on the page has it. Without them the page is refused one. A <video>
+        // shows it by media_control's "camera" (1: from now on; 0: no longer).
+        std::function<void()> camera_open, camera_close;
         // The page asks for the whole screen (requestFullscreen), or gives it back. False:
         // it may not have it (nobody has just clicked). Answered by fullScreenChanged().
         std::function<bool(bool on)> full_screen;
@@ -340,6 +345,9 @@ public:
     // (and the rest of its loading), "playing", "timeupdate", "ended", "error"; or
     // "autoplay", when one with the attribute can start.
     void mediaEvent(Node* media, const std::string& type);
+    // What became of the camera asked for (Host::camera_open): "on", with its pictures' size;
+    // a DOMException's name ("NotAllowedError"), if it can't be had; "ended", once it stops.
+    void cameraSays(const std::string& what, uint32_t width = 0, uint32_t height = 0);
     // An image has come (or failed): "load" (or "error") at each <img> showing it.
     void imageLoaded(const std::string& url, bool ok);
     // The MediaSource a blob: URL was made for (URL.createObjectURL), with what its

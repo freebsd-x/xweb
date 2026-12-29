@@ -3417,6 +3417,17 @@ void PageScript::mediaEvent(Node* media, const std::string& type) {
     s.drainMicrotasks();
 }
 
+void PageScript::cameraSays(const std::string& what, uint32_t width, uint32_t height) {
+    Impl& s = *impl_;
+    const Value hook = s.rt.get(Value::object(s.rt.global()), u"__xwebCameraSays");
+    if (!s.rt.isCallable(hook)) return;
+    s.task([&] {
+        const Value args[3] = {str(what), Value::number(width), Value::number(height)};
+        s.rt.call(hook, Value::undefined(), std::span<const Value>(args, 3));
+    });
+    s.drainMicrotasks();
+}
+
 void PageScript::scrolled() {
     Impl& s = *impl_;
     s.fire(s.doc.root(), u"scroll", true, false);   // (at the document, and up to the window)

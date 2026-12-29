@@ -842,6 +842,13 @@ void PageScript::Impl::installDom() {
         self->host.media_control(n, js::utf8(rt.toStringValue(arg(a, 1))), rt.toNumber(arg(a, 2)));
         return Value::boolean(true);
     });
+    // __xwebCamera(on): the camera asked for (false: a page can't have one here), or let go of.
+    method(rt.global(), u"__xwebCamera", 1, [self](Runtime&, const Value&, Args a) {
+        const bool on = arg(a, 0).isBoolean() && arg(a, 0).asBoolean();
+        const auto& ask = on ? self->host.camera_open : self->host.camera_close;
+        if (ask) ask();
+        return Value::boolean(static_cast<bool>(ask));
+    });
     // __xwebMse(op, ...): Media Source Extensions' native side, for the prelude.
     //   "supports", type -> bool              "create" -> a MediaSource's number
     //   "add", source, type -> a SourceBuffer's number

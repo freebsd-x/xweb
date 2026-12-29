@@ -14,6 +14,7 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <malloc_np.h>
+#include <poll.h>
 #include <unistd.h>
 
 #include <xkit/application.h>
@@ -506,7 +507,68 @@ inline void retireVideo(std::shared_ptr<fbx::xkit::VideoDecoder> decoder) {
 // The user's last click or key (UI thread): what lets a video play with sound.
 std::chrono::steady_clock::time_point g_last_activation{};
 
+// The camera, as the desktop gives its pictures (CameraOpcode::Preview): read from a pipe on
+// a thread of its own, the latest one kept. Let go of, its pipe is closed within a moment, which
+// ends the camera.
+class CameraFeed {
+public:
+    static constexpr uint32_t kWidth = fbx::shared::kCameraPreviewWidth, kHeight = fbx::shared::kCameraPreviewHeight;
+    // `heard` (UI thread): true for a new picture, false once there are no more.
+    CameraFeed(fbx::xserver::UniqueFd pipe, std::function<void(bool)> heard) : in_(std::make_shared<In>()) {
+        in_->pipe = std::move(pipe);
+        in_->heard = std::move(heard);
+        fbx::aside([in = in_] {
+            std::vector<uint8_t> next(size_t{kWidth} * kHeight * 4);
+            size_t have = 0;
+            while (!in->quit) {
+                pollfd p{in->pipe.get(), POLLIN, 0};
+                const int ready = ::poll(&p, 1, 200);
+                if (ready < 0 && errno != EINTR) break;
+                if (ready <= 0) continue;
+                const ssize_t n = ::read(in->pipe.get(), next.data() + have, next.size() - have);
+                if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+                if (n <= 0) break;
+                if ((have += static_cast<size_t>(n)) < next.size()) continue;
+                have = 0;
+                {
+                    std::lock_guard<std::mutex> lock(in->mu);
+                    in->latest.swap(next);
+                }
+                next.resize(size_t{kWidth} * kHeight * 4);
+                if (!in->due.exchange(true)) tell(in, true);
+            }
+            in->pipe = {};
+            tell(in, false);
+        });
+    }
+    ~CameraFeed() { in_->quit = true; }
+    CameraFeed(const CameraFeed&) = delete;
+    CameraFeed& operator=(const CameraFeed&) = delete;
+    [[nodiscard]] std::vector<uint8_t> picture() const {
+        std::lock_guard<std::mutex> lock(in_->mu);
+        return in_->latest;
+    }
+
+private:
+    struct In {
+        fbx::xserver::UniqueFd pipe;
+        std::function<void(bool)> heard;
+        std::atomic<bool> quit{false}, due{false};   // (due: a picture's waiting for the UI thread)
+        std::mutex mu;
+        std::vector<uint8_t> latest;
+    };
+    static void tell(const std::shared_ptr<In>& in, bool picture) {
+        XApplication::post([in, picture] {
+            if (picture) in->due = false;
+            if (!in->quit) in->heard(picture);
+        });
+    }
+    std::shared_ptr<In> in_;
+};
+
 struct VideoPlayer {
+    bool camera = false;                // it shows the camera: no address, no decoder
+    std::chrono::steady_clock::time_point camera_from{};   // (since its first picture)
     std::string url;
     std::shared_ptr<fbx::xkit::VideoDecoder> decoder;   // once it's loaded
     bool loading = false, failed = false;
@@ -6884,7 +6946,7 @@ public:
         }
         if (node_->page()) {
             showAddress(currentUrl());
-            XApplication::setTitle(node_->title().empty() ? fbx::xkit::tr("Web") : node_->title());
+            XApplication::setTitle(tabTitle());
             return;
         }
         if (dropped) {   // (a new process for it: the page before, again)
@@ -6945,6 +7007,9 @@ public:
             if (on_library) on_library();
         });
         loadHome();
+        loadCameraSites([this](bool changed) {
+            if (changed && on_library) on_library();
+        });
         AppSettings::load("ask-where", [this](const std::string& v) {
             if ((v == "1") == ask_where_) return;
             ask_where_ = v == "1";
@@ -7350,7 +7415,7 @@ public:
         static const bool perf = std::getenv("XWEB_DEBUG_PERF") != nullptr;
         if (perf) std::fprintf(stderr, "[perf] load scripts run at %.0f ms\n",
                                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - load_started_).count());
-        XApplication::post([this] { XApplication::setTitle(node_->title().empty() ? fbx::xkit::tr("Web") : node_->title()); });
+        XApplication::post([this] { XApplication::setTitle(tabTitle()); });
     }
 
     // <meta http-equiv="refresh" content="0; url=main/">: there, after so many seconds
@@ -7537,6 +7602,7 @@ public:
     void onFrame() {
         loadIfShown();
         refreshIfDue();
+        cameraFollowsPage();
         followTitle();
         zoomForSite();
         watchDownloads();
@@ -7877,7 +7943,7 @@ private:
         std::string now = node_->title();
         if (now.empty() || now == shown_title_) return;
         shown_title_ = now;
-        XApplication::setTitle(now);
+        XApplication::setTitle(tabTitle());
     }
 
     // The page's address changed without loading (history.pushState/replaceState): a new
@@ -8121,13 +8187,14 @@ private:
         }
         page->shown_at = std::chrono::steady_clock::now();
         page->shown_as = generation_.load();
+        cameraFollowsPage();
         showAddress(page->url);
         node_->scrollTo(scroll);
         const web::Url url = web::parseUrl(page->url);
         if (url.has_fragment && scroll == 0) scrollToFragment(url.fragment);
         XApplication::post([this, url = page->url] {
             // The title comes out of layout, which has just run.
-            XApplication::setTitle(node_->title().empty() ? fbx::xkit::tr("Web") : node_->title());
+            XApplication::setTitle(tabTitle());
             if (keepable(url)) fbx::xkit::webdata::visited(url, node_->title());   // (into History)
         });
         // Kept by the compositor: for Ctrl+Shift+T once it's closed, and the next start.
@@ -8580,6 +8647,11 @@ private:
                 });
             };
         }
+        // The camera: for the page shown on the web (or this computer's own), not for a frame's.
+        if (const web::Url u = web::parseUrl(page_url); !frame && (u.scheme == "http" || u.scheme == "https")) {
+            host.camera_open = [this, weak] { XApplication::post([this, weak] { if (auto p = weak.lock()) askCamera(p); }); };
+            host.camera_close = [this, weak] { XApplication::post([this, weak] { if (auto p = weak.lock(); p && p == camera_page_.lock()) stopCamera(false); }); };
+        }
         // <video>: played here (see VideoPlayer). One with autoplay starts once laid out;
         // the rest when a script plays them. <audio> (in the page or made by a script:
         // new Audio(url)) the same way, with nothing to show.
@@ -8590,6 +8662,17 @@ private:
                 const auto it = p->videos.find(n);
                 std::fprintf(stderr, "[video] %s %.3f (%s)\n", op.c_str(), value,
                              it == p->videos.end() ? "no player" : it->second->decoder ? "playing" : it->second->loading ? "opening" : "not opened");
+            }
+            if (op == "camera") {
+                p->videos.erase(n);
+                node_->picturesOf(p.get())->images.erase(web::videoSource(n));
+                node_->invalidate(true);
+                if (value == 0) return;
+                auto v = std::make_shared<VideoPlayer>();
+                v->camera = true;
+                p->videos[n] = v;
+                if (camera_ && camera_page_.lock() == p) cameraPicture(p, n, *v);   // (it's on: its latest)
+                return;
             }
             if (op == "load") {
                 p->videos.erase(n);
@@ -8628,6 +8711,7 @@ private:
                 if (op == "pause") v->decoder->pause();
                 return;
             }
+            if (v->camera) return;   // (nothing to load or hold: it's as it comes)
             // (Keys came: tried again with them. Any it was opened with, it has.)
             if (op == "keys" && !std::exchange(v->needs_keys, false)) return;
             if (op == "play" || op == "keys") loadVideo(p, n);
@@ -8637,6 +8721,14 @@ private:
             if (!p) return std::nullopt;
             web::PageScript::Host::MediaState st;
             const auto it = p->videos.find(n);
+            if (it != p->videos.end() && it->second->camera && it->second->shown_w) {
+                st.loaded = true;
+                st.duration = std::numeric_limits<double>::infinity();
+                st.time = std::chrono::duration<double>(std::chrono::steady_clock::now() - it->second->camera_from).count();
+                st.width = it->second->shown_w;
+                st.height = it->second->shown_h;
+                return st;
+            }
             if (it == p->videos.end() || !it->second->decoder) return st;
             const auto& d = *it->second->decoder;
             st.loaded = true;
@@ -9099,6 +9191,7 @@ private:
         // Another source since its player was made (a script's src, after one with none had
         // failed: dash.js plays before it sets it): a player for that instead.
         const std::string url = videoUrl(*page, n);
+        if (slot && slot->camera) return;
         if (slot && !slot->loading && (slot->failed || slot->decoder) && !slot->url.empty() && slot->url != url) slot.reset();
         if (slot && slot->failed && slot->url.empty() && !url.empty()) slot.reset();
         if (!slot) {
@@ -9106,6 +9199,7 @@ private:
             slot->muted = n->attr("muted") != nullptr;
         }
         std::shared_ptr<VideoPlayer> v = slot;
+        if (v->camera) return;
         if (v->loading || v->decoder || v->failed || v->needs_keys) return;
         v->url = url;
         v->keys = page->script ? page->script->mediaKeysOf(n) : std::vector<web::MediaKey>{};
@@ -9237,6 +9331,215 @@ private:
                              decoder->width(), decoder->height(), decoder->duration());
             videoOpened(weak, v, n, decoder, opened, failed);
         });
+    }
+
+    // ── The camera ──────────────────────────────────────────────────────────────────────
+    // A page asked for it: the user's answer for its site, kept, or the question asked; then
+    // the desktop's camera (which asks once more, the first time, whether the Browser may).
+public:
+    std::function<void(const std::string& site)> on_camera_question;   // "" when there's none (any more)
+    [[nodiscard]] bool cameraOn() const { return camera_ != nullptr; }
+    [[nodiscard]] const std::vector<std::pair<std::string, bool>>& cameraSites() const { return camera_sites_; }
+    void answerCamera(bool allow) {
+        const std::shared_ptr<Page> p = camera_asked_.lock();
+        if (!p || std::chrono::steady_clock::now() - camera_asked_at_ < std::chrono::milliseconds(500)) return;   // (a click meant for the page)
+        const std::string site = cameraSite(p->url);
+        endCameraQuestion();
+        if (p != node_->sharedPage()) return;
+        keepCameraAnswer(site, allow);
+        if (allow) openCamera(p);
+        else sayCamera(p, "NotAllowedError");
+    }
+    void forgetCameraSite(const std::string& site) {
+        keepCameraAnswer(site, std::nullopt);
+        if (const std::shared_ptr<Page> p = camera_page_.lock(); p && cameraSite(p->url) == site) stopCamera(true);
+    }
+    // Let go of, by the page (it knows) or by the user or the desktop (it's told).
+    void stopCamera(bool say) {
+        const std::shared_ptr<Page> p = camera_page_.lock();
+        const bool was = camera_ != nullptr;
+        camera_.reset();
+        camera_page_.reset();
+        if (!was) return;
+        XApplication::setTitle(tabTitle());
+        XApplication::requestFrame();
+        if (say && p) sayCamera(p, "ended");
+    }
+
+private:
+    // Which site an answer is for: its host and port, as the question names it. "": it can't
+    // be kept (not a plain host).
+    static std::string cameraSite(const std::string& url) {
+        std::string site = web::parseUrl(url).authority;
+        site = site.substr(site.rfind('@') + 1);
+        for (char& c : site) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return site.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-.:[]") == std::string::npos ? site : std::string{};
+    }
+    void askCamera(const std::shared_ptr<Page>& p) {
+        const std::string site = cameraSite(p->url);
+        if (p != node_->sharedPage() || site.empty()) return sayCamera(p, "NotAllowedError");
+        // (The answers as they are now: another tab may have been given one.)
+        loadCameraSites([this, weak = std::weak_ptr<Page>(p), site](bool) {
+            const std::shared_ptr<Page> page = weak.lock();
+            if (!page || page != node_->sharedPage()) return;
+            for (const auto& [host, allowed] : camera_sites_)
+                if (host == site) return allowed ? openCamera(page) : sayCamera(page, "NotAllowedError");
+            camera_asked_ = page;
+            camera_asked_at_ = std::chrono::steady_clock::now();
+            std::fprintf(stderr, "[camera] asking about %s\n", site.c_str());
+            if (on_camera_question) on_camera_question(site);
+        });
+    }
+    void endCameraQuestion() {
+        camera_asked_.reset();
+        if (on_camera_question) on_camera_question({});
+    }
+    void openCamera(const std::shared_ptr<Page>& p) {
+        fbx::xkit::XBusClient* bus = XApplication::getBus();
+        if (!bus) return sayCamera(p, "NotFoundError");
+        std::weak_ptr<Page> weak = p;
+        bus->Call("com.freebsdx.Camera", static_cast<uint32_t>(fbx::shared::CameraOpcode::Preview), {}, [this, weak, bus](const fbx::shared::XBusMessage&) {
+            fbx::xserver::UniqueFd pipe = bus->takeIncomingFd();
+            const std::shared_ptr<Page> page = weak.lock();
+            if (!page || page != node_->sharedPage()) return;   // (gone meanwhile: the pipe closes, and the camera with it)
+            // (None: switched off in Privacy, or the Browser may not, or it's recording for another.)
+            if (!pipe) return sayCamera(page, "NotAllowedError");
+            camera_page_ = page;
+            camera_said_ = false;
+            camera_ = std::make_unique<CameraFeed>(std::move(pipe), [this](bool picture) { heardCamera(picture); });
+        });
+    }
+    void heardCamera(bool picture) {
+        const std::shared_ptr<Page> p = camera_page_.lock();
+        if (!p || p != node_->sharedPage()) return stopCamera(false);
+        if (!picture) {
+            if (camera_said_) return stopCamera(true);
+            stopCamera(false);   // (not one picture came: there's no camera, or it's in use)
+            return sayCamera(p, "NotFoundError");
+        }
+        if (!std::exchange(camera_said_, true)) {
+            XApplication::setTitle(tabTitle());
+            XApplication::requestFrame();
+            sayCamera(p, "on");
+            if (!camera_) return;   // (nobody wanted it any more)
+        }
+        std::vector<const web::Node*> shown;
+        for (const auto& [n, v] : p->videos)
+            if (v->camera && (v->want_play || !v->shown_w)) shown.push_back(n);
+        for (const web::Node* n : shown)   // (a page's own scripts, told of the first, may change the list)
+            if (const auto it = p->videos.find(n); it != p->videos.end() && it->second->camera) {
+                const std::shared_ptr<VideoPlayer> v = it->second;
+                cameraPicture(p, n, *v);
+            }
+    }
+    void sayCamera(const std::shared_ptr<Page>& p, const char* what) {
+        if (!p->script) return;
+        p->script->cameraSays(what, CameraFeed::kWidth, CameraFeed::kHeight);
+        if (dirtied(p)) node_->scriptChanged();
+    }
+    // The camera's latest picture, as this <video>'s. The first: said as a file's loading is.
+    void cameraPicture(const std::shared_ptr<Page>& p, const web::Node* n, VideoPlayer& v) {
+        const bool first = !v.shown_w;
+        if (hidden_ && !first) return;
+        auto image = std::make_shared<LoadedImage>();
+        image->pixels = camera_->picture();
+        if (image->pixels.empty()) return;
+        image->width = CameraFeed::kWidth;
+        image->height = CameraFeed::kHeight;
+        image->readable = true;   // (the user gave it to the page)
+        image->id = nextImageId();
+        std::shared_ptr<LoadedImage>& last = node_->picturesOf(p.get())->images[web::videoSource(n)];
+        if (last) retireImageId(last->id);
+        last = std::move(image);
+        v.shown_w = CameraFeed::kWidth;
+        v.shown_h = CameraFeed::kHeight;
+        if (!first) {
+            node_->repaint();
+            XApplication::post([] {});   // (the loop comes round to draw it)
+            return;
+        }
+        v.camera_from = std::chrono::steady_clock::now();
+        node_->invalidate(true);
+        // (After the script that set it, which may be running now.)
+        XApplication::post([this, weak = std::weak_ptr<Page>(p), n] {
+            const std::shared_ptr<Page> page = weak.lock();
+            if (!page || !page->script) return;
+            for (const char* e : {"durationchange", "loadedmetadata", "loadeddata", "canplay", "canplaythrough", "start"}) {
+                const auto it = page->videos.find(n);
+                if (it == page->videos.end() || !it->second->camera) return;
+                if (std::strcmp(e, "start") != 0) page->script->mediaEvent(const_cast<web::Node*>(n), e);
+                else if (it->second->want_play) page->script->mediaEvent(const_cast<web::Node*>(n), "playing");
+                else if (n->attr("autoplay")) page->script->mediaEvent(const_cast<web::Node*>(n), "autoplay");
+            }
+            if (dirtied(page)) node_->scriptChanged();
+        });
+    }
+    // Another page is shown: the last one's camera is off, its question gone.
+    void cameraFollowsPage() {
+        const std::shared_ptr<Page> shown = node_->sharedPage();
+        if (camera_ && camera_page_.lock() != shown) stopCamera(true);
+        if (camera_asked_at_ != std::chrono::steady_clock::time_point{} && camera_asked_.lock() != shown) {
+            camera_asked_at_ = {};
+            endCameraQuestion();
+        }
+    }
+    // The answers, "camera-sites": "naver.com=1,other.com=0", the latest first. Asked of the
+    // desktop each time and changed there at once, not through AppSettings: that answers with
+    // what this tab itself saved last, so a permission taken back in another tab would stand
+    // here, and says nothing at all when there's none.
+    void cameraSetting(fbx::shared::AppSettingsOpcode op, const std::string& value, std::function<void(const std::string&)> got) {
+        fbx::xkit::XBusClient* bus = XApplication::getBus();
+        if (!bus) return got({});
+        fbx::shared::AppSetting set{};
+        constexpr std::string_view kName = "camera-sites";
+        std::memcpy(set.name_, kName.data(), kName.size());
+        std::memcpy(set.value_, value.data(), std::min(value.size(), sizeof(set.value_) - 1));
+        bus->Call("com.freebsdx.AppSettings", static_cast<uint32_t>(op), {reinterpret_cast<const uint8_t*>(&set), sizeof(set)},
+                  [got = std::move(got)](const fbx::shared::XBusMessage& m) {
+                      fbx::shared::AppSetting kept{};
+                      std::memcpy(&kept, m.payload_, sizeof(kept));
+                      got(kept.found_ == 1 ? std::string(kept.value_, ::strnlen(kept.value_, sizeof(kept.value_))) : std::string{});
+                  });
+    }
+    void loadCameraSites(std::function<void(bool changed)> then) {
+        cameraSetting(fbx::shared::AppSettingsOpcode::Get, {}, [this, then = std::move(then)](const std::string& v) {
+            std::vector<std::pair<std::string, bool>> now;
+            for (size_t at = 0; at < v.size();) {
+                const size_t end = std::min(v.find(',', at), v.size());
+                const std::string item = v.substr(at, end - at);
+                if (const size_t eq = item.find('='); eq != std::string::npos && eq > 0 && item.size() == eq + 2 && (item[eq + 1] == '0' || item[eq + 1] == '1'))
+                    now.emplace_back(item.substr(0, eq), item[eq + 1] == '1');
+                at = end + 1;
+            }
+            const bool changed = now != camera_sites_;
+            camera_sites_ = std::move(now);
+            then(changed);
+        });
+    }
+    void keepCameraAnswer(const std::string& site, std::optional<bool> allow) {
+        loadCameraSites([this, site, allow](bool) {   // (to the list as it is now)
+            std::erase_if(camera_sites_, [&](const auto& e) { return e.first == site; });
+            if (allow) camera_sites_.emplace(camera_sites_.begin(), site, *allow);
+            std::string v;
+            for (const auto& [host, allowed] : camera_sites_) {
+                const std::string item = host + (allowed ? "=1" : "=0");
+                if (v.size() + item.size() + 1 > 215) break;   // (a setting's most; the oldest are asked again)
+                if (!v.empty()) v += ',';
+                v += item;
+            }
+            cameraSetting(fbx::shared::AppSettingsOpcode::Set, v, [](const std::string&) {});
+            if (on_library) on_library();
+        });
+    }
+    std::unique_ptr<CameraFeed> camera_;
+    std::weak_ptr<Page> camera_page_, camera_asked_;   // whose it is; who the user's being asked about
+    bool camera_said_ = false;                          // (the page has heard that it's on)
+    std::chrono::steady_clock::time_point camera_asked_at_{};
+    std::vector<std::pair<std::string, bool>> camera_sites_;
+    // The window's title, and so the tab's: with a mark while the page has the camera.
+    [[nodiscard]] std::string tabTitle() const {
+        const std::string title = node_->title().empty() ? fbx::xkit::tr("Web") : node_->title();
+        return camera_ ? std::string(ICON_CAMERA) + " " + title : title;
     }
 
     static void giveKeys(fbx::xkit::VideoDecoder& decoder, const std::vector<web::MediaKey>& keys) {
@@ -11464,6 +11767,14 @@ int webViewMain(int argc, char** argv) {
     zoom_badge->setStackAnchor(StackAnchor::TopRight);
     zoom_badge->setMargin(3, 3 + 28 + 2, 0, 0);
     zoom_badge->setVisibility(false);
+    // The page has the camera: said beside the zoom for as long as it does; a click takes it away.
+    static auto camera_badge = std::make_shared<ButtonWidget>(ICON_CAMERA, [] { browser.stopCamera(true); });
+    camera_badge->setFixedSize(32, 24);
+    camera_badge->setBackgroundColor(ThemeRole::Danger);
+    camera_badge->setAccessibilityLabel(fbx::xkit::tr("This page is using the camera: stop it"));
+    camera_badge->setStackAnchor(StackAnchor::TopRight);
+    camera_badge->setMargin(3, 3 + 28 + 2 + 56 + 2, 0, 0);
+    camera_badge->setVisibility(false);
     address->setFlexGrow(1.0f);   // (in a row of its own: a stack gives no more than the text needs)
     auto address_row = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{address});
     address_row->setFlexGrow(1.0f);
@@ -11474,7 +11785,7 @@ int webViewMain(int argc, char** argv) {
     star->setStackAnchor(StackAnchor::TopRight);
     star->setMargin(3, 3, 0, 0);
     star->setAccessibilityLabel(fbx::xkit::tr("Add this page to favourites"));
-    auto address_area = std::make_shared<StackWidget>(std::vector<std::shared_ptr<Widget>>{address_row, zoom_badge, star});
+    auto address_area = std::make_shared<StackWidget>(std::vector<std::shared_ptr<Widget>>{address_row, zoom_badge, camera_badge, star});
     address_area->setFixedSize(0, 30);
     address_area->setFlexGrow(1.0f);
     toolbar->addChild(address_area);
@@ -11923,6 +12234,23 @@ int webViewMain(int argc, char** argv) {
             library_rows->addChild(ask);
             note(fbx::xkit::tr(browser.askWhere() ? "A PDF you open still goes to Downloads" : "Files go to your Downloads folder"));
 
+            if (!browser.cameraSites().empty()) {
+                heading("Camera");
+                size_t left = 6;   // (the latest)
+                for (const auto& [site, allowed] : browser.cameraSites()) {
+                    if (left-- == 0) break;
+                    auto name = std::make_shared<TextWidget>(fbx::xkit::trf(allowed ? "{0}: allowed" : "{0}: blocked", {site}), textSize(TextRole::Body));
+                    name->setColor(c.text);
+                    name->setWrap(true);   // (its end says whose it is)
+                    name->setFixedSize(kLibraryWidth - 20 - 100, 0);
+                    auto row = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{
+                        name, small(fbx::xkit::tr("Ask again"), 92, [site = site] { XApplication::post([site] { browser.forgetCameraSite(site); }); })});
+                    row->setGap(8);
+                    row->setCrossAxisAlignment(CrossAxisAlignment::Center);
+                    library_rows->addChild(row);
+                }
+            }
+
             heading("Clear browsing data");
             auto clear_row = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{
                 small(fbx::xkit::tr("Clear history"), 120, [] { browser.clearHistory(); }),
@@ -12015,6 +12343,34 @@ int webViewMain(int argc, char** argv) {
         XApplication::requestFrame();
     };
 
+    // A page wants the camera: which site, and the user's answer, kept for it.
+    static std::shared_ptr<FlexRow> camera_box;   // (its frame: a line round it)
+    static std::shared_ptr<TextWidget> camera_text;
+    static std::shared_ptr<FlexColumn> camera_card;
+    camera_text = std::make_shared<TextWidget>("", textSize(TextRole::Body));
+    camera_text->setWrap(true);   // (a long address is all there: its end says whose it is)
+    camera_text->setFixedSize(320, 0);
+    auto camera_block = std::make_shared<ButtonWidget>(fbx::xkit::tr("Block"), [] { browser.answerCamera(false); });
+    auto camera_allow = std::make_shared<ButtonWidget>(fbx::xkit::tr("Allow"), [] { browser.answerCamera(true); });
+    for (const auto& b : {camera_block, camera_allow}) b->setFixedSize(90, 30);
+    auto camera_buttons = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{camera_block, camera_allow});
+    camera_buttons->setGap(8);
+    camera_card = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{camera_text, camera_buttons});
+    camera_card->setPadding(14);
+    camera_card->setGap(12);
+    camera_card->setBorderRadius(radius::card);
+    camera_box = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{camera_card});
+    camera_box->setPadding(1);
+    camera_box->setBorderRadius(radius::card + 1.0f);
+    camera_box->setStackAnchor(StackAnchor::TopLeft);
+    camera_box->setMargin(8, 0, 0, 24);
+    camera_box->setVisibility(false);
+    browser.on_camera_question = [](const std::string& site) {
+        if (!site.empty()) camera_text->setText(std::string(ICON_CAMERA) + "  " + fbx::xkit::trf("{0} wants to use your camera", {site}));
+        camera_box->setVisibility(!site.empty());
+        XApplication::requestFrame();
+    };
+
     // Said when a page takes the whole screen: whose it is, and how to leave.
     static std::shared_ptr<TextWidget> full_text;
     static std::shared_ptr<FlexRow> full_box;
@@ -12027,7 +12383,7 @@ int webViewMain(int argc, char** argv) {
     full_box->setMargin(24, 0, 0, 0);
     full_box->setVisibility(false);
 
-    auto page_area = std::make_shared<StackWidget>(std::vector<std::shared_ptr<Widget>>{scroll, find_box, downloads_box, library_box, suggest_box, full_box});
+    auto page_area = std::make_shared<StackWidget>(std::vector<std::shared_ptr<Widget>>{scroll, find_box, downloads_box, library_box, suggest_box, camera_box, full_box});
 
     auto root = std::make_shared<FlexColumn>();
     root->addChild(tab_row);
@@ -12042,6 +12398,10 @@ int webViewMain(int argc, char** argv) {
         address->setBackgroundColor(c.strip);
         find_box->setBackgroundColor(c.line);
         find_row->setBackgroundColor(c.shown);
+        camera_box->setBackgroundColor(c.line);
+        camera_card->setBackgroundColor(c.shown);
+        camera_text->setColor(c.text);
+        if (browser.cameraOn() != camera_badge->isVisible()) camera_badge->setVisibility(browser.cameraOn());
         full_box->setBackgroundColor(c.strip);
         full_text->setColor(c.text);
         if (full_box->isVisible() && std::chrono::steady_clock::now() >= full_until) full_box->setVisibility(false);

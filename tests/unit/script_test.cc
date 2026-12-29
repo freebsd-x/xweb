@@ -4026,6 +4026,49 @@ TEST(Script, ClearKeyGivesAnElementItsKeys) {
     EXPECT_TRUE(script.mediaKeysOf(video).empty());
 }
 
+// The camera: asked of the browser once for all who want it, let go of with the last track,
+// and refused where the browser gives none.
+TEST(Script, ACameraIsAskedForAndLetGoOf) {
+    const char* const page = R"(<body><video id=v></video><script>
+        var out = [], D = navigator.mediaDevices, name = function(e) { return e.name; };
+        (async function() {
+          out.push(await D.getUserMedia({audio: true}).catch(name));
+          out.push(await D.getUserMedia({video: {facingMode: {exact: 'environment'}}}).catch(name));
+          const got = await Promise.all([D.getUserMedia({video: true}), D.getUserMedia({video: true})]).catch(name);
+          if (typeof got === 'string') return console.log('got ' + out.concat(got).join('; '));
+          document.getElementById('v').srcObject = got[0];
+          out.push(got[0] !== got[1] && got[0].getVideoTracks()[0].getSettings().width);
+          got[0].getTracks()[0].stop();
+          out.push(got[0].active + ' ' + got[1].active);
+          got[1].getTracks()[0].stop();
+          console.log('got ' + out.join('; '));
+        })();
+        </script>)";
+    for (const bool has : {true, false}) {
+        auto doc = parseHtml(page);
+        std::string console, asked;
+        PageScript::Host host;
+        host.url = "https://example.org/page.html";
+        host.base = host.url;
+        host.console = [&console](std::string_view, const std::string& text) { console += text + "\n"; };
+        host.media_control = [&asked](const Node*, const std::string& op, double value) { asked += op + std::to_string(static_cast<int>(value)) + " "; };
+        bool wanted = false;
+        if (has) {
+            host.camera_open = [&] { asked += "open "; wanted = true; };
+            host.camera_close = [&] { asked += "close "; };
+        }
+        PageScript script(*doc, host);
+        script.run([](const std::string&) { return std::nullopt; });
+        for (int i = 0; i < 400 && console.find("got") == std::string::npos; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            script.tick();
+            if (std::exchange(wanted, false)) script.cameraSays("on", 640, 480);
+        }
+        EXPECT_EQ(console, has ? "got NotFoundError; OverconstrainedError; 640; false true\n" : "got NotFoundError; OverconstrainedError; NotAllowedError\n");
+        EXPECT_EQ(asked, has ? "open camera1 close " : "");
+    }
+}
+
 TEST(Script, ImageLoadFiresOncePerSource) {
     auto doc = parseHtml(R"(<body><img id=a src="r.png"><script>
         var A = 0, B = 0, C = 0;

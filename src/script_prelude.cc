@@ -5324,12 +5324,162 @@ const char* const kScriptPrelude = R"JS(
     }
     for (const [name, value] of [['TextTrack', TextTrack], ['TextTrackList', TextTrackList], ['TextTrackCue', TextTrackCue], ['VTTCue', VTTCue], ['TextTrackCueList', TextTrackCueList]])
       if (!global[name]) Object.defineProperty(global, name, { value, writable: true, configurable: true, enumerable: false });
-    def('srcObject', function () { return S(this).srcObject || null; }, function (v) { S(this).srcObject = v; });
+
+    // The camera for a page: navigator.mediaDevices. One for the page, whatever number of
+    // streams it has asked for; let go of once none of their tracks is live. (No microphone
+    // yet: nothing on a page could do anything with its sound.)
+    const camera = global.__xwebCamera;
+    delete global.__xwebCamera;
+    const isStream = (v) => typeof global.MediaStream === 'function' && v instanceof global.MediaStream;
+    if (global.isSecureContext && typeof navigator === 'object') {
+      const key = {}, live = new Set();
+      let size = null, asked = [];   // its pictures' size, while it's on; who's waiting for it
+      const illegal = (k) => { if (k !== key) throw new TypeError('Illegal constructor'); };
+      const on = (proto, names) => {
+        for (const n of names) {
+          const slot = Symbol('on' + n);
+          Object.defineProperty(proto, 'on' + n, { get() { return this[slot] || null; }, set(f) {
+            if (this[slot]) this.removeEventListener(n, this[slot]);
+            this[slot] = typeof f === 'function' ? f : null;
+            if (this[slot]) this.addEventListener(n, this[slot]);
+          }, configurable: true, enumerable: true });
+        }
+      };
+      const newId = () => typeof crypto === 'object' && crypto.randomUUID ? crypto.randomUUID() : String(Math.random()).slice(2);
+      const kDevice = 'camera', kGroup = 'desktop', kName = 'Camera', kRate = 15;
+      class OverconstrainedError extends DOMException {
+        constructor(constraint, message = '') { super(message, 'OverconstrainedError'); this.constraint = String(constraint); }
+      }
+      class MediaStreamTrack extends EventTarget {
+        constructor(k, wanted) {
+          super();
+          illegal(k);
+          this._id = newId(); this._state = 'live'; this._wanted = wanted; this.enabled = true; this.contentHint = '';
+          live.add(this);
+        }
+        get kind() { return 'video'; }
+        get id() { return this._id; }
+        get label() { return kName; }
+        get muted() { return false; }
+        get readyState() { return this._state; }
+        stop() {
+          if (this._state === 'ended') return;
+          this._state = 'ended';
+          live.delete(this);
+          if (!live.size && size) { size = null; camera(false); }
+        }
+        clone() {
+          const t = new MediaStreamTrack(key, this._wanted);
+          t.enabled = this.enabled;
+          if (this._state === 'ended') { t._state = 'ended'; live.delete(t); }
+          return t;
+        }
+        getSettings() {
+          const s = this._size;
+          return { deviceId: kDevice, groupId: kGroup, width: s[0], height: s[1], aspectRatio: s[0] / s[1], frameRate: kRate, resizeMode: 'none' };
+        }
+        getCapabilities() { const s = this._size; return { deviceId: kDevice, groupId: kGroup, width: { min: s[0], max: s[0] }, height: { min: s[1], max: s[1] }, frameRate: { min: kRate, max: kRate }, facingMode: [] }; }
+        getConstraints() { return Object.assign({}, this._wanted); }
+        async applyConstraints(c) { if (this._state === 'live') { const no = impossible(c || {}); if (no) throw new OverconstrainedError(no); } this._wanted = c || {}; }
+        get _size() { return size || this._was; }
+      }
+      on(MediaStreamTrack.prototype, ['ended', 'mute', 'unmute']);
+      class MediaStream extends EventTarget {
+        constructor(from) {
+          super();
+          this._id = newId();
+          this._tracks = from === undefined ? [] : [...new Set(from instanceof MediaStream ? from._tracks : Array.from(from))];
+          for (const t of this._tracks) if (!(t instanceof MediaStreamTrack)) throw new TypeError("Failed to construct 'MediaStream': not a MediaStreamTrack.");
+        }
+        get id() { return this._id; }
+        get active() { return this._tracks.some(t => t.readyState === 'live'); }
+        getTracks() { return this._tracks.slice(); }
+        getVideoTracks() { return this._tracks.slice(); }
+        getAudioTracks() { return []; }
+        getTrackById(id) { return this._tracks.find(t => t.id === String(id)) || null; }
+        addTrack(t) { if (!(t instanceof MediaStreamTrack)) throw new TypeError("Failed to execute 'addTrack' on 'MediaStream': parameter 1 is not of type 'MediaStreamTrack'."); if (!this._tracks.includes(t)) this._tracks.push(t); }
+        removeTrack(t) { this._tracks = this._tracks.filter(x => x !== t); }
+        clone() { return new MediaStream(this._tracks.map(t => t.clone())); }
+      }
+      on(MediaStream.prototype, ['addtrack', 'removetrack']);
+      class MediaDeviceInfo {
+        constructor(k, known) { illegal(k); this._known = known; }
+        get kind() { return 'videoinput'; }
+        get deviceId() { return this._known ? kDevice : ''; }
+        get groupId() { return this._known ? kGroup : ''; }
+        get label() { return this._known ? kName : ''; }
+        toJSON() { return { deviceId: this.deviceId, kind: this.kind, label: this.label, groupId: this.groupId }; }
+      }
+      // What of `wanted` no camera here has ("exact", "min" and "max"; the rest are wishes).
+      const impossible = (wanted) => {
+        const has = { width: size ? size[0] : 640, height: size ? size[1] : 480, frameRate: kRate };
+        for (const k of Object.keys(has)) {
+          const c = wanted[k];
+          if (c && typeof c === 'object' && ((c.exact !== undefined && +c.exact !== has[k]) || (c.min !== undefined && +c.min > has[k]) || (c.max !== undefined && +c.max < has[k]))) return k;
+        }
+        for (const [k, is] of [['deviceId', kDevice], ['groupId', kGroup], ['facingMode', null]]) {   // (which way it looks isn't known)
+          const c = wanted[k];
+          if (c && typeof c === 'object' && c.exact !== undefined && ![].concat(c.exact).includes(is)) return k;
+        }
+        return null;
+      };
+      const given = (wanted) => {
+        const t = new MediaStreamTrack(key, wanted);
+        t._was = size;
+        return new MediaStream([t]);
+      };
+      let known = false;   // (a page hears what there is only once it has had one)
+      class MediaDevices extends EventTarget {
+        constructor(k) { super(); illegal(k); }
+        async enumerateDevices() { return camera && known ? [new MediaDeviceInfo(key, true)] : [new MediaDeviceInfo(key, false)]; }
+        getSupportedConstraints() { return { deviceId: true, groupId: true, facingMode: true, frameRate: true, width: true, height: true }; }
+        async getUserMedia(c) {
+          const video = c && c.video, audio = c && c.audio;
+          if (!video && !audio) throw new TypeError("Failed to execute 'getUserMedia' on 'MediaDevices': At least one of audio and video must be requested");
+          if (audio) throw domException('Requested device not found', 'NotFoundError');
+          const wanted = typeof video === 'object' ? video : {}, no = impossible(wanted);
+          if (no) throw new OverconstrainedError(no);
+          if (size) return given(wanted);
+          return new Promise((resolve, reject) => {
+            asked.push([wanted, resolve, reject]);
+            if (asked.length === 1 && !camera(true))
+              for (const [, , reject] of asked.splice(0)) reject(domException('Permission denied', 'NotAllowedError'));
+          });
+        }
+      }
+      on(MediaDevices.prototype, ['devicechange']);
+      Object.defineProperty(global, '__xwebCameraSays', { value: (what, w, h) => {
+        if (what === 'on') {
+          const all = asked.splice(0);
+          if (!all.length) return camera(false);
+          size = [w, h]; known = true;
+          for (const [wanted, resolve] of all) resolve(given(wanted));
+        } else if (what === 'ended') {   // (switched off, or another program has it)
+          size = null;
+          for (const t of [...live]) { t._state = 'ended'; live.delete(t); fire(t, 'ended'); }
+        } else for (const [, , reject] of asked.splice(0))
+          reject(domException({ NotAllowedError: 'Permission denied', NotFoundError: 'Requested device not found' }[what] || 'Could not start video source', what));
+      } });
+      const devices = new MediaDevices(key);
+      Object.defineProperty(navigator, 'mediaDevices', { get() { return devices; }, configurable: true, enumerable: true });
+      for (const [name, value] of [['MediaStream', MediaStream], ['MediaStreamTrack', MediaStreamTrack], ['MediaDevices', MediaDevices], ['MediaDeviceInfo', MediaDeviceInfo], ['OverconstrainedError', OverconstrainedError]])
+        Object.defineProperty(global, name, { value, writable: true, configurable: true, enumerable: false });
+    }
+    def('srcObject', function () { return S(this).srcObject || null; }, function (v) {
+      const s = S(this), was = isStream(s.srcObject);
+      s.srcObject = v;
+      if (!was && !isStream(v)) return;
+      s.error = null; s.started = false;
+      if (isStream(v) && !v._tracks.length) v = null;   // (nothing in it to show)
+      media(this, 'camera', isStream(v) ? 1 : 0);
+      later(this, 'emptied');
+      if (isStream(v)) later(this, 'loadstart');
+    });
     P.play = function () {
       const el = this, s = S(el);
       return new Promise((resolve, reject) => {
         if (s.error) return reject(domException('Failed to load because no supported source was found.', 'NotSupportedError'));
-        if (!el.currentSrc) return reject(domException('The element has no supported sources.', 'NotSupportedError'));
+        if (!el.currentSrc && !isStream(s.srcObject)) return reject(domException('The element has no supported sources.', 'NotSupportedError'));
         const was = s.paused;
         s.paused = false; s.started = true;
         media(el, 'muted', el.muted ? 1 : 0);   // (as the page has it now, before it plays)
@@ -5358,7 +5508,8 @@ const char* const kScriptPrelude = R"JS(
       if (!s.paused) { s.paused = true; later(this, 'pause'); }
       s.started = false;   // (its autoplaying flag set again: one with autoplay plays what's loaded now)
       for (const [, reject] of s.waiting.splice(0)) reject(domException('The play() request was interrupted by a new load request.', 'AbortError'));
-      media(this, 'load', 0);
+      if (isStream(s.srcObject)) media(this, 'camera', 1);
+      else media(this, 'load', 0);
       later(this, 'emptied'); later(this, 'loadstart');
     };
     P.fastSeek = function (t) { this.currentTime = t; };
