@@ -508,6 +508,25 @@ inline void retireVideo(std::shared_ptr<fbx::xkit::VideoDecoder> decoder) {
 // The user's last click or key (UI thread): what lets a video play with sound.
 std::chrono::steady_clock::time_point g_last_activation{};
 
+// A video that's watched keeps the screen on, whichever tab it's in: each of its pictures says
+// so, and once none has for a few seconds (paused, ended, its page or tab gone) it's let go of.
+// UI thread.
+bool g_watching = false;
+std::chrono::steady_clock::time_point g_watched_at{};
+void holdScreen(bool on) {
+    fbx::xkit::XBusClient* bus = XApplication::getBus();
+    if (on == g_watching || !bus) return;
+    g_watching = on;
+    bus->Call("com.freebsdx.Idle", static_cast<uint32_t>(on ? fbx::shared::IdleOpcode::Hold : fbx::shared::IdleOpcode::Release), {}, nullptr);
+}
+void watched() {
+    g_watched_at = std::chrono::steady_clock::now();
+    holdScreen(true);
+}
+void watchedStill() {
+    if (g_watching && std::chrono::steady_clock::now() - g_watched_at > std::chrono::seconds(4)) holdScreen(false);
+}
+
 // The camera, as the desktop gives its pictures (CameraOpcode::Preview): read from a pipe on
 // a thread of its own, the latest one kept. Let go of, its pipe is closed within a moment, which
 // ends the camera.
@@ -9682,6 +9701,8 @@ private:
         image->readable = v->readable;
         const bool sound_only = v->decoder->width() == 0;
         if (!sound_only && !v->decoder->frame(v->version, image->pixels, image->width, image->height)) return;
+        // (Not a silent one beside the text, an advertisement going round and round.)
+        if (!sound_only && !hidden_ && v->decoder->playing() && ((!v->muted && v->sound_allowed) || XApplication::isFullscreen())) watched();
         const bool resized = v->shown_w && (image->width != v->shown_w || image->height != v->shown_h);
         v->shown_w = image->width;
         v->shown_h = image->height;
@@ -12395,6 +12416,7 @@ int webViewMain(int argc, char** argv) {
     root->addChild(std::make_shared<FlexibleWidget>(page_area));
 
     XApplication::setOnFrame([toolbar, address, find_field, find_row, find_count] {
+        watchedStill();
         // (The theme comes after the window does, and may change: the toolbar's the shown tab's,
         // the address field the strip's, so it shows on the toolbar as in Windows 11.)
         const TabColours c = tabColours();
