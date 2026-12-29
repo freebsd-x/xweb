@@ -146,6 +146,7 @@ struct Page {
             if (url == "https://example.org/dir/chunk.js") body = "console.log('chunk ran', typeof window.chunkFlag); window.chunkLoaded = true;";
             pending.push_back([done, body] { done(body); });
         };
+        if (more) more(host);
         script = std::make_unique<PageScript>(*doc, host);
         script->run([external](const std::string& url) -> std::optional<std::string> {
             if (url == "https://example.org/dir/lib.js") return external;
@@ -154,6 +155,8 @@ struct Page {
             return std::nullopt;
         });
     }
+
+    static inline std::function<void(PageScript::Host&)> more;   // what a test sets besides
 
     Node* byId(const std::string& id) {
         std::vector<Node*> todo{doc->root()};
@@ -571,6 +574,62 @@ TEST(Interfaces, FormStates) {
         $('c').value = '4'; console.log($('c').validity.stepMismatch, $('g').willValidate, $('f').checkValidity());
     </script>)");
     EXPECT_EQ(p.console, "log:abc|dlh|agh|bcdel|g|abcdelh|egh|c| 1\nlog:c c true true\nlog:true false false\n");
+}
+
+// localStorage kept by the browser: read once, when first asked for; what's changed sent as the task ends.
+TEST(Interfaces, StorageKeptBetweenRuns) {
+    using Host = PageScript::Host;
+    std::map<std::u16string, std::u16string> disk{{u"name", u"\uAC00"}, {u"old", u"1"}};
+    std::string log;
+    bool allowed = true, broken = false;
+    Page::more = [&](Host& host) {
+        host.storage_read = [&](const std::string& url) -> std::optional<std::vector<std::pair<std::u16string, std::u16string>>> {
+            log += "read " + url + "\n";
+            if (!allowed) return std::nullopt;
+            return std::vector<std::pair<std::u16string, std::u16string>>(disk.begin(), disk.end());
+        };
+        host.storage_write = [&](const std::string&, const std::vector<Host::StorageChange>& changes) {
+            log += "write " + std::to_string(changes.size()) + "\n";
+            if (broken) return false;
+            for (const auto& c : changes) {
+                if (c.kind == Host::StorageChange::Clear) disk.clear();
+                else if (c.kind == Host::StorageChange::Remove) disk.erase(c.key);
+                else disk[c.key] = c.value;
+            }
+            return true;
+        };
+    };
+    {
+        Page p("<body><script>sessionStorage.s = 1; console.log('none asked')</script></body>");
+        EXPECT_EQ(log, "");
+    }
+    {
+        Page p(R"(<body><script>console.log(localStorage.name === '\uAC00', localStorage.length); for (let i = 0; i < 50; i++) localStorage.count = i;
+            localStorage.count = 49; delete localStorage.old; delete localStorage.none; localStorage.half = '\uD800';</script></body>)");
+        EXPECT_EQ(p.console, "log:true 2\n");
+        EXPECT_EQ(log, "read https://example.org/dir/page.html\nwrite 3\n");   // (the count once, and nothing for what didn't change)
+        EXPECT_EQ(disk, (std::map<std::u16string, std::u16string>{{u"name", u"\uAC00"}, {u"count", u"49"}, {u"half", std::u16string(1, char16_t(0xD800))}}));
+    }
+    disk[u"other"] = u"tab";   // another tab's, meanwhile
+    {
+        Page p("<body><b id=b onclick='localStorage.b = 2'></b><b id=c onclick='localStorage.c = 3'></b><script>console.log(localStorage.other, localStorage.count, sessionStorage.length); localStorage.clear(); localStorage.a = 1;</script></body>");
+        EXPECT_EQ(p.console, "log:tab 49 1\n");
+        EXPECT_EQ(disk, (std::map<std::u16string, std::u16string>{{u"a", u"1"}}));
+        broken = true;
+        p.script->click(p.byId("b"), 0, 0);
+        broken = false;
+        p.script->click(p.byId("c"), 0, 0);
+        EXPECT_EQ(disk.size(), 3u);   // what couldn't be sent went with the next
+    }
+    allowed = false;   // a frame of another site: its own while the page is there, and none of it sent
+    log.clear();
+    {
+        Page p("<body><b id=b onclick='localStorage.clear(); sessionStorage.clear()'></b><script>localStorage.x = 1; console.log(localStorage.x); try { localStorage.big = 'x'.repeat(6 << 20) } catch (e) { console.log(String(e).includes('Quota'), localStorage.big) }</script></body>");
+        EXPECT_EQ(p.console, "log:1\nlog:true undefined\n");
+        EXPECT_EQ(log, "read https://example.org/dir/page.html\n");
+        p.script->click(p.byId("b"), 0, 0);
+    }
+    Page::more = nullptr;
 }
 
 // localStorage's own properties; a style rule's declarations; XML; numbers and days as written elsewhere.

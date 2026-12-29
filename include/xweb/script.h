@@ -201,6 +201,15 @@ public:
         // set, sent with requests): with `set` null, what a script at `url` may read; else
         // sets one. Nothing: not available, and the page's scripts keep theirs to themselves.
         std::function<std::optional<std::string>(const std::string& url, const std::string* set)> cookie;
+        // localStorage kept between runs by the browser: all that the address of a page at `url`
+        // has (nothing: it can't be kept, and lasts as long as this process), and what its
+        // scripts changed since (false: it couldn't be).
+        struct StorageChange {
+            enum Kind { Set, Remove, Clear } kind = Set;
+            std::u16string key, value;
+        };
+        std::function<std::optional<std::vector<std::pair<std::u16string, std::u16string>>>(const std::string& url)> storage_read;
+        std::function<bool(const std::string& url, const std::vector<StorageChange>&)> storage_write;
         // A page's WebSocket (ws: or wss:), carried by the browser: the handshake sends
         // `origin` (and the address's site's cookies, as the browser allows), offering
         // `protocols` (comma-separated). What becomes of it comes to `event` on this thread,

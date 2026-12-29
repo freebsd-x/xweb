@@ -60,6 +60,7 @@
 #include "shared/aside.h"
 #include "shared/icons.h"
 #include "shared/ime_text.h"
+#include "shared/site_storage.h"
 #include "shared/web_socket_stream.h"
 #include "xrender/font_manager.h"
 #include FT_SIZES_H
@@ -6975,7 +6976,7 @@ public:
     }
     void clearCookies() {
         if (!std::exchange(cookies_asked_, true)) {
-            sayCleared("Signs you out of every site: press Clear cookies again");
+            sayCleared("Signs you out and clears what sites saved: press Clear cookies again");
             return;
         }
         cookies_asked_ = false;
@@ -8434,6 +8435,25 @@ private:
         // allows this process's site's only); a file's page keeps its own.
         if (const web::Url u = web::parseUrl(page_url); u.scheme == "http" || u.scheme == "https")
             host.cookie = [](const std::string& url, const std::string* set) { return fbx::xkit::documentCookie(url, set); };
+        // localStorage, kept the same way and for the same pages.
+        if (host.cookie) {
+            namespace kept = fbx::shared::site_storage;
+            using Change = web::PageScript::Host::StorageChange;
+            host.storage_read = [](const std::string& url) -> std::optional<std::vector<std::pair<std::u16string, std::u16string>>> {
+                const auto got = fbx::xkit::siteStorage(url, nullptr);
+                std::vector<kept::Change> list;
+                if (!got || !kept::decode(*got, list)) return std::nullopt;
+                std::vector<std::pair<std::u16string, std::u16string>> all;
+                for (auto& c : list)
+                    if (c.op == 'S') all.emplace_back(std::move(c.key), std::move(c.value));
+                return all;
+            };
+            host.storage_write = [](const std::string& url, const std::vector<Change>& changes) {
+                std::string text;
+                for (const Change& c : changes) kept::encode(text, c.kind == Change::Set ? 'S' : c.kind == Change::Remove ? 'D' : 'C', c.key, c.value);
+                return fbx::xkit::siteStorage(url, &text).has_value();
+            };
+        }
         // <video>: played here (see VideoPlayer). One with autoplay starts once laid out;
         // the rest when a script plays them. <audio> (in the page or made by a script:
         // new Audio(url)) the same way, with nothing to show.

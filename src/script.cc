@@ -2217,42 +2217,63 @@ void PageScript::Impl::installWindow() {
         }
         return Value::string(std::move(out));
     });
-    // Storage: per origin, for as long as the browser runs.
+    // Storage: per origin (see Impl::stored).
     const std::string origin = [&] {
         const Url u = parseUrl(host.url);
         return u.scheme + "://" + u.authority;
     }();
     for (const char16_t* name : {u"localStorage", u"sessionStorage"}) {
         Object* s = rt.newObject();
-        const std::string key = origin + (name[0] == u's' ? "#session" : "");
-        method(s, u"getItem", 1, [key](Runtime& rt, const Value&, Args a) {
-            auto& m = Impl::storage()[key];
-            const auto it = m.find(rt.toStringValue(arg(a, 0)));
+        const bool session = name[0] == u's';
+        const std::string key = origin + (session ? "#session" : "");
+        using Change = Host::StorageChange;
+        method(s, u"getItem", 1, [self, key, session](Runtime& rt, const Value&, Args a) {
+            const auto name = rt.toStringValue(arg(a, 0));
+            auto& m = self->stored(key, session).items;
+            const auto it = m.find(name);
             return it == m.end() ? Value::null() : Value::string(it->second);
         });
-        method(s, u"setItem", 2, [key](Runtime& rt, const Value&, Args a) {
-            auto& m = Impl::storage()[key];
-            if (m.size() > 10'000) rt.throwError("Error", "QuotaExceededError");
-            m[rt.toStringValue(arg(a, 0))] = rt.toStringValue(arg(a, 1));
+        method(s, u"setItem", 2, [self, key, session](Runtime& rt, const Value&, Args a) {
+            const std::u16string name(rt.toStringValue(arg(a, 0))), value(rt.toStringValue(arg(a, 1)));
+            auto& kept = self->stored(key, session);
+            const auto it = kept.items.find(name);
+            if (it != kept.items.end() && it->second == value) return Value::undefined();
+            const size_t units = kept.units - (it == kept.items.end() ? 0 : name.size() + it->second.size()) + name.size() + value.size();
+            if (units > (5u << 20) || (it == kept.items.end() && kept.items.size() >= 10'000)) rt.throwError("Error", "QuotaExceededError");
+            kept.items.insert_or_assign(name, value);
+            kept.units = units;
+            self->storageChanged(kept, session, {Change::Set, name, value});
             return Value::undefined();
         });
-        method(s, u"removeItem", 1, [key](Runtime& rt, const Value&, Args a) {
-            Impl::storage()[key].erase(rt.toStringValue(arg(a, 0)));
+        method(s, u"removeItem", 1, [self, key, session](Runtime& rt, const Value&, Args a) {
+            const std::u16string name(rt.toStringValue(arg(a, 0)));
+            auto& kept = self->stored(key, session);
+            const auto it = kept.items.find(name);
+            if (it == kept.items.end()) return Value::undefined();
+            kept.units -= name.size() + it->second.size();
+            kept.items.erase(it);
+            self->storageChanged(kept, session, {Change::Remove, name, {}});
             return Value::undefined();
         });
-        method(s, u"clear", 0, [key](Runtime&, const Value&, Args) {
-            Impl::storage()[key].clear();
+        method(s, u"clear", 0, [self, key, session](Runtime&, const Value&, Args) {
+            auto& kept = self->stored(key, session);
+            if (kept.items.empty()) return Value::undefined();
+            kept.items.clear();
+            kept.units = 0;
+            self->storageChanged(kept, session, {Change::Clear, {}, {}});
             return Value::undefined();
         });
-        method(s, u"key", 1, [key](Runtime& rt, const Value&, Args a) {
-            auto& m = Impl::storage()[key];
+        method(s, u"key", 1, [self, key, session](Runtime& rt, const Value&, Args a) {
             const double i = rt.toIntegerOrInfinity(arg(a, 0));
+            auto& m = self->stored(key, session).items;
             if (i < 0 || i >= static_cast<double>(m.size())) return Value::null();
             auto it = m.begin();
             std::advance(it, static_cast<long>(i));
             return Value::string(it->first);
         });
-        accessor(s, u"length", [key](Runtime&, const Value&, Args) { return Value::number(static_cast<double>(Impl::storage()[key].size())); });
+        accessor(s, u"length", [self, key, session](Runtime&, const Value&, Args) {
+            return Value::number(static_cast<double>(self->stored(key, session).items.size()));
+        });
         rt.put(g, name, Value::object(s));
     }
 

@@ -692,9 +692,73 @@ struct PageScript::Impl {
         return jar;
     }
 
-    static std::map<std::string, std::map<std::u16string, std::u16string>>& storage() {
-        static std::map<std::string, std::map<std::u16string, std::u16string>> s;   // by origin, for this run
+    // localStorage and sessionStorage, by origin ("…#session"), for this run; localStorage is
+    // also the browser's to keep (host.storage_read): read when a page first asks, and what
+    // changed sent as each of its tasks ends.
+    struct Stored {
+        std::map<std::u16string, std::u16string> items;
+        size_t units = 0;   // the keys and values together
+        std::vector<Host::StorageChange> unsaved;
+        size_t unsaved_units = 0;
+    };
+    static std::map<std::string, Stored>& storage() {
+        static std::map<std::string, Stored> s;
         return s;
+    }
+    bool storage_asked = false, storage_kept = false;   // this page: whether it's asked the browser, and may keep it there
+    int storage_failed = 0;
+    std::string storage_key;
+
+    Stored& stored(const std::string& key, bool session) {
+        Stored& s = storage()[key];
+        if (session || storage_asked) return s;
+        storage_asked = true;
+        storage_key = key;
+        if (!host.storage_read || !host.storage_write) return s;
+        if (!s.unsaved.empty()) {   // (another page of this address, in this process: its task isn't over)
+            storage_kept = true;
+            return s;
+        }
+        if (auto got = host.storage_read(host.url)) {
+            storage_kept = true;
+            s.items.clear();
+            s.units = 0;
+            for (auto& [k, v] : *got) {
+                s.units += k.size() + v.size();
+                s.items.insert_or_assign(std::move(k), std::move(v));
+            }
+        }
+        return s;
+    }
+
+    void storageChanged(Stored& s, bool session, Host::StorageChange c) {
+        if (session || !storage_kept) return;
+        using C = Host::StorageChange;
+        if (c.kind == C::Clear) {
+            s.unsaved.clear();
+            s.unsaved_units = 0;
+        } else if (!s.unsaved.empty() && s.unsaved.back().kind != C::Clear && s.unsaved.back().key == c.key) {
+            s.unsaved_units -= s.unsaved.back().key.size() + s.unsaved.back().value.size();   // (a counter, say)
+            s.unsaved.pop_back();
+        }
+        s.unsaved_units += c.key.size() + c.value.size();
+        s.unsaved.push_back(std::move(c));
+        if (s.unsaved_units > (1u << 20) || s.unsaved.size() > 5'000) saveStorage();
+    }
+
+    void saveStorage() {
+        if (!storage_kept) return;
+        Stored& s = storage()[storage_key];
+        if (s.unsaved.empty()) return;
+        if (host.storage_write(host.url, s.unsaved)) {
+            storage_failed = 0;
+        } else if (++storage_failed < 3) {
+            return;   // tried again with the next
+        } else {
+            storage_kept = false;
+        }
+        s.unsaved.clear();
+        s.unsaved_units = 0;
     }
 
     double now() const { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(); }
@@ -743,6 +807,7 @@ struct PageScript::Impl {
     // The engine skips it while script is still running (an event a script dispatched).
     void drainMicrotasks() {
         task([&] { rt.runJobs(); });
+        saveStorage();
     }
 
     void collect() {
