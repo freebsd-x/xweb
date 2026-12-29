@@ -3387,3 +3387,29 @@ TEST(Keep, ToldWhatChanged) {
     EXPECT_GT(in_part, 1000u);
     EXPECT_EQ(kept_told, kept_untold);
 }
+
+// A <video> of a fixed size gets its first frame: nothing else of the page changed with it,
+// and it was taken to be as it had been, empty (a page's camera was never seen).
+TEST(Keep, AVideosFirstFrame) {
+    struct : ImageSizes {
+        bool here = false;
+        std::optional<std::pair<float, float>> imageSize(const std::string& src) override {
+            return here && videoOfSource(src) ? std::optional(std::pair(640.0f, 480.0f)) : std::nullopt;
+        }
+    } frames;
+    auto doc = parseHtml("<!doctype html><body><p>above</p><video style='display:block;width:64px;height:48px'></video><p>below</p></body>");
+    FixedText text;
+    LayoutState state;
+    StyledDocument s(*doc, css::MediaContext{400, 300});
+    const auto pictures = [&](PageLayout* before) {
+        state.changes.clear();                 // (nothing a script did)
+        PageLayout page = layoutPage(*doc, s, text, &frames, 400, 300, nullptr, &state, false, before);
+        const auto n = std::ranges::count(page.ops, PaintKind::Image, &PaintOp::kind);
+        return std::pair(n, std::move(page));
+    };
+    auto [none, first] = pictures(nullptr);
+    EXPECT_EQ(none, 0);
+    frames.here = true;
+    auto [one, second] = pictures(&first);
+    EXPECT_EQ(one, 1);
+}

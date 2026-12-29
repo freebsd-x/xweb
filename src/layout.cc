@@ -7118,6 +7118,8 @@ uint64_t Layouter::printOf(const Node* el, NodeMap<uint64_t>& prints, const Layo
             } else if (n->ns == Namespace::Html) {
                 for (const char* name : {"src", "poster", "data"})
                     if (const std::string* v = n->attr(name)) picture(*v);
+                // (Its first frame: nothing else of it changes with that, a camera's above all.)
+                if (n->isHtml("video") && st && st->display != Display::None) picture(videoSource(n));
             }
             if (forms_ && (n->isHtml("input") || n->isHtml("textarea") || n->isHtml("select"))) h = mix(h, forms_->focused == n);
         }

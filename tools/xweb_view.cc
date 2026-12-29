@@ -8667,7 +8667,7 @@ private:
             if (op == "camera") {
                 p->videos.erase(n);
                 node_->picturesOf(p.get())->images.erase(web::videoSource(n));
-                node_->invalidate(true);
+                node_->contentCame();
                 if (value == 0) return;
                 auto v = std::make_shared<VideoPlayer>();
                 v->camera = true;
@@ -8678,7 +8678,7 @@ private:
             if (op == "load") {
                 p->videos.erase(n);
                 node_->picturesOf(p.get())->images.erase(web::videoSource(n));
-                node_->invalidate(true);
+                node_->contentCame();
                 // And fetched now, shown or not, preload="none" or not, as browsers do when
                 // a script asks: apple.com's waits for "canplay" before it plays its videos,
                 // and takes them away if they haven't started in 4 seconds. (A MediaSource's
@@ -9460,7 +9460,7 @@ private:
             return;
         }
         v.camera_from = std::chrono::steady_clock::now();
-        node_->invalidate(true);
+        node_->contentCame();
         // (After the script that set it, which may be running now.)
         XApplication::post([this, weak = std::weak_ptr<Page>(p), n] {
             const std::shared_ptr<Page> page = weak.lock();
@@ -9606,7 +9606,7 @@ private:
             decoder->setRate(v->rate);
             if (v->seek_to >= 0) decoder->seek(v->seek_to);
             videoFrame(weak, v, n);   // its first frame, and its size: laid out again
-            node_->invalidate(true);
+            node_->contentCame();
             if (!p->script && n->attr("autoplay")) v->want_play = true;   // a page without scripts: autoplay is the browser's
             const bool asked = v->want_play;   // play() before it loaded
             if (asked) decoder->play();
