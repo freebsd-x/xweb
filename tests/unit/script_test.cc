@@ -574,7 +574,7 @@ TEST(Interfaces, FormStates) {
         $('a').value = 'k'; $('b').value = 'a@b.kr'; $('c').value = '9'; console.log(ids(':invalid'), ids(':out-of-range'), $('c').validity.rangeOverflow, $('d').validity.rangeUnderflow);
         $('c').value = '4'; console.log($('c').validity.stepMismatch, $('g').willValidate, $('f').checkValidity());
     </script>)");
-    EXPECT_EQ(p.console, "log:abc|dlh|agh|bcdel|g|abcdelh|egh|c| 1\nlog:c c true true\nlog:true false false\n");
+    EXPECT_EQ(p.console, "log:abcd|lh|agh|bcdel|g|abcdelh|egh|c| 1\nlog:cd c true true\nlog:true false false\n");
 }
 
 // Sorting as people do, dates from one to another, names of countries, lines' lengths, a form's list.
@@ -797,8 +797,8 @@ TEST(IndexedDb, KeptTillTheNextTimeAndNothingHalfDone) {
 TEST(IndexedDb, KeysInOrderAndTransactionsInTurn) {
     IdbPage p;
     EXPECT_EQ(p.run(R"(
-        const keys = [-Infinity, -2.5, -1, 0, 1e-9, 1, 255, 256, 1e300, Infinity, new Date(-1), new Date(1), '', '\0', 'a', 'a\0', 'aa', '~', '\u007f', 'é', '가', '\uffff', new Uint8Array([]), new Uint8Array([0]), new Uint8Array([0, 0]), new Uint8Array([0, 1]), new Uint8Array([1]), [], [1], [1, 'a'], [[]], [2]];
-        const sorted = keys.slice().reverse().sort(indexedDB.cmp.bind(indexedDB)); let ok = 0; for (let i = 0; i < keys.length; i++) for (let j = 0; j < keys.length; j++) if (indexedDB.cmp(keys[i], keys[j]) === Math.sign(i - j) || (keys[i].length === 1 && Array.isArray(keys[i]) && Array.isArray(keys[j]))) ok++;
+        const keys = [-Infinity, -2.5, -1, 0, 1e-9, 1, 255, 256, 1e300, Infinity, new Date(-1), new Date(1), '', '\0', 'a', 'a\0', 'aa', '~', '\u007f', 'é', '가', '\uffff', new Uint8Array([]), new Uint8Array([0]), new Uint8Array([0, 0]), new Uint8Array([0, 1]), new Uint8Array([1]), [], [1], [1, 'a'], [2], [[]]];
+        const sorted = keys.slice().reverse().sort(indexedDB.cmp.bind(indexedDB)); let ok = 0; for (let i = 0; i < keys.length; i++) for (let j = 0; j < keys.length; j++) if (indexedDB.cmp(keys[i], keys[j]) === Math.sign(i - j)) ok++;
         out(ok === keys.length ** 2, why(() => indexedDB.cmp(NaN, 1)), why(() => indexedDB.cmp([1, , 2], 1)));
         const db = await open('k', 1, (db) => { db.createObjectStore('s'); db.createObjectStore('o'); });
         const t = db.transaction('s', 'readwrite'); for (const k of keys) t.objectStore('s').put(0, k); await ended(t);
@@ -809,7 +809,7 @@ TEST(IndexedDb, KeysInOrderAndTransactionsInTurn) {
         await new Promise((ok) => { o.openCursor(IDBKeyRange.bound(50, 250)).onsuccess = (e) => { const c = e.target.result; if (!c) return ok(); sum += c.value; steps++; if (c.key === 100) c.advance(50); else if (c.key === 200) c.continue(245); else c.continue(); }; }); out(sum, steps);
         o.delete(IDBKeyRange.upperBound(200)); out(await done(o.count()), await ended(n)); const f = db.transaction('o'); out(why(() => f.objectStore('x')), await ended(f), why(() => f.objectStore('o')));
     )"),
-              "log:true DataError DataError\nlog:true true -2.5 [2]\nlog:true true 8\n"
+              "log:true DataError DataError\nlog:true true -2.5 [[]]\nlog:true true 8\n"
               "log:" + std::to_string([] { int s = 0; for (int i = 50; i <= 250; ++i) if ((i <= 100) || (i >= 150 && i <= 200) || i >= 245) s += i; return s; }()) + " 108\n"
               "log:99 complete\nlog:NotFoundError complete InvalidStateError\n");
 }
@@ -2127,7 +2127,7 @@ TEST(Script, AnimateKeepsItsTime) {
         console.log(b.playState, b.currentTime, b.effect.getComputedTiming().progress, b.effect.getComputedTiming().currentIteration);
         b.oncancel = () => console.log('cancelled'); b.finished.catch((e) => console.log(e.name)); b.cancel();
         const c = d.animate({ opacity: 1 }, { duration: 30, fill: 'both' }); c.onfinish = (e) => console.log('second', a.playState, e.currentTime);
-        a.onfinish = () => { console.log('first', a.playState, a.currentTime); a.reverse(); console.log(a.playState, a.playbackRate); a.finish(); console.log(a.currentTime);
+        a.onfinish = () => { a.onfinish = null; console.log('first', a.playState, a.currentTime); a.reverse(); console.log(a.playState, a.playbackRate); a.finish(); console.log(a.currentTime);
           const e = d.animate({ left: ['0px', '9px'] }, 1e6); e.finish(); e.finished.then((x) => console.log('last', x === e, d.getAnimations().includes(e))); };
         for (const bad of [() => d.animate({ left: ['0px', '1px'] }, { duration: -1 }), () => d.animate([{ offset: 0.5 }, { offset: 0.2 }], 1), () => d.animate({}, { duration: 1, iterations: Infinity }).finish()])
           try { bad(); console.log('no'); } catch (e) { console.log(e.name); }

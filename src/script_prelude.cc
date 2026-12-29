@@ -4570,9 +4570,7 @@ const char* const kScriptPrelude = R"JS(
       const e = new Event(type);
       e.currentTime = a.currentTime;
       e.timelineTime = now();
-      const own = a['on' + type];
-      a.dispatchEvent(e);
-      if (typeof own === 'function') own.call(a, e);
+      a.dispatchEvent(e);   // (its on<type> too)
     };
     const over = (a) => { const s = S.get(a), c = a.currentTime; return c != null && (s.rate > 0 ? c >= lasts(a) : s.rate < 0 ? c <= 0 : false); };
     // Its last frame stays: what the engine can't move is put in the element's style, and those

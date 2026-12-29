@@ -989,7 +989,7 @@ R"JS(
     Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
   }
   const factory = make(IDBFactory, {});
-  Object.defineProperty(global, 'indexedDB', { get: { get indexedDB() { return factory; } }.indexedDB, enumerable: true, configurable: true });
+  Object.defineProperty(global, 'indexedDB', { get: Object.getOwnPropertyDescriptor({ get indexedDB() { return factory; } }, 'indexedDB').get, enumerable: true, configurable: true });
 })(globalThis);
 )JS";
 }  // namespace fbx::xweb
