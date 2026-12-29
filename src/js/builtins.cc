@@ -128,6 +128,12 @@ bool hasElement(Runtime& rt, Object* o, uint64_t i) {
 }
 
 void setElement(Runtime& rt, Object* o, uint64_t i, const Value& v) {
+    // One an array has already, with nothing special to it (that's not in `elements`; a frozen
+    // array isn't extensible): put there, with no name made for it.
+    if (o->cls == ObjectClass::Array && o->extensible && i < o->elements.size() && !o->elements[i].isEmpty()) {
+        o->elements[i] = v;
+        return;
+    }
     rt.set(Value::object(o), PropertyKey(Runtime::numberToString(static_cast<double>(i))), v, true);
 }
 
@@ -233,6 +239,9 @@ void defineFromDescriptor(Runtime& rt, Object* o, const PropertyKey& key, const 
                      (key.name.size() == 1 || key.name[0] != u'0');
         if (index && o->length_readonly && std::stoul(utf8(key.name)) >= o->elements.size())
             rt.throwError("TypeError", "the array's length is read-only");
+        // Far past its end, it's kept by itself, as Runtime::set keeps one: not with gigabytes
+        // of nothing before it.
+        if (index && std::stoul(utf8(key.name)) >= o->elements.size() + 10'000'000) index = false;
         // A plain element stays in the dense part: an existing one keeps its flags when the
         // descriptor leaves them out; a new one only if it asks for all three.
         const bool exists = index && std::stoul(utf8(key.name)) < o->elements.size() && !o->elements[std::stoul(utf8(key.name))].isEmpty();
@@ -1962,7 +1971,25 @@ void Runtime::installBuiltins() {
     method(array_prototype, u"toLocaleString", 0, [](Runtime& rt, const Value& t, Args) { return rt.call(rt.get(t, u"join"), t, {}); });
     method(array_prototype, u"reverse", 0, [](Runtime& rt, const Value& t, Args) {
         Object* o = thisObject(rt, t);
-        if (o->cls == ObjectClass::Array) std::reverse(o->elements.begin(), o->elements.end());
+        if (o->cls == ObjectClass::Array && o->extensible) {
+            std::reverse(o->elements.begin(), o->elements.end());
+            return Value::object(o);
+        }
+        // Whatever has a length and elements; a frozen array says it can't be.
+        const uint64_t len = rt.lengthOf(o);
+        for (uint64_t low = 0, high = len; low + 1 < high; ++low) {
+            --high;
+            const bool has_low = hasElement(rt, o, low);
+            const Value a = has_low ? elementAt(rt, o, low) : Value::undefined();
+            const bool has_high = hasElement(rt, o, high);
+            const Value b = has_high ? elementAt(rt, o, high) : Value::undefined();
+            const auto put = [&](uint64_t at, bool has, bool had, const Value& v) {
+                if (has) setElement(rt, o, at, v);
+                else if (had && !rt.deleteProperty(o, Runtime::numberToString(static_cast<double>(at)))) rt.throwError("TypeError", "an element can't be deleted");
+            };
+            put(low, has_high, has_low, b);
+            put(high, has_low, has_high, a);
+        }
         return Value::object(o);
     });
     const auto search = [](bool from_end, bool includes) {
@@ -2100,7 +2127,15 @@ void Runtime::installBuiltins() {
         Object* o = thisObject(rt, t);
         const uint64_t len = rt.lengthOf(o);
         const uint64_t b = relative(rt, arg(a, 1), len, 0), e = relative(rt, arg(a, 2), len, len);
-        for (uint64_t i = b; i < e; ++i) setElement(rt, o, i, arg(a, 0));
+        const Value v = arg(a, 0);
+        // (One just made, new Array(n), has its places and nothing in them: no properties of its own either.)
+        bool special = false;
+        if (o->cls == ObjectClass::Array) o->forEachOwn([&](const PropertyKey&, const Property&) { special = true; });
+        if (o->cls == ObjectClass::Array && o->extensible && !special && e <= o->elements.size()) {
+            for (uint64_t i = b; i < e; ++i) o->elements[i] = v;
+            return Value::object(o);
+        }
+        for (uint64_t i = b; i < e; ++i) setElement(rt, o, i, v);
         return Value::object(o);
     });
     method(array_prototype, u"at", 1, [](Runtime& rt, const Value& t, Args a) {

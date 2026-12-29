@@ -2462,3 +2462,21 @@ TEST(Js, HelpersThatSetByKeyJoinTextAndMayThrow) {
         out.join(' ') + ' ' + sums.join();)JS";
     EXPECT_EQ(run(src), "s:2991:0 ro:2992:0 12:2993:0 length:2994:0 :2995:1 a:2996:0 words:2997:0 s:2998:0 ro:2999:0 127500 1  2 1 7 8 30 ab0nullab1ab2ab3null q|qxqx 12003000 800 bad 6 2,1s,1,1,NaN,2,1,E,1O,11,2,E,s1,ss,s,snull,sundefined,strue,s0,s10,sO,s1,2,E,1,s,,null,undefined,true,0,10,O,1,2,E,1,nulls,null,0,NaN,1,0,E,nullO,null1,2,E,NaN,undefineds,undefined,NaN,NaN,NaN,NaN,E,undefinedO,undefined1,2,E,2,trues,true,1,NaN,2,1,E,trueO,true1,2,E,1,0s,0,0,NaN,1,0,E,0O,01,2,E,E,10s,10,E,E,E,E,20,10O,101,2,E,O1,Os,O,Onull,Oundefined,Otrue,O0,O10,OO,O1,2,E,1,21,1,2s,1,2,1,2null,1,2undefined,1,2true,1,20,1,210,1,2O,1,21,2,E,E,E,E,E,E,E,E,E,E,E,E");
 }
+
+// What a list's own functions do with one that isn't plain, and one element far past the end
+// (it took 16 GB of nothing before it, and the page's program with it).
+TEST(Js, ArraysThatArentPlain) {
+    const std::string src = R"JS(var out = [], t = function (f) { try { return f(); } catch (e) { return e.name; } };
+        var far = [1, 2]; Object.defineProperty(far, '999999999', { get: function () { return 7; }, configurable: true });
+        out.push(far.length, far[999999999], far[1]);
+        out.push(JSON.stringify(Array.prototype.reverse.call({ length: 4, 0: 'a', 1: 'b', 3: 'd' })));
+        out.push(JSON.stringify(Array.prototype.reverse.call({ length: 3, 0: 'a', 1: 'b', 2: 'c' })), [1, 2, 3].reverse().join());
+        out.push(t(function () { return Object.freeze([1, 2]).reverse(); }), t(function () { return Object.freeze([1, 2]).fill(0); }), t(function () { return Object.freeze([]).reverse().length; }));
+        out.push(new Array(5).fill(3).join(), [1, , 3].fill(0, 1).join(), [1, 2, 3].fill(9, -1).join(), JSON.stringify(Array.prototype.fill.call({ length: 2 }, 1)));
+        var ro = [1, 2, 3]; Object.defineProperty(ro, 1, { value: 5, writable: false }); out.push(t(function () { return ro.fill(0); }), ro.join());
+        var set = [1, 2, 3], seen = []; Object.defineProperty(set, 1, { set: function (v) { seen.push(v); }, get: function () { return 'g'; } }); out.push(set.fill(4).join(), seen.join());
+        var sealed = Object.preventExtensions([1, 2, 3]); out.push(sealed.reverse().join(), sealed.fill(6).join());
+        out.join(' ');)JS";
+    EXPECT_EQ(run(src), "2 7 2 {\"0\":\"d\",\"2\":\"b\",\"3\":\"a\",\"length\":4} {\"0\":\"c\",\"1\":\"b\",\"2\":\"a\",\"length\":3} 3,2,1 "
+                        "TypeError TypeError 0 3,3,3,3,3 1,0,0 1,2,9 {\"0\":1,\"1\":1,\"length\":2} TypeError 0,5,3 4,g,4 4 3,2,1 6,6,6");
+}
