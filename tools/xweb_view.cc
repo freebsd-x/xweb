@@ -7037,7 +7037,7 @@ public:
         });
     }
     // The home page ("home-page": an address; none is the New tab page), and whether the
-    // Browser starts with it ("start-with", "home") or with the tabs it had.
+    // Browser starts with it ("start-with", "home") or with a New tab.
     void loadHome() {
         AppSettings::load("home-page", [this](const std::string& v) {
             const std::string url = keepable(v) ? v : std::string{};
@@ -7070,7 +7070,7 @@ public:
     }
     void setStartsHome(bool home) {
         start_home_ = home;
-        AppSettings::save("start-with", home ? "home" : "tabs");
+        AppSettings::save("start-with", home ? "home" : "new-tab");
         if (on_library) on_library();
     }
     void setDefaultZoom(int step) {
@@ -7171,72 +7171,85 @@ public:
         });
     }
 
-    // The tabs open when the Browser last ended, back as it starts (as Edge's "Continue
-    // where you left off"). Started with an address, they open behind it; on its own, the
-    // first is this one.
-    void restoreSession(bool here) {
-        fbx::xkit::restoreSession([this, here](std::vector<std::string> states) {
-            // Which way it starts is another service's to say, and may come after the tabs
-            // (someone who starts with the home page had the old ones too, now and then).
-            if (!start_known_) {
-                once_start_known_ = [this, here, states = std::move(states)] { restoreTabs(here, states); };
-                fbx::aside([this] {   // (never said: as if nothing was chosen)
-                    std::this_thread::sleep_for(std::chrono::seconds(2));
-                    XApplication::post([this] {
-                        if (auto then = std::exchange(once_start_known_, {})) then();
-                    });
-                });
-                return;
-            }
-            restoreTabs(here, std::move(states));
+    // As the Browser starts: with no address, a New tab or the home page. The tabs open when
+    // it last ended suddenly are asked about, not opened by themselves (as Chromium does);
+    // a window that was closed leaves none.
+    void begin(bool here) {
+        askAboutLostTabs();
+        if (!here) return;
+        auto page = [this] {
+            if (start_home_ && !home_page_.empty()) return navigate(home_page_, Mode::New);
+            navigate(kNewTab, Mode::New);
+            if (address_) XApplication::focusWidget(address_);
+        };
+        // Which way it starts is another service's to say, and may come later.
+        if (start_known_) return page();
+        once_start_known_ = std::move(page);
+        fbx::aside([this] {   // (never said: as if nothing was chosen)
+            std::this_thread::sleep_for(std::chrono::seconds(2));
+            XApplication::post([this] {
+                if (auto then = std::exchange(once_start_known_, {})) then();
+            });
         });
     }
-    void restoreTabs(bool here, std::vector<std::string> states) {
-        {
-            // Only what restore() would take (saved by a version that kept more, or damaged).
-            std::erase_if(states, [](const std::string& st) {
-                std::vector<std::string> lines;
-                for (size_t at = 0; at < st.size() && lines.size() < 1004;) {
-                    size_t eol = st.find('\n', at);
-                    if (eol == std::string::npos) eol = st.size();
-                    lines.push_back(st.substr(at, eol - at));
-                    at = eol + 1;
-                }
-                if (lines.size() < 4 || lines[0] != kHandoffMagic) return true;
-                const size_t index = std::strtoul(lines[2].c_str(), nullptr, 10);
-                if (index + 3 >= lines.size()) return true;
-                const std::string& entry = lines[index + 3];
-                const size_t space = entry.find(' ');
-                const std::string url = space == std::string::npos ? std::string{} : entry.substr(space + 1);
-                return !keepable(url) && url != kNewTab;
-            });
-            if (start_home_) states.clear();
-            size_t first = 0;
-            if (here && start_home_ && !home_page_.empty()) {
-                navigate(home_page_, Mode::New);
-            } else if (here && !states.empty() && restore(states[0])) {
-                navigate(history_[index_].url, Mode::History);
-                first = 1;
-            } else if (here) {
-                // Nothing to carry on with (no session, or another Browser has it): a New
-                // tab, as Edge starts, not an empty window.
-                navigate(kNewTab, Mode::New);
-                if (address_) XApplication::focusWidget(address_);
+    std::function<void(size_t tabs)> on_lost_tabs;   // how many there are to ask about; 0: no more
+    // (Asked again by the process that takes this one's place, going on to another site.)
+    void askAboutLostTabs() {
+        fbx::xkit::restoreSession([this](std::vector<std::string> states) {
+            if (states.empty()) return;
+            onlyWhole(states);
+            std::erase_if(states, [](const std::string& s) { return s.find(" http") == std::string::npos; });   // (New tabs only)
+            if (states.empty()) return fbx::xkit::restoreSession([](auto) {});   // (nothing worth asking about)
+            std::fprintf(stderr, "[session] %zu tab(s) from a sudden end\n", states.size());
+            if (on_lost_tabs) on_lost_tabs(states.size());
+        }, true);
+    }
+    void answerLostTabs(bool open) {
+        if (on_lost_tabs) on_lost_tabs(0);
+        fbx::xkit::restoreSession([this, open](std::vector<std::string> states) {
+            if (open) restoreTabs(currentUrl() == kNewTab && history_.size() == 1, std::move(states));
+        });
+    }
+    // Only what restore() would take (saved by a version that kept more, or damaged).
+    static void onlyWhole(std::vector<std::string>& states) {
+        std::erase_if(states, [](const std::string& st) {
+            std::vector<std::string> lines;
+            for (size_t at = 0; at < st.size() && lines.size() < 1004;) {
+                size_t eol = st.find('\n', at);
+                if (eol == std::string::npos) eol = st.size();
+                lines.push_back(st.substr(at, eol - at));
+                at = eol + 1;
             }
-            if (states.size() <= first) return;
-            // One at a time (the compositor starts a few at once at most), each right after
-            // this one: the last first, so they're in their order.
-            auto rest = std::make_shared<std::vector<std::string>>(states.begin() + static_cast<std::ptrdiff_t>(first), states.end());
-            auto next = std::make_shared<std::function<void()>>();
-            *next = [rest, weak = std::weak_ptr<std::function<void()>>(next)] {
-                if (rest->empty()) return tabsChanged(true);
-                std::string s = waiting(std::move(rest->back()));
-                rest->pop_back();
-                fbx::xkit::openTab(s, [weak](bool) { if (auto n = weak.lock()) (*n)(); }, true);
-            };
-            pending_restore_ = next;
-            (*next)();
-        }
+            if (lines.size() < 4 || lines[0] != kHandoffMagic) return true;
+            const size_t index = std::strtoul(lines[2].c_str(), nullptr, 10);
+            if (index + 3 >= lines.size()) return true;
+            const std::string& entry = lines[index + 3];
+            const size_t space = entry.find(' ');
+            const std::string url = space == std::string::npos ? std::string{} : entry.substr(space + 1);
+            return !keepable(url) && url != kNewTab;
+        });
+    }
+    // `here`: the first in this tab's place (a New tab nothing was done in); the others behind.
+    void restoreTabs(bool here, std::vector<std::string> states) {
+        onlyWhole(states);
+        // One at a time (the compositor starts a few at once at most), each right after
+        // this one: the last first, so they're in their order. This tab's own page is the
+        // last to be gone to: another process may take this one's place for it.
+        auto rest = std::make_shared<std::vector<std::string>>(std::move(states));
+        auto next = std::make_shared<std::function<void()>>();
+        *next = [this, here, rest, weak = std::weak_ptr<std::function<void()>>(next)] {
+            if (rest->empty()) return tabsChanged(true);
+            std::string s = std::move(rest->back());
+            rest->pop_back();
+            if (here && rest->empty()) {
+                tabsChanged(true);
+                if (restore(s)) navigate(history_[index_].url, Mode::History);
+                return;
+            }
+            fbx::xkit::openTab(waiting(std::move(s)), [weak](bool) { if (auto n = weak.lock()) (*n)(); }, true);
+        };
+        pending_restore_ = next;
+        (*next)();
     }
     std::shared_ptr<std::function<void()>> pending_restore_;
 
@@ -7295,6 +7308,7 @@ public:
                 if (url == kNewTab && address_) XApplication::focusWidget(address_);
             }
             tabsChanged();   // (this process's place in the group is known now)
+            askAboutLostTabs();
         });
     }
 
@@ -9979,7 +9993,7 @@ private:
     std::string engine_ = "naver";
     bool ask_where_ = false;
     std::string home_page_;     // none: the New tab page
-    bool start_home_ = false;   // starts with the home page, not the tabs it had
+    bool start_home_ = false;   // starts with the home page, not a New tab
     bool start_known_ = false;  // that's been read
     std::function<void()> once_start_known_;
     std::optional<std::string> zoom_site_shown_;   // the site whose zoom is shown
@@ -12233,7 +12247,7 @@ int webViewMain(int argc, char** argv) {
             {
                 auto row = std::make_shared<FlexRow>();
                 row->setGap(6);
-                row->addChild(pick("Tabs from last time", 160, !browser.startsHome(), [] { browser.setStartsHome(false); }));
+                row->addChild(pick("New tab", 130, !browser.startsHome(), [] { browser.setStartsHome(false); }));
                 row->addChild(pick("The home page", 130, browser.startsHome(), [] { browser.setStartsHome(true); }));
                 library_rows->addChild(row);
             }
@@ -12396,6 +12410,35 @@ int webViewMain(int argc, char** argv) {
         XApplication::requestFrame();
     };
 
+    // After a sudden end: whether to open the tabs it had.
+    static std::shared_ptr<FlexRow> lost_box;
+    static std::shared_ptr<TextWidget> lost_text;
+    static std::shared_ptr<FlexColumn> lost_card;
+    lost_text = std::make_shared<TextWidget>("", textSize(TextRole::Body));
+    lost_text->setWrap(true);
+    lost_text->setFixedSize(320, 0);
+    auto lost_open = std::make_shared<ButtonWidget>(fbx::xkit::tr("Restore"), [] { browser.answerLostTabs(true); });
+    auto lost_leave = std::make_shared<ButtonWidget>(fbx::xkit::tr("No, thanks"), [] { browser.answerLostTabs(false); });
+    for (const auto& b : {lost_open, lost_leave}) b->setFixedSize(110, 30);
+    auto lost_buttons = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{lost_open, lost_leave});
+    lost_buttons->setGap(8);
+    lost_card = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{lost_text, lost_buttons});
+    lost_card->setPadding(14);
+    lost_card->setGap(12);
+    lost_card->setBorderRadius(radius::card);
+    lost_box = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{lost_card});
+    lost_box->setPadding(1);
+    lost_box->setBorderRadius(radius::card + 1.0f);
+    lost_box->setStackAnchor(StackAnchor::TopRight);
+    lost_box->setMargin(8, 24, 0, 0);
+    lost_box->setVisibility(false);
+    browser.on_lost_tabs = [](size_t tabs) {
+        if (tabs == 1) lost_text->setText(fbx::xkit::tr("The Browser ended suddenly. Open the page you had open?"));
+        else if (tabs) lost_text->setText(fbx::xkit::trf("The Browser ended suddenly. Open the {0} tabs you had open?", {std::to_string(tabs)}));
+        lost_box->setVisibility(tabs != 0);
+        XApplication::requestFrame();
+    };
+
     // Said when a page takes the whole screen: whose it is, and how to leave.
     static std::shared_ptr<TextWidget> full_text;
     static std::shared_ptr<FlexRow> full_box;
@@ -12408,7 +12451,7 @@ int webViewMain(int argc, char** argv) {
     full_box->setMargin(24, 0, 0, 0);
     full_box->setVisibility(false);
 
-    auto page_area = std::make_shared<StackWidget>(std::vector<std::shared_ptr<Widget>>{scroll, find_box, downloads_box, library_box, suggest_box, camera_box, full_box});
+    auto page_area = std::make_shared<StackWidget>(std::vector<std::shared_ptr<Widget>>{scroll, lost_box, find_box, downloads_box, library_box, suggest_box, camera_box, full_box});
 
     auto root = std::make_shared<FlexColumn>();
     root->addChild(tab_row);
@@ -12427,6 +12470,9 @@ int webViewMain(int argc, char** argv) {
         camera_box->setBackgroundColor(c.line);
         camera_card->setBackgroundColor(c.shown);
         camera_text->setColor(c.text);
+        lost_box->setBackgroundColor(c.line);
+        lost_card->setBackgroundColor(c.shown);
+        lost_text->setColor(c.text);
         if (browser.cameraOn() != camera_badge->isVisible()) camera_badge->setVisibility(browser.cameraOn());
         full_box->setBackgroundColor(c.strip);
         full_text->setColor(c.text);
@@ -12705,7 +12751,7 @@ int webViewMain(int argc, char** argv) {
         if (start.starts_with("xweb-handoff:")) XApplication::post([token = start.substr(13)] { browser.takeOver(token); });
         else XApplication::post([start] {
             // (Asked first: this tab's own state, once shown, is the session's too.)
-            browser.restoreSession(start.empty());
+            browser.begin(start.empty());
             if (!start.empty()) browser.go(start);
         });
     });
