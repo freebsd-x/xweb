@@ -3248,7 +3248,7 @@ bool plainInstanceOf(Runtime& rt, const Value& l, const Value& fv, bool& is) {
     const Object* want = proto->value.asObject();
     if (l.asObject()->cls == ObjectClass::Proxy) return false;
     depth = 0;
-    for (const Object* o = l.asObject()->prototype; o; o = o->prototype) {
+    for (const Object* o = l.asObject()->prototype; o; o = rt.isListPrototype(o) ? rt.object_prototype : o->prototype) {
         if (o->cls == ObjectClass::Proxy || ++depth > 10000) return false;
         if (o == want) {
             is = true;

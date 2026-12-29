@@ -883,6 +883,9 @@ public:
     // An embedder's lists (NodeList, NamedNodeMap): arrays inside, but not to a page. What
     // has one of these for its prototype is no array to Array.isArray, JSON or concat.
     Object* list_prototypes[2] = {};
+    [[nodiscard]] bool isListPrototype(const Object* o) const noexcept { return o && (o == list_prototypes[0] || o == list_prototypes[1]); }
+    // The next up the chain, as instanceof sees it: a list isn't an Array there either.
+    Object* aboveForInstance(Object* o) { return isListPrototype(o) ? object_prototype : getPrototypeOf(o); }
     Object* array_constructor = nullptr;      // the intrinsic Array, and its [Symbol.species] getter:
     Object* array_species_getter = nullptr;   // a plain array's species, quickly
     Object* string_prototype = nullptr;

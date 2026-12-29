@@ -3488,7 +3488,7 @@ Value Interpreter::binaryOpSlow(Op op, const Value& l, const Value& r) {
             if (!l.isObject()) return Value::boolean(false);
             const Value proto = rt_.get(Value::object(f), u"prototype");
             if (!proto.isObject()) rt_.throwError("TypeError", "the function's prototype isn't an object");
-            for (Object* o = rt_.getPrototypeOf(l.asObject()); o; o = rt_.getPrototypeOf(o))
+            for (Object* o = rt_.getPrototypeOf(l.asObject()); o; o = rt_.aboveForInstance(o))
                 if (o == proto.asObject()) return Value::boolean(true);
             return Value::boolean(false);
         }

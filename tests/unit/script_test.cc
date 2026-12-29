@@ -2194,6 +2194,20 @@ TEST(Script, AListOfElementsIsNoArray) {
     EXPECT_EQ(p.console, "log:2 false 1 { true true true true 3\n") << p.console;
 }
 
+TEST(Script, AListOfElementsIsNoInstanceOfArray) {
+    // YouTube's: a list that's an Array is taken as it is, and any other copied into one.
+    Page p(R"(<body id=b class=c><p></p><script>
+        const copied = x => x instanceof Array ? x : Array.from(x);
+        const lists = [document.querySelectorAll('p'), document.body.children, document.body.attributes];
+        let n = 0;
+        for (let i = 0; i < 300; i++) for (const l of lists) n += l instanceof Array;   // (the quick way as well)
+        console.log(n, [].concat(copied(document.body.attributes)).map(a => a.name).join(), lists.some(l => Array[Symbol.hasInstance](l)),
+                    lists.some(l => Array.prototype.isPrototypeOf(l)), lists[0] instanceof NodeList, lists.every(l => l instanceof Object),
+                    [] instanceof Array, [...lists[0]] instanceof Array);
+        </script>)");
+    EXPECT_EQ(p.console, "log:0 id,class false false true true true true\n") << p.console;
+}
+
 TEST(Script, EveryCharacterDataInterfaceIsThere) {
     // The webcomponents polyfill patches all four without checking they exist.
     Page p(R"(<body><script>
