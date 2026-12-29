@@ -1635,7 +1635,10 @@ private:
                 TempMark m(*this);
                 const uint32_t fn = value(n->a, false, {});
                 const uint32_t fn_kept = assignsAny(n->kids) ? copyOf(fn) : fn;
-                if (hasSpread(n->kids)) fail("new with spread");
+                if (hasSpread(n->kids)) {
+                    emit(OpNewSpread, {dst, fn_kept, spreadArray(n->kids), callSite(n)});
+                    return;
+                }
                 const uint32_t start = next_;
                 for (size_t i = 0; i < n->kids.size(); ++i) (void)temp();
                 for (size_t i = 0; i < n->kids.size(); ++i) expr(n->kids[i], start + static_cast<uint32_t>(i));
@@ -1657,7 +1660,12 @@ private:
                 emit(OpAwait, {dst, value(n->a)});
                 return;
             }
-            case N::ImportCall: case N::ImportMeta: fail("import");
+            case N::ImportCall: {
+                TempMark m(*this);
+                emit(OpImport, {dst, value(n->a)});
+                return;
+            }
+            case N::ImportMeta: emit(OpImport, {dst, kNone}); return;
             default: fail("an expression the VM doesn't know");
         }
     }
@@ -2092,19 +2100,24 @@ private:
         }
     }
 
+    // Arguments with a ...list among them, gathered in an array of its own (a temporary).
+    uint32_t spreadArray(const std::vector<Node*>& args) {
+        const uint32_t arr = temp();
+        emit(OpArrayNew, {arr});
+        for (Node* k : args) {
+            TempMark e(*this);
+            if (k->kind == N::Spread) emit(OpArraySpread, {arr, value(k->a)});
+            else emit(OpArrayPush, {arr, value(k)});
+        }
+        return arr;
+    }
     // A call, or a tagged template: a call of its tag, with its texts and what's between them.
     void call(Node* n, uint32_t dst) {
         Node* callee = n->a;
         if (n->kind == N::Call && callee->kind == N::Super) {
             TempMark m(*this);
             if (hasSpread(n->kids)) {
-                const uint32_t arr = temp();
-                emit(OpArrayNew, {arr});
-                for (Node* k : n->kids) {
-                    TempMark e(*this);
-                    if (k->kind == N::Spread) emit(OpArraySpread, {arr, value(k->a)});
-                    else emit(OpArrayPush, {arr, value(k)});
-                }
+                const uint32_t arr = spreadArray(n->kids);
                 emit(OpSuperCall, {dst, 0, 0, arr});
             } else {
                 const uint32_t start = next_;
@@ -2150,13 +2163,7 @@ private:
         }
         if (n->flags & kOptional) shortIfNullish(fn);
         if (hasSpread(n->kids)) {
-            const uint32_t arr = temp();
-            emit(OpArrayNew, {arr});
-            for (Node* k : n->kids) {
-                TempMark e(*this);
-                if (k->kind == N::Spread) emit(OpArraySpread, {arr, value(k->a)});
-                else emit(OpArrayPush, {arr, value(k)});
-            }
+            const uint32_t arr = spreadArray(n->kids);
             emit(OpCallArray, {dst, fn, self, arr, callSite(n)});
         } else if (n->kind == N::TaggedTemplate) {
             const std::vector<Node*>& parts = n->b->kids;   // (text, expression, text, …)
@@ -5566,6 +5573,24 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                     case OpRegex: {
                         Node* rx = fullNode(nodes[o[2]]);
                         r[o[1]] = Value::object(rt_.newRegExp(rx->str, rx->str2));
+                        pc += 3;
+                        break;
+                    }
+                    case OpNewSpread: {
+                        Name* nw = nodes[o[4]];
+                        here(nw);
+                        const Value& fn = r[o[2]];
+                        if (!rt_.isConstructor(fn)) rt_.throwError("TypeError", calleeName(nw) + " is not a constructor");
+                        const std::vector<Value> list = r[o[3]].asObject()->elements;   // (as OpCallArray)
+                        Value v = rt_.construct(fn, list);
+                        r[o[1]] = std::move(v);
+                        pc += 5;
+                        break;
+                    }
+                    case OpImport: {
+                        const std::string& from = info->program->url;
+                        Value v = o[2] == kNone ? Value::object(importMeta(rt_, from)) : dynamicImport(rt_, r[o[2]], from);
+                        r[o[1]] = std::move(v);
                         pc += 3;
                         break;
                     }

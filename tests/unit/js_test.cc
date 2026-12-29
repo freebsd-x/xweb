@@ -2515,3 +2515,18 @@ TEST(Js, TaggedTemplates) {
     EXPECT_EQ(run("(function () {" + body + "})()"), want);
     EXPECT_EQ(run("(function () { with ({}) {" + body + "} })()"), want);
 }
+
+// new with a ...list, by the VM and by walking the tree.
+TEST(Js, NewWithSpread) {
+    const std::string body = R"JS(var out = [], log = [], v = function (x) { log.push(x); return x; };
+        function P(a, b, c) { this.s = [a, b, c, arguments.length].join('/'); this.t = new.target === P; }
+        class Q extends P { constructor(...a) { super(...a, 9); } }
+        var l = [1, 2], p = new P(...l), q = new P(v(0), ...l, v(3)), z = new P(...[]), k = new Q(...new Set([7, 8]));
+        out.push(p.s, p.t, q.s, z.s, k.s, k.t, log.join(), new Date(...[2020, 1, 3]).getDate(), new Array(...[1, , 3]).length, new (class { constructor(x) { this.x = x; } })(..."ab").x);
+        try { new l(...l); } catch (e) { out.push(e.name); } try { new P(...5); } catch (e) { out.push(e.name); }
+        for (var i = 0, n = 0; i < 300; i++) n += new P(...l).s.length; out.push(n, l.join());
+        return out.map(String).join(' ');)JS";
+    const std::string want = "1/2//2 true 0/1/2/4 ///0 7/8/9/3 false 0,3 3 3 a TypeError TypeError 1800 1,2";
+    EXPECT_EQ(run("(function () {" + body + "})()"), want);
+    EXPECT_EQ(run("(function () { with ({}) {" + body + "} })()"), want);
+}

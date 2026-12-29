@@ -61,6 +61,8 @@ enum Opc : uint32_t {
     OpObjSpread,     // o s
     OpTemplate,      // d n start
     OpRegex,         // d n
+    OpNewSpread,     // d fn arr n          : new fn(...arr), arr the VM's own
+    OpImport,        // d v                 : import(v), or import.meta (v none)
     OpTagStrings,    // d n                 : a tagged template's texts, as its tag is given them
     OpThrow,         // s
     OpReturn,        // s
