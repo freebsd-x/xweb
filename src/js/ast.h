@@ -157,6 +157,7 @@ enum : uint32_t {
     kHoisted = 131072,                        // export default function () {}: made at link time
     kStaticBlock = 262144,                    // a class's static { ... } (with kStatic | kField)
     kCaptureKnown = 1u << 19, kCaptures = 1u << 20,   // For: whether its parts make functions or eval
+    kTagged = 1u << 21,                       // a Template with a tag before it: its raw texts are wanted
 };
 
 // Where nodes are made: never moved, and let go all at once (or the last ones made, when

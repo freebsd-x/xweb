@@ -3522,6 +3522,23 @@ static bool sameTemplate(Runtime& rt, Object* strings, const Node* t) {
     return true;
 }
 
+// What a tag is given first: the texts of its template `t`, the same array each time.
+Object* Interpreter::tagStrings(const Node* t) {
+    if (const auto it = rt_.template_objects.find(t); it != rt_.template_objects.end() && sameTemplate(rt_, it->second, t)) return it->second;
+    // First time here (or a freed program's node address, reused).
+    std::vector<Value> cooked, raw, kept;
+    TempRoots roots(rt_, kept);
+    for (size_t i = 0; i < t->kids.size(); i += 2) {
+        cooked.push_back((t->kids[i]->flags & kOptional) ? Value::undefined() : Value::string(t->kids[i]->str));
+        raw.push_back(Value::string(t->kids[i]->str2));
+    }
+    Object* strings = rt_.newArray(std::move(cooked));
+    kept.push_back(Value::object(strings));
+    strings->define(u"raw", {Value::object(rt_.newArray(std::move(raw))), nullptr, nullptr, 0});
+    rt_.template_objects[t] = strings;
+    return strings;
+}
+
 Value Interpreter::evalTagged(Node* n, Env* env, bool strict) {
     Value this_value;
     Value fn;
@@ -3534,22 +3551,7 @@ Value Interpreter::evalTagged(Node* n, Env* env, bool strict) {
         fn = eval(n->a, env, strict);
     }
     Node* t = n->b;
-    Object* strings = nullptr;
-    if (const auto it = rt_.template_objects.find(t); it != rt_.template_objects.end() && sameTemplate(rt_, it->second, t)) strings = it->second;
-    if (!strings) {   // first time here (or a freed program's node address, reused)
-        std::vector<Value> cooked, raw;
-        for (size_t i = 0; i < t->kids.size(); i += 2) {
-            cooked.push_back((t->kids[i]->flags & kOptional) ? Value::undefined() : Value::string(t->kids[i]->str));
-            raw.push_back(Value::string(t->kids[i]->str2));
-        }
-        strings = rt_.newArray(std::move(cooked));
-        args.push_back(Value::object(strings));   // (args is rooted)
-        Object* raw_arr = rt_.newArray(std::move(raw));
-        strings->define(u"raw", {Value::object(raw_arr), nullptr, nullptr, 0});
-        rt_.template_objects[t] = strings;
-    } else {
-        args.push_back(Value::object(strings));
-    }
+    args.push_back(Value::object(tagStrings(t)));
     for (size_t i = 1; i < t->kids.size(); i += 2) args.push_back(eval(t->kids[i], env, strict));
     return rt_.call(fn, this_value, args);
 }

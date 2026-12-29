@@ -1630,7 +1630,7 @@ private:
                 patchHere(to_end);
                 return;
             }
-            case N::Call: call(n, dst); return;
+            case N::Call: case N::TaggedTemplate: call(n, dst); return;
             case N::New: {
                 TempMark m(*this);
                 const uint32_t fn = value(n->a, false, {});
@@ -1644,7 +1644,6 @@ private:
             }
             case N::FunctionExpr: case N::Arrow: emit(OpClosure, {dst, node(n)}); return;
             case N::ClassExpr: emit(OpClass, {dst, node(n)}); return;
-            case N::TaggedTemplate: fail("tagged template");
             case N::NewTarget: emit(OpNewTarget, {dst}); return;
             case N::Super: fail("super");
             case N::Yield: {
@@ -2093,9 +2092,10 @@ private:
         }
     }
 
+    // A call, or a tagged template: a call of its tag, with its texts and what's between them.
     void call(Node* n, uint32_t dst) {
         Node* callee = n->a;
-        if (callee->kind == N::Super) {
+        if (n->kind == N::Call && callee->kind == N::Super) {
             TempMark m(*this);
             if (hasSpread(n->kids)) {
                 const uint32_t arr = temp();
@@ -2158,6 +2158,13 @@ private:
                 else emit(OpArrayPush, {arr, value(k)});
             }
             emit(OpCallArray, {dst, fn, self, arr, callSite(n)});
+        } else if (n->kind == N::TaggedTemplate) {
+            const std::vector<Node*>& parts = n->b->kids;   // (text, expression, text, …)
+            const uint32_t start = next_, argc = 1 + static_cast<uint32_t>(parts.size() / 2);
+            for (uint32_t i = 0; i < argc; ++i) (void)temp();
+            emit(OpTagStrings, {start, node(n->b)});
+            for (uint32_t i = 1; i < argc; ++i) expr(parts[i * 2 - 1], start + i);
+            emit(OpCall, {dst, fn, self, start, argc, callSite(n)});
         } else {
             const uint32_t start = next_;
             for (size_t i = 0; i < n->kids.size(); ++i) (void)temp();
@@ -2361,6 +2368,7 @@ private:
         for (size_t i = 0; i < n->kids.size(); ++i) {
             k->kids.push_back(i % 2 == 0 ? code_.kept->make(n->kids[i]->kind) : nullptr);
             if (i % 2 == 0) copy(*n->kids[i], *k->kids[i]);
+            if (i % 2 == 0 && (n->flags & kTagged)) k->kids[i]->str2 = n->kids[i]->str2;
         }
         return k;
     }
@@ -5558,6 +5566,11 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                     case OpRegex: {
                         Node* rx = fullNode(nodes[o[2]]);
                         r[o[1]] = Value::object(rt_.newRegExp(rx->str, rx->str2));
+                        pc += 3;
+                        break;
+                    }
+                    case OpTagStrings: {
+                        r[o[1]] = Value::object(tagStrings(fullNode(nodes[o[2]])));
                         pc += 3;
                         break;
                     }

@@ -2497,3 +2497,21 @@ TEST(Js, OptionalChainsCutShort) {
     EXPECT_EQ(run("(function () {" + body + "})()"), want);
     EXPECT_EQ(run("(function () { with ({}) {" + body + "} })()"), want);
 }
+
+// Tagged templates, by the VM and by walking the tree (code with a `with`): the same texts each
+// time, what's between them in order, `this` for a method, and a function that has only them.
+TEST(Js, TaggedTemplates) {
+    const std::string body = R"JS(var out = [], log = [], seen = [];
+        var tag = function (s) { seen.push(s); return s.join('_') + '|' + s.raw.join('_') + '|' + [].slice.call(arguments, 1).join() + '|' + arguments.length; };
+        var o = { k: 'K', t: function (s, a) { return this.k + s[0] + a; }, get g() { log.push('g'); return tag; }, make: function (x) { return function (s, a) { return x + s[0] + a; }; } };
+        var v = function (x) { log.push(x); return x; };
+        out.push(tag`a\n${v(1)}b${v(2)}`, tag``, tag`\u{zz}${3}`, o.t`x${v(4)}`, o['t']`y${5}`, o.g`q${v(6)}`, o.make('m')`n${7}`, log.join());
+        seen = []; for (var i = 0; i < 300; i++) var last = tag`s${i}t`; out.push(last, seen[0] === seen[299], seen[0] === (tag`s${i}t`, seen[300]));
+        var nested = tag`1${tag`2${3}`}4`; out.push(nested, tag`f${function () { return i; }()}`);
+        try { o.none`z`; } catch (e) { out.push(e.name); } try { undefinedTag`z`; } catch (e) { out.push(e.name); }
+        out.push(String.raw`\n${1}\t`, (function () { return tag`${arguments.length}`; })(1, 2));
+        return JSON.stringify(out);)JS";
+    const std::string want = R"JS(["a\n_b_|a\\n_b_|1,2|3","|||1","_|\\u{zz}_|3|2","Kx4","Ky5","q_|q_|6|2","mn7","1,2,4,g,6","s_t|s_t|299|2",true,false,"1_4|1_4|2_|2_|3|2|2","f_|f_|300|2","TypeError","ReferenceError","\\n1\\t","_|_|2|2"])JS";
+    EXPECT_EQ(run("(function () {" + body + "})()"), want);
+    EXPECT_EQ(run("(function () { with ({}) {" + body + "} })()"), want);
+}

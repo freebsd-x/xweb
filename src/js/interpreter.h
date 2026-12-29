@@ -481,6 +481,7 @@ private:
     Value evalArray(Node* n, Env* env, bool strict);
     Value evalTemplate(Node* n, Env* env, bool strict);
     Value evalTagged(Node* n, Env* env, bool strict);
+    Object* tagStrings(const Node* t);   // (rt_.template_objects has it: kept)
     void here(const Name* n);
     std::vector<Value> evalArgs(const std::vector<Node*>& args, Env* env, bool strict);
     void assignPattern(Node* pattern, const Value& v, Env* env, bool strict);

@@ -61,6 +61,7 @@ enum Opc : uint32_t {
     OpObjSpread,     // o s
     OpTemplate,      // d n start
     OpRegex,         // d n
+    OpTagStrings,    // d n                 : a tagged template's texts, as its tag is given them
     OpThrow,         // s
     OpReturn,        // s
     OpEndFinally,    // kind val outer_kind outer_val outer_start

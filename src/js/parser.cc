@@ -2223,6 +2223,7 @@ private:
 
     Node* templateLiteral(bool tagged) {
         Node* n = p_.make(N::Template, cur_.line);
+        if (tagged) n->flags |= kTagged;
         while (true) {
             if (cur_.type != Tok::Template) fail("unterminated template");
             if (!cur_.cooked_ok && !tagged) fail("invalid escape in template");
