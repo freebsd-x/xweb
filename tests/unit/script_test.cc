@@ -1549,6 +1549,45 @@ TEST(Script, FetchAndXMLHttpRequestHaveABrowsersShape) {
     EXPECT_NE(p.console.find("log:shape true true false false function\n"), std::string::npos) << p.console;
 }
 
+// A MutationObserver is kept by what it observes alone: one that's done is let go, with all
+// its callback refers to. One that observes again is told in its old place.
+TEST(Script, MutationObserversLetGo) {
+    Page p(R"(<body><div id=a></div><script>
+          const a = document.getElementById('a'), log = [];
+          const first = new MutationObserver(() => { log.push('first'); third.disconnect(); });
+          class Mine extends MutationObserver {}
+          const second = new Mine((r, o) => log.push('second' + r.length + (o === second)));
+          const third = new MutationObserver(() => log.push('third'));
+          third.observe(a, {childList: true}); second.observe(a, {childList: true}); first.observe(a, {childList: true});
+          a.append('x');
+          second.disconnect();
+          console.log('none', second.takeRecords().length);
+          second.disconnect();
+          second.observe(a, {childList: true});
+          a.append('y');
+          for (const bad of [{}, null, MutationObserver.prototype, () => {}])
+            try { MutationObserver.prototype.observe.call(bad, a, {childList: true}); console.log('wrong'); } catch (e) { console.log(e.name); }
+          let gone, kept;
+          (() => {
+            const big = {}, small = {};
+            const o = new MutationObserver(() => big); o.observe(a, {attributes: true}); o.disconnect(); gone = new WeakRef(big);
+            new MutationObserver(() => small).observe(a, {attributes: true}); kept = new WeakRef(small);
+          })();
+          setTimeout(() => {
+            console.log('told', log.join());
+            let list; for (let i = 0; i < 1300000; i++) list = {i};
+            setTimeout(() => {
+              for (let i = 0; i < 1300000; i++) list = {i};
+              setTimeout(() => console.log('left', gone.deref() === undefined, kept.deref() !== undefined), 0);
+            }, 0);
+          }, 0);
+        </script>)");
+    for (int i = 0; i < 20; ++i) p.script->tick();
+    for (const char* want : {"log:none 0\n", "log:TypeError\nlog:TypeError\nlog:TypeError\nlog:TypeError\n", "log:told first,second1true\n", "log:left true true\n"})
+        EXPECT_NE(p.console.find(want), std::string::npos) << want << p.console;
+    EXPECT_EQ(p.console.find("wrong"), std::string::npos) << p.console;
+}
+
 TEST(Script, CustomElementsShadowRootsAndObservers) {
     Page p(R"(<body><my-early id=early title=t1></my-early><div id=host></div>
         <section id=dsd><template shadowrootmode=open><p id=inside>declarative</p><slot></slot></template><b>light</b></section>

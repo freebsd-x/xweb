@@ -1845,6 +1845,7 @@ struct PageScript::Impl {
     std::vector<std::pair<Object*, Node*>> upgrade_candidates;
     struct ObserverState {
         Object* object = nullptr;     // the MutationObserver; its callback is slots[0]
+        double made = 0;              // which it was, of all made (they're told in that order)
         std::vector<Object*> records;
     };
     struct Registration {
@@ -1854,7 +1855,11 @@ struct PageScript::Impl {
         std::vector<std::string> attribute_filter;
         bool has_filter = false;
     };
-    std::vector<std::unique_ptr<ObserverState>> observers;
+    // Those observing something, in the order they were made. The others are the script's
+    // alone, to be collected as any object. (Every one ever made was kept, with all its
+    // callback refers to: pages make one for each thing they wait for.)
+    std::vector<std::shared_ptr<ObserverState>> observers;
+    double observers_made = 0;
     std::unordered_map<const Node*, std::vector<Registration>> registrations;
     bool mutation_delivery_queued = false;
     // slotchange: shadow roots whose slots' assignments may have changed, looked at in

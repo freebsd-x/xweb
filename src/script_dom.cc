@@ -382,9 +382,9 @@ void PageScript::Impl::queueMutation(const char16_t* type, Node* target, const s
     Impl* self = this;
     Object* deliver = rt.newFunction(u"", 0, [self](Runtime& rt, const Value&, Args) {
         self->mutation_delivery_queued = false;
-        std::vector<ObserverState*> todo;
-        for (auto& o : self->observers) todo.push_back(o.get());
-        for (ObserverState* o : todo) {
+        // (Held: a callback may disconnect any of them.)
+        const std::vector<std::shared_ptr<ObserverState>> todo = self->observers;
+        for (const auto& o : todo) {
             if (o->records.empty()) continue;
             std::vector<Value> recs;
             for (Object* r : o->records) recs.push_back(Value::object(r));
@@ -1325,10 +1325,8 @@ void PageScript::Impl::installDom() {
             if (!rt.isCallable(arg(a, 0))) rt.throwError("TypeError", "MutationObserver needs a callback");
             const Value pv = rt.get(Value::object(nt), u"prototype");
             Object* o = rt.newObject(pv.isObject() ? pv.asObject() : self->proto_mutation_observer);
-            o->slots = {arg(a, 0)};
-            auto state = std::make_unique<ObserverState>();
-            state->object = o;
-            self->observers.push_back(std::move(state));
+            // (The prototype marks it as one, whatever it's a subclass's; then which it was.)
+            o->slots = {arg(a, 0), Value::object(self->proto_mutation_observer), Value::number(++self->observers_made)};
             return Value::object(o);
         }, true);
         rt.put(c, u"prototype", Value::object(proto_mutation_observer), 0);
@@ -1337,18 +1335,25 @@ void PageScript::Impl::installDom() {
         rt.put(g, u"MutationObserver", Value::object(c));
         rt.put(g, u"WebKitMutationObserver", Value::object(c));
     }
-    const auto stateOf = [self](Runtime& rt, const Value& t) -> ObserverState* {
-        if (t.isObject())
-            for (auto& o : self->observers)
-                if (o->object == t.asObject()) return o.get();
-        rt.throwError("TypeError", "not a MutationObserver");
+    // Null: it observes nothing now (and isn't to: `make`).
+    const auto stateOf = [self](Runtime& rt, const Value& t, bool make = false) -> ObserverState* {
+        Object* const o = t.isObject() ? t.asObject() : nullptr;
+        if (!o || o->slots.size() != 3 || !o->slots[1].isObject() || o->slots[1].asObject() != self->proto_mutation_observer)
+            rt.throwError("TypeError", "not a MutationObserver");
+        const double made = o->slots[2].asNumber();
+        const auto at = std::ranges::lower_bound(self->observers, made, {}, [](const auto& s) { return s->made; });
+        if (at != self->observers.end() && (*at)->object == o) return at->get();
+        if (!make) return nullptr;
+        auto state = std::make_shared<ObserverState>();
+        state->object = o;
+        state->made = made;
+        return self->observers.insert(at, std::move(state))->get();
     };
     method(proto_mutation_observer, u"observe", 2, [self, stateOf](Runtime& rt, const Value& t, Args a) {
-        ObserverState* st = stateOf(rt, t);
+        (void)stateOf(rt, t);
         Node* target = self->node(arg(a, 0));
         if (!target) rt.throwError("TypeError", "observe needs a node");
         Registration r;
-        r.observer = st;
         const Value opts = arg(a, 1);
         const auto flag = [&](const char16_t* k, bool& into) {
             if (!opts.isObject()) return false;
@@ -1373,6 +1378,8 @@ void PageScript::Impl::installDom() {
         }
         if (!r.child_list && !r.attributes && !r.character_data)
             rt.throwError("TypeError", "observe needs childList, attributes or characterData");
+        ObserverState* const st = stateOf(rt, t, true);   // (after the options, whose getters may do anything)
+        r.observer = st;
         auto& list = self->registrations[target];
         for (Registration& existing : list)
             if (existing.observer == st) {
@@ -1383,17 +1390,20 @@ void PageScript::Impl::installDom() {
         return Value::undefined();
     });
     method(proto_mutation_observer, u"disconnect", 0, [self, stateOf](Runtime& rt, const Value& t, Args) {
-        ObserverState* st = stateOf(rt, t);
+        ObserverState* const st = stateOf(rt, t);
+        if (!st) return Value::undefined();
         for (auto it = self->registrations.begin(); it != self->registrations.end();) {
             auto& v = it->second;
             v.erase(std::remove_if(v.begin(), v.end(), [&](const Registration& r) { return r.observer == st; }), v.end());
             it = v.empty() ? self->registrations.erase(it) : std::next(it);
         }
-        st->records.clear();
+        st->records.clear();   // (what's telling them now may hold it still)
+        std::erase_if(self->observers, [&](const auto& o) { return o.get() == st; });
         return Value::undefined();
     });
     method(proto_mutation_observer, u"takeRecords", 0, [stateOf](Runtime& rt, const Value& t, Args) {
-        ObserverState* st = stateOf(rt, t);
+        ObserverState* const st = stateOf(rt, t);
+        if (!st) return Value::object(rt.newArray({}));
         std::vector<Value> recs;
         for (Object* r : st->records) recs.push_back(Value::object(r));
         st->records.clear();
