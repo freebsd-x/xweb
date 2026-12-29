@@ -9369,7 +9369,8 @@ public:
 
 private:
     // Which site an answer is for: its host and port, as the question names it. "": it can't
-    // be kept (not a plain host).
+    // be kept (not a plain host). Without the scheme, which is right only as long as pages
+    // have mediaDevices in secure contexts alone: were that loosened, it must be in here.
     static std::string cameraSite(const std::string& url) {
         std::string site = web::parseUrl(url).authority;
         site = site.substr(site.rfind('@') + 1);
