@@ -12686,7 +12686,3 @@ int webViewMain(int argc, char** argv) {
     // Loads may still be running on other threads, using what would be destroyed here.
     std::_Exit(status);
 }
-
-#ifndef XWEB_VIEW_NO_MAIN
-int main(int argc, char** argv) { return webViewMain(argc, argv); }
-#endif
