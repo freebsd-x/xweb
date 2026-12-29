@@ -852,6 +852,8 @@ void PageScript::Impl::installDom() {
     //   "buffered", buffer -> [start, end, start, end...]
     //   "remove", buffer, start, end           "end", source
     //   "drop", source, buffer (removeSourceBuffer: a player reading it has its end)
+    //   "protection", buffer -> [pssh boxes, key IDs one after another] if some came since asked
+    //   "keys", 0, element, bytes: the keys it has for protected media, 32 bytes each (ID, key)
     method(rt.global(), u"__xwebMse", 4, [self](Runtime& rt, const Value&, Args a) -> Value {
         const std::string op = js::utf8(rt.toStringValue(arg(a, 0)));
         const double number = rt.toNumber(arg(a, 1));
@@ -911,6 +913,33 @@ void PageScript::Impl::installDom() {
             const auto b = buffer();
             if (!b || !rt.bufferBytes(arg(a, 2), bytes)) return Value::boolean(false);
             return Value::boolean(b->append(bytes, a.size() > 3 ? rt.toNumber(arg(a, 3)) : 0, a.size() > 4 && rt.toBoolean(arg(a, 4))));
+        }
+        if (op == "protection") {
+            const auto b = buffer();
+            const auto now = b ? b->takeProtection() : std::nullopt;
+            if (!now) return Value::null();
+            std::string ids;
+            for (const MediaKeyId& id : now->ids) ids.append(reinterpret_cast<const char*>(id.data()), id.size());
+            const std::vector<Value> out{Value::object(rt.newArrayBuffer(now->pssh)), Value::object(rt.newArrayBuffer(ids))};
+            return Value::object(rt.newArray(out));
+        }
+        if (op == "keys") {
+            const Node* el = arg(a, 2).isObject() ? self->thisElement(arg(a, 2)) : nullptr;
+            std::string bytes;
+            if (!el || !rt.bufferBytes(arg(a, 3), bytes)) return Value::undefined();
+            if (bytes.size() < sizeof(MediaKey)) {
+                self->media_keys.erase(el);
+                return Value::undefined();
+            }
+            if (self->media_keys.size() >= 1000 && !self->media_keys.count(el)) return Value::undefined();
+            std::vector<MediaKey>& keys = self->media_keys[el];
+            keys.clear();
+            for (size_t at = 0; at + sizeof(MediaKey) <= bytes.size(); at += sizeof(MediaKey)) {
+                MediaKey& k = keys.emplace_back();
+                std::memcpy(k.id.data(), bytes.data() + at, k.id.size());
+                std::memcpy(k.key.data(), bytes.data() + at + k.id.size(), k.key.size());
+            }
+            return Value::undefined();
         }
         if (op == "offset") {
             const auto b = buffer();

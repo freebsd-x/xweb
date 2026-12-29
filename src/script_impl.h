@@ -2004,6 +2004,8 @@ struct PageScript::Impl {
     std::unordered_map<std::string, std::shared_ptr<MediaSourceStreams>> media_source_urls;
     // And by the element it's attached to (its URL may be revoked once it is: dash.js's).
     std::unordered_map<const Node*, std::shared_ptr<MediaSourceStreams>> media_source_elements;
+    // The keys each protected one has been given (its MediaKeys', Clear Key's).
+    std::unordered_map<const Node*, std::vector<MediaKey>> media_keys;
     int media_next = 0;
     // The document's <img>s by the source each shows (in tree order), as of dirty.changes
     // and the viewport (srcset's choice): a picture coming in looked through the whole

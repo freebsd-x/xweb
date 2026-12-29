@@ -8,6 +8,7 @@
 // Appended to on the page's thread; read on a decoder's, which waits for what hasn't
 // come yet.
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -15,12 +16,21 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 namespace fbx::xweb {
+
+// Protected media (ISO Common Encryption): what a key is known by, and one of them. A page
+// gives its players keys through Encrypted Media Extensions, by the Clear Key system.
+using MediaKeyId = std::array<uint8_t, 16>;
+struct MediaKey {
+    MediaKeyId id{}, key{};
+    bool operator==(const MediaKey&) const = default;
+};
 
 class MediaStream {
 public:
@@ -60,6 +70,18 @@ public:
     using StreamReader = std::function<int64_t(int64_t offset, uint8_t* out, int64_t size)>;
     [[nodiscard]] StreamReader readerFrom(double seconds, std::shared_ptr<const std::atomic<bool>> cancel);
 
+    // The key IDs its initialization segments say its samples are locked with (none: it
+    // isn't protected).
+    [[nodiscard]] std::vector<MediaKeyId> keyIds() const;
+    // What the page is to be told of its protection ("encrypted"), once each time some has
+    // come: its "pssh" boxes, whole and one after another, and the key IDs (either may be
+    // empty). Nothing if there's nothing new.
+    struct Protection {
+        std::string pssh;
+        std::vector<MediaKeyId> ids;
+    };
+    [[nodiscard]] std::optional<Protection> takeProtection();
+
     // How many bytes have come (and been let go of: the first ones, once far behind a reader).
     [[nodiscard]] int64_t appended() const;
 
@@ -85,6 +107,9 @@ private:
     std::map<uint32_t, Track> tracks_;
     std::vector<std::pair<double, double>> ranges_;   // in order, not touching
     void addRange(double start, double end);
+    std::vector<MediaKeyId> key_ids_;       // of every initialization segment so far
+    std::optional<Protection> protection_;   // not told of yet
+    void noteProtection(std::string_view moov);
     // Each initialization segment (its boxes up to the first fragment after it), and each
     // fragment: where its moof starts, its times, the init segment it follows.
     std::vector<std::string> inits_;

@@ -193,5 +193,44 @@ TEST(MediaSource, StreamsForPicturesAndSound) {
     EXPECT_EQ(sound_only.audioStream(), nullptr);
 }
 
+// Protected media: the key IDs its initialization segment says, and its PSSH boxes, told once.
+TEST(MediaStream, ProtectedMediaSaysItsKeys) {
+    const std::string id = "0123456789abcdef";
+    const std::string tenc = box("tenc", full(0, 0) + be(0, 2) + be(1, 1) + be(8, 1) + id);
+    const auto entry = [&](const char* type, size_t before) { return box(type, std::string(before, '\0') + box("avcC", "xx") + box("sinf", box("frma", "avc1") + box("schi", tenc))); };
+    const auto segment = [&](const std::string& entries, const std::string& more) {
+        return box("ftyp", "iso5" + be(0, 4)) +
+               box("moov", box("trak", box("mdia", box("minf", box("stbl", box("stsd", full(0, 0) + be(1, 4) + entries))))) + more);
+    };
+    const std::string pssh = box("pssh", full(1, 0) + std::string(16, 's') + be(1, 4) + id + be(0, 4));
+
+    MediaStream plain("video/mp4");
+    ASSERT_TRUE(plain.append(segment(box("avc1", std::string(78, '\0')), "")));
+    EXPECT_TRUE(plain.keyIds().empty());
+    EXPECT_FALSE(plain.takeProtection());
+
+    for (const auto& [type, before] : {std::pair{"encv", size_t{78}}, std::pair{"enca", size_t{28}}}) {
+        MediaStream s("video/mp4");
+        ASSERT_TRUE(s.append(segment(entry(type, before), pssh)));
+        ASSERT_EQ(s.keyIds().size(), 1u) << type;
+        EXPECT_EQ(std::string(s.keyIds()[0].begin(), s.keyIds()[0].end()), id);
+        const auto told = s.takeProtection();
+        ASSERT_TRUE(told);
+        EXPECT_EQ(told->pssh, pssh);
+        EXPECT_EQ(told->ids.size(), 1u);
+        EXPECT_FALSE(s.takeProtection());   // (once)
+        ASSERT_TRUE(s.append(box("moof", pssh)));
+        EXPECT_TRUE(s.takeProtection());    // new keys on the way
+    }
+    // Cut short anywhere inside: no more is read than there is.
+    const std::string whole = segment(entry("enca", 28), pssh);
+    for (size_t n = 60; n < whole.size(); n += 3) {
+        std::string cut = whole.substr(24, n - 24);
+        cut.replace(0, 4, be(cut.size(), 4));
+        MediaStream s("audio/mp4");
+        (void)s.append(cut);
+    }
+}
+
 }  // namespace
 }  // namespace fbx::xweb

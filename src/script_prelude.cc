@@ -5490,6 +5490,8 @@ const char* const kScriptPrelude = R"JS(
             const ok = mse('append', this._id, bytes, this._offset, this._mode === 'sequence');
             if (this._mode === 'sequence') this._offset = mse('offset', this._id);
             this._updating = false;
+            const locked = ok && mse('protection', this._id);
+            if (locked && source._el) S.protectedBy(source._el, locked[0], locked[1]);
             if (!ok) {
               fire(this, 'error');
               fire(this, 'updateend');
@@ -5680,6 +5682,249 @@ const char* const kScriptPrelude = R"JS(
       Object.defineProperty(global, 'MediaSource', { value: MediaSource, writable: true, configurable: true, enumerable: false });
       for (const [name, value] of [['SourceBuffer', SourceBuffer], ['SourceBufferList', SourceBufferList]])
         Object.defineProperty(global, name, { value, writable: true, configurable: true, enumerable: false });
+
+      // Encrypted Media Extensions, with the one key system there is without anyone's secret:
+      // Clear Key (org.w3.clearkey), whose keys the page itself has. Any other is refused, as
+      // a browser without it does. What's protected is ISO Common Encryption's 'cenc'.
+      const kidText = (bytes) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+      const kidBytes = (text) => {
+        if (typeof text !== 'string' || /[^A-Za-z0-9_-]/.test(text)) return null;   // (base64url, unpadded)
+        try { return Uint8Array.from(atob(text.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((text.length + 3) % 4)), c => c.charCodeAt(0)); } catch (e) { return null; }
+      };
+      const bytesOf = (data, what) => {
+        if (data instanceof ArrayBuffer) return new Uint8Array(data.slice(0));
+        if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice();
+        throw new TypeError(what + " is not of type '(ArrayBuffer or ArrayBufferView)'.");
+      };
+      class MediaEncryptedEvent extends Event {
+        constructor(type, init = {}) { super(type, init); this._t = String(init.initDataType || ''); this._d = init.initData || null; }
+        get initDataType() { return this._t; }
+        get initData() { return this._d; }
+      }
+      class MediaKeyMessageEvent extends Event {
+        constructor(type, init) {
+          super(type, init);
+          if (!init || !init.messageType || !(init.message instanceof ArrayBuffer)) throw new TypeError("Failed to construct 'MediaKeyMessageEvent': messageType and message are required.");
+          this._t = String(init.messageType); this._m = init.message;
+        }
+        get messageType() { return this._t; }
+        get message() { return this._m; }
+      }
+      // The key IDs the initialization data names. (The Common PSSH box, version 1, lists
+      // them; the boxes of other key systems are theirs.)
+      const kCommonPssh = '1077efecc0b24d02ace33c1e52e2fb4b';
+      const idsIn = (type, data) => {
+        const ids = [];
+        if (type === 'keyids') {
+          let said;
+          try { said = JSON.parse(new TextDecoder().decode(data)); } catch (e) { throw new TypeError('The initialization data is not JSON.'); }
+          if (!said || !Array.isArray(said.kids) || !said.kids.length) throw new TypeError('The initialization data has no "kids".');
+          for (const k of said.kids) {
+            const id = kidBytes(k);
+            if (!id || !id.length || id.length > 512) throw new TypeError('A key ID is not base64url.');
+            ids.push(id);
+          }
+          return ids;
+        }
+        const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+        for (let at = 0; at < data.length;) {
+          if (at + 32 > data.length) throw new TypeError('The initialization data is not PSSH boxes.');
+          const size = view.getUint32(at), end = at + size;
+          if (size < 32 || end > data.length || view.getUint32(at + 4) !== 0x70737368) throw new TypeError('The initialization data is not PSSH boxes.');
+          const system = Array.from(data.subarray(at + 12, at + 28), b => b.toString(16).padStart(2, '0')).join('');
+          if (data[at + 8] > 0 && system === kCommonPssh) {
+            const n = view.getUint32(at + 28);
+            if (n > (size - 32) / 16) throw new TypeError('The initialization data is not PSSH boxes.');
+            for (let i = 0; i < n; i++) ids.push(data.slice(at + 32 + 16 * i, at + 48 + 16 * i));
+          }
+          at = end;
+        }
+        return ids;
+      };
+      class MediaKeyStatusMap {
+        constructor(k) { if (k !== key) throw new TypeError('Illegal constructor'); this._keys = []; }
+        get size() { return this._keys.length; }
+        _of(id) { const text = kidText(bytesOf(id, 'The key ID')); return this._keys.find(e => e.text === text); }
+        has(id) { return !!this._of(id); }
+        get(id) { const e = this._of(id); return e ? e.status : undefined; }
+        *entries() { for (const e of this._keys.slice()) yield [e.id.slice().buffer, e.status]; }
+        *keys() { for (const [id] of this.entries()) yield id; }
+        *values() { for (const [, status] of this.entries()) yield status; }
+        forEach(f, self) { for (const [id, status] of this.entries()) f.call(self, status, id, this); }
+        [Symbol.iterator]() { return this.entries(); }
+      }
+      class MediaKeySession extends EventTarget {
+        constructor(k, keys) {
+          super();
+          if (k !== key) throw new TypeError('Illegal constructor');
+          this._of = keys; this._id = ''; this._asked = false; this._ready = false; this._over = false;
+          this._statuses = new MediaKeyStatusMap(key);
+          this._closed = new Promise(resolve => { this._sayClosed = resolve; });
+        }
+        get sessionId() { return this._id; }
+        get expiration() { return NaN; }
+        get closed() { return this._closed; }
+        get keyStatuses() { return this._statuses; }
+        async generateRequest(type, data) {
+          if (this._over || this._asked) throw domException(this._over ? 'The session is closed.' : 'The session has been used already.', 'InvalidStateError');
+          type = String(type);
+          data = bytesOf(data, 'The initialization data');
+          this._asked = true;
+          if (!type) throw new TypeError('The initialization data type is empty.');
+          if (!data.length) throw new TypeError('The initialization data is empty.');
+          if (type !== 'cenc' && type !== 'keyids') throw domException("The initialization data type '" + type + "' is not supported.", 'NotSupportedError');
+          const ids = idsIn(type, data);
+          if (!ids.length) throw domException('The initialization data names no key.', 'NotSupportedError');
+          await undefined;
+          if (this._over) throw domException('The session is closed.', 'InvalidStateError');
+          let id = '';
+          for (let i = 0; i < 32; i++) id += '0123456789ABCDEF'[Math.floor(Math.random() * 16)];
+          this._id = id; this._ready = true;
+          const message = new TextEncoder().encode(JSON.stringify({ kids: ids.map(kidText), type: 'temporary' })).buffer;
+          task(() => { if (!this._over) this.dispatchEvent(new MediaKeyMessageEvent('message', { messageType: 'license-request', message })); });
+        }
+        async load(id) {
+          if (!String(id)) throw new TypeError('The session ID is empty.');
+          throw new TypeError('A temporary session has nothing kept to load.');
+        }
+        async update(response) {
+          if (this._over || !this._ready) throw domException(this._over ? 'The session is closed.' : 'The session has asked for nothing yet.', 'InvalidStateError');
+          response = bytesOf(response, 'The response');
+          if (!response.length) throw new TypeError('The response is empty.');
+          let set;
+          try { set = JSON.parse(new TextDecoder().decode(response)); } catch (e) { throw new TypeError('The response is not a JSON Web Key Set.'); }
+          if (!set || !Array.isArray(set.keys) || (set.type !== undefined && set.type !== 'temporary')) throw new TypeError('The response is not a JSON Web Key Set.');
+          const got = [];
+          for (const k of set.keys) {
+            if (!k || k.kty !== 'oct') throw new TypeError("A key in the response is not of type 'oct'.");
+            const id = kidBytes(k.kid), value = kidBytes(k.k);
+            if (!id || !id.length || id.length > 512 || !value || value.length !== 16) throw new TypeError('A key in the response is not 16 bytes with an ID, both base64url.');
+            got.push({ id, text: kidText(id), value, status: 'usable' });
+          }
+          if (!got.length) throw new TypeError('The response has no keys.');
+          await undefined;
+          if (this._over) throw domException('The session is closed.', 'InvalidStateError');
+          const all = this._statuses._keys;
+          for (const e of got) {
+            const at = all.findIndex(x => x.text === e.text);
+            if (at < 0) all.push(e); else all[at] = e;
+          }
+          this._changed();
+        }
+        async close() {
+          if (this._over) return;
+          if (!this._ready) throw domException('The session has asked for nothing yet.', 'InvalidStateError');
+          this._over = true;
+          this._statuses._keys = [];
+          this._of._sessions.delete(this);
+          this._changed();
+          this._sayClosed('closed-by-application');
+        }
+        async remove() {
+          if (this._over || !this._ready) throw domException(this._over ? 'The session is closed.' : 'The session has asked for nothing yet.', 'InvalidStateError');
+          for (const e of this._statuses._keys) e.status = 'released';
+          this._changed();
+        }
+        _changed() {
+          later(this, 'keystatuseschange');
+          this._of._changed();
+        }
+      }
+      handlers(MediaKeySession.prototype, ['message', 'keystatuseschange']);
+      class MediaKeys {
+        constructor(k) { if (k !== key) throw new TypeError('Illegal constructor'); this._sessions = new Set(); this._el = null; }
+        createSession(type = 'temporary') {
+          type = String(type);
+          if (type !== 'temporary' && type !== 'persistent-license')
+            throw new TypeError("Failed to execute 'createSession' on 'MediaKeys': The provided value '" + type + "' is not a valid enum value of type MediaKeySessionType.");
+          if (type !== 'temporary') throw domException('The session type is not supported.', 'NotSupportedError');
+          const s = new MediaKeySession(key, this);
+          this._sessions.add(s);
+          return s;
+        }
+        async setServerCertificate(certificate) {
+          if (!bytesOf(certificate, 'The certificate').length) throw new TypeError('The certificate is empty.');
+          return false;   // (there's no server to be sure of)
+        }
+        // The keys of all its sessions, told to the element it's on.
+        _changed() {
+          if (!this._el) return;
+          const usable = [];
+          for (const s of this._sessions) for (const e of s._statuses._keys) if (e.status === 'usable' && e.id.length === 16) usable.push(e);
+          const bytes = new Uint8Array(32 * usable.length);
+          usable.forEach((e, i) => { bytes.set(e.id, 32 * i); bytes.set(e.value, 32 * i + 16); });
+          mse('keys', 0, this._el, bytes);
+          media(this._el, 'keys', usable.length);
+        }
+      }
+      class MediaKeySystemAccess {
+        constructor(k, config) { if (k !== key) throw new TypeError('Illegal constructor'); this._config = config; }
+        get keySystem() { return 'org.w3.clearkey'; }
+        getConfiguration() { return JSON.parse(JSON.stringify(this._config)); }
+        async createMediaKeys() { return new MediaKeys(key); }
+      }
+      // What of a configuration can be had: null, if something it needs can't.
+      const configured = (c) => {
+        const list = (v) => v === undefined ? [] : Array.from(v);
+        const types = list(c.initDataTypes).map(String), can = types.filter(t => t === 'cenc' || t === 'keyids');
+        if (types.length && !can.length) return null;
+        if (c.distinctiveIdentifier === 'required' || c.persistentState === 'required') return null;
+        const sessions = c.sessionTypes === undefined ? ['temporary'] : list(c.sessionTypes).map(String);
+        if (sessions.some(t => t !== 'temporary')) return null;
+        const capable = (all, kind) => list(all).filter(x => {
+          const type = String(x.contentType || '');
+          return type.toLowerCase().startsWith(kind + '/mp4') && /codecs\s*=/i.test(type) && MediaSource.isTypeSupported(type) && !x.robustness &&
+            (x.encryptionScheme === undefined || x.encryptionScheme === null || x.encryptionScheme === 'cenc');
+        }).map(x => ({ contentType: String(x.contentType), encryptionScheme: x.encryptionScheme || null, robustness: '' }));
+        const video = capable(c.videoCapabilities, 'video'), audio = capable(c.audioCapabilities, 'audio');
+        if ((list(c.videoCapabilities).length && !video.length) || (list(c.audioCapabilities).length && !audio.length) || (!video.length && !audio.length)) return null;
+        return { label: c.label === undefined ? '' : String(c.label), initDataTypes: can, audioCapabilities: audio, videoCapabilities: video,
+                 distinctiveIdentifier: 'not-allowed', persistentState: 'not-allowed', sessionTypes: sessions };
+      };
+      if (global.isSecureContext && typeof navigator === 'object') {
+        const ask = { async requestMediaKeySystemAccess(system, configurations) {
+          if (arguments.length < 2) throw new TypeError("Failed to execute 'requestMediaKeySystemAccess' on 'Navigator': 2 arguments required.");
+          system = String(system);
+          const all = Array.from(configurations);
+          if (!system) throw new TypeError('The keySystem parameter is empty.');
+          if (!all.length) throw new TypeError('The supportedConfigurations parameter is empty.');
+          if (system === 'org.w3.clearkey')
+            for (const c of all) {
+              const config = configured(Object(c));
+              if (config) return new MediaKeySystemAccess(key, config);
+            }
+          throw domException('Unsupported keySystem or supportedConfigurations.', 'NotSupportedError');
+        } };
+        Object.defineProperty(navigator, 'requestMediaKeySystemAccess', { value: ask.requestMediaKeySystemAccess, writable: true, configurable: true, enumerable: true });
+        def('mediaKeys', function () { return S(this).keys || null; });
+        P.setMediaKeys = async function setMediaKeys(keys) {
+          if (keys !== null && !(keys instanceof MediaKeys)) throw new TypeError("Failed to execute 'setMediaKeys' on 'HTMLMediaElement': parameter 1 is not of type 'MediaKeys'.");
+          const s = S(this);
+          if (s.keys === keys || (!s.keys && !keys)) return;
+          if (keys && keys._el) throw domException('The MediaKeys object is already in use by another media element.', 'QuotaExceededError');
+          if (s.keys) { s.keys._el = null; mse('keys', 0, this, new Uint8Array(0)); }
+          s.keys = keys;
+          if (keys) { keys._el = this; keys._changed(); }
+        };
+        handlers(P, ['encrypted', 'waitingforkey']);
+        for (const [name, value] of [['MediaKeys', MediaKeys], ['MediaKeySession', MediaKeySession], ['MediaKeyStatusMap', MediaKeyStatusMap], ['MediaKeySystemAccess', MediaKeySystemAccess],
+                                     ['MediaKeyMessageEvent', MediaKeyMessageEvent], ['MediaEncryptedEvent', MediaEncryptedEvent]])
+          Object.defineProperty(global, name, { value, writable: true, configurable: true, enumerable: false });
+      }
+      // Protected media came: the page is told, with its PSSH boxes; without any, with the
+      // key IDs it's locked with, as "keyids" (either is what generateRequest() takes).
+      const protectedBy = (el, pssh, ids) => {
+        if (!global.isSecureContext) return;
+        let type = 'cenc', data = pssh;
+        if (!pssh || !pssh.byteLength) {
+          const all = new Uint8Array(ids), kids = [];
+          for (let i = 0; i + 16 <= all.length; i += 16) kids.push(kidText(all.subarray(i, i + 16)));
+          if (!kids.length) return;
+          type = 'keyids'; data = new TextEncoder().encode(JSON.stringify({ kids })).buffer;
+        }
+        task(() => el.dispatchEvent(new MediaEncryptedEvent('encrypted', { initDataType: type, initData: data })));
+      };
+      S.protectedBy = protectedBy;
     }
     Object.defineProperty(global, '__xwebMediaEvent', { value: (el, type) => {
       const s = S(el);
@@ -5703,6 +5948,11 @@ const char* const kScriptPrelude = R"JS(
           fire(el, 'ended');
           return;
         default:
+          // (A protected file's key IDs, in hex: "encrypted:a1a2...".)
+          if (type.startsWith('encrypted:')) {
+            if (S.protectedBy) S.protectedBy(el, null, Uint8Array.from(type.slice(10).match(/../g) || [], h => parseInt(h, 16)));
+            return;
+          }
           fire(el, type);
       }
     } });

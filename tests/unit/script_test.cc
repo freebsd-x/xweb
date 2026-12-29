@@ -3953,6 +3953,79 @@ TEST(Script, MediaSourceAppends) {
     EXPECT_EQ(script.mediaSource("blob:nothing"), nullptr);
 }
 
+// Encrypted Media Extensions with Clear Key: what's refused, and a key asked for, given and
+// passed on to the player's side.
+TEST(Script, ClearKeyGivesAnElementItsKeys) {
+    auto doc = parseHtml(R"(<body><video id=v></video><script>
+        var out = [], v = document.getElementById('v'), id = 'oaKjpKWmp6ipqqusra6vEA', k = 'ABEiM0RVZneImaq7zN3u_w';
+        var text = function(b) { return new TextDecoder().decode(b); }, bytes = function(o) { return new TextEncoder().encode(JSON.stringify(o)); };
+        var config = [{initDataTypes: ['cenc', 'keyids'], videoCapabilities: [{contentType: 'video/mp4; codecs="avc1.4d401f"'}]}];
+        var fails = function(p) { return p.then(function() { return 'no error'; }, function(e) { return e.name; }); };
+        (async function() {
+          for (const s of ['com.widevine.alpha', 'com.microsoft.playready', 'org.w3.clearkey.x'])
+            out.push(await fails(navigator.requestMediaKeySystemAccess(s, config)));
+          out.push(await fails(navigator.requestMediaKeySystemAccess('org.w3.clearkey', [])));
+          out.push(await fails(navigator.requestMediaKeySystemAccess('org.w3.clearkey', [{videoCapabilities: [{contentType: 'video/mp4; codecs="avc1.4d401f"', encryptionScheme: 'cbcs'}]}])));
+          const access = await navigator.requestMediaKeySystemAccess('org.w3.clearkey', config);
+          out.push(access.keySystem + ' ' + access.getConfiguration().sessionTypes);
+          const keys = await access.createMediaKeys();
+          await v.setMediaKeys(keys);
+          out.push(v.mediaKeys === keys);
+          out.push(await fails(document.createElement('video').setMediaKeys(keys)));
+          const s = keys.createSession();
+          out.push(await fails(s.update(bytes({keys: []}))));
+          s.onmessage = async function(e) {
+            out.push(e.messageType + ' ' + text(e.message) + ' ' + (s.sessionId.length > 0));
+            out.push(await fails(s.update(bytes({keys: [{kty: 'oct', kid: id, k: 'AAAA'}]}))));
+            s.onkeystatuseschange = async function() {
+              s.onkeystatuseschange = null;
+              const kid = Uint8Array.from(atob(id.replace(/-/g, '+').replace(/_/g, '/') + '=='), c => c.charCodeAt(0));
+              out.push(s.keyStatuses.size + ' ' + s.keyStatuses.get(kid) + ' ' + s.keyStatuses.has(new Uint8Array(16)));
+              console.log('given');
+              s.closed.then(function(why) { out.push(why + ' ' + s.keyStatuses.size); console.log('got ' + out.join('; ')); });
+              setTimeout(function() { s.close(); }, 30);
+            };
+            await s.update(bytes({keys: [{kty: 'oct', kid: id, k: k}], type: 'temporary'}));
+          };
+          await s.generateRequest('keyids', bytes({kids: [id]}));
+          out.push(await fails(s.generateRequest('keyids', bytes({kids: [id]}))));
+        })().catch(function(e) { console.log('got ' + e + ' after ' + out.join('; ')); });
+        </script>)");
+    std::string console, controls;
+    PageScript::Host host;
+    host.url = "https://example.org/page.html";
+    host.base = host.url;
+    host.console = [&console](std::string_view, const std::string& text) { console += text + "\n"; };
+    host.media_control = [&controls](const Node*, const std::string& op, double value) {
+        if (op == "keys") controls += std::to_string(static_cast<int>(value)) + " ";
+    };
+    PageScript script(*doc, host);
+    script.run([](const std::string&) { return std::nullopt; });
+    const Node* video = nullptr;
+    std::vector<const Node*> todo{doc->root()};
+    while (!todo.empty()) {
+        const Node* n = todo.back();
+        todo.pop_back();
+        if (n->isHtml("video")) video = n;
+        todo.insert(todo.end(), n->children.begin(), n->children.end());
+    }
+    std::vector<MediaKey> given;
+    for (int i = 0; i < 600 && console.find("got") == std::string::npos; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        script.tick();
+        if (given.empty()) given = script.mediaKeysOf(video);
+    }
+    EXPECT_NE(console.find("got NotSupportedError; NotSupportedError; NotSupportedError; TypeError; NotSupportedError; org.w3.clearkey temporary; true; "
+                           "QuotaExceededError; InvalidStateError; "), std::string::npos) << console;
+    EXPECT_NE(console.find("license-request {\"kids\":[\"oaKjpKWmp6ipqqusra6vEA\"],\"type\":\"temporary\"} true; "), std::string::npos) << console;
+    EXPECT_NE(console.find("TypeError; 1 usable false; closed-by-application 0\n"), std::string::npos) << console;
+    ASSERT_EQ(given.size(), 1u);
+    EXPECT_EQ(given[0].id[0], 0xa1);
+    EXPECT_EQ(given[0].key[15], 0xff);
+    EXPECT_EQ(controls, "0 1 0 ");                       // set, given, closed
+    EXPECT_TRUE(script.mediaKeysOf(video).empty());
+}
+
 TEST(Script, ImageLoadFiresOncePerSource) {
     auto doc = parseHtml(R"(<body><img id=a src="r.png"><script>
         var A = 0, B = 0, C = 0;

@@ -3427,6 +3427,11 @@ std::shared_ptr<MediaSourceStreams> PageScript::mediaSourceOf(const Node* elemen
     return it == impl_->media_source_elements.end() ? nullptr : it->second;
 }
 
+std::vector<MediaKey> PageScript::mediaKeysOf(const Node* element) const {
+    const auto it = impl_->media_keys.find(element);
+    return it == impl_->media_keys.end() ? std::vector<MediaKey>{} : it->second;
+}
+
 std::shared_ptr<MediaSourceStreams> PageScript::mediaSource(const std::string& url) const {
     const auto it = impl_->media_source_urls.find(url);
     return it == impl_->media_source_urls.end() ? nullptr : it->second;

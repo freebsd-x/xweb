@@ -51,7 +51,78 @@ void eachBox(std::string_view content, F&& f) {
     }
 }
 
+// A "pssh" box, whole again from its content.
+void notePssh(std::optional<MediaStream::Protection>& into, std::string_view content) {
+    if (!into) into.emplace();
+    const auto size = static_cast<uint32_t>(content.size() + 8);
+    if (into->pssh.size() + size > 1u << 20) return;
+    for (int shift = 24; shift >= 0; shift -= 8) into->pssh += static_cast<char>(size >> shift & 0xFF);
+    into->pssh += "pssh";
+    into->pssh += content;
+}
+
+// The key ID a sample entry's ("encv", "enca") protection says ("sinf" > "schi" > "tenc").
+std::optional<MediaKeyId> keyIdOf(std::string_view type, std::string_view entry) {
+    // (What's before its boxes: a picture's 78 bytes; a sound's 28, more in QuickTime's own.)
+    size_t before = 78;
+    if (type == "enca") {
+        if (entry.size() < 28) return std::nullopt;
+        const int version = static_cast<uint8_t>(entry[8]) << 8 | static_cast<uint8_t>(entry[9]);
+        before = version == 1 ? 44 : version == 2 ? 64 : 28;
+    }
+    if (entry.size() < before) return std::nullopt;
+    std::optional<MediaKeyId> id;
+    eachBox(entry.substr(before), [&](std::string_view t, std::string_view sinf) {
+        if (t != "sinf") return;
+        eachBox(sinf, [&](std::string_view t2, std::string_view schi) {
+            if (t2 != "schi") return;
+            eachBox(schi, [&](std::string_view t3, std::string_view tenc) {
+                // Version and flags, two bytes of pattern, whether it's protected, its IV's size.
+                if (t3 != "tenc" || tenc.size() < 24 || tenc[6] == 0) return;
+                std::copy_n(reinterpret_cast<const uint8_t*>(tenc.data()) + 8, 16, id.emplace().begin());
+            });
+        });
+    });
+    return id;
+}
+
 }  // namespace
+
+void MediaStream::noteProtection(std::string_view moov) {
+    std::vector<MediaKeyId> ids;
+    eachBox(moov, [&](std::string_view t, std::string_view c) {
+        if (t == "pssh") return notePssh(protection_, c);
+        if (t != "trak") return;
+        // trak > mdia > minf > stbl > stsd, whose entries come after 8 bytes.
+        constexpr std::string_view kWay[] = {"mdia", "minf", "stbl", "stsd"};
+        const auto down = [&](const auto& self, std::string_view in, size_t step) -> void {
+            eachBox(in, [&](std::string_view t2, std::string_view c2) {
+                if (step < std::size(kWay)) {
+                    if (t2 == kWay[step]) self(self, step + 1 == std::size(kWay) ? c2.substr(std::min<size_t>(8, c2.size())) : c2, step + 1);
+                } else if (t2 == "encv" || t2 == "enca") {
+                    if (const auto id = keyIdOf(t2, c2)) ids.push_back(*id);
+                }
+            });
+        };
+        down(down, c, 0);
+    });
+    if (ids.empty()) return;
+    if (!protection_) protection_.emplace();
+    for (const MediaKeyId& id : ids) {
+        if (std::ranges::find(protection_->ids, id) == protection_->ids.end()) protection_->ids.push_back(id);
+        if (std::ranges::find(key_ids_, id) == key_ids_.end()) key_ids_.push_back(id);
+    }
+}
+
+std::vector<MediaKeyId> MediaStream::keyIds() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return key_ids_;
+}
+
+std::optional<MediaStream::Protection> MediaStream::takeProtection() {
+    std::lock_guard<std::mutex> lock(mu_);
+    return std::exchange(protection_, std::nullopt);
+}
 
 double MediaStream::offset() const {
     std::lock_guard<std::mutex> lock(mu_);
@@ -159,6 +230,7 @@ void MediaStream::parse() {
             init_open_ = false;
         }
         if (type == "moov") {
+            noteProtection(content);
             eachBox(content, [this](std::string_view t, std::string_view c) {
                 if (t == "trak") {
                     uint32_t id = 0, scale = 0;
@@ -195,6 +267,7 @@ void MediaStream::parse() {
             // Each track fragment's times: where it starts (tfdt) and its samples' durations.
             bool first = true;
             eachBox(content, [this, &first](std::string_view t, std::string_view c) {
+                if (t == "pssh") notePssh(protection_, c);   // (keys changed on the way)
                 if (t != "traf") return;
                 uint32_t id = 0, default_duration = 0;
                 uint64_t start = 0, duration = 0;

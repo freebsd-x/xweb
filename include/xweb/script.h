@@ -347,6 +347,9 @@ public:
     [[nodiscard]] std::shared_ptr<MediaSourceStreams> mediaSource(const std::string& url) const;
     // The MediaSource attached to this <video> or <audio>, if one is.
     [[nodiscard]] std::shared_ptr<MediaSourceStreams> mediaSourceOf(const Node* element) const;
+    // The keys the page has given this <video> or <audio> for protected media (Encrypted
+    // Media Extensions' setMediaKeys). When they change, Host::media_control hears "keys".
+    [[nodiscard]] std::vector<MediaKey> mediaKeysOf(const Node* element) const;
     // A stylesheet has come (or failed): "load" (or "error") at each <link> that names it,
     // as a stylesheet or a style preload (loadCSS's onload switches rel to stylesheet).
     void sheetLoaded(const std::string& url, bool ok);

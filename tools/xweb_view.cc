@@ -512,6 +512,10 @@ struct VideoPlayer {
     bool loading = false, failed = false;
     bool want_play = false, loop = false;
     double rate = 1, seek_to = -1;      // asked for before it loaded
+    // Protected, and without a key it needs: opened once the page has given that (those it
+    // had when it was last tried).
+    bool needs_keys = false;
+    std::vector<web::MediaKey> keys;
     uint64_t version = 0;               // the frame shown
     double time_said = 0;               // when "timeupdate" was last said (seconds)
     uint32_t shown_w = 0, shown_h = 0;   // its pictures' size, as last shown
@@ -8598,6 +8602,7 @@ private:
                 if (const web::Url u = web::parseUrl(videoUrl(*p, n)); u.scheme == "http" || u.scheme == "https") loadVideo(p, n);
                 return;
             }
+            if (op == "keys" && !p->videos.count(n)) return;   // (it has them for when it's loaded)
             std::shared_ptr<VideoPlayer>& v = p->videos[n];
             if (!v) {
                 v = std::make_shared<VideoPlayer>();
@@ -8623,7 +8628,9 @@ private:
                 if (op == "pause") v->decoder->pause();
                 return;
             }
-            if (op == "play") loadVideo(p, n);
+            // (Keys came: tried again with them. Any it was opened with, it has.)
+            if (op == "keys" && !std::exchange(v->needs_keys, false)) return;
+            if (op == "play" || op == "keys") loadVideo(p, n);
         };
         host.media_state = [weak](const web::Node* n) -> std::optional<web::PageScript::Host::MediaState> {
             std::shared_ptr<Page> p = weak.lock();
@@ -9099,8 +9106,9 @@ private:
             slot->muted = n->attr("muted") != nullptr;
         }
         std::shared_ptr<VideoPlayer> v = slot;
-        if (v->loading || v->decoder || v->failed) return;
+        if (v->loading || v->decoder || v->failed || v->needs_keys) return;
         v->url = url;
+        v->keys = page->script ? page->script->mediaKeysOf(n) : std::vector<web::MediaKey>{};
         v->loop = n->attr("loop") != nullptr;
         std::weak_ptr<Page> weak = page;
         const auto failed = [weak, n, v] {
@@ -9125,7 +9133,7 @@ private:
         std::shared_ptr<VideoParts> parts = page->video_parts[v->url].lock();
         if (!parts) page->video_parts[v->url] = parts = std::make_shared<VideoParts>();
         const bool same_origin = sameOrigin(page->url, v->url), cors = !same_origin && n->attr("crossorigin");
-        fbx::aside([this, weak, n, v, failed, same_site, same_origin, cors, parts, page_url = page->url] {
+        fbx::aside([this, weak, n, v, failed, same_site, same_origin, cors, parts, page_url = page->url, keys = v->keys] {
             // A part at a time where the server allows (Range), as a browser streams one: a
             // video may be larger than a page may fetch at once (posco.co.kr's: 90 MB).
             constexpr int64_t kChunk = VideoParts::kChunk;
@@ -9137,6 +9145,7 @@ private:
                 return scriptWebBlocking("GET", url, headers, {}, same_site && !cors);
             };
             auto decoder = std::make_shared<fbx::xkit::VideoDecoder>();
+            giveKeys(*decoder, keys);
             bool opened = false;
             int64_t total = 0;
             {
@@ -9230,11 +9239,39 @@ private:
         });
     }
 
+    static void giveKeys(fbx::xkit::VideoDecoder& decoder, const std::vector<web::MediaKey>& keys) {
+        std::vector<fbx::xkit::VideoDecoder::MediaKey> all;
+        for (const web::MediaKey& k : keys) all.push_back({k.id, k.key});
+        if (!all.empty()) decoder.setKeys(std::move(all));
+    }
+    // A protected one has no key yet for one of `wanted`: the page is told (once for each try),
+    // and it's opened again when it has given some.
+    void waitForKeys(const std::weak_ptr<Page>& weak, const std::shared_ptr<VideoPlayer>& v, const web::Node* n, const std::vector<web::MediaKeyId>& wanted) {
+        const std::shared_ptr<Page> p = weak.lock();
+        if (!p || !p->script) return;
+        const auto it = p->videos.find(n);
+        if (it == p->videos.end() || it->second != v) return;   // (another's there by now)
+        if (p->script->mediaKeysOf(n) != v->keys) return loadVideo(p, n);   // (they came while it was being opened)
+        v->needs_keys = true;
+        if (!v->stream) {   // (a stream's was said as it was appended)
+            std::string said = "encrypted:";
+            for (const web::MediaKeyId& id : wanted)
+                for (const uint8_t b : id) said += "0123456789abcdef"[b >> 4], said += "0123456789abcdef"[b & 15];
+            p->script->mediaEvent(const_cast<web::Node*>(n), said);
+        }
+        p->script->mediaEvent(const_cast<web::Node*>(n), "waitingforkey");
+        if (dirtied(p)) node_->scriptChanged();
+    }
+
     // A video opened (or not), on its loading thread: said to the page, and played if asked.
     void videoOpened(const std::weak_ptr<Page>& weak, const std::shared_ptr<VideoPlayer>& v, const web::Node* n,
                      const std::shared_ptr<fbx::xkit::VideoDecoder>& decoder, bool opened, const std::function<void()>& failed) {
         if (!opened) {
-            XApplication::post([v, failed] { v->loading = false; failed(); });
+            XApplication::post([this, weak, v, n, failed, wanted = decoder->keysWanted()] {
+                v->loading = false;
+                if (wanted.empty()) failed();
+                else waitForKeys(weak, v, n, wanted);
+            });
             return;
         }
         std::weak_ptr<VideoPlayer> wv = v;
@@ -9299,13 +9336,20 @@ private:
         // (No SourceBuffer yet: asked again as the page appends to one.)
         std::shared_ptr<web::MediaStream> stream = source->videoStream();
         if (!stream) return;
-        v->loading = true;
         v->stream = stream;
         v->audio_stream = source->audioStream();
+        // Locked with a key it hasn't been given: not opened, to be refused.
+        std::vector<web::MediaKeyId> missing;
+        for (const auto& s : {v->stream, v->audio_stream})
+            for (const web::MediaKeyId& id : s ? s->keyIds() : std::vector<web::MediaKeyId>{})
+                if (std::ranges::none_of(v->keys, [&](const web::MediaKey& k) { return k.id == id; })) missing.push_back(id);
+        if (!missing.empty()) return waitForKeys(page, v, n, missing);
+        v->loading = true;
         v->stream_cancel = std::make_shared<std::atomic<bool>>(false);
         std::weak_ptr<Page> weak = page;
-        fbx::aside([this, weak, n, v, failed, stream, audio = v->audio_stream, cancel = v->stream_cancel] {
+        fbx::aside([this, weak, n, v, failed, stream, audio = v->audio_stream, cancel = v->stream_cancel, keys = v->keys] {
             auto decoder = std::make_shared<fbx::xkit::VideoDecoder>();
+            giveKeys(*decoder, keys);
             if (audio)
                 decoder->setAudioSource([audio, cancel](int64_t offset, uint8_t* out, int64_t size) { return audio->read(offset, out, size, *cancel); });
             // Sought: read again from where it's sought to (the page appends what's there).
