@@ -82,6 +82,12 @@ bool validCustomName(const std::string& n) {
     return true;
 }
 
+// A <style> with another text has a new sheet: what a script did to the old one's rules is gone.
+void newSheet(Node* style) {
+    style->adopted_css.clear();
+    style->own_rules = false;
+}
+
 [[noreturn]] void domError(Runtime& rt, const char* name, const std::string& message) {
     // A DOMException (the prelude's), or an Error by that name before it's there.
     const Value ctor = rt.get(Value::object(rt.global()), u"DOMException");
@@ -263,7 +269,7 @@ void PageScript::Impl::noteSlots(Node* root) {
 }
 
 void PageScript::Impl::afterInsert(Node* parent, Node* child, Node* prev, Node* next) {
-    if (parent->isHtml("style")) parent->adopted_css.clear();   // a new sheet: what was inserted in the old is gone
+    if (parent->isHtml("style")) newSheet(parent);
     queueMutation(u"childList", parent, {child}, {}, prev, next, nullptr, nullptr);
     if (parent->shadow_root) noteSlots(parent->shadow_root);
     if (Node* r = parent->shadow_host ? parent : const_cast<Node*>(parent->containingShadowRoot())) noteSlots(r);
@@ -287,7 +293,7 @@ void PageScript::Impl::afterInsert(Node* parent, Node* child, Node* prev, Node* 
 }
 
 void PageScript::Impl::afterRemove(Node* parent, Node* child, Node* prev, Node* next, bool was_connected) {
-    if (parent->isHtml("style")) parent->adopted_css.clear();   // a new sheet: what was inserted in the old is gone
+    if (parent->isHtml("style")) newSheet(parent);
     queueMutation(u"childList", parent, {}, {child}, prev, next, nullptr, nullptr);
     if (parent->shadow_root) noteSlots(parent->shadow_root);
     if (Node* r = parent->shadow_host ? parent : const_cast<Node*>(parent->containingShadowRoot())) noteSlots(r);
@@ -300,6 +306,7 @@ void PageScript::Impl::afterRemove(Node* parent, Node* child, Node* prev, Node* 
 }
 
 void PageScript::Impl::afterAttr(Node* n, const std::string& name, const std::string* old) {
+    if (name == "href" && n->isHtml("link")) newSheet(n);
     if (name == "id") ids_found.clear();
     if (names_known && (name == "id" || name == "name"))
         if (const std::string* v = n->attr(name)) names_ever.insert(*v);
@@ -328,7 +335,7 @@ void PageScript::Impl::afterAttr(Node* n, const std::string& name, const std::st
 }
 
 void PageScript::Impl::afterCharacterData(Node* n, const std::string& old) {
-    if (n->parent && n->parent->isHtml("style")) n->parent->adopted_css.clear();
+    if (n->parent && n->parent->isHtml("style")) newSheet(n->parent);
     queueMutation(u"characterData", n, {}, {}, nullptr, nullptr, nullptr, &old);
 }
 
@@ -1384,33 +1391,6 @@ void PageScript::Impl::installDom() {
     const auto owner = [](const Value& t) -> Node* {
         return t.isObject() && t.asObject()->host_kind == kOwnedSheet ? static_cast<Node*>(t.asObject()->host) : nullptr;
     };
-    method(sheet_proto, u"insertRule", 1, [self, resync, owner](Runtime& rt, const Value& t, Args a) {
-        if (!t.isObject()) rt.throwError("TypeError", "not a CSSStyleSheet");
-        const std::string rule = js::utf8(rt.toStringValue(arg(a, 0)));
-        if (Node* n = owner(t)) {
-            const double at = arg(a, 1).isUndefined() ? 0 : rt.toIntegerOrInfinity(arg(a, 1));
-            if (at < 0 || at > static_cast<double>(n->adopted_css.size())) rt.throwError("Error", "IndexSizeError: no such rule index");
-            if (n->adopted_css.size() >= 100000) rt.throwError("Error", "QuotaExceededError: too many rules");
-            n->adopted_css.insert(n->adopted_css.begin() + static_cast<ptrdiff_t>(at), std::make_shared<const std::string>(rule));
-            self->dirty = true;
-            return Value::number(at);
-        }
-        Object* s = t.asObject();
-        const std::u16string old = s->primitive.isString() ? s->primitive.asString() : u"";
-        s->primitive = Value::string(old + u"\n" + js::utf16(rule));
-        self->sheet_texts.erase(s);
-        resync();
-        return Value::number(0);
-    });
-    method(sheet_proto, u"deleteRule", 1, [self, owner](Runtime& rt, const Value& t, Args a) {
-        Node* n = owner(t);
-        if (!n) return Value::undefined();
-        const double at = rt.toIntegerOrInfinity(arg(a, 0));
-        if (at < 0 || at >= static_cast<double>(n->adopted_css.size())) rt.throwError("Error", "IndexSizeError: no such rule index");
-        n->adopted_css.erase(n->adopted_css.begin() + static_cast<ptrdiff_t>(at));
-        self->dirty = true;
-        return Value::undefined();
-    });
     accessor(sheet_proto, u"href", [self, owner](Runtime&, const Value& t, Args) {
         Node* n = owner(t);
         const std::string* href = n && n->isHtml("link") ? n->attr("href") : nullptr;
@@ -1419,7 +1399,7 @@ void PageScript::Impl::installDom() {
     // What the prelude gives every rule: style, cssRules.
     Object* const rule_proto = rt.newObject();
     rt.put(sheet_proto, u"[[rule]]", Value::object(rule_proto), 0);
-    accessor(sheet_proto, u"cssRules", [self, owner, rule_proto](Runtime& rt, const Value& t, Args) {
+    const auto rulesOf = [self, owner, rule_proto](Runtime& rt, const Value& t) -> Value {
         std::vector<Value> rules;
         const auto add = [&](std::u16string_view text) {
             // (Past the comments before it too: they aren't the rule's, and its cssText and
@@ -1433,7 +1413,8 @@ void PageScript::Impl::installDom() {
             if (text.empty() || rules.size() >= 100000) return;
             Object* r = rt.newObject();
             r->prototype = rule_proto;
-            rt.put(r, u"cssText", Value::string(std::u16string(text)), js::kEnumerable);
+            rt.put(r, u"cssText", Value::string(std::u16string(text)), js::kEnumerable | js::kConfigurable);
+            rt.put(r, u"[[sheet]]", t, 0);
             // What kind it is, and a style rule's selector (react-native-web reads its own
             // empty "[stylesheet-group=...]{}" rules' selectorText back: zigbang.com's app
             // stopped on undefined.split).
@@ -1479,7 +1460,7 @@ void PageScript::Impl::installDom() {
                     sel += c;
                 }
                 while (!sel.empty() && sel.back() == u' ') sel.pop_back();
-                rt.put(r, u"selectorText", Value::string(std::move(sel)), js::kEnumerable);
+                rt.put(r, u"[[selector]]", Value::string(std::move(sel)), js::kWritable);
             }
             rt.put(r, u"type", Value::number(type), js::kEnumerable);
             rules.push_back(Value::object(r));
@@ -1538,7 +1519,7 @@ void PageScript::Impl::installDom() {
         if (Node* n = owner(t)) {
             // Rules a script put in; else the <style>'s own text, or the <link>'s sheet's
             // (no rules at all was each page's sheets to a script reading them).
-            if (!n->adopted_css.empty()) {
+            if (n->own_rules || !n->adopted_css.empty()) {
                 // Those that were there before, as they were: from where they differ, made.
                 size_t same = 0;
                 if (kept && !made_of.from_text && kept->elements.size() == made_of.adopted.size())
@@ -1563,6 +1544,79 @@ void PageScript::Impl::installDom() {
         }
         made_of = {};
         return keep();
+    };
+    accessor(sheet_proto, u"cssRules", [rulesOf](Runtime& rt, const Value& t, Args) { return rulesOf(rt, t); });
+    // A change to its rules: `change` is given their texts. An element's are all on the element
+    // from then on (own_rules); another sheet's are its text again. The rules that stay the same
+    // are the same objects after.
+    const auto changeRules = [self, owner, rulesOf, resync](Runtime& rt, const Value& t, const std::function<void(std::vector<SheetText>&)>& change) {
+        if (!t.isObject()) rt.throwError("TypeError", "not a CSSStyleSheet");
+        const Value list = rulesOf(rt, t);
+        Impl::SheetRules& made_of = self->sheet_rules[t.asObject()];
+        const auto textOf = [&rt](const Value& r) { return std::make_shared<const std::string>(js::utf8(rt.toStringValue(rt.get(r, u"cssText")))); };
+        if (Node* n = owner(t)) {
+            const std::string* href = n->isHtml("link") ? n->attr("href") : nullptr;
+            // (A <link>'s file not here yet: what's put in goes with it when it is.)
+            const bool here = !href || (self->host.sheet_text && self->host.sheet_text(resolveUrl(self->host.base, *href)));
+            if (!n->own_rules && here && n->adopted_css.empty()) {
+                for (const Value& r : list.asObject()->elements) n->adopted_css.push_back(textOf(r));
+                made_of.from_text = false;
+                made_of.adopted = n->adopted_css;
+                n->own_rules = true;
+            }
+            change(n->adopted_css);
+            self->dirty = true;
+            return;
+        }
+        std::vector<SheetText> texts;
+        for (const Value& r : list.asObject()->elements) texts.push_back(textOf(r));
+        change(texts);
+        std::string all;
+        for (const SheetText& x : texts) all += (all.empty() ? "" : "\n") + *x;
+        t.asObject()->primitive = Value::string(js::utf16(all));
+        self->sheet_texts.erase(t.asObject());
+        resync();
+    };
+    method(sheet_proto, u"insertRule", 1, [changeRules](Runtime& rt, const Value& t, Args a) {
+        const std::string rule = js::utf8(rt.toStringValue(arg(a, 0)));
+        const double at = arg(a, 1).isUndefined() ? 0 : rt.toIntegerOrInfinity(arg(a, 1));
+        changeRules(rt, t, [&](std::vector<SheetText>& rules) {
+            if (at < 0 || at > static_cast<double>(rules.size())) domError(rt, "IndexSizeError", "there's no such rule index");
+            if (rules.size() >= 100000) domError(rt, "QuotaExceededError", "too many rules");
+            rules.insert(rules.begin() + static_cast<ptrdiff_t>(at), std::make_shared<const std::string>(rule));
+        });
+        return Value::number(at);
+    });
+    for (const char16_t* name : {u"deleteRule", u"removeRule"})
+        method(sheet_proto, name, 1, [changeRules](Runtime& rt, const Value& t, Args a) {
+            const double at = rt.toIntegerOrInfinity(arg(a, 0));
+            changeRules(rt, t, [&](std::vector<SheetText>& rules) {
+                if (at < 0 || at >= static_cast<double>(rules.size())) domError(rt, "IndexSizeError", "there's no such rule index");
+                rules.erase(rules.begin() + static_cast<ptrdiff_t>(at));
+            });
+            return Value::undefined();
+        });
+    // For the prelude: rule (arg 0) of this sheet has another text now (its style or selector written to).
+    method(sheet_proto, u"[[setRule]]", 2, [self, owner, rulesOf, changeRules](Runtime& rt, const Value& t, Args a) {
+        if (!t.isObject() || !arg(a, 0).isObject()) return Value::undefined();
+        const std::u16string text(rt.toStringValue(arg(a, 1)));
+        const Value list = rulesOf(rt, t);
+        const std::vector<Value>& rules = list.asObject()->elements;
+        size_t at = 0;
+        while (at < rules.size() && !(rules[at].isObject() && rules[at].asObject() == arg(a, 0).asObject())) ++at;
+        if (at == rules.size()) return Value::undefined();   // (taken out of the sheet: nothing shows it)
+        changeRules(rt, t, [&](std::vector<SheetText>& texts) {
+            if (at < texts.size()) texts[at] = std::make_shared<const std::string>(js::utf8(text));
+        });
+        // The list as it was, that rule with it: made of this now.
+        Impl::SheetRules& made_of = self->sheet_rules[t.asObject()];
+        if (Node* n = owner(t)) {
+            made_of.adopted = n->adopted_css;
+        } else {
+            const std::u16string whole(t.asObject()->primitive.asString());
+            made_of = {whole.size(), std::hash<std::u16string>{}(whole), true, {}};
+        }
+        return Value::undefined();
     });
     accessor(sheet_proto, u"ownerNode", [self, owner](Runtime&, const Value& t, Args) { return self->wrap(owner(t)); });
     // <style>.sheet and <link rel=stylesheet>.sheet, one each, kept on the element's wrapper.

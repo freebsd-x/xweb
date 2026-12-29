@@ -46,6 +46,8 @@ public:
     bool shadow_open = true;            // a shadow root's mode
     std::vector<SheetText> adopted_css;   // a shadow root's adoptedStyleSheets, as text; a <style>'s or
                                             // <link>'s rules added through its sheet (insertRule)
+    bool own_rules = false;             // a <style> or <link>: those are all its rules, a script having changed
+                                        // them; what's in its text or file no longer counts
     // A custom element's state: 0 none (or not yet looked at), 1 undefined (a custom
     // element name waiting for its definition), 2 custom (upgraded), 3 failed.
     uint8_t custom_state = 0;

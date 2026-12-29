@@ -247,7 +247,7 @@ std::optional<bool> controlState(std::string_view n, const Node* el, const FormS
             return bad == (n == "invalid");
         }
         if ((!takes && k != ControlKind::Submit) || isDisabled(el) || (typed && el->attr("readonly"))) return false;   // (never checked: neither)
-        return (takes && controlInvalid(el, k, type, forms)) == (n == "invalid");
+        return ((takes && controlInvalid(el, k, type, forms)) || (forms && forms->refused.contains(el))) == (n == "invalid");
     }
     if ((type != "number" && type != "range") || (!el->attr("min") && !el->attr("max")) || isDisabled(el)) return false;
     const std::string now = forms ? forms->value(el) : el->attr("value") ? *el->attr("value") : std::string{};
@@ -324,12 +324,17 @@ bool FormState::checked(const Node* control) const {
 
 int FormState::selected(const Node* select) const {
     const std::vector<const Node*> options = optionsOf(select);
+    if (select->attr("multiple")) {   // (the first of them)
+        for (size_t i = 0; i < options.size(); ++i)
+            if (chosen(select, options[i])) return static_cast<int>(i);
+        return -1;
+    }
     if (const auto it = states_.find(select); it != states_.end() && it->second.selected != -2)
         return it->second.selected < static_cast<int>(options.size()) ? it->second.selected : -1;
     int pick = -1;
     for (size_t i = 0; i < options.size(); ++i)
         if (options[i]->attr("selected")) pick = static_cast<int>(i);
-    if (pick < 0 && !select->attr("multiple")) {
+    if (pick < 0) {
         // A drop-down always shows something: the first option that isn't disabled.
         for (size_t i = 0; i < options.size(); ++i)
             if (!options[i]->attr("disabled")) return static_cast<int>(i);
@@ -396,9 +401,39 @@ void FormState::setChecked(const Node* control, bool on) {
     st.checked = on;
 }
 
+bool FormState::chosen(const Node* select, const Node* option) const {
+    if (!select->attr("multiple")) {
+        const int i = selected(select);
+        return i >= 0 && optionsOf(select)[static_cast<size_t>(i)] == option;
+    }
+    const auto it = states_.find(select);
+    return it != states_.end() && it->second.several ? it->second.several->contains(option) : option->attr("selected") != nullptr;
+}
+
+void FormState::choose(const Node* select, const Node* option, bool on) {
+    const std::vector<const Node*> options = optionsOf(select);
+    if (!select->attr("multiple")) {
+        const auto at = std::find(options.begin(), options.end(), option);
+        if (on && at != options.end()) this->select(select, static_cast<int>(at - options.begin()));
+        else if (!on && chosen(select, option)) this->select(select, -1);
+        return;
+    }
+    ++version;
+    std::unordered_set<const Node*> now;
+    for (const Node* o : options)
+        if (o == option ? on : chosen(select, o)) now.insert(o);
+    states_[select].several = std::move(now);
+}
+
 void FormState::select(const Node* select, int index) {
     ++version;
-    const int count = static_cast<int>(optionsOf(select).size());
+    const std::vector<const Node*> options = optionsOf(select);
+    const int count = static_cast<int>(options.size());
+    if (select->attr("multiple")) {   // that one alone
+        auto& several = states_[select].several.emplace();
+        if (index >= 0 && index < count) several.insert(options[static_cast<size_t>(index)]);
+        return;
+    }
     states_[select].selected = index >= 0 && index < count ? index : -1;
 }
 
@@ -545,7 +580,7 @@ std::optional<FormSubmission> submitForm(const Node* form, const Node* submitter
             const std::vector<const Node*> options = optionsOf(c);
             if (c->attr("multiple")) {
                 for (const Node* o : options)
-                    if (o->attr("selected") && !o->attr("disabled")) add(name, optionValue(o));
+                    if (state.chosen(c, o) && !o->attr("disabled")) add(name, optionValue(o));
             } else if (const int i = state.selected(c); i >= 0 && !options[static_cast<size_t>(i)]->attr("disabled")) {
                 add(name, optionValue(options[static_cast<size_t>(i)]));
             }

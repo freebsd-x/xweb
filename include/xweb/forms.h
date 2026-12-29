@@ -38,8 +38,8 @@ class FormState;
 // :placeholder-shown: a field typed into, with a placeholder, and nothing in it now.
 [[nodiscard]] bool placeholderShown(const Node* control, const FormState* forms);
 // :required, :optional, :valid, :invalid, :in-range, :out-of-range, :read-only, :read-write,
-// :disabled and :enabled, as the control is now; none for any other name. (A pattern="" and
-// what a script said by setCustomValidity aren't asked here: those are valid.)
+// :disabled and :enabled, as the control is now; none for any other name. (A pattern="" isn't
+// asked here: that's valid.)
 [[nodiscard]] std::optional<bool> controlState(std::string_view pseudo, const Node* el, const FormState* forms);
 // Disabled itself, or inside a disabled <fieldset> (but not in its first <legend>).
 [[nodiscard]] bool isDisabled(const Node* control);
@@ -60,6 +60,10 @@ public:
     [[nodiscard]] bool checked(const Node* control) const;
     // Index into optionsOf(select), or -1 for none.
     [[nodiscard]] int selected(const Node* select) const;
+    // Whether this one of its options is chosen (of a list that takes several, any may be),
+    // and choosing it, or not.
+    [[nodiscard]] bool chosen(const Node* select, const Node* option) const;
+    void choose(const Node* select, const Node* option, bool on);
 
     void setValue(const Node* control, std::string value);
     // A checkbox flips; a radio button turns on and its group's others off.
@@ -92,6 +96,8 @@ public:
     // Boxes that hide what they've no room for (overflow: hidden) and that a script has scrolled:
     // laid out to scroll, by scripts only. (Only compared: they may be gone.)
     std::unordered_set<const Node*> slid;
+    // Those a script called wrong by setCustomValidity: :invalid, whatever they hold.
+    std::unordered_set<const Node*> refused;
 
 private:
     struct State {
@@ -100,6 +106,7 @@ private:
         bool has_checked = false;
         bool checked = false;
         int selected = -2;   // -2: as the page said
+        std::optional<std::unordered_set<const Node*>> several;   // a list that takes several: those chosen, once that's changed
     };
     std::unordered_map<const Node*, State> states_;
     std::unordered_map<const Node*, Selection> selections_;   // of the fields without the keyboard

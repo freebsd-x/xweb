@@ -4453,6 +4453,7 @@ private:
                     mix(f, std::hash<std::string>{}(a.value));
                 }
                 for (const web::SheetText& css : n->adopted_css) mix(f, std::hash<web::SheetText>{}(css));
+                if (n->own_rules) mix(f, 0x5EE7);
                 mix(f, n->state());
             }
             common(n->children.size());

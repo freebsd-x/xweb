@@ -587,7 +587,9 @@ const char* const kScriptPrelude = R"JS(
           const type = (el.type || '').toLowerCase();
           if (el === submitter) { this._entries.push([el.name, String(el.value ?? '')]); continue; }
           if ((type === 'checkbox' || type === 'radio') && !el.checked) continue;
-          if (type === 'submit' || type === 'button' || type === 'reset' || type === 'file') continue;
+          if (type === 'submit' || type === 'button' || type === 'reset' || type === 'file' || type === 'image') continue;
+          if (['fieldset', 'output', 'object'].includes(el.localName)) continue;
+          if (type === 'select-multiple') { for (const o of el.selectedOptions) if (!o.disabled) this._entries.push([el.name, String(o.value)]); continue; }
           this._entries.push([el.name, String(el.value ?? '')]);
         }
       }
@@ -3174,19 +3176,23 @@ const char* const kScriptPrelude = R"JS(
     for (const [name, length] of [['getItem', 1], ['setItem', 2], ['removeItem', 1], ['clear', 0], ['key', 1]]) {
       const f = { [name](...a) {
         if (a.length < length) throw new TypeError(length + (length === 1 ? ' argument' : ' arguments') + ' required, but only ' + a.length + ' present.');
-        return of(this)[name](...a);
+        return name === 'setItem' ? put(of(this), a[0], a[1]) : of(this)[name](...a);
       } }[name];
       Object.defineProperty(f, 'length', { value: length, configurable: true });
       Object.defineProperty(Storage.prototype, name, { value: f, writable: true, enumerable: true, configurable: true });
     }
     Object.defineProperty(Storage.prototype, 'length', { get() { return of(this).length; }, enumerable: true, configurable: true });
+    const put = (raw, k, v) => {
+      try { raw.setItem(k, v); }
+      catch (e) { throw e instanceof Error && e.message === 'QuotaExceededError' ? new DOMException("Setting the value of '" + String(k) + "' exceeded the quota.", 'QuotaExceededError') : e; }
+    };
     for (const name of ['localStorage', 'sessionStorage']) {
       const raw = global[name];
       if (!raw || typeof raw !== 'object') continue;
       const own = (t, k) => typeof k !== 'string' || k in t;   // (its methods, and symbols)
       const s = new Proxy(Object.create(Storage.prototype), {
         get(t, k, r) { if (own(t, k)) return Reflect.get(t, k, r); const v = raw.getItem(k); return v === null ? undefined : v; },
-        set(t, k, v, r) { if (typeof k !== 'string') return Reflect.set(t, k, v); raw.setItem(k, v); return true; },
+        set(t, k, v, r) { if (typeof k !== 'string') return Reflect.set(t, k, v); put(raw, k, v); return true; },
         has(t, k) { return own(t, k) ? k in t : raw.getItem(k) !== null; },
         deleteProperty(t, k) { if (typeof k !== 'string') return Reflect.deleteProperty(t, k); raw.removeItem(k); return true; },
         ownKeys(t) { return Array.from({ length: raw.length }, (_, i) => raw.key(i)).concat(Reflect.ownKeys(t)); },
@@ -3195,7 +3201,7 @@ const char* const kScriptPrelude = R"JS(
           const v = raw.getItem(k);
           return v === null ? undefined : { value: v, writable: true, enumerable: true, configurable: true };
         },
-        defineProperty(t, k, d) { if (typeof k !== 'string') return Reflect.defineProperty(t, k, d); raw.setItem(k, d.value); return true; },
+        defineProperty(t, k, d) { if (typeof k !== 'string') return Reflect.defineProperty(t, k, d); put(raw, k, d.value); return true; },
       });
       kept.set(s, raw);
       Object.defineProperty(global, name, { value: s, writable: false, enumerable: true, configurable: true });
@@ -3237,19 +3243,51 @@ const char* const kScriptPrelude = R"JS(
       Object.defineProperty(navigator, 'getGamepads', { value: { getGamepads() { return [null, null, null, null]; } }.getGamepads, writable: true, configurable: true });
     // What a sheet's rules are, for `instanceof` (they're plain objects, by their type).
     // A rule's own parts, read from its text: its declarations, and the rules in a group.
-    // (Written to, they don't change the sheet.)
     const rule = CSSStyleSheet.prototype['[[rule]]'];
     if (rule) {
       const styles = new WeakMap(), inside = (r) => { const t = r.cssText.replace(/\/\*[^]*?\*\//g, ''), i = t.indexOf('{'); return i < 0 ? '' : t.slice(i + 1, t.lastIndexOf('}')); };
       const once = (r, make) => { let v = styles.get(r); if (!v) styles.set(r, v = make()); return v; };
       const condition = (r) => { const m = /^@[\w-]+\s*([^{]*)/.exec(r.cssText); return m ? m[1].trim() : ''; };
       const part = (name, types, get) => Object.defineProperty(rule, name, { get() { return types.includes(this.type) ? get(this) : undefined; }, configurable: true });
-      part('style', [1, 5, 6], (r) => once(r, () => { const e = document.createElement('i'); e.style.cssText = inside(r); return e.style; }));
-      part('cssRules', [4, 7, 12], (r) => once(r, () => { const s = new CSSStyleSheet(); s.replaceSync(inside(r)); return s.cssRules; }));
+      Object.defineProperty(rule, 'selectorText', { get() { return this['[[selector]]']; }, set(v) {
+        if (this.type !== 1) return;
+        const t = this.cssText;
+        this['[[selector]]'] = String(v).trim();
+        say(this, this['[[selector]]'] + ' ' + t.slice(t.indexOf('{')));
+      }, enumerable: true, configurable: true });
+      // What's written to a rule changes its sheet; to one in a group (@media), the group's text.
+      const groups = new WeakMap();   // a group's rules' sheet -> the group
+      const head = (r) => { const i = r.cssText.indexOf('{'); return i < 0 ? r.cssText : r.cssText.slice(0, i).trim(); };
+      const say = (r, text) => {
+        const sheet = r['[[sheet]]'];
+        Object.defineProperty(r, 'cssText', { value: text, enumerable: true, configurable: true });
+        if (!sheet) return;
+        sheet['[[setRule]]'](r, text);
+        regroup(sheet);
+      };
+      const regroup = (sheet) => { const g = groups.get(sheet); if (g) say(g, head(g) + ' { ' + Array.from(sheet.cssRules, (x) => x.cssText).join(' ') + ' }'); };
+      part('style', [1, 5, 6], (r) => once(r, () => {
+        const e = document.createElement('i'), style = e.style, made = new Map();
+        style.cssText = inside(r);
+        const written = () => say(r, head(r) + ' { ' + style.cssText + ' }');
+        return new Proxy(style, {
+          get(t, k) {
+            const v = Reflect.get(t, k, t);
+            if (typeof v !== 'function' || k === 'constructor') return v;
+            if (!made.has(k)) made.set(k, function (...a) { const was = t.cssText, got = v.apply(t, a); if (t.cssText !== was) written(); return got; });
+            return made.get(k);
+          },
+          set(t, k, v) { const was = t.cssText; Reflect.set(t, k, v, t); if (t.cssText !== was) written(); return true; },
+        });
+      }));
+      part('cssRules', [4, 7, 12], (r) => once(r, () => { const s = new CSSStyleSheet(); s.replaceSync(inside(r)); groups.set(s, r); return s; }).cssRules);
+      for (const name of ['insertRule', 'deleteRule'])
+        Object.defineProperty(rule, name, { value: { [name](...a) { const s = this.cssRules && styles.get(this); if (!s) throw new TypeError(name + " isn't a function of this rule"); const got = s[name](...a); regroup(s); return got; } }[name], writable: true, configurable: true });
+      Object.defineProperty(rule, 'parentStyleSheet', { get() { let s = this['[[sheet]]'] ?? null; while (s && groups.has(s)) s = groups.get(s)['[[sheet]]'] ?? null; return s; }, configurable: true });
+      Object.defineProperty(rule, 'parentRule', { get() { return groups.get(this['[[sheet]]']) ?? null; }, configurable: true });
       part('conditionText', [4, 12], condition);
       part('media', [4], (r) => ({ mediaText: condition(r), length: condition(r) ? condition(r).split(',').length : 0, toString() { return this.mediaText; } }));
       part('name', [7], condition);
-      for (const name of ['parentRule', 'parentStyleSheet']) Object.defineProperty(rule, name, { value: null, writable: true, configurable: true });
     }
     for (const [name, type] of [['CSSRule', 0], ['CSSStyleRule', 1], ['CSSImportRule', 3], ['CSSMediaRule', 4], ['CSSFontFaceRule', 5], ['CSSPageRule', 6],
                                 ['CSSKeyframesRule', 7], ['CSSNamespaceRule', 10], ['CSSSupportsRule', 12]]) {
@@ -3532,6 +3570,7 @@ const char* const kScriptPrelude = R"JS(
           notation: o.notation || 'standard', compactDisplay: o.compactDisplay || 'short', useGrouping: o.useGrouping !== false,
           unit: o.unit, unitDisplay: o.unitDisplay || 'short', signDisplay: o.signDisplay || 'auto' };
         const asked = String([].concat(locales || [])[0] || (typeof navigator === 'object' && navigator && navigator.language) || locale);
+        this._l = asked;
         Object.defineProperty(this, '_ko', { value: /^ko\b/i.test(asked) });
         Object.defineProperty(this, '_marks', { value: /^(de|it|es|pt|nl|id|tr|da|el|vi)\b(?!-(CH|LI|MX|US))/i.test(asked) ? ['.', ','] : /^(fr|ru|uk|pl|cs|sk|sv|nb|no|fi|bg|hu)\b(?!-CH)/i.test(asked) ? ['\u00A0', ','] : null });
         const cur = this._o.style === 'currency' && o.notation !== 'compact';
@@ -3580,6 +3619,10 @@ const char* const kScriptPrelude = R"JS(
         return sign + prefix + text + suffix;
       }
       // The same, piece by piece (shops make the won sign or the decimals smaller).
+      formatRange(a, b) {
+        const x = this.format(a), y = this.format(b);
+        return x === y ? '~' + x : x + (/^ko\b/i.test(String(this._l ?? '')) ? '~' : /^[-\d.,]+$/.test(x) ? '–' : ' – ') + y;
+      }
       formatToParts(n) {
         const m = /^([-+]?)([^\d∞]*)([\d,]+|∞|NaN)(?:\.(\d+))?([^]*)$/.exec(this._text(n)), parts = [], put = (type, value) => { if (value) parts.push({ type, value }); };
         if (!m) return [{ type: 'nan', value: 'NaN' }];
@@ -3784,7 +3827,38 @@ const char* const kScriptPrelude = R"JS(
         return parts;
       }
       format(date) { return this.formatToParts(date).map(p => p.value).join(''); }
-      formatRange(a, b) { return this.format(a) + ' – ' + this.format(b); }
+      // What the two have in common is said once: "Jan 3 – 7, 2026", "1:00 – 3:00 PM".
+      formatRangeToParts(a, b) {
+        const x = this.formatToParts(a), y = this.formatToParts(b), text = (l) => l.map((p) => p.value).join('');
+        const from = (l, source) => l.map((p) => ({ ...p, source }));
+        if (text(x) === text(y)) return from(x, 'shared');
+        const get = (l, t) => l.find((p) => p.type === t)?.value, same = (...ts) => ts.every((t) => get(x, t) === get(y, t));
+        const times = ['hour', 'minute', 'second', 'dayPeriod'], timed = x.some((p) => times.includes(p.type));
+        const month = x.findIndex((p) => p.type === 'month'), words = month >= 0 && (/\D/.test(x[month].value) || /^월/.test(x[month + 1]?.value ?? ''));
+        let head = 0, tail = 0;
+        if (x.length === y.length) {
+          const alike = (i, j) => x[i].type === y[j].type && x[i].value === y[j].value, n = x.length;
+          if (timed && same('weekday', 'year', 'month', 'day')) {
+            head = x.findIndex((p) => times.includes(p.type));
+            if (same('dayPeriod') && get(x, 'dayPeriod') !== undefined) {
+              if (x[head].type === 'dayPeriod') head += 2;
+              else while (tail < n - head && alike(n - 1 - tail, n - 1 - tail) && !['hour', 'minute', 'second'].includes(x[n - 1 - tail].type)) tail++;
+            } else while (tail < n - head && ['timeZoneName', 'literal'].includes(x[n - 1 - tail].type) && x.slice(n - 1 - tail).some((p) => p.type === 'timeZoneName') && alike(n - 1 - tail, n - 1 - tail)) tail++;
+          } else if (!timed && words && same('year')) {
+            if (same('month')) while (head < n && alike(head, head)) head++;
+            else if (x[0].type === 'year') while (head < n && alike(head, head)) head++;
+            while (tail < n - head && alike(n - 1 - tail, n - 1 - tail)) tail++;
+            if (this._ko && tail) tail = 0;   // (3일~7일)
+          }
+        }
+        const between = this._ko && (words || timed) ? '~' : this._ko ? ' ~ ' : ' – ';
+        return [...from(x.slice(0, head), 'shared'), ...from(x.slice(head, x.length - tail), 'startRange'), { type: 'literal', value: between, source: 'shared' },
+                ...from(y.slice(head, y.length - tail), 'endRange'), ...from(x.slice(x.length - tail), 'shared')];
+      }
+      formatRange(a, b) {
+        if (a === undefined || b === undefined) throw new TypeError('startDate or endDate cannot be undefined');
+        return this.formatRangeToParts(a, b).map((p) => p.value).join('');
+      }
       // (With none asked for, the machine's own zone, as dates are shown in: a page converting
       // with what this says showed Seoul's 1:31 AM as the day before.)
       resolvedOptions() { return { locale: this._ko ? this._locale : locale, calendar: 'gregory', numberingSystem: 'latn', timeZone: this._o.timeZone || (this._utc ? 'UTC' : localZoneName()), ...this._o }; }
@@ -3852,22 +3926,15 @@ const char* const kScriptPrelude = R"JS(
     }
     const collate = String.prototype.localeCompare, call = Function.prototype.call.bind(Function.prototype.call);
     class Collator {
-      constructor(locales, o = {}) { this._sens = o.sensitivity || 'variant'; this._numeric = !!o.numeric; }
-      compare(a, b) {
-        a = String(a); b = String(b);
-        if (this._sens === 'base' || this._sens === 'accent') { a = a.toLowerCase(); b = b.toLowerCase(); }
-        if (this._numeric) {
-          const re = /(\d+|\D+)/g, x = a.match(re) || [], y = b.match(re) || [];
-          for (let i = 0; i < Math.min(x.length, y.length); i++) {
-            if (x[i] === y[i]) continue;
-            const nx = Number(x[i]), ny = Number(y[i]);
-            if (!Number.isNaN(nx) && !Number.isNaN(ny)) return nx < ny ? -1 : 1;
-            return x[i].toLowerCase() < y[i].toLowerCase() ? -1 : x[i].toLowerCase() > y[i].toLowerCase() ? 1 : x[i] < y[i] ? 1 : -1;
-          }
-          return x.length - y.length;
-        }
-        return call(collate, a, b);
+      constructor(locales, o) {
+        o = o ?? {};
+        const l = String([].concat(locales ?? [])[0] ?? '');
+        this._sens = o.sensitivity || 'variant';
+        this._numeric = o.numeric === undefined ? /-u-(?:.*-)?kn(?:-true)?(?:-|$)/.test(l) : !!o.numeric;
+        this._locale = l;
+        this._how = '\x01' + (this._numeric ? 'n' : '') + (this._sens === 'accent' || this._sens === 'variant' ? 'a' : '') + (this._sens === 'case' || this._sens === 'variant' ? 'c' : '');
       }
+      compare(a, b) { return call(collate, String(a), String(b), this._locale, this._how); }
       resolvedOptions() { return { locale, usage: 'sort', sensitivity: this._sens, numeric: this._numeric }; }
     }
     class Segmenter {
@@ -3883,14 +3950,36 @@ const char* const kScriptPrelude = R"JS(
         return out;
       }
     }
+    // The names of languages, countries and currencies, in English or Korean: those pages list most.
+    const displayed = {
+      language: 'en English 영어|ko Korean 한국어|ja Japanese 일본어|zh Chinese 중국어|zh-Hans Simplified_Chinese 중국어(간체)|zh-Hant Traditional_Chinese 중국어(번체)|de German 독일어|fr French 프랑스어|es Spanish 스페인어|it Italian 이탈리아어|pt Portuguese 포르투갈어|pt-BR Brazilian_Portuguese 포르투갈어(브라질)|ru Russian 러시아어|ar Arabic 아랍어|hi Hindi 힌디어|bn Bangla 벵골어|id Indonesian 인도네시아어|ms Malay 말레이어|vi Vietnamese 베트남어|th Thai 태국어|tr Turkish 튀르키예어|nl Dutch 네덜란드어|pl Polish 폴란드어|sv Swedish 스웨덴어|da Danish 덴마크어|fi Finnish 핀란드어|nb Norwegian_Bokmål 노르웨이어(보크말)|no Norwegian 노르웨이어|cs Czech 체코어|sk Slovak 슬로바키아어|hu Hungarian 헝가리어|ro Romanian 루마니아어|bg Bulgarian 불가리아어|uk Ukrainian 우크라이나어|el Greek 그리스어|he Hebrew 히브리어|fa Persian 페르시아어|ur Urdu 우르두어|mn Mongolian 몽골어|km Khmer 크메르어|my Burmese 버마어|ne Nepali 네팔어|en-US American_English 영어(미국)|en-GB British_English 영어(영국)',
+      region: 'US United_States 미국|KR South_Korea 대한민국|KP North_Korea 북한|JP Japan 일본|CN China 중국|TW Taiwan 대만|HK Hong_Kong_SAR_China 홍콩(중국_특별행정구)|GB United_Kingdom 영국|DE Germany 독일|FR France 프랑스|ES Spain 스페인|IT Italy 이탈리아|PT Portugal 포르투갈|NL Netherlands 네덜란드|BE Belgium 벨기에|CH Switzerland 스위스|AT Austria 오스트리아|SE Sweden 스웨덴|NO Norway 노르웨이|DK Denmark 덴마크|FI Finland 핀란드|IE Ireland 아일랜드|PL Poland 폴란드|CZ Czechia 체코|HU Hungary 헝가리|GR Greece 그리스|RU Russia 러시아|UA Ukraine 우크라이나|TR Türkiye 튀르키예|CA Canada 캐나다|MX Mexico 멕시코|BR Brazil 브라질|AR Argentina 아르헨티나|CL Chile 칠레|CO Colombia 콜롬비아|PE Peru 페루|AU Australia 오스트레일리아|NZ New_Zealand 뉴질랜드|IN India 인도|ID Indonesia 인도네시아|MY Malaysia 말레이시아|SG Singapore 싱가포르|TH Thailand 태국|VN Vietnam 베트남|PH Philippines 필리핀|MN Mongolia 몽골|KH Cambodia 캄보디아|NP Nepal 네팔|PK Pakistan 파키스탄|BD Bangladesh 방글라데시|SA Saudi_Arabia 사우디아라비아|AE United_Arab_Emirates 아랍에미리트|IL Israel 이스라엘|EG Egypt 이집트|ZA South_Africa 남아프리카|NG Nigeria 나이지리아|KE Kenya 케냐|MA Morocco 모로코',
+      currency: 'USD US_Dollar 미국_달러|KRW South_Korean_Won 대한민국_원|JPY Japanese_Yen 일본_엔|EUR Euro 유로|GBP British_Pound 영국_파운드|CNY Chinese_Yuan 중국_위안화|HKD Hong_Kong_Dollar 홍콩_달러|TWD New_Taiwan_Dollar 신_타이완_달러|AUD Australian_Dollar 호주_달러|CAD Canadian_Dollar 캐나다_달러|CHF Swiss_Franc 스위스_프랑|SGD Singapore_Dollar 싱가포르_달러|NZD New_Zealand_Dollar 뉴질랜드_달러|THB Thai_Baht 태국_밧|VND Vietnamese_Dong 베트남_동|INR Indian_Rupee 인도_루피|IDR Indonesian_Rupiah 인도네시아_루피아|MYR Malaysian_Ringgit 말레이시아_링깃|PHP Philippine_Peso 필리핀_페소',
+      script: 'Latn Latin 로마자|Kore Korean 한국어|Hang Hangul 한글|Hans Simplified_Han 한자_간체|Hant Traditional_Han 한자_번체|Jpan Japanese 일본_문자|Cyrl Cyrillic 키릴_문자|Arab Arabic 아랍_문자',
+    };
+    const displayMaps = {};
     class DisplayNames {
-      constructor(locales, o = {}) { this._type = o.type; }
-      of(code) {
-        const names = { language: { en: 'English', ko: 'Korean', ja: 'Japanese', zh: 'Chinese', de: 'German', fr: 'French', es: 'Spanish' },
-                        region: { US: 'United States', KR: 'South Korea', JP: 'Japan', GB: 'United Kingdom', DE: 'Germany', FR: 'France' },
-                        currency: { USD: 'US Dollar', EUR: 'Euro', KRW: 'South Korean Won', JPY: 'Japanese Yen' } };
-        return (names[this._type] || {})[code] || code;
+      constructor(locales, o) {
+        if (o === null || typeof o !== 'object') throw new TypeError('DisplayNames needs options');
+        if (!['language', 'region', 'script', 'currency', 'calendar', 'dateTimeField'].includes(o.type)) throw new (o.type === undefined ? TypeError : RangeError)('DisplayNames: no such type');
+        this._type = o.type;
+        this._fallback = o.fallback || 'code';
+        this._ko = /^ko\b/i.test(String([].concat(locales ?? [])[0] ?? ''));
       }
+      of(code) {
+        const type = this._type;
+        code = String(code);
+        if (type === 'region' || type === 'currency') code = code.toUpperCase();
+        const names = displayMaps[type] ??= new Map((displayed[type] || '').split('|').filter(Boolean).map((l) => { const [k, en, ko] = l.split(' '); return [k, [en.replaceAll('_', ' '), ko.replaceAll('_', ' ')]]; }));
+        const name = (k) => names.get(k)?.[this._ko ? 1 : 0];
+        let got = name(code);
+        if (!got && type === 'language') {   // (a language as one country has it: "French (Canada)")
+          const [l, r] = code.split('-'), base = name(l);
+          if (base && r && /^[A-Za-z]{2}$/.test(r)) got = this._ko ? base + '(' + new DisplayNames('ko', { type: 'region' }).of(r) + ')' : base + ' (' + new DisplayNames('en', { type: 'region' }).of(r) + ')';
+        }
+        return got ?? (this._fallback === 'none' ? undefined : code);
+      }
+      resolvedOptions() { return { locale: this._ko ? 'ko' : locale, style: 'long', type: this._type, fallback: this._fallback }; }
     }
     // compare and format are getters giving bound functions: they work as callbacks.
     for (const [C, name] of [[Collator, 'compare'], [NumberFormat, 'format'], [DateTimeFormat, 'format']]) {
@@ -4319,6 +4408,73 @@ const char* const kScriptPrelude = R"JS(
 
   const inputNumbers = {};   // what an <input>'s value is as a number, by its type (further on)
 
+  // How long a drawn line is, and where a point along it lies: pages draw a line in by its
+  // stroke-dasharray, as long as itself.
+  if (typeof SVGGeometryElement === 'function' && !SVGGeometryElement.prototype.getTotalLength) {
+    const made = new WeakMap(), num = (e, name) => parseFloat(e.getAttribute(name)) || 0;
+    const asPath = (e) => {
+      const n = (name) => num(e, name);
+      const round = (cx, cy, rx, ry) => rx > 0 && ry > 0 ? `M${cx + rx} ${cy}A${rx} ${ry} 0 0 1 ${cx} ${cy + ry}A${rx} ${ry} 0 0 1 ${cx - rx} ${cy}A${rx} ${ry} 0 0 1 ${cx} ${cy - ry}A${rx} ${ry} 0 0 1 ${cx + rx} ${cy}Z` : '';
+      switch (e.localName) {
+        case 'path': return e.getAttribute('d') ?? '';
+        case 'line': return `M${n('x1')} ${n('y1')}L${n('x2')} ${n('y2')}`;
+        case 'polyline': case 'polygon': { const p = e.getAttribute('points') ?? ''; return p.trim() ? 'M' + p + (e.localName === 'polygon' ? 'Z' : '') : ''; }
+        case 'circle': return round(n('cx'), n('cy'), n('r'), n('r'));
+        case 'ellipse': return round(n('cx'), n('cy'), n('rx'), n('ry'));
+        case 'rect': {
+          const x = n('x'), y = n('y'), w = n('width'), h = n('height');
+          if (!(w > 0 && h > 0)) return '';
+          let rx = e.hasAttribute('rx') ? n('rx') : n('ry'), ry = e.hasAttribute('ry') ? n('ry') : rx;
+          rx = Math.min(rx, w / 2); ry = Math.min(ry, h / 2);
+          if (!(rx > 0 && ry > 0)) return `M${x} ${y}H${x + w}V${y + h}H${x}Z`;
+          const a = (dx, dy) => `a${rx} ${ry} 0 0 1 ${dx} ${dy}`;
+          return `M${x + rx} ${y}H${x + w - rx}${a(rx, ry)}V${y + h - ry}${a(-rx, ry)}H${x + rx}${a(-rx, -ry)}V${y + ry}${a(rx, -ry)}Z`;
+        }
+      }
+      return '';
+    };
+    // Its straight pieces: [x1, y1, x2, y2, how far along it starts].
+    const pieces = (e) => {
+      const d = asPath(e), was = made.get(e);
+      if (was && was.d === d) return was;
+      const flat = e['[[pathPoints]]'](d), out = { d, list: [], length: 0, start: flat.length > 2 ? [flat[1], flat[2]] : [0, 0] };
+      for (let i = 0; i < flat.length;) {
+        const n = flat[i++];
+        for (let k = 1; k < n; k++) {
+          const at = i + 2 * k, [x1, y1, x2, y2] = [flat[at - 2], flat[at - 1], flat[at], flat[at + 1]], len = Math.hypot(x2 - x1, y2 - y1);
+          if (len) out.list.push([x1, y1, x2, y2, out.length]);
+          out.length += len;
+        }
+        i += 2 * n;
+      }
+      made.set(e, out);
+      return out;
+    };
+    const G = SVGGeometryElement.prototype;
+    for (const [name, value] of Object.entries({
+      getTotalLength() { return pieces(this).length; },
+      getPointAtLength(distance) {
+        const { list, length, start } = pieces(this), at = Math.min(Math.max(+distance || 0, 0), length);
+        if (!list.length) return new DOMPoint(...start);
+        let lo = 0, hi = list.length - 1;
+        while (lo < hi) { const m = (lo + hi + 1) >> 1; if (list[m][4] <= at) lo = m; else hi = m - 1; }
+        const [x1, y1, x2, y2, from] = list[lo], len = Math.hypot(x2 - x1, y2 - y1), k = (at - from) / len;
+        return new DOMPoint(x1 + (x2 - x1) * k, y1 + (y2 - y1) * k);
+      },
+    })) Object.defineProperty(G, name, { value, writable: true, enumerable: true, configurable: true });
+  }
+
+  // innerHTML by its newer names, and a node moved within its parent.
+  if (typeof Element === 'function') {
+    const add = (P, name, value) => { if (P && !(name in P)) Object.defineProperty(P, name, { value, writable: true, enumerable: true, configurable: true }); };
+    for (const P of [Element.prototype, typeof ShadowRoot === 'function' ? ShadowRoot.prototype : null]) {
+      add(P, 'getHTML', function getHTML() { return this.innerHTML; });
+      add(P, 'setHTMLUnsafe', function setHTMLUnsafe(html) { this.innerHTML = html; });
+    }
+    for (const P of [Element.prototype, Document.prototype, DocumentFragment.prototype])
+      add(P, 'moveBefore', function moveBefore(node, before) { this.insertBefore(node, before ?? null); });
+  }
+
   // Constraint validation: validity, setCustomValidity, checkValidity, for the form
   // controls, and ElementInternals for form-associated custom elements.
   if (typeof Element === 'function' && typeof HTMLInputElement === 'function' && !HTMLInputElement.prototype.setCustomValidity) {
@@ -4401,7 +4557,10 @@ const char* const kScriptPrelude = R"JS(
       const C = global[name];
       if (typeof C !== 'function') continue;
       const P = C.prototype;
-      P.setCustomValidity = function setCustomValidity(msg) { custom.set(this, String(msg)); };
+      P.setCustomValidity = function setCustomValidity(msg) {
+        custom.set(this, String(msg));
+        this['[[refused]]']?.(String(msg) !== '');   // (for :invalid)
+      };
       Object.defineProperty(P, 'validity', { get() { return new ValidityState(flagsOf(this)); }, configurable: true, enumerable: true });
       Object.defineProperty(P, 'validationMessage', { get() { return barred(this) ? '' : message(this, flagsOf(this)); }, configurable: true, enumerable: true });
       Object.defineProperty(P, 'willValidate', { get() { return !barred(this); }, configurable: true, enumerable: true });
@@ -4486,12 +4645,11 @@ const char* const kScriptPrelude = R"JS(
     def(O, 'form', function () { const s = ownerSelect(this); return s ? s.form : null; });
     def(O, 'selected', function () {
       const s = ownerSelect(this);
-      return s ? s.selectedIndex === this.index : this.hasAttribute('selected');
+      return s ? s['[[chosen]]'](this) : this.hasAttribute('selected');
     }, function (v) {
       const s = ownerSelect(this);
       if (!s) { this.defaultSelected = v; return; }
-      if (v) s.selectedIndex = this.index;
-      else if (s.selectedIndex === this.index) s.selectedIndex = -1;
+      s['[[chosen]]'](this, !!v);
     });
     def(S, 'length', function () { return optionsOf(this).length; }, function (v) { this.options.length = v; });
     def(S, 'selectedOptions', function () { return Array.prototype.filter.call(optionsOf(this), o => o.selected); });
@@ -4501,6 +4659,7 @@ const char* const kScriptPrelude = R"JS(
     };
     // (The chosen one stays so where others come or go before it.)
     const keeping = (select, change) => {
+      if (select.multiple) { change(); return; }   // (each stays as it was)
       const chosen = optionsOf(select)[select.selectedIndex];
       change();
       const at = chosen ? optionsOf(select).indexOf(chosen) : -1;
@@ -4511,7 +4670,7 @@ const char* const kScriptPrelude = R"JS(
       if (typeof before === 'number') ref = optionsOf(this)[before] || null;
       else if (before != null) ref = before;
       keeping(this, () => { if (ref) ref.parentNode.insertBefore(element, ref); else this.appendChild(element); });
-      if (element.localName === 'option' && element.hasAttribute('selected')) this.selectedIndex = element.index;
+      if (element.localName === 'option' && element.hasAttribute('selected')) element.selected = true;
     };
     const removeNode = Element.prototype.remove;
     S.remove = function (index) {
@@ -4557,7 +4716,7 @@ const char* const kScriptPrelude = R"JS(
         for (let i = now.length; i < +k && i < 100000; ++i) select.appendChild(document.createElement('option'));
         select.appendChild(v);
       }
-      if (v.hasAttribute('selected')) select.selectedIndex = v.index;
+      if (v.hasAttribute('selected')) v.selected = true;
     };
     def(S, 'options', function () {
       const select = this, l = liveNamed(select, 'options', () => optionsOf(select),

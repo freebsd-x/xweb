@@ -3921,7 +3921,8 @@ private:
                 const std::string* media = n->attr("media");
                 if (!media || css::mediaMatches(*mediaTokens(*media), out_.media_)) {
                     // (Its one text node's, as it is, when it has one: not copied.)
-                    if (n->children.size() == 1 && n->children[0]->type == NodeType::Text) addSheet(n->children[0]->data, Origin::Author, 0, {}, n);
+                    if (n->own_rules) {}   // (all in adopted_css)
+                    else if (n->children.size() == 1 && n->children[0]->type == NodeType::Text) addSheet(n->children[0]->data, Origin::Author, 0, {}, n);
                     else addSheet(n->textContent(), Origin::Author, 0, {}, n);
                     // Rules a script put in its sheet (CSS-in-JS libraries do it this way).
                     for (const auto& css : n->adopted_css) addSheet(css, Origin::Author);
@@ -3932,7 +3933,7 @@ private:
                 if (rel && href && hasWord(lower(*rel), "stylesheet") && !hasWord(lower(*rel), "alternate")) {
                     const std::string* media = n->attr("media");
                     if (!media || css::mediaMatches(*mediaTokens(*media), out_.media_)) {
-                        addSheet(loader_(*href), Origin::Author, 0, *href);
+                        if (!n->own_rules) addSheet(loader_(*href), Origin::Author, 0, *href);
                         for (const auto& css : n->adopted_css) addSheet(css, Origin::Author, *href);
                     }
                 } else if (rel && href && hasWord(lower(*rel), "preload")) {

@@ -576,6 +576,81 @@ TEST(Interfaces, FormStates) {
     EXPECT_EQ(p.console, "log:abc|dlh|agh|bcdel|g|abcdelh|egh|c| 1\nlog:c c true true\nlog:true false false\n");
 }
 
+// Sorting as people do, dates from one to another, names of countries, lines' lengths, a form's list.
+TEST(Interfaces, SortingRangesAndLines) {
+    Page p(R"(<body><form id=f><fieldset name=fs><input name=a value=1></fieldset><output name=o>7</output><select name=m multiple><option selected>x<option>y<option selected>z</select><input type=image name=i></form>
+        <input id=cv value=x><svg><path id=p d="M0 0H30V40"/><circle id=c r=10 /><rect id=r width=30 height=20 /><polyline id=l points="0,0 3,4"/><path id=e /></svg><div id=d><p>1</p><p>2</p></div><script>
+        const $ = (i) => document.getElementById(i), out = (...a) => console.log(a.map(String).join('|')), by = (l, ...a) => l.sort(new Intl.Collator(...a).compare).join(' ');
+        out(['resume', 'résumé', 'Resume', 'zebra', 'Äpfel', 'Apfel', 're\u0301sume\u0301'].sort((a, b) => a.localeCompare(b)).map((x) => x.normalize()).join(' '));
+        out(by(['b', '가', 'a', '나', 'A', '3', '家'], 'ko'), ['b', '가', 'a'].sort((a, b) => a.localeCompare(b, 'ko')).join(''), by(['b', '가', 'a'], 'en'));
+        out(by(['a10b', 'a2', 'a010a', 'a1'], undefined, { numeric: true }), new Intl.Collator('en', { sensitivity: 'base' }).compare('é', 'E'), new Intl.Collator('en', { sensitivity: 'accent' }).compare('é', 'E'),
+            new Intl.Collator('en', { sensitivity: 'case' }).compare('é', 'e'), 'a'.localeCompare('B', undefined, { sensitivity: 'base' }));
+        const d = (m, day, h = 0) => new Date(Date.UTC(2026, m, day, h)), F = (l, o) => new Intl.DateTimeFormat(l, { timeZone: 'UTC', ...o }), md = { month: 'short', day: 'numeric', year: 'numeric' };
+        out(F('en', md).formatRange(d(0, 3), d(0, 7)), F('en', md).formatRange(d(0, 3), d(1, 2)), F('en', md).formatRange(d(0, 3), d(12, 2)), F('en', md).formatRange(d(0, 3), d(0, 3, 5)), F('en').formatRange(d(0, 3), d(0, 7)));
+        out(F('en', { hour: 'numeric', minute: '2-digit' }).formatRange(d(0, 3, 13), d(0, 3, 15)), F('en', { hour: 'numeric', minute: '2-digit' }).formatRange(d(0, 3, 10), d(0, 3, 15)), F('ko', { year: 'numeric', month: 'long', day: 'numeric' }).formatRange(d(0, 3), d(0, 7)));
+        out(new Intl.NumberFormat('en', { style: 'currency', currency: 'USD' }).formatRange(3, 5), new Intl.NumberFormat('en').formatRange(3, 5), new Intl.NumberFormat('ko').formatRange(3, 5));
+        const N = (l, type) => new Intl.DisplayNames(l, { type }); out(N('ko', 'region').of('KR'), N('en', 'region').of('kr'), N('ko', 'language').of('en-CA'), N(['ko-KR'], 'currency').of('USD'), N('en', 'region').of('XX'));
+        out($('p').getTotalLength(), $('p').getPointAtLength(35).y, $('p').getPointAtLength(999).y, Math.abs($('c').getTotalLength() - 20 * Math.PI) < 0.1, $('r').getTotalLength(), $('l').getTotalLength(), $('e').getTotalLength());
+        out([...$('f').elements].map((e) => e.localName).join(), $('f').length, [...new FormData($('f'))].join(' '), $('f').checkValidity());
+        $('cv').setCustomValidity('no'); const a = $('cv').matches(':invalid'); $('cv').setCustomValidity(''); out(a, $('cv').matches(':invalid'), document.querySelectorAll('input:invalid').length);
+        try { localStorage.setItem('big', 'x'.repeat(6 << 20)); } catch (e) { out(e.name, e.code, e instanceof DOMException); }
+        $('d').moveBefore($('d').children[1], $('d').children[0]); out($('d').getHTML()); $('d').setHTMLUnsafe('<b>q</b>'); out($('d').innerHTML);
+    </script></body>)");
+    EXPECT_EQ(p.console,
+              "log:Apfel Äpfel resume Resume résumé résumé zebra\n"
+              "log:3 가 나 家 a A b|가ab|a b 가\n"
+              "log:a1 a2 a010a a10b|0|1|0|-1\n"
+              "log:Jan 3 – 7, 2026|Jan 3 – Feb 2, 2026|Jan 3, 2026 – Jan 2, 2027|Jan 3, 2026|1/3/2026 – 1/7/2026\n"
+              "log:1:00 – 3:00 PM|10:00 AM – 3:00 PM|2026년 1월 3일~7일\n"
+              "log:$3.00 – $5.00|3–5|3~5\n"
+              "log:대한민국|South Korea|영어(캐나다)|미국 달러|XX\n"
+              "log:70|5|40|true|100|5|0\n"
+              "log:fieldset,input,output,select|4|a,1 m,x m,z|true\n"
+              "log:true|false|0\n"
+              "log:QuotaExceededError|22|true\n"
+              "log:<p>2</p><p>1</p>\n"
+              "log:<b>q</b>\n");
+}
+
+// A <style>'s own rules and those a script puts in are one list; what's written to a rule is in the sheet.
+TEST(Script, RulesChangedThroughTheirSheet) {
+    Page p(R"(<head><style id=s>a { color: red } @media (min-width: 1px) { b { color: blue } i{} } u{}</style></head><body><script>
+        const el = document.getElementById('s'), s = el.sheet, out = (...a) => console.log(a.map(String).join('|')), all = (x) => [...x.cssRules].map((r) => r.cssText.replace(/\s+/g, ' ')).join(' ');
+        const u = s.cssRules[2];
+        out(s.insertRule('p{}', s.cssRules.length), s.cssRules.length, s.cssRules[2] === u, s.insertRule('q{}'), s.cssRules[0].cssText, el.textContent.startsWith('a {'));
+        s.deleteRule(0); out(all(s));
+        const a = s.cssRules[0], m = s.cssRules[1];
+        a.style.color = 'green'; a.style.setProperty('margin-top', '2px'); out(a.cssText, s.cssRules[0] === a, a.style.color, a.parentStyleSheet === s, a.parentRule);
+        a.selectorText = '.z'; out(a.selectorText, a.cssText);
+        m.cssRules[0].style.color = 'black'; m.deleteRule(1); m.insertRule('em{}', 1); out(m.cssText, m.cssRules[0].parentRule === m, m.cssRules[0].parentStyleSheet === s);
+        try { s.deleteRule(9); } catch (e) { out(e.name, e.code, s.cssRules.length); }
+        el.textContent = 'b{}'; a.style.color = 'red'; out(all(s));
+        const c = new CSSStyleSheet(); c.replaceSync('x{} y{}'); c.insertRule('w{}'); c.deleteRule(1); c.cssRules[1].style.top = '1px'; out(all(c));
+    </script></body>)");
+    EXPECT_EQ(p.console,
+              "log:3|4|true|0|q{}|true\n"
+              "log:a { color: red } @media (min-width: 1px) { b { color: blue } i{} } u{} p{}\n"
+              "log:a { color: green; margin-top: 2px; }|true|green|true|null\n"
+              "log:.z|.z { color: green; margin-top: 2px; }\n"
+              "log:@media (min-width: 1px) { b { color: black; } em{} }|true|true\n"
+              "log:IndexSizeError|1|4\n"
+              "log:b{}\n"
+              "log:w{} y { top: 1px; }\n");
+    EXPECT_FALSE(p.byId("s")->own_rules);
+}
+
+// A list that takes several: each its own, for scripts, and for what's sent.
+TEST(Interfaces, ListsThatTakeSeveral) {
+    Page p(R"(<body><form id=f><select id=s name=m multiple><option selected>a<option>b<option selected>c<option selected disabled>d</select></form><script>
+        const s = document.getElementById('s'), o = s.options, on = () => [...s.selectedOptions].map((x) => x.text).join(''), sent = () => new FormData(document.getElementById('f')).getAll('m').join('');
+        console.log(on(), s.selectedIndex, s.value, sent());
+        o[1].selected = true; o[0].selected = false; console.log(on(), s.selectedIndex, sent());
+        o[0].remove(); s.add(new Option('e', 'e', false, true)); console.log(on(), s.value, o.length);
+        s.selectedIndex = 1; console.log(on()); s.selectedIndex = -1; console.log(on() === '', s.selectedIndex, sent() === '');
+    </script></body>)");
+    EXPECT_EQ(p.console, "log:acd 0 a ac\nlog:bcd 1 bc\nlog:bcde b 4\nlog:c\nlog:true -1 true\n");
+}
+
 // localStorage kept by the browser: read once, when first asked for; what's changed sent as the task ends.
 TEST(Interfaces, StorageKeptBetweenRuns) {
     using Host = PageScript::Host;
@@ -1495,9 +1570,9 @@ TEST(Script, StyleSheetsOfElements) {
         log(sheet.insertRule('.a{color:red}', 0), sheet.insertRule('.b{color:blue}', 1), sheet.cssRules.length, sheet.cssRules[1].cssText);
         sheet.deleteRule(0);
         log(sheet.cssRules.length, sheet.cssRules[0].cssText);
-        try { sheet.insertRule('.c{}', 5); } catch (e) { log(e.message); }
+        try { sheet.insertRule('.c{}', 5); } catch (e) { log(e.name); }
         </script>)");
-    EXPECT_EQ(p.console, "log:true 1 true true\nlog:0 1 2 .b{color:blue}\nlog:1 .b{color:blue}\nlog:IndexSizeError: no such rule index\n");
+    EXPECT_EQ(p.console, "log:true 1 true true\nlog:0 1 2 .b{color:blue}\nlog:1 .b{color:blue}\nlog:IndexSizeError\n");
     ASSERT_EQ(p.byId("s")->adopted_css.size(), 1u);
 }
 

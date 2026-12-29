@@ -13,6 +13,7 @@
 
 #include "coroutine.h"
 #include "internal.h"
+#include "normalize.h"
 #include "xweb/js.h"
 
 namespace fbx::xweb::js {
@@ -701,7 +702,13 @@ std::u16string toCase(const std::u16string& s, bool upper) {
 // characters count for nothing. Anything past ASCII comes after it, by its lower case's
 // number (Hangul's own order). In place, a character at a time: a page may sort the names of
 // all its properties by this (11st.co.kr's `ohash`, for each redrawing of its sale).
-int collate(std::u16string_view a, std::u16string_view b) {
+// An accent counts after the letters, and a capital after that: resume, Resume, résumé.
+struct Collation {
+    bool hangul_first = false;   // Korean: Hangul, then Han, before the Latin letters
+    bool numeric = false;        // item9 before item10
+    bool accents = true, cases = true;
+};
+int collate(std::u16string_view a, std::u16string_view b, const Collation& how = {}) {
     struct Order {
         uint8_t of[128] = {};   // 0: counts for nothing
         Order() {
@@ -711,22 +718,48 @@ int collate(std::u16string_view a, std::u16string_view b) {
         }
     };
     static const Order order;
+    // Letters with their accents apart: put together first, so both sides are the same way.
+    std::u16string one_a, one_b;
+    if (std::ranges::any_of(a, norm::isMark)) a = one_a = norm::normalize(a, true, false);
+    if (std::ranges::any_of(b, norm::isMark)) b = one_b = norm::normalize(b, true, false);
     const auto lower = [](char16_t c) {
         if (c >= 0x2E80 && c < 0xFB00) return c;   // (no case: Hangul, Han, kana)
         const std::u16string l = toCase(std::u16string(1, c), false);
         return l.size() == 1 ? l[0] : c;
     };
-    const auto rank = [&](char16_t c) -> uint32_t { return c < 128 ? order.of[c] : 0x100u + lower(c); };
-    int by_case = 0;
+    const auto rank = [&](char16_t c) -> uint32_t {
+        if (c < 128) return std::isalpha(c) ? 0x20000u + order.of[c] : order.of[c];
+        if (how.hangul_first && c >= 0xAC00 && c < 0xD7A4) return 0x8000u + (c - 0xAC00u);
+        if (how.hangul_first && c >= 0x4E00 && c < 0xA000) return 0x10000u + c;
+        return 0x30000u + lower(c);
+    };
+    const auto digit = [](char16_t c) { return c >= u'0' && c <= u'9'; };
+    const auto nothing = [&](char16_t c) { return c < 128 ? order.of[c] == 0 : norm::isMark(c); };
+    int by_accent = 0, by_case = 0;
     for (size_t i = 0, j = 0;; ++i, ++j) {
-        while (i < a.size() && a[i] < 128 && order.of[a[i]] == 0) ++i;
-        while (j < b.size() && b[j] < 128 && order.of[b[j]] == 0) ++j;
-        if (i >= a.size() || j >= b.size()) return i < a.size() ? 1 : j < b.size() ? -1 : by_case;
-        const char16_t x = a[i], y = b[j];
-        if (x == y) continue;
+        while (i < a.size() && nothing(a[i])) ++i;
+        while (j < b.size() && nothing(b[j])) ++j;
+        if (i >= a.size() || j >= b.size()) return i < a.size() ? 1 : j < b.size() ? -1 : by_accent ? by_accent : by_case;
+        if (how.numeric && digit(a[i]) && digit(b[j])) {
+            const auto number = [&digit](std::u16string_view s, size_t& at) {
+                while (at + 1 < s.size() && s[at] == u'0' && digit(s[at + 1])) ++at;
+                const size_t start = at;
+                while (at < s.size() && digit(s[at])) ++at;
+                return s.substr(start, at - start);
+            };
+            const std::u16string_view m = number(a, i), n = number(b, j);
+            if (m.size() != n.size()) return m.size() < n.size() ? -1 : 1;
+            if (const int c = m.compare(n)) return c < 0 ? -1 : 1;
+            --i, --j;   // (on to what follows)
+            continue;
+        }
+        if (a[i] == b[j]) continue;
+        const auto [x, over_x] = norm::plain(a[i]);
+        const auto [y, over_y] = norm::plain(b[j]);
         const uint32_t rx = rank(x), ry = rank(y);
         if (rx != ry) return rx < ry ? -1 : 1;
-        if (by_case == 0) by_case = x < 128 ? (x > y ? -1 : 1) : lower(x) == x ? -1 : 1;
+        if (how.accents && by_accent == 0 && over_x != over_y) by_accent = over_x < over_y ? -1 : 1;
+        if (how.cases && by_case == 0 && x != y) by_case = x < 128 ? (x > y ? -1 : 1) : lower(x) == x ? -1 : 1;
     }
 }
 
@@ -2370,7 +2403,14 @@ void Runtime::installBuiltins() {
     });
     method(string_prototype, u"localeCompare", 1, [thisString](Runtime& rt, const Value& t, Args a) {
         const JSString s = thisString(rt, t), o = rt.toString(arg(a, 0));
-        if (!arg(a, 2).isUndefined()) {   // (numeric, sensitivity...: Intl.Collator's, script_prelude.cc)
+        Collation how;
+        if (arg(a, 1).isString()) how.hangul_first = arg(a, 1).asString().starts_with(u"ko");
+        if (arg(a, 2).isString() && arg(a, 2).asString().starts_with(u"\1")) {   // (Intl.Collator itself, saying how)
+            const std::u16string_view say = arg(a, 2).asString();
+            how.numeric = say.find(u'n') != say.npos;
+            how.accents = say.find(u'a') != say.npos;
+            how.cases = say.find(u'c') != say.npos;
+        } else if (!arg(a, 2).isUndefined()) {   // (numeric, sensitivity...: Intl.Collator's, script_prelude.cc)
             const Value intl = rt.get(Value::object(rt.global()), u"Intl");
             const Value collator = intl.isObject() ? rt.get(intl, u"Collator") : Value::undefined();
             if (collator.isObject()) {
@@ -2378,52 +2418,16 @@ void Runtime::installBuiltins() {
                 return rt.call(rt.get(rt.construct(collator, options), u"compare"), Value::undefined(), sides);
             }
         }
-        return Value::number(collate(*s, *o));
+        return Value::number(collate(*s, *o, how));
     });
-    // The four forms, for Hangul by its algorithm (Unicode 3.12): a syllable decomposed
-    // into its jamo, and jamo composed back. Other text is left as it is (no tables yet).
-    // daangn.com's search took its jamo ranges from [..."\uAC01\uD7A3".normalize("NFD")],
-    // and the module stopped on the missing ones.
+    // The four forms (normalize.h). daangn.com's search took its jamo ranges from
+    // [..."\uAC01\uD7A3".normalize("NFD")], and the module stopped on the missing ones.
     method(string_prototype, u"normalize", 0, [thisString](Runtime& rt, const Value& t, Args a) {
         const JSString s_ref = thisString(rt, t);
         const std::u16string form = arg(a, 0).isUndefined() ? u"NFC" : *rt.toString(arg(a, 0));
         if (form != u"NFC" && form != u"NFD" && form != u"NFKC" && form != u"NFKD")
             rt.throwError("RangeError", "the normalization form must be NFC, NFD, NFKC or NFKD");
-        const std::u16string& s = *s_ref;
-        constexpr char16_t kS = 0xAC00, kL = 0x1100, kV = 0x1161, kT = 0x11A7;
-        constexpr int kLCount = 19, kVCount = 21, kTCount = 28, kNCount = kVCount * kTCount, kSCount = kLCount * kNCount;
-        const bool has_hangul = std::any_of(s.begin(), s.end(), [](char16_t c) { return (c >= 0x1100 && c <= 0x11FF) || (c >= kS && c < kS + kSCount); });
-        if (!has_hangul) return Value::string(s_ref);
-        std::u16string d;
-        d.reserve(s.size() * 3);
-        for (const char16_t c : s) {
-            if (c >= kS && c < kS + kSCount) {
-                const int i = c - kS;
-                d += static_cast<char16_t>(kL + i / kNCount);
-                d += static_cast<char16_t>(kV + (i % kNCount) / kTCount);
-                if (i % kTCount) d += static_cast<char16_t>(kT + i % kTCount);
-            } else {
-                d += c;
-            }
-        }
-        if (form == u"NFD" || form == u"NFKD") return Value::string(std::move(d));
-        std::u16string out;
-        out.reserve(d.size());
-        for (const char16_t c : d) {
-            if (!out.empty()) {
-                const char16_t last = out.back();
-                if (last >= kL && last < kL + kLCount && c >= kV && c < kV + kVCount) {
-                    out.back() = static_cast<char16_t>(kS + ((last - kL) * kVCount + (c - kV)) * kTCount);
-                    continue;
-                }
-                if (last >= kS && last < kS + kSCount && (last - kS) % kTCount == 0 && c > kT && c < kT + kTCount) {
-                    out.back() = static_cast<char16_t>(last + (c - kT));
-                    continue;
-                }
-            }
-            out += c;
-        }
-        return Value::string(std::move(out));
+        return Value::string(norm::normalize(*s_ref, form == u"NFC" || form == u"NFKC", form.size() == 4));
     });
     put(string_prototype, PropertyKey(sym_iterator), Value::object(newFunction(u"[Symbol.iterator]", 0, [thisString](Runtime& rt, const Value& t, Args) {
         Object* it = rt.allocate<Object>(rt.array_iterator_prototype, ObjectClass::Iterator);

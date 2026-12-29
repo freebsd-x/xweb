@@ -5,6 +5,7 @@
 #include <unistd.h>
 #include <cstdio>
 #include "xweb/focus.h"
+#include "xweb/paint.h"
 #include "xweb/picture.h"
 #include "xweb/script.h"
 #include "xweb/xml_parser.h"
@@ -1085,10 +1086,49 @@ void PageScript::Impl::installElement() {
         while (!todo.empty()) {
             Node* n = todo.back();
             todo.pop_back();
-            if (controlKind(n) != ControlKind::None && formOwner(n) == f) out.push_back(n);
+            const bool listed = (controlKind(n) != ControlKind::None && !(controlKind(n) == ControlKind::Image && n->isHtml("input"))) ||
+                                n->isHtml("fieldset") || n->isHtml("output") || n->isHtml("object");
+            if (listed && n != f && formOwner(n) == f) out.push_back(n);
             todo.insert(todo.end(), n->children.rbegin(), n->children.rend());
         }
         return self->list(out);
+    });
+    // For the prelude: what a script said by setCustomValidity (:invalid asks), and a path's
+    // points, its curves as short lines: how many, then each x and y, a contour at a time.
+    // An option's select, and it: whether it's chosen; with a third, choosing it or not.
+    method(p, u"[[chosen]]", 2, [self](Runtime& rt, const Value& t, Args a) {
+        Node* select = self->thisElement(t);
+        const Node* option = self->thisElement(arg(a, 0));
+        if (!self->host.forms) return Value::boolean(option->attr("selected") != nullptr);
+        if (a.size() < 2) return Value::boolean(self->host.forms->chosen(select, option));
+        self->host.forms->choose(select, option, rt.toBoolean(arg(a, 1)));
+        if (self->inDocument(select)) self->dirty.attribute(select);
+        else self->changedOutside(select);
+        return Value::undefined();
+    });
+    method(p, u"[[refused]]", 1, [self](Runtime& rt, const Value& t, Args a) {
+        const Node* n = self->thisElement(t);
+        if (!self->host.forms) return Value::undefined();
+        if (rt.toBoolean(arg(a, 0))) self->host.forms->refused.insert(n);
+        else self->host.forms->refused.erase(n);
+        self->dirty = true;
+        return Value::undefined();
+    });
+    method(p, u"[[pathPoints]]", 1, [](Runtime& rt, const Value&, Args a) {
+        constexpr float kFine = 8;   // (its curves cut finer than for drawing)
+        std::vector<Value> out;
+        for (const auto& [points, closed] : parsePathData(js::utf8(rt.toStringValue(arg(a, 0))), kFine)) {
+            if (points.empty()) continue;
+            const bool back = closed && (points.front().x != points.back().x || points.front().y != points.back().y);
+            out.push_back(Value::number(static_cast<double>(points.size() + (back ? 1 : 0))));
+            const auto put = [&out](const Point& p) {
+                out.push_back(Value::number(p.x));
+                out.push_back(Value::number(p.y));
+            };
+            for (const Point& p : points) put(p);
+            if (back) put(points.front());
+        }
+        return Value::object(rt.newArray(std::move(out)));
     });
     method(p, u"submit", 0, [self](Runtime&, const Value& t, Args) {
         if (self->host.submit) self->host.submit(self->thisElement(t));
