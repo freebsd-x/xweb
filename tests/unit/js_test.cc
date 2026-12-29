@@ -303,13 +303,45 @@ TEST(Js, RegExpErrorsAndLimits) {
     EXPECT_EQ(run("var a = ['x']; a.foo = 1; a.index = 2; [a.foo, a.index, a.length].join()"), "1,2,1");
 }
 
+// The v flag's sets, one name in several alternatives, and flags for a part: each used to
+// be a syntax error, and with it the page's whole script.
+TEST(Js, RegExpSets) {
+    const auto all = [](const std::string& re, const std::string& text) { return run("('" + text + "'.match(" + re + ") || ['none']).join()"); };
+    EXPECT_EQ(all(R"(/[\p{L}--[a-z]]/gv)", "aBcD1"), "B,D");
+    EXPECT_EQ(all(R"(/[\w&&\d]+/gv)", "ab12c3"), "12,3");
+    EXPECT_EQ(all(R"(/[[a-z]--[aeiou]--y]+/gv)", "syzygy tea"), "s,z,g,t");
+    EXPECT_EQ(all(R"(/[[a-c][x-z]5]+/gv)", "abmyz5"), "ab,yz5");
+    EXPECT_EQ(all(R"(/[^\d[a-c]]+/gv)", "a1xyzb"), "xyz");
+    EXPECT_EQ(all(R"(/[^[a-z]--[b]]+/gv)", "abc"), "b");
+    EXPECT_EQ(all(R"(/[\q{abc|d|ab}x]/gv)", "abcabdx"), "abc,ab,d,x");
+    EXPECT_EQ(all(R"(/[\q{abc|d}--\q{abc}]/gv)", "abcd"), "d");
+    EXPECT_EQ(all(R"(/(?<=[\w--\d])\d/gv)", "a1 22b3"), "1,3");
+    EXPECT_EQ(all(R"(/[[a-z]--[k]]+/giv)", "AKb"), "A,b");
+    EXPECT_EQ(all(R"(/[]|[^]/gv)", "ab"), "a,b");
+    EXPECT_EQ(run(R"(['[a--b&&c]', '[a&&&b]', '[(]', '[a||b]', '[^\\q{ab}]', '[a-z--b]', '[a'].map((p) => { try { new RegExp(p, 'v'); return p; } catch (e) { return e.name[0]; } }).join())"), "S,S,S,S,S,S,S");
+    const std::string family = "👨‍👩‍👧", korea = "🇰🇷";
+    EXPECT_EQ(all(R"(/\p{RGI_Emoji}/gv)", "a" + family + korea + "1"), family + "," + korea);
+    EXPECT_EQ(all(R"(/[\p{RGI_Emoji}a]/gv)", "a" + family + korea + "1"), "a," + family + "," + korea);
+    EXPECT_EQ(all(R"(/\p{RI}{2}/gu)", "x" + korea), korea);
+}
+
+TEST(Js, RegExpNamesAndPartFlags) {
+    EXPECT_EQ(run(R"(['2024-05', '05/2024'].map((s) => { const g = /(?<y>\d{4})-(?<m>\d\d)|(?<m>\d\d)\/(?<y>\d{4})/.exec(s).groups; return Object.keys(g) + g.y + g.m; }).join(' '))"), "y,m202405 y,m202405");
+    EXPECT_EQ(run(R"([/(?:(?<q>')|(?<q>"))x\k<q>/.test('"x"'), /(?:(?<q>')|(?<q>"))x\k<q>/.test('"x\'')].join())"), "true,false");
+    EXPECT_EQ(run(R"('05/2024'.replace(/(?<y>\d{4})-|(?<m>\d\d)\/(?<y>\d{4})/, '$<y>.$<m>'))"), "2024.05");
+    EXPECT_EQ(run(R"(['(?<a>x)(?<a>y)', '(?<a>(?<a>y))', '(?:(?<a>x)|y)(?<a>z)', '(?<a>x)(?:y|(?<a>z))', '(?ii:a)', '(?i-i:a)', '(?-:a)', '(?g:a)'].map((p) => { try { new RegExp(p); return p; } catch (e) { return e.name[0]; } }).join())"),
+              "S,S,S,S,S,S,S,S");
+    EXPECT_EQ(run(R"([/(?i:a)b/.test('Ab'), /(?i:a)b/.test('AB'), /(?-i:a)b/i.test('aB'), /(?-i:a)b/i.test('AB'), /(?s:.)/.test('\n'), /(?m:^b)/.test('a\nb'), /(?i:x)/.exec('aX').index, /(?m:^)b/.exec('a\nb').index].join())"),
+              "true,false,true,false,true,true,1,2");
+}
+
 TEST(Js, RegExpFuzz) {
     // Mangled patterns compile or throw a SyntaxError, and every one runs to an answer.
     const std::string corpus[] = {
         "(?<y>\\d{4})-(?<m>\\d\\d)", "^(?:a|b)*?c$", "(?<=\\$)\\d+(?!%)", "[\\w-.]+@[^\\s]{2,}", "(a*)*b\\1\\k<n>(?<n>x)",
-        "\\p{Lu}\\P{N}[\\u{1F600}-\\u{1F64F}]", "a{2,3}?b+?c*?[^]$", "\\cJ\\x41\\u0042\\101\\0[\\b]",
+        "\\p{Lu}\\P{N}[\\u{1F600}-\\u{1F64F}]", "a{2,3}?b+?c*?[^]$", "[[a-z]--[k]&&\\d\\q{ab|c}]+(?<=[^\\w--x])", "(?i:a)(?:(?<n>b)|(?<n>c))\\k<n>\\p{RGI_Emoji}", "\\cJ\\x41\\u0042\\101\\0[\\b]",
     };
-    const char* flags[] = {"", "g", "i", "u", "giu", "msy", "dv"};
+    const char* flags[] = {"", "g", "i", "u", "giu", "msy", "dv", "v", "iv"};
     std::mt19937 rng(61);
     for (int round = 0; round < 3000; ++round) {
         std::string p = corpus[rng() % std::size(corpus)];

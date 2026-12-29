@@ -6,6 +6,9 @@
 #include "regexp.h"
 
 #include <algorithm>
+#include <functional>
+#include <optional>
+#include <utility>
 
 #include "xweb/js.h"
 
@@ -100,7 +103,7 @@ enum class Prop : uint8_t {
     LetterNumber, OtherNumber, Punct, Symbol, MathSymbol, Currency, Separator, SpaceSeparator, LineSeparator, ParaSeparator,
     Other, Control, Format, PrivateUse, WhiteSpace, Alphabetic, Emoji, EmojiPresentation, Pictographic, IdStart, IdContinue,
     Latin, Greek, Cyrillic, Han, Hiragana, Katakana, Hangul, Arabic, Hebrew, Thai, Devanagari, Armenian, Georgian,
-    PatternSyntax, PatternWhiteSpace,
+    PatternSyntax, PatternWhiteSpace, EmojiModifier, EmojiComponent, RegionalIndicator,
 };
 
 // Pattern_Syntax and Pattern_White_Space (fixed for good by Unicode's stability policy).
@@ -272,6 +275,11 @@ bool hasProp(Prop p, char32_t c) {
         case Prop::Devanagari: return (c >= 0x900 && c <= 0x97F && c != 0x964 && c != 0x965) || (c >= 0xA8E0 && c <= 0xA8FF);
         case Prop::Armenian: return (c >= 0x531 && c <= 0x58A) || (c >= 0xFB13 && c <= 0xFB17);
         case Prop::Georgian: return (c >= 0x10A0 && c <= 0x10FF) || (c >= 0x2D00 && c <= 0x2D2D) || (c >= 0x1C90 && c <= 0x1CBF);
+        case Prop::EmojiModifier: return c >= 0x1F3FB && c <= 0x1F3FF;
+        case Prop::RegionalIndicator: return c >= 0x1F1E6 && c <= 0x1F1FF;
+        case Prop::EmojiComponent:
+            return c == '#' || c == '*' || (c >= '0' && c <= '9') || c == 0x200D || c == 0x20E3 || c == 0xFE0F || (c >= 0x1F1E6 && c <= 0x1F1FF) ||
+                   (c >= 0x1F3FB && c <= 0x1F3FF) || (c >= 0x1F9B0 && c <= 0x1F9B3) || (c >= 0xE0020 && c <= 0xE007F);
         case Prop::PatternSyntax: return inTable(c, kPatternSyntax);
         case Prop::PatternWhiteSpace: return inTable(c, kPatternWhiteSpace);
     }
@@ -300,6 +308,8 @@ Prop propNamed(const std::string& key, const std::string& value) {
         {{"Any"}, Prop::Any}, {{"ASCII"}, Prop::Ascii}, {{"ASCII_Hex_Digit", "AHex", "Hex_Digit", "Hex"}, Prop::AsciiHex},
         {{"Alphabetic", "Alpha"}, Prop::Alphabetic}, {{"White_Space", "space"}, Prop::WhiteSpace}, {{"Uppercase", "Upper"}, Prop::Upper},
         {{"Lowercase", "Lower"}, Prop::Lower}, {{"Emoji"}, Prop::Emoji}, {{"Emoji_Presentation", "EPres"}, Prop::EmojiPresentation},
+        {{"Emoji_Modifier", "EMod"}, Prop::EmojiModifier}, {{"Emoji_Component", "EComp"}, Prop::EmojiComponent},
+        {{"Regional_Indicator", "RI"}, Prop::RegionalIndicator},
         {{"Extended_Pictographic", "ExtPict"}, Prop::Pictographic}, {{"ID_Start", "IDS"}, Prop::IdStart},
         {{"ID_Continue", "IDC"}, Prop::IdContinue}, {{"Assigned"}, Prop::Any},
         // (formatjs's ICU message parser reads argument names with [^\p{White_Space}\p{Pattern_Syntax}]:
@@ -390,7 +400,11 @@ struct Inst {
     uint32_t x = 0, y = 0;
     char32_t c = 0;
     uint32_t min = 0, max = 0;
+    uint8_t mods = 0;    // kIgnoreCase and such, as they are at this place
 };
+
+// What (?i:…) turns on and off, for a part of the pattern.
+enum : uint8_t { kIgnoreCase = 1, kMultiline = 2, kDotAll = 4 };
 
 struct Node {
     enum Kind : uint8_t { Empty, Char, Any, Class, Seq, Alt, Group, Look, BackRef, Bol, Eol, WordB, NotWordB, Repeat } kind;
@@ -399,6 +413,7 @@ struct Node {
     bool neg = false, behind = false;
     uint32_t min = 0, max = 0;
     bool greedy = true;
+    uint8_t on = 0, off = 0;   // Group: flags changed inside it
     int first_group = 0, end_group = 0;   // Repeat: the groups inside, to clear each time round
     std::u16string name;       // a named backreference, until resolved
     std::vector<std::unique_ptr<Node>> kids;
@@ -469,15 +484,16 @@ private:
     // How many capturing groups the pattern has, and whether any is named: what
     // \1 and \k mean depends on both, wherever in the pattern they are.
     void prescan() {
-        bool in_class = false;
+        int in_class = 0;   // (how deep: with the v flag there are sets in sets)
         for (size_t i = 0; i < p_.size(); ++i) {
             const char32_t c = p_[i];
             if (c == '\\') {
                 ++i;
             } else if (in_class) {
-                if (c == ']') in_class = false;
+                if (c == ']') --in_class;
+                else if (c == '[' && flags_.unicode_sets) ++in_class;
             } else if (c == '[') {
-                in_class = true;
+                in_class = 1;
             } else if (c == '(') {
                 if (i + 1 < p_.size() && p_[i + 1] == '?') {
                     if (i + 3 < p_.size() && p_[i + 2] == '<' && p_[i + 3] != '=' && p_[i + 3] != '!') {
@@ -495,8 +511,9 @@ private:
         Parser& p;
         explicit Depth(Parser& pp) : p(pp) {
             if (++p.depth_ > kMaxNesting) p.fail("pattern nested too deeply");
+            p.names_before_.push_back(p.taken_.size());
         }
-        ~Depth() { --p.depth_; }
+        ~Depth() { --p.depth_; p.names_before_.pop_back(); }
     };
 
     std::unique_ptr<Node> disjunction() {
@@ -505,7 +522,14 @@ private:
         if (peek() != '|') return first;
         auto alt = std::make_unique<Node>(Node::Alt);
         alt->kids.push_back(std::move(first));
-        while (eat('|')) alt->kids.push_back(alternative());
+        while (eat('|')) {
+            // (A name used in one alternative can be used in another: only one of them matches.)
+            const size_t before = names_before_.back();
+            std::vector<std::u16string> others(taken_.begin() + static_cast<std::ptrdiff_t>(before), taken_.end());
+            taken_.resize(before);
+            alt->kids.push_back(alternative());
+            taken_.insert(taken_.end(), others.begin(), others.end());
+        }
         return alt;
     }
 
@@ -532,7 +556,9 @@ private:
             n->behind = peek(2) == '<';
             n->neg = peek(n->behind ? 3 : 2) == '!';
             i_ += n->behind ? 4 : 3;
+            const bool was = std::exchange(behind_, n->behind);
             n->kids.push_back(disjunction());
+            behind_ = was;
             if (!eat(')')) fail("unterminated group");
             // Annex B: a lookahead may be quantified, outside unicode mode.
             if (!n->behind && !u_) return quantified(std::move(n), groups, groups);
@@ -629,12 +655,24 @@ private:
                         g->index = -1;
                     } else if (eat('<')) {
                         const std::u16string name = groupName();
-                        for (const auto& [n, i] : names)
-                            if (n == name) fail("duplicate capture group name");
+                        if (std::ranges::find(taken_, name) != taken_.end()) fail("duplicate capture group name");
+                        taken_.push_back(name);
                         g->index = ++groups;
                         names.emplace_back(name, g->index);
                     } else {
-                        fail("invalid group");
+                        // (?i:…), (?i-s:…): flags for this part.
+                        const auto mods = [&] {
+                            uint8_t m = 0;
+                            for (;; ++i_) {
+                                const uint8_t b = peek() == 'i' ? kIgnoreCase : peek() == 'm' ? kMultiline : peek() == 's' ? kDotAll : 0;
+                                if (!b) return m;
+                                if (m & b) fail("invalid group");
+                                m |= b;
+                            }
+                        };
+                        g->on = mods();
+                        if (eat('-')) g->off = mods();
+                        if (!(g->on | g->off) || (g->on & g->off) || !eat(':')) fail("invalid group");
                     }
                 } else {
                     g->index = ++groups;
@@ -643,7 +681,7 @@ private:
                 if (!eat(')')) fail("unterminated group");
                 return g;
             }
-            case '[': ++i_; return characterClass();
+            case '[': ++i_; return flags_.unicode_sets ? setNode(setClass()) : characterClass();
             case '\\': return atomEscape();
             case '*': case '+': case '?': fail("nothing to repeat");
             case '{':
@@ -752,6 +790,11 @@ private:
             Class k;
             addEscapeSet(k, c);
             return classNode(std::move(k));
+        }
+        if (c == 'p' && flags_.unicode_sets) {
+            --i_;
+            std::optional<char32_t> none;
+            return setNode(setOperand(none));
         }
         if ((c == 'p' || c == 'P') && u_) {
             ++i_;
@@ -956,11 +999,224 @@ private:
         return classNode(std::move(k));
     }
 
+    // ── Classes with the v flag: sets in sets, A--B, A&&B, and strings in them ──
+
+    // What such a class matches: one character by `one`, or one of `strings`, or what
+    // `sequence` does (\p{RGI_Emoji}: emoji of several characters).
+    struct Set {
+        std::unique_ptr<Node> one, sequence;
+        std::vector<std::u32string> strings;
+    };
+
+    static std::unique_ptr<Node> join(std::unique_ptr<Node> a, std::unique_ptr<Node> b) {
+        if (!a || !b) return a ? std::move(a) : std::move(b);
+        auto alt = std::make_unique<Node>(Node::Alt);
+        alt->kids.push_back(std::move(a));
+        alt->kids.push_back(std::move(b));
+        return alt;
+    }
+
+    // `a`, where `b` matches the same character too (or, with `neg`, doesn't).
+    std::unique_ptr<Node> given(std::unique_ptr<Node> a, std::unique_ptr<Node> b, bool neg) const {
+        auto look = std::make_unique<Node>(Node::Look);
+        look->neg = neg;
+        look->behind = behind_;
+        look->kids.push_back(std::move(b));
+        auto seq = std::make_unique<Node>(Node::Seq);
+        seq->kids.push_back(std::move(look));
+        seq->kids.push_back(std::move(a));
+        if (behind_) std::swap(seq->kids[0], seq->kids[1]);   // (read from its end there)
+        return seq;
+    }
+
+    std::unique_ptr<Node> setNode(Set s) {
+        // The longest first.
+        std::ranges::stable_sort(s.strings, std::greater{}, &std::u32string::size);
+        auto alt = std::make_unique<Node>(Node::Alt);
+        if (s.sequence) alt->kids.push_back(std::move(s.sequence));
+        bool empty = false;
+        for (const auto& text : s.strings) {
+            if (text.empty()) { empty = true; continue; }
+            auto seq = std::make_unique<Node>(Node::Seq);
+            for (const char32_t c : text) seq->kids.push_back(charNode(c));
+            alt->kids.push_back(std::move(seq));
+        }
+        if (s.one) alt->kids.push_back(std::move(s.one));
+        if (empty) alt->kids.push_back(std::make_unique<Node>(Node::Empty));
+        if (alt->kids.empty()) return classNode(Class{});   // (nothing is in it)
+        return alt->kids.size() == 1 ? std::move(alt->kids[0]) : std::move(alt);
+    }
+
+    // Emoji as they're recommended for interchange, near enough: flags, keycaps, those with a
+    // skin colour or joined into one, and those that are pictures by themselves.
+    std::unique_ptr<Node> emojiSequence() {
+        const std::u32string rest = std::exchange(p_,
+            U"(?:\\p{RI}\\p{RI}|[0-9#*]\uFE0F\u20E3|\U0001F3F4[\U000E0030-\U000E007A]+\U000E007F|"
+            U"(?![0-9#*])\\p{Emoji}(?:\\p{EMod}|\uFE0F)?(?:\u200D(?![0-9#*])\\p{Emoji}(?:\\p{EMod}|\uFE0F)?)+|"
+            U"(?![0-9#*])\\p{Emoji}(?:\\p{EMod}|\uFE0F)|\\p{EPres})");
+        const size_t at = std::exchange(i_, 0);
+        auto n = disjunction();
+        p_ = rest;
+        i_ = at;
+        return n;
+    }
+
+    // One character of such a class, escaped or not.
+    char32_t setCharacter() {
+        if (!more()) fail("unterminated character class");
+        const char32_t c = p_[i_];
+        static const std::u32string kDoubled = U"&!#$%*+,.:;<=>?@^`~", kAlone = U"()[]{}/-|", kEscaped = U"&-!#%,:;<=>@`~";
+        if (c != '\\') {
+            if (kAlone.find(c) != std::u32string::npos || (peek(1) == c && kDoubled.find(c) != std::u32string::npos)) fail("invalid set operation in character class");
+            ++i_;
+            return c;
+        }
+        ++i_;
+        if (!more()) fail("\\ at end of pattern");
+        if (kEscaped.find(peek()) != std::u32string::npos) return p_[i_++];
+        return characterEscape(true);
+    }
+
+    // One operand: [a set], \q{strings}, \d or \p{…}, or a character (then `c` is it).
+    Set setOperand(std::optional<char32_t>& c) {
+        c.reset();
+        Set s;
+        if (eat('[')) return setClass();
+        const char32_t e = peek() == '\\' ? peek(1) : 0;
+        if (e == 'q' && peek(2) == '{') {
+            i_ += 3;
+            Class k;
+            std::u32string text;
+            const auto put = [&] {
+                if (text.size() == 1) addRange(k, text[0], text[0]);
+                else if (std::ranges::find(s.strings, text) == s.strings.end()) s.strings.push_back(text);
+                text.clear();
+            };
+            while (!eat('}')) {
+                if (eat('|')) put();
+                else text += setCharacter();
+            }
+            put();
+            if (!k.ranges.empty()) s.one = classNode(std::move(k));
+            return s;
+        }
+        if (e == 'p' && peek(2) == '{') {
+            std::u32string name;
+            for (size_t k = 3; i_ + k < p_.size() && peek(k) != '}'; ++k) name += peek(k);
+            if (name == U"RGI_Emoji") {
+                i_ += 3 + name.size() + 1;
+                s.sequence = emojiSequence();
+                return s;
+            }
+        }
+        if (e && std::u32string_view(U"dDsSwWpP").find(e) != std::u32string_view::npos) {
+            Class k;
+            bool set;
+            classAtom(k, set);
+            s.one = classNode(std::move(k));
+            return s;
+        }
+        c = setCharacter();
+        return s;
+    }
+
+    // After its '['.
+    Set setClass() {
+        Depth d(*this);
+        const bool negated = eat('^');
+        Set all;
+        Class k;   // the characters named one by one, and classes of them
+        const auto take = [&](Set s) {
+            for (auto& t : s.strings)
+                if (std::ranges::find(all.strings, t) == all.strings.end()) all.strings.push_back(std::move(t));
+            all.sequence = join(std::move(all.sequence), std::move(s.sequence));
+            if (s.one && s.one->kind == Node::Class && !classes[static_cast<size_t>(s.one->index)].negated) {
+                const Class& o = classes[static_cast<size_t>(s.one->index)];
+                k.ranges.insert(k.ranges.end(), o.ranges.begin(), o.ranges.end());
+                k.props.insert(k.props.end(), o.props.begin(), o.props.end());
+            } else {
+                all.one = join(std::move(all.one), std::move(s.one));
+            }
+        };
+        const auto operand = [&] {
+            std::optional<char32_t> c;
+            Set s = setOperand(c);
+            if (c) {
+                Class just;
+                addRange(just, *c, *c);
+                s.one = classNode(std::move(just));
+            }
+            return s;
+        };
+        const auto next = [&](char32_t c) { return peek() == c && peek(1) == c; };
+        bool first = true;
+        while (!eat(']')) {
+            if (!more()) fail("unterminated character class");
+            std::optional<char32_t> c;
+            Set s = setOperand(c);
+            if (first && (next('-') || next('&'))) {
+                const char32_t op = peek();
+                if (c) {
+                    addRange(k, *c, *c);
+                    s.one = classNode(std::exchange(k, {}));
+                }
+                while (!eat(']')) {
+                    if (!next(op)) fail("invalid set operation in character class");
+                    i_ += 2;
+                    Set b = operand();
+                    const bool minus = op == '-';
+                    std::erase_if(s.strings, [&](const auto& t) { return (std::ranges::find(b.strings, t) != b.strings.end()) == minus; });
+                    if (!minus && !b.sequence) s.sequence.reset();
+                    if (minus && b.sequence) s.sequence.reset();
+                    if (s.one && b.one) s.one = given(std::move(s.one), std::move(b.one), minus);
+                    else if (!minus) s.one.reset();
+                }
+                take(std::move(s));
+                break;
+            }
+            first = false;
+            if (!c) {
+                take(std::move(s));
+                continue;
+            }
+            char32_t to = *c;
+            if (peek() == '-' && peek(1) != '-') {
+                ++i_;
+                to = setCharacter();
+                if (*c > to) fail("range out of order in character class");
+            }
+            addRange(k, *c, to);
+        }
+        if (!k.ranges.empty() || !k.props.empty()) all.one = join(classNode(std::move(k)), std::move(all.one));
+        if (!negated) return all;
+        if (!all.strings.empty() || all.sequence) fail("negated character class may contain strings");
+        if (all.one && all.one->kind == Node::Class && !classes[static_cast<size_t>(all.one->index)].negated) {
+            classes[static_cast<size_t>(all.one->index)].negated = true;
+            return all;
+        }
+        Class any;
+        any.negated = true;
+        auto each = classNode(std::move(any));
+        all.one = all.one ? given(std::move(each), std::move(all.one), true) : std::move(each);
+        return all;
+    }
+
     void resolve(Node* n) {
         if (n->kind == Node::BackRef && n->index < 0) {
+            // (Of several groups by that name one at most has matched; the others are empty.)
+            std::vector<int> those;
             for (const auto& [name, i] : names)
-                if (name == n->name) n->index = i;
-            if (n->index < 0) fail("invalid named capture referenced");
+                if (name == n->name) those.push_back(i);
+            if (those.empty()) fail("invalid named capture referenced");
+            n->index = those[0];
+            if (those.size() > 1) {
+                n->kind = Node::Seq;
+                for (const int i : those) {
+                    auto ref = std::make_unique<Node>(Node::BackRef);
+                    ref->index = i;
+                    n->kids.push_back(std::move(ref));
+                }
+            }
         }
         for (auto& k : n->kids) resolve(k.get());
     }
@@ -971,6 +1227,9 @@ private:
     size_t i_ = 0;
     size_t depth_ = 0;
     int total_groups_ = 0;
+    bool behind_ = false;                    // in a lookbehind
+    std::vector<std::u16string> taken_;      // group names that can't be used again here
+    std::vector<size_t> names_before_;       // how many there were as each disjunction began
     bool has_named_ = false;
 };
 
@@ -978,7 +1237,9 @@ private:
 
 class Compiler {
 public:
-    Compiler(Program& p, bool icase, bool unicode) : p_(p), icase_(icase), unicode_(unicode) {}
+    Compiler(Program& p, const Flags& f)
+        : p_(p), mods_(static_cast<uint8_t>((f.ignore_case ? kIgnoreCase : 0) | (f.multiline ? kMultiline : 0) | (f.dot_all ? kDotAll : 0))),
+          unicode_(f.unicode || f.unicode_sets) {}
 
     void emit(const Node* n, bool back) {
         if (p_.code.size() > kMaxProgramSize) throw ParseError{"regular expression too large"};
@@ -986,15 +1247,17 @@ public:
             case Node::Empty: return;
             case Node::Char: {
                 Inst in{Op::Char};
-                in.c = icase_ ? canonical(n->c, unicode_) : n->c;
+                in.c = mods_ & kIgnoreCase ? canonical(n->c, unicode_) : n->c;
                 in.back = back;
+                in.mods = mods_;
                 p_.code.push_back(in);
                 return;
             }
-            case Node::Any: p_.code.push_back(Inst{Op::Any, back}); return;
+            case Node::Any: plain(Op::Any, back); return;
             case Node::Class: {
                 Inst in{Op::Class, back};
                 in.x = static_cast<uint32_t>(n->index);
+                in.mods = mods_;
                 p_.code.push_back(in);
                 return;
             }
@@ -1024,7 +1287,9 @@ public:
             }
             case Node::Group: {
                 if (n->index < 0) {
+                    const uint8_t was = std::exchange(mods_, static_cast<uint8_t>((mods_ | n->on) & ~n->off));
                     emit(n->kids[0].get(), back);
+                    mods_ = was;
                     return;
                 }
                 const uint32_t start = 2 * static_cast<uint32_t>(n->index), end = start + 1;
@@ -1046,11 +1311,12 @@ public:
             case Node::BackRef: {
                 Inst in{Op::BackRef, back};
                 in.x = static_cast<uint32_t>(n->index);
+                in.mods = mods_;
                 p_.code.push_back(in);
                 return;
             }
-            case Node::Bol: p_.code.push_back(Inst{Op::Bol}); return;
-            case Node::Eol: p_.code.push_back(Inst{Op::Eol}); return;
+            case Node::Bol: plain(Op::Bol, false); return;
+            case Node::Eol: plain(Op::Eol, false); return;
             case Node::WordB: p_.code.push_back(Inst{Op::WordB}); return;
             case Node::NotWordB: p_.code.push_back(Inst{Op::NotWordB}); return;
             case Node::Repeat: repeat(n, back); return;
@@ -1059,6 +1325,11 @@ public:
 
 private:
     size_t here() const { return p_.code.size(); }
+    void plain(Op op, bool back) {
+        Inst in{op, back};
+        in.mods = mods_;
+        p_.code.push_back(in);
+    }
     void save(uint32_t slot) {
         Inst in{Op::Save};
         in.x = slot;
@@ -1133,7 +1404,8 @@ private:
     }
 
     Program& p_;
-    bool icase_, unicode_;
+    uint8_t mods_;
+    bool unicode_;
 };
 
 // ── Matching ──
@@ -1142,8 +1414,7 @@ class Matcher {
 public:
     Matcher(Runtime& rt, const Program& p, std::u16string_view s, std::vector<int>& caps)
         : rt_(rt), p_(p), code_(p.code.data()), s_(s), len_(static_cast<int>(s.size())), caps_(caps),
-          u_(p.flags.unicode || p.flags.unicode_sets), icase_(p.flags.ignore_case), multiline_(p.flags.multiline),
-          dot_all_(p.flags.dot_all) {
+          u_(p.flags.unicode || p.flags.unicode_sets) {
         regs_.assign(p.regs, -1);
     }
 
@@ -1172,10 +1443,10 @@ public:
                     ++pc;
                     continue;
                 case Op::Bol:
-                    if (pos == 0 || (multiline_ && isLineTerm(s_[pos - 1]))) { ++pc; continue; }
+                    if (pos == 0 || ((in.mods & kMultiline) && isLineTerm(s_[pos - 1]))) { ++pc; continue; }
                     goto fail;
                 case Op::Eol:
-                    if (pos == len_ || (multiline_ && isLineTerm(s_[pos]))) { ++pc; continue; }
+                    if (pos == len_ || ((in.mods & kMultiline) && isLineTerm(s_[pos]))) { ++pc; continue; }
                     goto fail;
                 case Op::WordB:
                 case Op::NotWordB: {
@@ -1192,7 +1463,7 @@ public:
                     bool same = true;
                     for (int k = 0; k < n && same; ++k) {
                         const char32_t x = s_[from + k], y = s_[at + k];
-                        same = x == y || (icase_ && canonical(x, u_) == canonical(y, u_));
+                        same = x == y || ((in.mods & kIgnoreCase) && canonical(x, u_) == canonical(y, u_));
                     }
                     if (!same) goto fail;
                     pos = in.back ? at : at + n;
@@ -1350,12 +1621,12 @@ private:
 
     bool test(const Inst& in, char32_t c) const {
         switch (in.op) {
-            case Op::Char: return c == in.c || (icase_ && canonical(c, u_) == in.c);
-            case Op::Any: return dot_all_ || !isLineTerm(c);
+            case Op::Char: return c == in.c || ((in.mods & kIgnoreCase) && canonical(c, u_) == in.c);
+            case Op::Any: return (in.mods & kDotAll) || !isLineTerm(c);
             case Op::Class: {
                 const Class& k = p_.classes[in.x];
                 bool hit = inClass(k, c);
-                if (!hit && icase_) {
+                if (!hit && (in.mods & kIgnoreCase)) {
                     const char32_t l = lowerOf(c), up = upperOf(c), f = lowerOf(up);
                     for (const char32_t cand : {l, up, f}) {
                         if (cand == c || (!u_ && c >= 0x80 && cand < 0x80)) continue;
@@ -1377,7 +1648,7 @@ private:
     std::vector<int> regs_;
     std::vector<Frame> st_;
     uint32_t ticks_ = 0;
-    bool u_, icase_, multiline_, dot_all_;
+    bool u_;
 };
 
 }  // namespace
@@ -1428,7 +1699,7 @@ bool literalsOf(const Node* n, std::vector<std::u16string>& out) {
             out = {std::u16string(1, static_cast<char16_t>(n->c))};
             return true;
         case Node::Group:
-            if (n->kids.size() != 1) return false;
+            if (n->kids.size() != 1 || n->on) return false;
             return literalsOf(n->kids[0].get(), out);
         case Node::Seq: {
             std::vector<std::u16string> acc{u""};
@@ -1503,7 +1774,7 @@ std::shared_ptr<const Program> compile(std::u16string_view pattern, const Flags&
         p->groups = static_cast<size_t>(parser.groups);
         p->names = std::move(parser.names);
         p->classes = std::move(parser.classes);
-        Compiler c(*p, flags.ignore_case, flags.unicode || flags.unicode_sets);
+        Compiler c(*p, flags);
         p->code.push_back(Inst{Op::Save, false, false, 0});
         c.emit(tree.get(), false);
         p->code.push_back(Inst{Op::Save, false, false, 1});
@@ -1512,8 +1783,8 @@ std::shared_ptr<const Program> compile(std::u16string_view pattern, const Flags&
         size_t first = 1;
         while (first < p->code.size() && p->code[first].op == Op::Save) ++first;
         const Inst& f = p->code[first];
-        if (f.op == Op::Char && !flags.ignore_case && f.c < 0xD800) p->first_char = static_cast<int>(f.c);
-        if (f.op == Op::Bol && !flags.multiline) p->anchored = true;
+        if (f.op == Op::Char && !(f.mods & kIgnoreCase) && f.c < 0xD800) p->first_char = static_cast<int>(f.c);
+        if (f.op == Op::Bol && !(f.mods & kMultiline)) p->anchored = true;
         if (!flags.ignore_case) p->required = requiredLiterals(tree.get());
         return p;
     } catch (const ParseError& e) {

@@ -147,7 +147,11 @@ Value builtinExec(Runtime& rt, Object* r, const JSString& str, bool match_only =
     if (!names.empty()) {
         Object* g = rt.newObject(nullptr);
         g->prototype = nullptr;
-        for (const auto& [name, index] : names) g->define(name, {items[static_cast<size_t>(index)], nullptr, nullptr, kDefaultFlags});
+        // (Of several by one name, the one that matched.)
+        for (const auto& [name, index] : names) {
+            const Value& v = items[static_cast<size_t>(index)];
+            if (!v.isUndefined() || !g->own(name)) g->define(name, {v, nullptr, nullptr, kDefaultFlags});
+        }
         groups_value = Value::object(g);
     }
     Object* a = rt.newArray(std::move(items));
@@ -164,7 +168,10 @@ Value builtinExec(Runtime& rt, Object* r, const JSString& str, bool match_only =
         if (!names.empty()) {
             Object* g = rt.newObject(nullptr);
             g->prototype = nullptr;
-            for (const auto& [name, index] : names) g->define(name, {pairs[static_cast<size_t>(index)], nullptr, nullptr, kDefaultFlags});
+            for (const auto& [name, index] : names) {
+                const Value& v = pairs[static_cast<size_t>(index)];
+                if (!v.isUndefined() || !g->own(name)) g->define(name, {v, nullptr, nullptr, kDefaultFlags});
+            }
             index_groups = Value::object(g);
         }
         Object* indices = rt.newArray(std::move(pairs));
