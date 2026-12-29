@@ -5735,6 +5735,15 @@ TEST(Script, IntlCanonicalLocales) {
     EXPECT_EQ(p.console, "log:en-US zh-Hant-TW de-u-co-phonebk es-419 ko-KR 0\n") << p.console;
 }
 
+TEST(Script, AnImportMapThatsWrittenWrong) {
+    // (A bad \\u in it ended the program.)
+    Page bad(R"(<body><script type=importmap>{"imports": {"\uzzzz": "/a.js"}}</script><script type=module>console.log('still here')</script>)");
+    EXPECT_NE(bad.console.find("log:still here\n"), std::string::npos) << bad.console;
+    Page good(R"(<body><script type=importmap>{"imports": {"\u0064\u0065p": "/vendor/dep.js"}}</script>
+        <script type=module>import { dep } from 'dep'; console.log(typeof dep);</script>)");
+    EXPECT_NE(good.console.find("log:string\n"), std::string::npos) << good.console;
+}
+
 TEST(Script, EveryNodeHasABaseURI) {
     // remix.run's import-map polyfill resolves against a <script>'s baseURI, once
     // HTMLScriptElement.supports('importmap') says it may.

@@ -2,6 +2,7 @@
 // imports to exports as live bindings, and evaluating dependencies first. A module's
 // body runs on a coroutine, so top-level await works.
 
+#include <charconv>
 #include <list>
 #include <mutex>
 #include <algorithm>
@@ -195,10 +196,17 @@ struct MiniJson {
                 case 'b': out += '\b'; break;
                 case 'f': out += '\f'; break;
                 case 'u': {
-                    if (i + 4 > s.size()) return ok = false;
-                    const unsigned cp = static_cast<unsigned>(std::stoul(std::string(s.substr(i, 4)), nullptr, 16));
-                    i += 4;
-                    out += utf8(std::u16string(1, static_cast<char16_t>(cp)));
+                    // (All of them in a row: a character may take two.)
+                    std::u16string units;
+                    for (;;) {
+                        uint16_t cp = 0;
+                        if (i + 4 > s.size() || std::from_chars(s.data() + i, s.data() + i + 4, cp, 16).ptr != s.data() + i + 4) return ok = false;
+                        units += static_cast<char16_t>(cp);
+                        i += 4;
+                        if (!s.substr(i).starts_with("\\u")) break;
+                        i += 2;
+                    }
+                    out += utf8(units);
                     break;
                 }
                 default: out += c;
