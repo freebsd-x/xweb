@@ -7197,8 +7197,7 @@ public:
     void askAboutLostTabs() {
         fbx::xkit::restoreSession([this](std::vector<std::string> states) {
             if (states.empty()) return;
-            onlyWhole(states);
-            std::erase_if(states, [](const std::string& s) { return s.find(" http") == std::string::npos; });   // (New tabs only)
+            onlyPages(states);
             if (states.empty()) return fbx::xkit::restoreSession([](auto) {});   // (nothing worth asking about)
             std::fprintf(stderr, "[session] %zu tab(s) from a sudden end\n", states.size());
             if (on_lost_tabs) on_lost_tabs(states.size());
@@ -7207,8 +7206,14 @@ public:
     void answerLostTabs(bool open) {
         if (on_lost_tabs) on_lost_tabs(0);
         fbx::xkit::restoreSession([this, open](std::vector<std::string> states) {
-            if (open) restoreTabs(currentUrl() == kNewTab && history_.size() == 1, std::move(states));
+            onlyPages(states);   // (as many as were asked about)
+            if (open && !states.empty()) restoreTabs(currentUrl() == kNewTab && history_.size() == 1, std::move(states));
         });
+    }
+    // Not the New tabs nothing was done in: the one that asked, ended suddenly too, is among them.
+    static void onlyPages(std::vector<std::string>& states) {
+        onlyWhole(states);
+        std::erase_if(states, [](const std::string& s) { return s.find(" http") == std::string::npos; });
     }
     // Only what restore() would take (saved by a version that kept more, or damaged).
     static void onlyWhole(std::vector<std::string>& states) {
