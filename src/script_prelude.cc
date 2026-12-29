@@ -2782,6 +2782,7 @@ const char* const kScriptPrelude = R"JS(
     for (const C of [global.HTMLAnchorElement, global.HTMLAreaElement, global.HTMLLinkElement, global.HTMLFormElement]) tokenProp(C, 'relList', 'rel');
     tokenProp(global.HTMLLinkElement, 'sizes', 'sizes');
     tokenProp(global.HTMLOutputElement, 'htmlFor', 'for');
+    tokenProp(global.Element, 'part', 'part');
     if (typeof HTMLIFrameElement === 'function') {
       if (!Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'allow'))
         Object.defineProperty(HTMLIFrameElement.prototype, 'allow', { configurable: true, enumerable: true,
@@ -4178,7 +4179,7 @@ const char* const kScriptPrelude = R"JS(
       // Escape asks the topmost modal dialog to go: a cancel it may call off, then close.
       if (e.key === 'Escape' && !e.defaultPrevented) {
         const modal = Array.from(document.querySelectorAll('dialog:modal')).pop();
-        if (modal && modal.dispatchEvent(new Event('cancel', {cancelable: true}))) modal.close();
+        if (modal && modal.closedBy !== 'none') modal.requestClose();
       }
     });
   }
@@ -9403,6 +9404,106 @@ const char* const kScriptPrelude = R"JS(
       if (!(k in navigator)) define(navigator, k, { get() { return v; } }.get);
   if (typeof performance === 'object' && !performance.toJSON)
     methodsOn(performance, { toJSON() { return { timeOrigin: this.timeOrigin, timing: this.timing, navigation: this.navigation }; } });
+
+  // What every browser has and pages use without a look first.
+  {
+    const type = (name, value) => { if (!(name in global)) Object.defineProperty(global, name, { value, writable: true, configurable: true }); };
+    const tagged = (name, C) => { Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true }); type(name, C); };
+    const D = typeof Document === 'function' && Document.prototype;
+    // A range that stays where it was made.
+    tagged('StaticRange', class StaticRange {
+      #r;
+      constructor(o) {
+        if (!o || !(o.startContainer instanceof Node) || !(o.endContainer instanceof Node)) throw new TypeError("Failed to construct 'StaticRange': a start and an end are needed.");
+        for (const n of [o.startContainer, o.endContainer]) if (n.nodeType === 10 || n.nodeType === 2) throw new DOMException('Neither end can be in a document type or an attribute.', 'InvalidNodeTypeError');
+        this.#r = [o.startContainer, o.startOffset >>> 0, o.endContainer, o.endOffset >>> 0];
+      }
+      get startContainer() { return this.#r[0]; } get startOffset() { return this.#r[1]; }
+      get endContainer() { return this.#r[2]; } get endOffset() { return this.#r[3]; }
+      get collapsed() { return this.#r[0] === this.#r[2] && this.#r[1] === this.#r[3]; }
+    });
+    if (typeof DOMPoint === 'function') tagged('DOMQuad', class DOMQuad {
+      constructor(...p) { for (let i = 0; i < 4; i++) { const { x = 0, y = 0, z = 0, w = 1 } = p[i] || {}; Object.defineProperty(this, 'p' + (i + 1), { value: new DOMPoint(x, y, z, w), enumerable: true }); } }
+      static fromRect({ x = 0, y = 0, width = 0, height = 0 } = {}) { return new DOMQuad({ x, y }, { x: x + width, y }, { x: x + width, y: y + height }, { x, y: y + height }); }
+      static fromQuad(q = {}) { return new DOMQuad(q.p1, q.p2, q.p3, q.p4); }
+      getBounds() { const p = [this.p1, this.p2, this.p3, this.p4], x = p.map((q) => q.x), y = p.map((q) => q.y), l = Math.min(...x), t = Math.min(...y); return new DOMRect(l, t, Math.max(...x) - l, Math.max(...y) - t); }
+      toJSON() { return { p1: this.p1, p2: this.p2, p3: this.p3, p4: this.p4 }; }
+    });
+    // Atomics, for the memory there is: each script engine's own, so each of these is whole already.
+    {
+      const at = (a, i, wait) => {
+        const kind = Object.prototype.toString.call(a).slice(8, -1);
+        if (!ArrayBuffer.isView(a) || (wait ? !/^(Int32|BigInt64)Array$/.test(kind) : !/^(Big)?(Int|Uint)(8|16|32|64)Array$/.test(kind))) throw new TypeError('[object ' + kind + '] is not an integer typed array.');
+        const n = Math.trunc(Number(i)) || 0;
+        if (n < 0 || n >= a.length) throw new RangeError('Invalid atomic access index');
+        return n;
+      };
+      const change = (f) => (a, i, v) => { const n = at(a, i), was = a[n]; v = typeof was === 'bigint' ? BigInt(v) : Math.trunc(Number(v)) || 0; a[n] = f(was, v); return was; };
+      const A = {
+        add: change((x, y) => x + y), sub: change((x, y) => x - y), and: change((x, y) => x & y), or: change((x, y) => x | y), xor: change((x, y) => x ^ y), exchange: change((x, y) => y),
+        compareExchange(a, i, want, v) { const n = at(a, i), was = a[n], as = new a.constructor(1); as[0] = want; if (was === as[0]) a[n] = v; return was; },
+        load(a, i) { return a[at(a, i)]; },
+        store(a, i, v) { const n = at(a, i); v = typeof a[n] === 'bigint' ? BigInt(v) : Math.trunc(Number(v)) || 0; a[n] = v; return v; },
+        isLockFree(n) { return n === 1 || n === 2 || n === 4 || n === 8; },
+        notify(a, i) { at(a, i, true); return 0; },
+        wait(a, i) { at(a, i, true); throw new TypeError('Atomics.wait cannot be called in this context'); },
+      };
+      const atomics = {};
+      for (const [k, value] of Object.entries(A)) { Object.defineProperty(value, 'name', { value: k }); Object.defineProperty(atomics, k, { value, writable: true, configurable: true }); }
+      Object.defineProperty(atomics, Symbol.toStringTag, { value: 'Atomics', configurable: true });
+      type('Atomics', atomics);
+    }
+    const none = (name, above) => { const C = { [name]: class { constructor() { throw new TypeError('Illegal constructor'); } } }[name]; if (above) { Object.setPrototypeOf(C, above); Object.setPrototypeOf(C.prototype, above.prototype); } tagged(name, C); return C; };
+    // (instanceof, for lists that are plain here.)
+    const told = (name, is) => { if (name in global) return; Object.defineProperty(none(name), Symbol.hasInstance, { value: is }); };
+    told('StyleSheetList', (v) => typeof document === 'object' && !!v && Array.isArray(v) && v.every((s) => s instanceof CSSStyleSheet) && v.length === document.styleSheets.length);
+    told('MediaList', (v) => !!v && typeof v === 'object' && 'mediaText' in v);
+    told('TimeRanges', (v) => !!v && typeof v === 'object' && typeof v.start === 'function' && typeof v.end === 'function' && 'length' in v);
+    if (typeof Element === 'function') told('MathMLElement', (v) => v instanceof Element && v.namespaceURI === 'http://www.w3.org/1998/Math/MathML');
+    if (typeof URL === 'function' && D) type('webkitURL', URL);
+    if (D) {
+      type('clientInformation', navigator);
+      for (const k of ['moveTo', 'moveBy', 'resizeTo', 'resizeBy']) type(k, { [k]() {} }[k]);   // (a tab isn't moved)
+      const add = (P, o) => { for (const [k, d] of Object.entries(Object.getOwnPropertyDescriptors(o))) if (!(k in P)) Object.defineProperty(P, k, { ...d, enumerable: true, configurable: true }); };
+      add(D, {
+        async hasStorageAccess() { return true; },
+        async requestStorageAccess() {},
+        createCDATASection(data) { if (this.contentType === 'text/html') throw new DOMException('This operation is not supported for HTML documents.', 'NotSupportedError'); return this.createTextNode(data); },
+        caretPositionFromPoint(x, y) {
+          const r = this.caretRangeFromPoint(x, y);
+          return r && { offsetNode: r.startContainer, offset: r.startOffset, getClientRect: () => r.getClientRects()[0] || null };
+        },
+        // (Of the text under the point, the place whose edge is the nearest.)
+        caretRangeFromPoint(x, y) {
+          const el = this.elementFromPoint(x, y);
+          if (!el) return null;
+          const r = this.createRange(), w = this.createTreeWalker(el, 4);
+          let best = null, far = Infinity, n;
+          const off = (b) => Math.hypot(Math.max(b.left - x, 0, x - b.right), 4 * Math.max(b.top - y, 0, y - b.bottom));
+          for (let i = 0; i < 2000 && (n = w.nextNode()); i++) { r.selectNodeContents(n); for (const b of r.getClientRects()) { const d = off(b); if (d < far) { far = d; best = n; } } }
+          if (!best) { r.setStart(el, 0); r.collapse(true); return r; }
+          let lo = 0; far = Infinity;
+          for (let i = 0; i < Math.min(best.data.length, 5000); i++) { r.setStart(best, i); r.setEnd(best, i + 1); const b = r.getClientRects()[0]; if (!b) continue; const d = off(b); if (d < far) { far = d; lo = x > (b.left + b.right) / 2 ? i + 1 : i; } if (!d) break; }
+          r.setStart(best, lo); r.collapse(true);
+          return r;
+        },
+      });
+      if (typeof HTMLDialogElement === 'function') add(HTMLDialogElement.prototype, {
+        requestClose(value) { if (this.open && this.dispatchEvent(new Event('cancel', { cancelable: true }))) this.close(value); },
+        get closedBy() { const v = (this.getAttribute('closedby') || '').toLowerCase(); return ['any', 'closerequest', 'none'].includes(v) ? v : this.matches(':modal') ? 'closerequest' : 'none'; },
+        set closedBy(v) { this.setAttribute('closedby', String(v)); },
+      });
+      for (const C of [global.HTMLButtonElement, global.HTMLInputElement]) if (typeof C === 'function') add(C.prototype, {
+        get popoverTargetElement() { const id = this.getAttribute('popovertarget'); return id ? this.getRootNode().getElementById?.(id) ?? null : null; },
+        set popoverTargetElement(v) { if (!v) { this.removeAttribute('popovertarget'); return; } if (!v.id) v.id = 'popover-' + Math.random().toString(36).slice(2); this.setAttribute('popovertarget', v.id); },
+        get popoverTargetAction() { const v = (this.getAttribute('popovertargetaction') || '').toLowerCase(); return v === 'show' || v === 'hide' ? v : 'toggle'; },
+        set popoverTargetAction(v) { this.setAttribute('popovertargetaction', String(v)); },
+      });
+      for (const C of [global.HTMLInputElement, global.HTMLSelectElement]) if (typeof C === 'function') add(C.prototype, {
+        showPicker() { if (this.disabled || this.readOnly) throw new DOMException('It can\'t be changed.', 'InvalidStateError'); this.focus(); this.click(); },
+      });
+    }
+  }
 
   // The types of the window's objects, with their members.
   for (const [name, key, above] of [['Navigator', 'navigator'], ['History', 'history'], ['Performance', 'performance', 'EventTarget'],

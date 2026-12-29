@@ -666,6 +666,17 @@ TEST(Interfaces, PermissionsRoomAndTasks) {
     EXPECT_EQ(p.console, "log:geolocation=denied clipboard-write=granted TypeError true false\nlog:first AbortError,first,some,a,b,c,later\nlog:RangeError late\n");
 }
 
+TEST(Interfaces, WhatEveryBrowserHas) {
+    Page p(R"(<body><p id=t part="a b">text</p><button id=b popovertarget=pop>x</button><div id=pop popover></div><dialog id=d>q</dialog><script>
+        const $ = (i) => document.getElementById(i), out = (...a) => console.log(a.map((x) => typeof x === 'string' ? x : JSON.stringify(x)).join(' ')), why = (f) => { try { return f(); } catch (e) { return e.name; } };
+        const t = $('t').firstChild, r = new StaticRange({ startContainer: t, startOffset: 1, endContainer: t, endOffset: 3 }); out(r.startOffset, r.endOffset, r.collapsed, why(() => new StaticRange({})));
+        const u = new Int32Array([5, 0]), b = new BigInt64Array([1n]); out(Atomics.add(u, 0, 3), Atomics.load(u, 0), Atomics.compareExchange(u, 0, 8, 9), u[0], Atomics.exchange(u, 1, 7.9), u[1], String(Atomics.sub(b, 0, 3n)), String(b[0]), why(() => Atomics.load(u, 2)), why(() => Atomics.load(new Float32Array(1), 0)), why(() => Atomics.wait(u, 0, 0)));
+        out(DOMQuad.fromRect({ x: 1, y: 2, width: 3, height: 4 }).getBounds().right, document.styleSheets instanceof StyleSheetList, [] instanceof MediaList, $('t').part.contains('b'), $('b').popoverTargetElement === $('pop'), $('b').popoverTargetAction);
+        const d = $('d'); d.oncancel = (e) => { if (!d.ok) e.preventDefault(); }; d.showModal(); d.requestClose('no'); const open = d.open; d.ok = true; d.requestClose('yes'); out(open, d.open, d.returnValue, webkitURL === URL);
+    </script></body>)");
+    EXPECT_EQ(p.console, "log:1 3 false TypeError\nlog:5 8 8 9 0 7 1 -2 RangeError TypeError TypeError\nlog:4 true false true true toggle\nlog:true false yes true\n");
+}
+
 // A list that takes several: each its own, for scripts, and for what's sent.
 TEST(Interfaces, ListsThatTakeSeveral) {
     Page p(R"(<body><form id=f><select id=s name=m multiple><option selected>a<option>b<option selected>c<option selected disabled>d</select></form><script>
