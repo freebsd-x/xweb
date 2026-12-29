@@ -1797,7 +1797,13 @@ public:
         if (!wanted.empty()) on_images_(page_, std::move(wanted));
     }
 
+    void onDrawn(std::function<void()> f) { on_drawn_ = std::move(f); }
+    std::function<void()> on_drawn_;
     void paintSelf(fbx::xrender::DisplayList& dl, Offset at) noexcept override {
+        paintZoomed(dl, at);
+        if (on_drawn_) on_drawn_();
+    }
+    void paintZoomed(fbx::xrender::DisplayList& dl, Offset at) noexcept {
         if (g_zoom == 1.0f) return paintPage(dl, at);
         // Zoomed: drawn where the page's pixels put it, then all of it made zoom times as
         // large (text at the larger size, so it's sharp).
@@ -9890,6 +9896,9 @@ public:
     void mount(std::shared_ptr<Element> parent) noexcept override {
         parent_ = parent;
         renderNode_->setOwnerElement(shared_from_this());   // (for Tab to find it, from the Browser's bars)
+        node_->onDrawn([weak = weak_from_this()] {
+            if (const auto self = weak.lock()) static_cast<WebPageElement*>(self.get())->drawn();
+        });
     }
     void update(std::shared_ptr<Widget> w) noexcept override { widget_ = std::move(w); }
     void unmount() noexcept override {}
@@ -9974,7 +9983,6 @@ public:
             if (handleFramePointer(event, x, y)) return true;
         if (event.type_ == InputEventType::MouseMove) {
             const web::Node* c = node_->controlAt(x, y);
-            const web::ControlKind k = web::controlKind(c);
             if (selecting_text_) node_->extendSelection(x, y);
             if (selecting_field_ && page && page->forms.focused == selecting_field_) {   // a drag in a field: its caret follows
                 const size_t at = node_->caretAt(selecting_field_, x, y);
@@ -9983,9 +9991,7 @@ public:
                     changed();
                 }
             }
-            const uint8_t shape = node_->cursorOf(node_->nodeAt(x, y));
-            node_->setCursor(shape ? static_cast<CursorShape>(shape) : web::isTypedInto(k) || (!c && web::editingHost(node_->nodeAt(x, y))) ? CursorShape::Text : (c || node_->linkAt(x, y)) ? CursorShape::Pointer
-                             : node_->onText(x, y) ? CursorShape::Text : CursorShape::Default);
+            node_->setCursor(shapeAt(x, y));
             if (page && !node_->openPopup()) {
                 web::Node* over = node_->nodeAt(x, y);
                 auto* from = const_cast<web::Node*>(page->forms.hovered);
@@ -10272,6 +10278,29 @@ private:
     PressedIn right_press_;
     float pinched_ = 1;   // how far apart a pinch's fingers are, of where they began
 
+    // The pointer's shape there: what the page's style says, else what it's on.
+    [[nodiscard]] CursorShape shapeAt(float x, float y) const {
+        const CursorShape plain = node_->onText(x, y) ? CursorShape::Text : CursorShape::Default;
+        if (const auto hit = node_->page() && !node_->openPopup() ? frameUnder(x, y) : std::nullopt) {
+            if (const uint8_t shape = node_->frameCursorOf(hit->page.get(), hit->node)) return static_cast<CursorShape>(shape);
+            return hit->link.empty() ? plain : CursorShape::Pointer;
+        }
+        const web::Node* n = node_->nodeAt(x, y);
+        if (const uint8_t shape = node_->cursorOf(n)) return static_cast<CursorShape>(shape);
+        const web::Node* c = node_->controlAt(x, y);
+        if (web::isTypedInto(web::controlKind(c)) || (!c && web::editingHost(n))) return CursorShape::Text;
+        return c || node_->linkAt(x, y) ? CursorShape::Pointer : plain;
+    }
+    // The page was drawn: what's under a pointer that's still may be another thing now (it
+    // scrolled, a banner slid in). The shape's kept right; its scripts hear of no move.
+    void drawn() {
+        float x = 0, y = 0;
+        XApplication::cursorPosition(x, y);
+        const auto at = node_->getAbsoluteOffset();
+        x = (x - at.x_) / g_zoom, y = (y - at.y_) / g_zoom;
+        if (x >= 0 && y >= 0 && x < node_->pageWidth() && y < node_->pageHeight()) node_->setCursor(shapeAt(x, y));
+    }
+
     // The innermost frame there, if it's on one.
     [[nodiscard]] std::optional<RenderWebPage::FrameHit> frameUnder(float x, float y) const {
         const web::Node* over = node_->nodeAt(x, y);
@@ -10429,9 +10458,7 @@ private:
         }
         Page& child = *hit->page;
         if (event.type_ == InputEventType::MouseMove) {
-            const uint8_t shape = node_->frameCursorOf(hit->page.get(), hit->node);
-            node_->setCursor(shape ? static_cast<CursorShape>(shape) : !hit->link.empty() ? CursorShape::Pointer
-                             : node_->onText(x, y) ? CursorShape::Text : CursorShape::Default);
+            node_->setCursor(shapeAt(x, y));
             web::Node* from = frame_over_.lock() == hit->page ? frame_over_node_ : nullptr;
             if (child.script) {
                 child.script->setModifiers(event.modifiers_);
