@@ -210,6 +210,10 @@ public:
         };
         std::function<std::optional<std::vector<std::pair<std::u16string, std::u16string>>>(const std::string& url)> storage_read;
         std::function<bool(const std::string& url, const std::vector<StorageChange>&)> storage_write;
+        // IndexedDB kept by the browser: a request to the ordered store of a page's address at
+        // `url`, and its answer, on this thread, not before this returns (script_idb.h; nothing:
+        // it couldn't be done). Unset: in memory, for as long as this process.
+        std::function<void(const std::string& url, std::string request, std::function<void(std::optional<std::string>)> done)> idb;
         // A page's WebSocket (ws: or wss:), carried by the browser: the handshake sends
         // `origin` (and the address's site's cookies, as the browser allows), offering
         // `protocols` (comma-separated). What becomes of it comes to `event` on this thread,

@@ -1883,6 +1883,9 @@ struct PageScript::Impl {
                        Node* prev, Node* next, const std::string* attr_name, const std::string* old_value);
 
     Value browserFetch(Args a);   // script_fetch.cc
+    Value askIdb(Args a);         // (the same: a request to IndexedDB's store)
+    void askIdbStore(const std::string& request, std::function<void(std::optional<std::string>)> done);   // (this page's, or one of its workers')
+    enum class Idb { Unasked, Kept, Memory } idb = Idb::Unasked;   // where that is
     Value browserSocketOpen(Args a);    // (the same, for WebSockets)
     Value browserSocketSend(Args a);
     Value browserSocketClose(Args a);

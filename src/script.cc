@@ -13,6 +13,7 @@
 
 #include "inline_style.h"
 #include "script_impl.h"
+#include "script_idb.h"
 
 #include <set>
 
@@ -2064,6 +2065,7 @@ void PageScript::Impl::installWindow() {
     method(g, u"cancelIdleCallback", 1, clearTimer);
     // The browser's side of fetch() and XMLHttpRequest (script_fetch.cc), which the
     // prelude builds them on.
+    method(g, u"__xwebIdb", 1, [self](Runtime&, const Value&, Args a) { return self->askIdb(a); });
     method(g, u"__xwebFetch", 6, [self](Runtime&, const Value&, Args a) { return self->browserFetch(a); });
     // WebSockets the browser carries (script_fetch.cc): the prelude's WebSocket is built on them.
     method(g, u"__xwebSocketOpen", 3, [self](Runtime&, const Value&, Args a) { return self->browserSocketOpen(a); });
@@ -2640,6 +2642,10 @@ void PageScript::Impl::install() {
     // What's written in JavaScript itself (URL, URLSearchParams).
     const Runtime::Result prelude = rt.evaluate(kScriptPrelude, "prelude");
     if (!prelude.ok) report("the script prelude failed: " + prelude.error);
+    {
+        const Runtime::Result idb = rt.evaluate(kIdbPrelude, "prelude");
+        if (!idb.ok) report("the IndexedDB prelude failed: " + idb.error);
+    }
     // The window's values are accessors to pages that ask (Transcend's consent manager, on
     // pytorch.org, takes document's and closed's getters). They're kept as values, read all
     // the time, with the getter beside them.

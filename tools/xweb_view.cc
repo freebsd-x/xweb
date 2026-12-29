@@ -8475,6 +8475,18 @@ private:
                 for (const Change& c : changes) kept::encode(text, c.kind == Change::Set ? 'S' : c.kind == Change::Remove ? 'D' : 'C', c.key, c.value);
                 return fbx::xkit::siteStorage(url, &text).has_value();
             };
+            // IndexedDB: asked aside, answered here.
+            host.idb = [this, weak](const std::string& url, std::string request, std::function<void(std::optional<std::string>)> done) {
+                fbx::aside([this, weak, url, request = std::move(request), done = std::move(done)] {
+                    std::optional<std::string> got = fbx::xkit::siteDatabaseBlocking(url, request);
+                    XApplication::post([this, weak, done, got = std::move(got)] {
+                        std::shared_ptr<Page> p = weak.lock();
+                        if (!p || !p->script) return;
+                        done(got);
+                        if (dirtied(p)) node_->scriptChanged();
+                    });
+                });
+            };
         }
         // <video>: played here (see VideoPlayer). One with autoplay starts once laid out;
         // the rest when a script plays them. <audio> (in the page or made by a script:

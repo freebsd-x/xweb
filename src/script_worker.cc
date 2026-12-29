@@ -302,6 +302,24 @@ void PageScript::Impl::runWorker(std::shared_ptr<Inbox> parent, std::shared_ptr<
             else answer(std::nullopt);
         });
     };
+    // IndexedDB: its page's, asked there.
+    struct Asked {
+        std::map<int, std::function<void(std::optional<std::string>)>> by_id;
+        int last = 0;
+    };
+    const auto asked = std::make_shared<Asked>();
+    struct ForgetAsked { Asked& w; ~ForgetAsked() { w.by_id.clear(); } } forget_asked{*asked};
+    h.idb = [toParent, own, asked](const std::string&, std::string request, std::function<void(std::optional<std::string>)> done) {
+        const int ask = ++asked->last;
+        asked->by_id[ask] = std::move(done);
+        toParent([own, asked, ask, request = std::move(request)](Impl& p) {
+            p.askIdbStore(request, [own, asked, ask](std::optional<std::string> got) {
+                own->post([asked, ask, got = std::move(got)](Impl&) {
+                    if (auto who = asked->by_id.extract(ask)) who.mapped()(got);
+                });
+            });
+        });
+    };
     PageScript script(*doc, std::move(h));
     Impl& s = *script.impl_;
     s.inbox = own;

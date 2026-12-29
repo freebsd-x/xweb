@@ -49,12 +49,13 @@ libxweb = static_library('xweb',
   'src/js/proxy.cc',
   'src/js/bigint.cc',
   'src/js/bigint_builtins.cc',
-  include_directories : xweb_inc,
+  include_directories : [xweb_inc, include_directories('../../include')],   # (shared/idb_locks.h)
   # WebGL's headers only: libEGL is opened at run time (script_webgl.cc).
   dependencies : [xraster_dep, egl_dep.partial_dependency(compile_args : true), glesv2_dep.partial_dependency(compile_args : true)],
 )
 
 xweb_dep = declare_dependency(link_with : libxweb, include_directories : xweb_inc, dependencies : [xraster_dep, libcrypto_dep, dependency('zlib')])
+xweb_root_inc = include_directories('../../include')
 
 # Runs scripts on our JavaScript engine.
 xjs = executable('xjs', 'tools/xjs.cc', dependencies : [xweb_dep])
@@ -95,7 +96,7 @@ test('xweb html5lib',
 if gtest_dep.found()
   foreach unit : [['css', 'css_parser_test.cc'], ['style', 'style_test.cc'], ['layout', 'layout_test.cc'], ['fuzz', 'fuzz_test.cc'], ['html', 'html_parser_test.cc'], ['url', 'url_test.cc'], ['encoding', 'encoding_test.cc'], ['paint', 'paint_test.cc'], ['forms', 'forms_test.cc'], ['focus', 'focus_test.cc'], ['js', 'js_test.cc'], ['script', 'script_test.cc'], ['media', 'media_source_test.cc']]
     test('xweb ' + unit[0],
-      executable('xweb_' + unit[0] + '_test', 'tests/unit' / unit[1], dependencies : [xweb_dep, gtest_dep]),
+      executable('xweb_' + unit[0] + '_test', 'tests/unit' / unit[1], dependencies : [xweb_dep, gtest_dep], include_directories : xweb_root_inc),
       suite : 'unit',
       # (js: about 40 s optimised, ~120 s at -O0 in a folder made before -O1 became the
       # default, 2026-12-18: there, more time, or it times out on a busy machine)

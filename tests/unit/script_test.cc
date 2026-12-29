@@ -10,6 +10,7 @@
 #include "xweb/dom.h"
 #include "xweb/forms.h"
 #include "xweb/html_parser.h"
+#include "../../src/idb_store.h"
 #include "xweb/script.h"
 #include "xweb/style.h"
 #include "xweb/text_places.h"
@@ -687,6 +688,209 @@ TEST(Interfaces, ListsThatTakeSeveral) {
         s.selectedIndex = 1; console.log(on()); s.selectedIndex = -1; console.log(on() === '', s.selectedIndex, sent() === '');
     </script></body>)");
     EXPECT_EQ(p.console, "log:acd 0 a ac\nlog:bcd 1 bc\nlog:bcde b 4\nlog:c\nlog:true -1 true\n");
+}
+
+// IndexedDB: everything a page keeps there, over a pretend browser's store.
+struct IdbPage {
+    IdbMemory store;
+    std::vector<std::function<void()>> answers;
+    int writes = 0;
+    bool full = false;
+    int calm = 80;              // turns with nothing said before it's taken to be over
+    std::function<void()> also;   // on each turn
+    std::unique_ptr<Page> page;
+    std::string run(const std::string& script) {
+        Page::more = [this](PageScript::Host& host) {
+            host.idb = [this](const std::string& url, std::string request, std::function<void(std::optional<std::string>)> done) {
+                EXPECT_EQ(url, "https://example.org/dir/page.html");
+                if (request.starts_with('W')) ++writes;
+                auto got = full && request.starts_with('W') ? std::nullopt : store.ask(request);
+                answers.push_back([done, got = std::move(got)] { done(got); });
+            };
+        };
+        page = std::make_unique<Page>("<body><script>const out = (...a) => console.log(a.map((x) => typeof x === 'string' ? x : JSON.stringify(x)).join(' '));"
+            "const done = (r) => new Promise((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = (e) => { e.preventDefault(); e.stopPropagation(); no(r.error); }; });"
+            "const ended = (t) => new Promise((ok) => { t.oncomplete = () => ok('complete'); t.onabort = () => ok('abort ' + (t.error ? t.error.name : null)); });"
+            "const open = (name, v, up) => { const r = indexedDB.open(name, v); r.onupgradeneeded = (e) => up(r.result, r.transaction, e); return done(r); };"
+            "const why = (f) => { try { f(); return 'nothing'; } catch (e) { return e.name; } };"
+            "(async () => {" + script + "})().catch((e) => console.log('FAILED ' + e + ' ' + e.stack));</script></body>");
+        Page::more = nullptr;
+        for (int quiet = 0, i = 0; quiet < calm && i < 20000; ++i) {
+            const bool any = !answers.empty();
+            for (auto& f : std::exchange(answers, {})) f();
+            const size_t was = page->console.size();
+            page->script->tick();
+            if (also) also();
+            quiet = any || page->console.size() != was ? 0 : quiet + 1;
+            if (!any) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return page->console;
+    }
+};
+
+TEST(IndexedDb, StoresIndexesAndCursors) {
+    IdbPage p;
+    EXPECT_EQ(p.run(R"(
+        const db = await open('shop', 2, (db, tx, e) => { out(e.oldVersion, e.newVersion, tx.mode); const s = db.createObjectStore('things', { keyPath: 'id', autoIncrement: true }); s.createIndex('price', 'price'); s.createIndex('tags', 'tags', { multiEntry: true }); s.createIndex('name', 'name', { unique: true }); db.createObjectStore('plain'); });
+        out(db.name, db.version, [...db.objectStoreNames], db.objectStoreNames.contains('plain'));
+        const t = db.transaction(['things', 'plain'], 'readwrite'), s = t.objectStore('things');
+        out(await done(s.add({ name: '사과', price: 3, tags: ['red', 'fruit'] })), await done(s.add({ name: 'pear', price: 2, tags: ['fruit'] })), await done(s.put({ id: 10, name: 'car', price: 900, tags: [] })), await done(s.add({ name: 'plum', price: 3, tags: ['red', 'red'] })));
+        out((await done(s.get(1))).name, await done(s.count()), await done(s.get(99)) === undefined);
+        t.objectStore('plain').put('v', [1, 'a']); out(await ended(t));
+        const r = db.transaction('things'), x = r.objectStore('things');
+        out((await done(x.index('price').getAll(IDBKeyRange.bound(2, 3)))).map((v) => v.name), await done(x.index('tags').getAllKeys('red')), await done(x.index('price').count()), await done(x.index('name').getKey('car')));
+        const walk = (src, ...a) => new Promise((ok) => { const l = []; src.openCursor(...a).onsuccess = (e) => { const c = e.target.result; if (!c) return ok(l); l.push([c.key, c.primaryKey]); c.continue(); }; });
+        out(await walk(x.index('price'), null, 'prev'), await walk(x.index('price'), null, 'nextunique'), await walk(x.index('price'), null, 'prevunique'), await walk(x, IDBKeyRange.lowerBound(2, true)));
+        const w = db.transaction('things', 'readwrite').objectStore('things');
+        await new Promise((ok) => { w.openCursor().onsuccess = (e) => { const c = e.target.result; if (!c) return ok(); if (c.value.price === 3) c.update({ ...c.value, price: 4 }); else if (c.key === 2) c.delete(); c.continue(); }; });
+        out((await done(w.getAll())).map((v) => [v.id, v.price]), await done(w.index('price').getAllKeys()), await done(w.index('tags').getAllKeys('fruit')));
+        out(why(() => db.transaction('none')), why(() => db.transaction('things').objectStore('things').put({})), why(() => w.get({})), why(() => db.createObjectStore('q')), why(() => new IDBDatabase()));
+        db.close();
+    )"),
+              "log:0 2 versionchange\n"
+              "log:shop 2 [\"plain\",\"things\"] true\n"
+              "log:1 2 10 11\n"
+              "log:사과 4 true\n"
+              "log:complete\n"
+              "log:[\"pear\",\"사과\",\"plum\"] [1,11] 4 10\n"
+              "log:[[900,10],[3,11],[3,1],[2,2]] [[2,2],[3,1],[900,10]] [[900,10],[3,1],[2,2]] [[10,10],[11,11]]\n"
+              "log:[[1,4],[10,900],[11,4]] [1,11,10] [1]\n"
+              "log:NotFoundError ReadOnlyError DataError InvalidStateError TypeError\n");
+}
+
+TEST(IndexedDb, KeptTillTheNextTimeAndNothingHalfDone) {
+    IdbPage p;
+    EXPECT_EQ(p.run(R"(
+        const db = await open('d', 1, (db) => { db.createObjectStore('s').createIndex('u', 'u', { unique: true }); });
+        const t = db.transaction('s', 'readwrite'), s = t.objectStore('s');
+        const v = { d: new Date(5), m: new Map([[1, { a: [1, , 3] }]]), s: new Set(['x']), b: new Uint8Array([0, 1, 255]), n: 12n, r: /a/gi, u: 1, half: '\uD800', blob: new Blob(['가나']), none: undefined }; v.self = v;
+        s.put(v, 'v'); out(await ended(t));
+        const a = db.transaction('s', 'readwrite'); a.objectStore('s').put({ u: 2 }, 'gone'); await done(a.objectStore('s').get('gone')); a.abort(); out(await ended(a));
+        const c = db.transaction('s', 'readwrite'); c.objectStore('s').put({ u: 3 }, 'also gone'); c.objectStore('s').add({ u: 1 }, 'twice'); out(await ended(c));
+        const k = db.transaction('s', 'readwrite'); let e; try { await done(k.objectStore('s').add({}, 'v')); } catch (x) { e = x.name; } k.objectStore('s').put(7, 'stays'); out(e, await ended(k));
+        out(await done(db.transaction('s').objectStore('s').getAllKeys()));
+    )"),
+              "log:complete\nlog:abort null\nlog:abort ConstraintError\nlog:ConstraintError complete\nlog:[\"stays\",\"v\"]\n");
+    // The page again, another time.
+    EXPECT_EQ(p.run(R"(
+        out(await indexedDB.databases());
+        let up = false; const db = await open('d', undefined, () => { up = true; }), v = await done(db.transaction('s').objectStore('s').get('v'));
+        out(up, db.version, v.d.getTime(), [...v.m][0][1].a.length, 1 in [...v.m][0][1].a, v.s.has('x'), [...v.b], String(v.n), String(v.r), v.half.charCodeAt(0), v.self === v, 'none' in v, await v.blob.text());
+        try { await open('d', 0.5, () => {}); } catch (e) { out(e.name); }
+        const older = open('d', 3, (db, tx) => { out('up', db.version); db.deleteObjectStore('s'); db.createObjectStore('t'); tx.abort(); }).catch((e) => out(e.name));
+        db.onversionchange = (e) => { out('asked', e.oldVersion, e.newVersion); db.close(); };
+        await older;
+        const again = await open('d', 3, (db, tx, e) => { out('from', e.oldVersion, [...db.objectStoreNames]); tx.objectStore('s').createIndex('v', '', { unique: false }); });
+        out(await done(again.transaction('s').objectStore('s').index('v').getAll()));
+        try { await open('d', 2, () => {}); } catch (e) { out(e.name); }
+        const gone = indexedDB.deleteDatabase('d'); gone.onblocked = () => { out('blocked'); again.close(); }; await done(gone); out(await indexedDB.databases());
+    )"),
+              "log:[{\"name\":\"d\",\"version\":1}]\n"
+              "log:false 1 5 3 false true [0,1,255] 12 /a/gi 55296 true true 가나\n"
+              "log:TypeError\n"
+              "log:asked 1 3\nlog:up 3\nlog:AbortError\n"
+              "log:from 1 [\"s\"]\nlog:[7]\nlog:VersionError\nlog:blocked\nlog:[]\n");
+    p.full = true;
+    EXPECT_EQ(p.run("try { await open('x', 1, (db) => db.createObjectStore('s')); } catch (e) { out(e.name); } out((await indexedDB.databases()).length);"), "log:AbortError\nlog:0\n");
+}
+
+TEST(IndexedDb, KeysInOrderAndTransactionsInTurn) {
+    IdbPage p;
+    EXPECT_EQ(p.run(R"(
+        const keys = [-Infinity, -2.5, -1, 0, 1e-9, 1, 255, 256, 1e300, Infinity, new Date(-1), new Date(1), '', '\0', 'a', 'a\0', 'aa', '~', '\u007f', 'é', '가', '\uffff', new Uint8Array([]), new Uint8Array([0]), new Uint8Array([0, 0]), new Uint8Array([0, 1]), new Uint8Array([1]), [], [1], [1, 'a'], [[]], [2]];
+        const sorted = keys.slice().reverse().sort(indexedDB.cmp.bind(indexedDB)); let ok = 0; for (let i = 0; i < keys.length; i++) for (let j = 0; j < keys.length; j++) if (indexedDB.cmp(keys[i], keys[j]) === Math.sign(i - j) || (keys[i].length === 1 && Array.isArray(keys[i]) && Array.isArray(keys[j]))) ok++;
+        out(ok === keys.length ** 2, why(() => indexedDB.cmp(NaN, 1)), why(() => indexedDB.cmp([1, , 2], 1)));
+        const db = await open('k', 1, (db) => { db.createObjectStore('s'); db.createObjectStore('o'); });
+        const t = db.transaction('s', 'readwrite'); for (const k of keys) t.objectStore('s').put(0, k); await ended(t);
+        const back = await done(db.transaction('s').objectStore('s').getAllKeys()); out(back.length === keys.length, back.every((k, i) => i === 0 || indexedDB.cmp(back[i - 1], k) < 0), back[1], back.at(-1));
+        const order = [], one = (name, mode, stores) => { const t = db.transaction(stores, mode); t.objectStore(stores[0]).get(1).onsuccess = () => order.push(name); return ended(t).then(() => order.push(name + '.')); };
+        await Promise.all([one('w1', 'readwrite', ['s']), one('r1', 'readonly', ['s']), one('r2', 'readonly', ['s']), one('w2', 'readwrite', ['s'])]); out(order.indexOf('r1') > order.indexOf('w1.'), order.indexOf('w2') > order.indexOf('r2.'), order.length);
+        const n = db.transaction('o', 'readwrite'), o = n.objectStore('o'); for (let i = 0; i < 300; i++) o.put(i, i); let sum = 0, steps = 0;
+        await new Promise((ok) => { o.openCursor(IDBKeyRange.bound(50, 250)).onsuccess = (e) => { const c = e.target.result; if (!c) return ok(); sum += c.value; steps++; if (c.key === 100) c.advance(50); else if (c.key === 200) c.continue(245); else c.continue(); }; }); out(sum, steps);
+        o.delete(IDBKeyRange.upperBound(200)); out(await done(o.count()), await ended(n)); const f = db.transaction('o'); out(why(() => f.objectStore('x')), await ended(f), why(() => f.objectStore('o')));
+    )"),
+              "log:true DataError DataError\nlog:true true -2.5 [2]\nlog:true true 8\n"
+              "log:" + std::to_string([] { int s = 0; for (int i = 50; i <= 250; ++i) if ((i <= 100) || (i >= 150 && i <= 200) || i >= 245) s += i; return s; }()) + " 108\n"
+              "log:99 complete\nlog:NotFoundError complete InvalidStateError\n");
+}
+
+// A page and its worker: one store, each its turn (both add to what's there, at once), and
+// a new version made by the worker is told to the page.
+TEST(IndexedDb, AWorkerSharesItsPages) {
+    IdbPage p;
+    p.calm = 400;
+    const std::string both = R"(
+        const done = (r) => new Promise((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
+        const opened = (v) => { const r = indexedDB.open('w', v); r.onupgradeneeded = () => { if (r.result.objectStoreNames.length) r.result.createObjectStore('new'); else { r.result.createObjectStore('n'); r.result.createObjectStore('l', { autoIncrement: true }); } }; return done(r); };
+        const more = async (db, who) => { for (let i = 0; i < 20; i++) { const t = db.transaction(['n', 'l'], 'readwrite'), n = t.objectStore('n'); n.get('sum').onsuccess = (e) => n.put((e.target.result || 0) + 1, 'sum'); t.objectStore('l').add(who); await new Promise((ok, no) => { t.oncomplete = ok; t.onabort = () => no(t.error); }); } };
+    )";
+    EXPECT_EQ(p.run("const both = `" + both + R"(`;
+        const { opened, more } = new Function(both + 'return { opened, more };')();
+        const w = new Worker(URL.createObjectURL(new Blob([both + `
+            onmessage = async (e) => { try {
+                if (e.data === 'more') { const db = await opened(1); await more(db, 'w'); db.close(); postMessage('more ' + (typeof indexedDB) + ' ' + (self.IDBKeyRange === IDBKeyRange)); }
+                else { const db = await opened(2); postMessage('now ' + db.version + ' ' + [...db.objectStoreNames]); }
+            } catch (x) { postMessage('failed ' + x); } };`])));
+        const said = () => new Promise((ok) => { w.onmessage = (e) => ok(e.data); });
+        const first = said(); w.postMessage('more');
+        const db = await opened(1); await more(db, 'p'); out(await first);
+        const t = db.transaction(['n', 'l']); out(await done(t.objectStore('n').get('sum')), await done(t.objectStore('l').count()), (await done(t.objectStore('l').getAllKeys())).at(-1));
+        const told = new Promise((ok) => { db.onversionchange = (e) => ok('told ' + e.oldVersion + ' ' + e.newVersion); });
+        const second = said(); w.postMessage('version'); out(await second);
+        out(await ended(db.transaction('n').objectStore('n').get('sum').transaction), await told, why(() => db.transaction('n')));
+    )"),
+              "log:more object true\nlog:40 40 40\nlog:now 2 l,n,new\nlog:abort AbortError told 1 2 InvalidStateError\n");
+}
+
+// Two tabs, starting at once with nothing there yet, and both adding.
+TEST(IndexedDb, TwoTabsTakeTurns) {
+    IdbPage a, b;
+    a.calm = 400;
+    const std::string script = R"(
+        const db = await open('t', 1, (db) => { out('made'); db.createObjectStore('l', { autoIncrement: true }); });
+        for (let i = 0; i < 20; i++) { const t = db.transaction('l', 'readwrite'); t.objectStore('l').add(i); await ended(t); }
+        const t = db.transaction('l'); t.objectStore('l').count(); out(await ended(t));
+        await new Promise((ok) => setTimeout(ok, 150)); out(await done(db.transaction('l').objectStore('l').count()));
+    )";
+    // (The other's requests go to the first one's store.)
+    std::vector<std::function<void()>> answers;
+    Page::more = [&](PageScript::Host& host) {
+        host.idb = [&](const std::string&, std::string request, std::function<void(std::optional<std::string>)> done) {
+            answers.push_back([done, got = a.store.ask(request)] { done(got); });
+        };
+    };
+    Page other("<body><script>const out = (x) => console.log(x), done = (r) => new Promise((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); }), ended = (t) => new Promise((ok) => { t.oncomplete = () => ok('complete'); t.onabort = () => ok('abort'); }), open = (n, v, up) => { const r = indexedDB.open(n, v); r.onupgradeneeded = () => up(r.result); return done(r); };"
+               "(async () => {" + script + "})().catch((e) => out('FAILED ' + e));</script></body>");
+    Page::more = nullptr;
+    a.also = [&] {
+        for (auto& f : std::exchange(answers, {})) f();
+        other.script->tick();
+    };
+    const std::string first = a.run(script);
+    EXPECT_TRUE(first == "log:made\nlog:complete\nlog:40\n" || first == "log:complete\nlog:40\n") << first;
+    EXPECT_TRUE(other.console == "log:made\nlog:complete\nlog:40\n" || other.console == "log:complete\nlog:40\n") << other.console;
+    EXPECT_NE(first.size(), other.console.size());   // (made once)
+}
+
+TEST(IndexedDb, TurnsInTheirOrder) {
+    using fbx::shared::IdbLocks;
+    using namespace std::chrono_literals;
+    IdbLocks l;
+    const auto t = IdbLocks::Clock::now();
+    EXPECT_TRUE(l.ask("a", "d", IdbLocks::Read, {"s"}, t));
+    EXPECT_TRUE(l.ask("b", "d", IdbLocks::Read, {"s"}, t));
+    EXPECT_FALSE(l.ask("w", "d", IdbLocks::Write, {"s"}, t));
+    EXPECT_FALSE(l.ask("c", "d", IdbLocks::Read, {"s"}, t));    // (behind the one that waits to write)
+    EXPECT_TRUE(l.ask("o", "d", IdbLocks::Write, {"other"}, t));
+    EXPECT_TRUE(l.ask("e", "elsewhere", IdbLocks::Whole, {}, t));
+    EXPECT_FALSE(l.ask("v", "d", IdbLocks::Whole, {}, t));
+    l.done("a");
+    EXPECT_FALSE(l.ask("w", "d", IdbLocks::Write, {"s"}, t + 1s));
+    l.done("b");
+    EXPECT_TRUE(l.ask("w", "d", IdbLocks::Write, {"s"}, t + 2s));
+    EXPECT_TRUE(l.ask("w", "d", IdbLocks::Write, {"s"}, t + 15s));   // (still at it)
+    EXPECT_FALSE(l.ask("c", "d", IdbLocks::Read, {"s"}, t + 34s));
+    EXPECT_TRUE(l.ask("c", "d", IdbLocks::Read, {"s"}, t + 36s));    // (gone without a word)
 }
 
 // localStorage kept by the browser: read once, when first asked for; what's changed sent as the task ends.

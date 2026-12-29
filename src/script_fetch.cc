@@ -5,6 +5,7 @@
 // only carries requests (and keeps pages on the web away from this machine).
 
 #include "script_impl.h"
+#include "idb_store.h"
 
 namespace fbx::xweb {
 
@@ -95,6 +96,41 @@ std::string corsCheck(const PageScript::Host::Response& r, const std::string& or
 // promise of [status, url, contentType, ArrayBuffer, [[name, value]...], type], rejected
 // with a TypeError when there's no response the page may have. With `sync` (and a host that
 // can wait), the array itself once the response is in, or a TypeError thrown.
+// (A worker's go by way of its page, which knows where they're kept: script_worker.cc.)
+void PageScript::Impl::askIdbStore(const std::string& request, std::function<void(std::optional<std::string>)> done) {
+    const auto memory = [this](const std::string& what) {
+        static std::map<std::string, IdbMemory> stores;   // by origin, for this run (pages' thread's)
+        return stores[originOf(host.url)].ask(what);
+    };
+    if (!host.idb || idb == Idb::Memory) return done(host.worker ? std::nullopt : memory(request));
+    host.idb(host.url, request, [this, alive = std::weak_ptr<bool>(this->alive), done = std::move(done), memory, request](std::optional<std::string> got) {
+        if (alive.expired()) return;
+        // Not to be had here from the start (a frame of another site): in memory instead, as
+        // its localStorage is. Once it's been had, what fails has failed.
+        if (got) idb = Idb::Kept;
+        else if (idb != Idb::Kept && !host.worker) idb = Idb::Memory, got = memory(request);
+        done(std::move(got));
+    });
+}
+
+Value PageScript::Impl::askIdb(Args a) {
+    std::string request;
+    if (!rt.bufferBytes(arg(a, 0), request)) rt.throwError("TypeError", "not a request");
+    Object* promise = rt.newPromise();
+    pending_fetches.push_back(promise);
+    auto now = std::make_shared<bool>(true);   // answered before this returns: nothing to run after
+    askIdbStore(request, [this, promise, now](std::optional<std::string> got) {
+        const auto answer = [&] { rt.resolvePromise(promise, got ? Value::object(rt.newArrayBuffer(*got)) : Value::null()); };
+        std::erase(pending_fetches, promise);
+        if (*now) return answer();
+        rt.setStepBudget(kTaskBudget);
+        task(answer);
+        drainMicrotasks();
+    });
+    *now = false;
+    return Value::object(promise);
+}
+
 Value PageScript::Impl::browserFetch(Args a) {
     Object* promise = rt.newPromise();
     const auto refuse = [&](const std::string& why) {
