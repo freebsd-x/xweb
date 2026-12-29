@@ -2237,9 +2237,10 @@ TEST(Script, TextNodesAreNotParents) {
 }
 
 TEST(Script, AnimateKeepsItsTime) {
+    // (The first outlasts the second by far: on a busy computer, 10 ms weren't enough to see it running.)
     Page p(R"(<body><div id=d></div><button id=b></button><script>
         const d = document.getElementById('d');
-        const a = d.animate([{ opacity: 0 }, { opacity: 0.5 }], { duration: 40, fill: 'forwards' });
+        const a = d.animate([{ opacity: 0 }, { opacity: 0.5 }], { duration: 400, fill: 'forwards' });
         d.tabIndex = 3;
         console.log(a instanceof Animation, a.playState, d.getAttribute('tabindex'), d.tabIndex, document.getElementById('b').tabIndex, d.getAnimations().length, document.getAnimations()[0] === a);
         const b = d.animate({ width: ['1px', '2px', '5px'], easing: 'ease-in' }, { duration: 1000, delay: 100, iterations: 2, direction: 'alternate' });
@@ -2258,7 +2259,7 @@ TEST(Script, AnimateKeepsItsTime) {
         p.script->tick();
     }
     EXPECT_EQ(p.console, "log:true running 3 3 0 1 true\nlog:[[0,\"1px\",\"ease-in\"],[0.5,\"2px\",\"ease-in\"],[1,\"5px\",\"ease-in\"]] 2100\nlog:paused 1350 0.75 1\n"
-                         "log:TypeError\nlog:TypeError\nlog:InvalidStateError\nlog:AbortError\nlog:cancelled\nlog:second running 30\nlog:first finished 40\nlog:running -1\nlog:0\nlog:last true false\n") << p.console;
+                         "log:TypeError\nlog:TypeError\nlog:InvalidStateError\nlog:AbortError\nlog:cancelled\nlog:second running 30\nlog:first finished 400\nlog:running -1\nlog:0\nlog:last true false\n") << p.console;
 }
 
 TEST(Script, ConstraintValidation) {
