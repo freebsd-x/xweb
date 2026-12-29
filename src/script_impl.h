@@ -1027,6 +1027,7 @@ struct PageScript::Impl {
             if (src->template_content) {
                 n->template_content = doc.make(NodeType::Fragment);
                 n->template_content->template_contents = true;
+                n->template_content->template_host = n;
                 for (const Node* c : src->template_content->children) n->template_content->append(clone(c, true, depth + 1));
             }
         }
@@ -1065,6 +1066,7 @@ struct PageScript::Impl {
         if (n->isHtml("template") && !n->template_content) {
             n->template_content = doc.make(NodeType::Fragment);
             n->template_content->template_contents = true;
+            n->template_content->template_host = n;
             const std::vector<Node*> kids = n->children;
             for (Node* k : kids) n->template_content->append(k);
         }
