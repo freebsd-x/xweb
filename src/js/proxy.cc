@@ -327,7 +327,7 @@ bool Runtime::isArray(const Value& v) {
         if (!o->target) throwError("TypeError", "the proxy has been revoked");
         o = o->target;
     }
-    return o && o->cls == ObjectClass::Array;
+    return o && o->cls == ObjectClass::Array && (!o->prototype || (o->prototype != list_prototypes[0] && o->prototype != list_prototypes[1]));
 }
 
 // ── Installing ──

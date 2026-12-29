@@ -9432,8 +9432,9 @@ const char* const kScriptPrelude = R"JS(
 
     // Lists, whose own length this is.
     define(HTMLCollection.prototype, 'length', function () {
-      if (!Array.isArray(this)) throw new TypeError('Illegal invocation');
-      return this.length;
+      const own = this && Object.getOwnPropertyDescriptor(this, 'length');
+      if (!own || typeof own.value !== 'number') throw new TypeError('Illegal invocation');
+      return own.value;
     });
 
     // Namespaces, looked up as the DOM standard does.

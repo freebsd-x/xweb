@@ -2518,7 +2518,7 @@ void PageScript::Impl::installWindow() {
     }
     // NodeList and HTMLCollection: our lists are arrays, so their prototype inherits
     // Array's; pages test instanceof and add forEach to it.
-    proto_nodelist = rt.newObject(rt.array_prototype);
+    proto_nodelist = rt.list_prototypes[0] = rt.newObject(rt.array_prototype);
     method(proto_nodelist, u"item", 1, [](Runtime& r, const Value& t, Args a) {
         const Value v = r.get(t, PropertyKey(Runtime::numberToString(r.toIntegerOrInfinity(arg(a, 0)))));
         return v.isUndefined() ? Value::null() : v;
@@ -2539,7 +2539,7 @@ void PageScript::Impl::installWindow() {
         }
         return by_name;
     });
-    proto_attrmap = rt.newObject(rt.array_prototype);
+    proto_attrmap = rt.list_prototypes[1] = rt.newObject(rt.array_prototype);
     method(proto_attrmap, u"getNamedItem", 1, [](Runtime& r, const Value& m, Args a) {
         const Value v = r.get(m, PropertyKey(*r.toString(arg(a, 0))));
         return v.isObject() ? v : Value::null();

@@ -2070,7 +2070,25 @@ TEST(Script, ListsAreNodeLists) {
         let n = 0; l.myEach(() => n++);
         console.log(l instanceof NodeList, document.body.children instanceof HTMLCollection, Array.isArray(l), n, l.item(1) === l[1]);
         </script>)");
-    EXPECT_EQ(p.console, "log:true true true 2 true\n") << p.console;
+    EXPECT_EQ(p.console, "log:true true false 2 true\n") << p.console;
+}
+
+TEST(Script, AListOfElementsIsNoArray) {
+    // OneTrust's cookie banner (Netflix and very many others): what it appends is taken for
+    // an array only if it is one, and that way never worked.
+    Page p(R"(<body id=b class=c><p></p><p></p><div></div><script>
+        const put = (to, e) => {
+            if (Array.isArray(e)) return document.querySelector(to).appendChild(e[0]);
+            for (let t = 0; t < e.length; t++) to.appendChild(e[t]);
+        };
+        const to = document.querySelector('div'), all = document.querySelectorAll('p');
+        put(to, all);
+        const kids = document.body.children, attrs = document.body.attributes;
+        console.log(to.children.length, [all, kids, attrs].some(Array.isArray), [].concat(all).length, JSON.stringify(all)[0],
+                    Object.prototype.toString.call(all) !== '[object Array]', Array.isArray([...all]), Array.isArray(Array.from(kids)),
+                    Array.isArray(Array.prototype.map.call(all, e => e)), Array.prototype.slice.call(all).concat([1]).length);
+        </script>)");
+    EXPECT_EQ(p.console, "log:2 false 1 { true true true true 3\n") << p.console;
 }
 
 TEST(Script, EveryCharacterDataInterfaceIsThere) {
@@ -2943,7 +2961,7 @@ TEST(Script, ChildNodesAndChildrenAreLive) {
         console.log(before.join(), moved, nodes.length, kids.length, xs.length, bs.length, d.childNodes === nodes,
                     nodes instanceof NodeList, Array.isArray(nodes), [...nodes].length, Array.from(kids)[0] === b, nodes.item(0) === b);
         </script>)");
-    EXPECT_EQ(p.console, "log:3,2,1,1 3 1 1 1 1 true true true 1 true true\n") << p.console;
+    EXPECT_EQ(p.console, "log:3,2,1,1 3 1 1 1 1 true true false 1 true true\n") << p.console;
 }
 
 TEST(Script, LiveListsSurviveCollection) {

@@ -1129,7 +1129,6 @@ void Runtime::installBuiltins() {
         if (rt.isArray(Value::object(o))) name = u"Array";
         else if (o->cls == ObjectClass::Proxy && rt.isCallable(Value::object(o))) name = u"Function";
         else switch (o->cls) {
-            case ObjectClass::Array: name = u"Array"; break;
             case ObjectClass::Function: name = u"Function"; break;
             case ObjectClass::Error: name = u"Error"; break;
             case ObjectClass::Boolean: name = u"Boolean"; break;

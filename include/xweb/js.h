@@ -880,6 +880,9 @@ public:
     Object* object_prototype = nullptr;
     Object* function_prototype = nullptr;
     Object* array_prototype = nullptr;
+    // An embedder's lists (NodeList, NamedNodeMap): arrays inside, but not to a page. What
+    // has one of these for its prototype is no array to Array.isArray, JSON or concat.
+    Object* list_prototypes[2] = {};
     Object* array_constructor = nullptr;      // the intrinsic Array, and its [Symbol.species] getter:
     Object* array_species_getter = nullptr;   // a plain array's species, quickly
     Object* string_prototype = nullptr;
