@@ -1,5 +1,6 @@
 // CSS Syntax 3 (tokenizer, rules, declarations) and Selectors 4 parsing.
 
+#include <unordered_set>
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -731,24 +732,91 @@ private:
 
 // ── Rules ─────────────────────────────────────────────────────────────────────
 
-// What @supports asks, answered for this engine. Unknown properties do no harm inside a
-// rule, so what's refused is what a page would rather have a fallback for: values we can't
-// compute, and other browsers' properties.
+// What @supports asks, answered for this engine: a property it knows, with a value it can
+// work out. What it doesn't know is refused: a page asks to have something else in its
+// place (a part faded in by animation-timeline stayed unseen when that was said to be known).
+bool propertyKnown(std::string_view name) {
+    static const std::unordered_set<std::string_view> kKnown = {
+        "accent-color", "align-content", "align-items", "align-self", "all", "animation", "animation-delay",
+        "animation-direction", "animation-duration", "animation-fill-mode", "animation-iteration-count",
+        "animation-name", "animation-play-state", "animation-timing-function", "appearance", "aspect-ratio",
+        "backdrop-filter", "backface-visibility", "background", "background-attachment", "background-blend-mode",
+        "background-clip", "background-color", "background-image", "background-origin", "background-position",
+        "background-repeat", "background-size", "block-size", "border", "border-block", "border-bottom",
+        "border-bottom-color", "border-bottom-left-radius", "border-bottom-right-radius", "border-bottom-style",
+        "border-bottom-width", "border-collapse", "border-color", "border-image", "border-inline", "border-left",
+        "border-left-color", "border-left-style", "border-left-width", "border-radius", "border-right",
+        "border-right-color", "border-right-style", "border-right-width", "border-spacing", "border-style",
+        "border-top", "border-top-color", "border-top-left-radius", "border-top-right-radius", "border-top-style",
+        "border-top-width", "border-width", "bottom", "box-orient", "box-shadow", "box-sizing", "break-after",
+        "break-before", "break-inside", "caption-side", "caret-color", "clear", "clip", "clip-path", "color",
+        "color-scheme", "column-count", "column-fill", "column-gap", "column-rule", "column-span", "column-width",
+        "columns", "contain", "container", "container-name", "container-type", "content", "counter-increment",
+        "counter-reset", "counter-set", "cursor", "direction", "display", "empty-cells", "fill", "fill-opacity",
+        "fill-rule", "filter", "flex", "flex-basis", "flex-direction", "flex-flow", "flex-grow", "flex-shrink",
+        "flex-wrap", "float", "font", "font-display", "font-family", "font-feature-settings", "font-kerning",
+        "font-optical-sizing", "font-size", "font-stretch", "font-style", "font-synthesis", "font-variant",
+        "font-variant-numeric", "font-variation-settings", "font-weight", "gap", "grid", "grid-area",
+        "grid-auto-columns", "grid-auto-flow", "grid-auto-rows", "grid-column", "grid-column-end", "grid-column-gap",
+        "grid-column-start", "grid-gap", "grid-row", "grid-row-end", "grid-row-gap", "grid-row-start",
+        "grid-template", "grid-template-areas", "grid-template-columns", "grid-template-rows", "height", "hyphens",
+        "image-rendering", "inline-size", "inset", "inset-block", "inset-inline", "isolation", "justify-content",
+        "justify-items", "justify-self", "left", "letter-spacing", "line-break", "line-clamp", "line-height",
+        "list-style", "list-style-image", "list-style-position", "list-style-type", "margin", "margin-block",
+        "margin-bottom", "margin-inline", "margin-left", "margin-right", "margin-top", "mask", "mask-border",
+        "mask-image", "mask-position", "mask-repeat", "mask-size", "max-block-size", "max-height", "max-inline-size",
+        "max-width", "min-block-size", "min-height", "min-inline-size", "min-width", "mix-blend-mode", "object-fit",
+        "object-position", "opacity", "order", "orphans", "outline", "outline-color", "outline-offset",
+        "outline-style", "outline-width", "overflow", "overflow-anchor", "overflow-wrap", "overflow-x", "overflow-y",
+        "overscroll-behavior", "padding", "padding-block", "padding-bottom", "padding-inline", "padding-left",
+        "padding-right", "padding-top", "page-break-after", "page-break-before", "page-break-inside", "paint-order",
+        "perspective", "place-content", "place-items", "place-self", "pointer-events", "position",
+        "print-color-adjust", "quotes", "resize", "right", "rotate", "row-gap", "scale", "scroll-behavior",
+        "scroll-margin-top", "scroll-padding-top", "scroll-snap-align", "scroll-snap-stop", "scroll-snap-type",
+        "scrollbar-gutter", "scrollbar-width", "shape-rendering", "stop-color", "stop-opacity", "stroke",
+        "stroke-dasharray", "stroke-dashoffset", "stroke-linecap", "stroke-linejoin", "stroke-miterlimit",
+        "stroke-opacity", "stroke-width", "tab-size", "table-layout", "text-align", "text-align-last",
+        "text-decoration", "text-decoration-color", "text-decoration-line", "text-decoration-skip-ink",
+        "text-decoration-style", "text-decoration-thickness", "text-indent", "text-overflow", "text-rendering",
+        "text-shadow", "text-transform", "text-underline-offset", "text-underline-position", "text-wrap",
+        "text-wrap-style", "top", "touch-action", "transform", "transform-origin", "transition", "transition-delay",
+        "transition-duration", "transition-property", "transition-timing-function", "translate", "unicode-bidi",
+        "user-select", "vector-effect", "vertical-align", "visibility", "white-space", "widows", "width",
+        "will-change", "word-break", "word-spacing", "word-wrap", "writing-mode", "z-index", "zoom",
+    };
+    if (name.starts_with("--") || kKnown.contains(name)) return true;
+    for (const std::string_view family : {"border-", "margin-", "padding-", "inset-", "background-", "mask-", "scroll-margin-", "scroll-padding-", "overscroll-behavior-"})
+        if (name.starts_with(family)) return name != "border-shape";
+    // Of the old names with -webkit-, those every browser has. (-webkit-touch-callout and
+    // -webkit-hyphens are how pages tell Safari.)
+    for (const std::string_view old : {"-webkit-appearance", "-webkit-background-clip", "-webkit-box-orient", "-webkit-box-shadow", "-webkit-line-clamp", "-webkit-text-fill-color",
+                                       "-webkit-mask", "-webkit-user-select", "-webkit-transform", "-webkit-transition", "-webkit-animation", "-webkit-filter", "-webkit-clip-path"})
+        if (name == old || (old == "-webkit-mask" && name.starts_with("-webkit-mask-"))) return true;
+    return false;
+}
+
 bool declarationSupported(const std::string& name, const std::vector<Token>& value) {
-    if (name.starts_with("-moz-") || name.starts_with("-ms-") || name.starts_with("-o-")) return false;
-    static const char* const kNoProperty[] = {"container-type", "container", "container-name", "anchor-name", "position-anchor", "mask", "mask-image", "clip-path", "filter", "transform", "transition", "animation"};
-    for (const char* p : kNoProperty)
-        if (name == p) return false;
+    if (!propertyKnown(name)) return false;
+    if (name.starts_with("--")) return true;
+    bool any = false;
+    std::vector<std::string> inside;   // the functions we're in
     for (const Token& t : value) {
+        if (t.type == TokenType::Whitespace) continue;
+        any = true;
         const std::string text = lower(t.text);
-        if (t.type == TokenType::Function) {
-            for (const char* f : {"conic-gradient", "linear-gradient", "radial-gradient", "anchor", "image-set"})
+        if (t.type == TokenType::LeftParen) inside.emplace_back();
+        else if (t.type == TokenType::RightParen && !inside.empty()) inside.pop_back();
+        else if (t.type == TokenType::Function) {
+            for (const char* f : {"anchor", "anchor-size", "image-set", "cross-fade", "element", "paint", "if", "random", "sibling-index", "sibling-count", "contrast-color", "shape", "calc-size"})
                 if (text == f) return false;
-        } else if (t.type == TokenType::Ident && (text == "masonry" || text == "sticky" || text == "from")) {
-            return false;
+            inside.push_back(text);
+        } else if (t.type == TokenType::Ident) {
+            if (text == "masonry" || text == "grid-lanes" || (text == "subgrid" && !name.starts_with("grid"))) return false;
+            // (A colour made from another: of red, green and blue only.)
+            if (text == "from" && !inside.empty() && inside.back() != "rgb" && inside.back() != "rgba" && !inside.back().ends_with("conic-gradient")) return false;
         }
     }
-    return true;
+    return any;
 }
 
 bool supportsTokens(const std::vector<Token>& q, size_t begin, size_t end, int depth) {

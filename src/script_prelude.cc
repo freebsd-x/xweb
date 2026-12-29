@@ -3366,6 +3366,81 @@ const char* const kScriptPrelude = R"JS(
       get [Symbol.toStringTag]() { return 'MediaSession'; }
     }
     const session = Object.create(MediaSession.prototype);
+    // navigator.permissions: what a page may do here, for one that asks before it does (or
+    // that asks and never looks whether it can). There's nobody to ask later: it's settled.
+    const ours = Symbol('ours');
+    class PermissionStatus extends EventTarget {
+      constructor(key, name, state) { if (key !== ours) throw new TypeError('Illegal constructor'); super(); this._of = [name, state]; this.onchange = null; }
+      get name() { return this._of[0]; }
+      get state() { return this._of[1]; }
+    }
+    class Permissions {
+      constructor(key) { if (key !== ours) throw new TypeError('Illegal constructor'); }
+      async query(what) {
+        if (what === null || typeof what !== 'object' || what.name === undefined) throw new TypeError("Failed to execute 'query' on 'Permissions': Required member is undefined.");
+        const name = String(what.name);
+        const can = { 'clipboard-write': 'granted', 'clipboard-read': 'prompt', accelerometer: 'denied', 'background-fetch': 'denied', 'background-sync': 'denied', camera: 'denied', 'display-capture': 'denied',
+                      geolocation: 'denied', gyroscope: 'denied', 'idle-detection': 'denied', 'local-fonts': 'denied', magnetometer: 'denied', microphone: 'denied', midi: 'denied', notifications: 'denied',
+                      'payment-handler': 'denied', 'persistent-storage': 'denied', push: 'denied', 'screen-wake-lock': 'denied', 'storage-access': 'granted', 'window-management': 'denied' };
+        if (!Object.hasOwn(can, name)) throw new TypeError("Failed to execute 'query' on 'Permissions': The provided value '" + name + "' is not a valid enum value of type PermissionName.");
+        return new PermissionStatus(ours, name, can[name]);
+      }
+    }
+    // navigator.storage: how much there is (as much as is kept for an address, about).
+    class StorageManager {
+      constructor(key) { if (key !== ours) throw new TypeError('Illegal constructor'); }
+      async estimate() {
+        let usage = 0;
+        try { for (const [k, v] of Object.entries(global.localStorage || {})) usage += 2 * (k.length + v.length); } catch (e) {}
+        return { quota: 2 ** 30, usage, usageDetails: {} };
+      }
+      async persist() { return false; }
+      async persisted() { return false; }
+    }
+    // scheduler: tasks by how soon they're wanted, each its own; yield() goes on before those not begun.
+    const levels = ['user-blocking', 'user-visible', 'background'], waiting = [[], [], [], [], [], []];
+    const soon = (level, first, run) => {
+      const job = { run };
+      waiting[2 * level + (first ? 0 : 1)].push(job);
+      queueTask(() => { for (const q of waiting) if (q.length) { q.shift().run(); return; } });
+      return job;
+    };
+    const levelOf = (o, signal) => { const p = o.priority ?? signal?.priority ?? 'user-visible', at = levels.indexOf(p); if (at < 0) throw new TypeError("The provided value '" + p + "' is not a valid enum value of type TaskPriority."); return at; };
+    let within = 1;   // the running task's level
+    class Scheduler {
+      constructor(key) { if (key !== ours) throw new TypeError('Illegal constructor'); }
+      postTask(callback, o = {}) {
+        return new Promise((ok, no) => {
+          if (typeof callback !== 'function') throw new TypeError("Failed to execute 'postTask' on 'Scheduler': parameter 1 is not of type 'Function'.");
+          const { signal } = o, level = levelOf(o, signal), delay = Number(o.delay) || 0;
+          if (signal?.aborted) { no(signal.reason); return; }
+          let over = false, timer = 0;
+          const stop = () => { if (over) return; over = true; clearTimeout(timer); no(signal.reason); };
+          signal?.addEventListener('abort', stop, { once: true });
+          const queue = () => soon(level, false, () => {
+            if (over) return;
+            over = true;
+            signal?.removeEventListener('abort', stop);
+            const was = within;
+            within = level;
+            try { ok(callback()); } catch (e) { no(e); } finally { within = was; }
+          });
+          if (delay > 0) timer = setTimeout(queue, delay); else queue();
+        });
+      }
+      yield() { const level = within; return new Promise((ok) => soon(level, true, ok)); }
+    }
+    class TaskController extends AbortController {
+      constructor(o = {}) { super(); const at = levelOf(o); Object.defineProperty(this.signal, 'priority', { value: levels[at], configurable: true }); }
+      setPriority(p) { const at = levelOf({ priority: p }); Object.defineProperty(this.signal, 'priority', { value: levels[at], configurable: true }); this.signal.dispatchEvent(new Event('prioritychange')); }
+    }
+    for (const [name, C] of Object.entries({ Permissions, PermissionStatus, StorageManager, Scheduler, TaskController })) {
+      Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
+      Object.defineProperty(global, name, { value: C, writable: true, configurable: true });
+    }
+    for (const [name, value] of [['permissions', new Permissions(ours)], ['storage', new StorageManager(ours)]])
+      if (!(name in navigator)) Object.defineProperty(navigator, name, { get() { return value; }, configurable: true, enumerable: true });
+    Object.defineProperty(global, 'scheduler', { value: new Scheduler(ours), writable: true, configurable: true, enumerable: true });
     Object.defineProperty(navigator, 'mediaSession', { get() { return session; }, configurable: true, enumerable: true });
     for (const [name, value] of [['MediaSession', MediaSession], ['MediaMetadata', MediaMetadata]])
       Object.defineProperty(global, name, { value, writable: true, configurable: true, enumerable: false });

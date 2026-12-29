@@ -212,15 +212,16 @@ TEST(Media, RangeNonsenseMatchesNothing) {
 TEST(Supports, AnswersForThisEngine) {
     EXPECT_EQ(rulesUnderSupports("(display:grid)"), 1u);
     EXPECT_EQ(rulesUnderSupports("not (display:grid)"), 0u);
-    EXPECT_EQ(rulesUnderSupports("(background:conic-gradient(red,red))"), 0u);
-    EXPECT_EQ(rulesUnderSupports("(color:color-mix(in lab, red, red))"), 1u);
-    EXPECT_EQ(rulesUnderSupports("(color:oklch(from red l c h))"), 0u);
-    EXPECT_EQ(rulesUnderSupports("not (background:conic-gradient(red,red))"), 1u);
-    EXPECT_EQ(rulesUnderSupports("(color:light-dark(red,red))"), 1u);
-    EXPECT_EQ(rulesUnderSupports("(color:light-dark(red,red)) and (background:conic-gradient(red,red))"), 0u);
-    EXPECT_EQ(rulesUnderSupports("(background:conic-gradient(red,red)) or (display:flex)"), 1u);
-    EXPECT_EQ(rulesUnderSupports("(-moz-appearance:none)"), 0u);
-    EXPECT_EQ(rulesUnderSupports("selector(a > b)"), 1u);
-    EXPECT_EQ(rulesUnderSupports("((display:grid) and (display:flex))"), 1u);
+    // What's drawn is said to be.
+    for (const char* yes : {"(background:conic-gradient(red,red))", "(background:conic-gradient(from 10deg,red,red))", "(position:sticky)", "(filter:blur(2px))", "(backdrop-filter:blur(2px))",
+                            "(animation:x 1s)", "(transition:opacity 1s)", "(transform:rotate(3deg))", "(clip-path:circle(3px))", "(mask-image:none)", "(container-type:inline-size)",
+                            "(color:color-mix(in lab, red, red))", "(color:light-dark(red,red))", "(color:rgb(from red r g b / 0))", "(--x:0)", "(margin-inline-start:1px)", "(aspect-ratio:1)",
+                            "(-webkit-mask-image:none)", "(-webkit-appearance:none)", "selector(a > b)", "((display:grid) and (display:flex))", "(background:image-set(red)) or (display:flex)"})
+        EXPECT_EQ(rulesUnderSupports(yes), 1u) << yes;
+    // What isn't, isn't: the page has something else for it.
+    for (const char* no : {"(animation-timeline:scroll())", "(anchor-name:--a)", "(top:anchor(bottom))", "(view-transition-name:x)", "(-webkit-touch-callout:none)", "(-webkit-hyphens:none)",
+                           "(-moz-appearance:none)", "(color:oklch(from red l c h))", "(display:masonry)", "(background:image-set(red))", "(colour:red)", "(color:)",
+                           "(color:light-dark(red,red)) and (offset-path:none)", "not (position:sticky)"})
+        EXPECT_EQ(rulesUnderSupports(no), 0u) << no;
     EXPECT_EQ(rulesUnderSupports("nonsense"), 0u);
 }

@@ -639,6 +639,33 @@ TEST(Script, RulesChangedThroughTheirSheet) {
     EXPECT_FALSE(p.byId("s")->own_rules);
 }
 
+// :invalid says what the page's script is told: patterns, lengths, dates, several addresses.
+TEST(Interfaces, WrongFieldsLookWrong) {
+    Page p(R"(<body><input id=a pattern="[0-9]{3}-[0-9]{4}" value=123-4567><input id=b pattern="[0-9]{3}" value=1234><input id=c pattern="[가-힣]+" value=서울><input id=d pattern="(" value=x>
+        <input id=e minlength=3 value=ab><input id=f minlength=2 value=가나><input id=g type=date min=2026-01-05 value=2026-01-04><input id=h type=time max=18:00 value=09:30>
+        <input id=i type=email multiple value="a@b, c@d"><input id=j type=email multiple value="a@b, c"><input id=k pattern="(a+)+b" value=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac><input id=l type=number pattern=x value=5><input id=m pattern=x value=""><script>
+        const all = [...document.querySelectorAll('input')], on = (f) => all.filter(f).map((e) => e.id).join('');
+        console.log(on((e) => e.matches(':invalid')), on((e) => e.id !== 'k' && !e.validity.valid)); document.getElementById('b').value = '123'; console.log(on((e) => e.matches(':invalid')));
+    </script></body>)");
+    EXPECT_EQ(p.console, "log:begj begj\nlog:egj\n");
+}
+
+TEST(Interfaces, PermissionsRoomAndTasks) {
+    Page p(R"(<body><script>(async () => {
+        const ask = async (n) => { try { const s = await navigator.permissions.query({ name: n }); return s.name + '=' + s.state; } catch (e) { return e.name; } };
+        console.log(await ask('geolocation'), await ask('clipboard-write'), await ask('nothing'), (await navigator.storage.estimate()).quota > 1e6, await navigator.storage.persist());
+        const l = [], stop = new AbortController(), post = (n, o) => scheduler.postTask(() => { l.push(n); return n; }, o);
+        const all = [post('later', { priority: 'background' }), post('some'), post('first', { priority: 'user-blocking' }), post('never', { signal: stop.signal }).catch((e) => l.push(e.name))]; stop.abort();
+        all.push(scheduler.postTask(async () => { l.push('a'); await scheduler.yield(); l.push('b'); }), post('c'));
+        console.log((await Promise.all(all))[2], l.join()); console.log(await scheduler.postTask(() => { throw new RangeError('x'); }).catch((e) => e.name), await post('late', { delay: 5 }));
+    })();</script></body>)");
+    for (int i = 0; i < 300 && p.console.find("RangeError") == std::string::npos; ++i) {
+        p.script->tick();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(p.console, "log:geolocation=denied clipboard-write=granted TypeError true false\nlog:first AbortError,first,some,a,b,c,later\nlog:RangeError late\n");
+}
+
 // A list that takes several: each its own, for scripts, and for what's sent.
 TEST(Interfaces, ListsThatTakeSeveral) {
     Page p(R"(<body><form id=f><select id=s name=m multiple><option selected>a<option>b<option selected>c<option selected disabled>d</select></form><script>

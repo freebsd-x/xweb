@@ -9,7 +9,11 @@
 #include <cstdlib>
 #include <random>
 
+#include <unordered_map>
+
+#include "js/regexp.h"
 #include "xweb/encoding.h"
+#include "xweb/js.h"
 #include "xweb/url.h"
 
 namespace fbx::xweb {
@@ -161,6 +165,34 @@ static std::optional<double> numberOf(const std::string* text) {
     return end == text->c_str() + text->size() && std::isfinite(v) ? std::optional(v) : std::nullopt;
 }
 
+// Whether what's typed follows a field's pattern, which is a script's regular expression
+// for all of it. One that isn't any, or that takes too long, refuses nothing.
+static bool followsPattern(const std::string& pattern, const std::string& value) {
+    // (Asked for each rule that has :invalid: what it was, kept.)
+    static thread_local std::unordered_map<std::string, bool> said;
+    const std::string key = pattern + '\0' + value;
+    if (const auto it = said.find(key); it != said.end()) return it->second;
+    static thread_local js::Runtime* const rt = new js::Runtime;   // (for its budget of steps alone; never any page's)
+    bool follows = true;
+    std::string error;
+    const std::u16string whole = u"^(?:" + js::utf16(pattern) + u")$";
+    js::regex::Flags flags;
+    flags.unicode_sets = true;
+    auto program = js::regex::compile(whole, flags, error);
+    if (!program) flags.unicode_sets = false, flags.unicode = true, program = js::regex::compile(whole, flags, error);
+    if (program) {
+        std::vector<int> caps;
+        rt->setStepBudget(2'000'000);
+        try {
+            follows = js::regex::exec(*rt, *program, js::utf16(value), 0, false, caps);
+        } catch (...) {   // (too much of it)
+        }
+    }
+    if (said.size() >= 256) said.clear();
+    said.emplace(key, follows);
+    return follows;
+}
+
 // Whether what's in it now is refused: nothing where something's required, not a number, or
 // one that's too small, too large or between steps, not an email address or a URL.
 static bool controlInvalid(const Node* el, ControlKind k, const std::string& type, const FormState* forms) {
@@ -191,6 +223,16 @@ static bool controlInvalid(const Node* el, ControlKind k, const std::string& typ
         value = at >= 0 && static_cast<size_t>(at) < options.size() ? optionValue(options[static_cast<size_t>(at)]) : std::string{};
     }
     if (value.empty()) return required;
+    const bool text = k == ControlKind::TextArea || type.empty() || type == "text" || type == "search" || type == "url" || type == "tel" || type == "email" || type == "password";
+    if (text) {
+        if (const auto least = numberOf(el->attr("minlength")); least && *least > 0 && static_cast<double>(js::utf16(value).size()) < *least) return true;
+        if (const std::string* pattern = k == ControlKind::TextArea ? nullptr : el->attr("pattern"); pattern && !followsPattern(*pattern, value)) return true;
+    }
+    if (type == "date" || type == "month" || type == "week" || type == "time" || type == "datetime-local") {
+        // (Written so that the earlier comes first: 2026-01-31, 2026-W05, 09:30.)
+        const std::string *lo = el->attr("min"), *hi = el->attr("max");
+        return (lo && !lo->empty() && value < *lo) || (hi && !hi->empty() && value > *hi);
+    }
     if (type == "number" || type == "range") {
         const auto n = numberOf(&value), lo = numberOf(el->attr("min")), hi = numberOf(el->attr("max"));
         if (!n || (lo && *n < *lo) || (hi && *n > *hi)) return true;
@@ -201,9 +243,20 @@ static bool controlInvalid(const Node* el, ControlKind k, const std::string& typ
         return std::abs(steps - std::round(steps)) > 1e-7;
     }
     if (type == "email") {
-        const size_t at = value.find('@');
-        return at == 0 || at == std::string::npos || at + 1 == value.size() || value.find('@', at + 1) != std::string::npos ||
-               value.find_first_of(" \t") != std::string::npos;
+        const auto wrong = [](std::string_view one) {
+            while (!one.empty() && (one.front() == ' ' || one.front() == '\t')) one.remove_prefix(1);
+            while (!one.empty() && (one.back() == ' ' || one.back() == '\t')) one.remove_suffix(1);
+            const size_t at = one.find('@');
+            return at == 0 || at == std::string_view::npos || at + 1 == one.size() || one.find('@', at + 1) != std::string_view::npos ||
+                   one.find_first_of(" \t") != std::string_view::npos;
+        };
+        if (!el->attr("multiple")) return wrong(value);
+        for (size_t from = 0; from <= value.size();) {   // (several, with commas)
+            const size_t comma = std::min(value.find(',', from), value.size());
+            if (wrong(std::string_view(value).substr(from, comma - from))) return true;
+            from = comma + 1;
+        }
+        return false;
     }
     if (type == "url") return parseUrl(value).scheme.empty();
     return false;
