@@ -1525,7 +1525,8 @@ void Runtime::installBuiltins() {
     method(global_, u"decodeURI", 1, [](Runtime& rt, const Value&, Args a) { return Value::string(uriDecode(rt, *rt.toString(arg(a, 0)), ";/?:@&=+$,#")); });
     // Annex B's escape and unescape: %XX for the first 256 code units, %uXXXX beyond.
     method(global_, u"escape", 1, [](Runtime& rt, const Value&, Args a) {
-        const std::u16string& in = *rt.toString(arg(a, 0));
+        const JSString text = rt.toString(arg(a, 0));   // (kept while it's read: an object's is no one else's)
+        const std::u16string& in = *text;
         static const char16_t* const hex = u"0123456789ABCDEF";
         std::u16string out;
         for (const char16_t c : in) {
@@ -1541,7 +1542,8 @@ void Runtime::installBuiltins() {
         return Value::string(std::move(out));
     });
     method(global_, u"unescape", 1, [](Runtime& rt, const Value&, Args a) {
-        const std::u16string& in = *rt.toString(arg(a, 0));
+        const JSString text = rt.toString(arg(a, 0));   // (kept while it's read: an object's is no one else's)
+        const std::u16string& in = *text;
         const auto digit = [](char16_t c) -> int {
             if (c >= u'0' && c <= u'9') return c - u'0';
             if (c >= u'a' && c <= u'f') return c - u'a' + 10;

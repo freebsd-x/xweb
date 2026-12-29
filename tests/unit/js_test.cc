@@ -92,6 +92,8 @@ TEST(Js, Functions) {
     EXPECT_EQ(run("var f = function g() { return typeof g; }; f()"), "function");
     EXPECT_EQ(run("let named = () => 1; named.name"), "named");
     EXPECT_EQ(run("function r() { return r(); } r()"), "throws: RangeError: too much recursion");
+    // An object's text, which nothing else holds, was read after it was gone.
+    EXPECT_EQ(run("escape({}) + unescape({}) + unescape({ toString: () => '%u0041'.repeat(20) })"), "%5Bobject%20Object%5D[object Object]" + std::string(20, 'A'));
     // A proxy above its own target: every lookup of what isn't there goes round for ever.
     for (const char* what : {"p.x", "p.x = 1", "'x' in p", "for (const k in p);", "p instanceof Array", "`${p}`", "Object.create(p).x",
                              "Object.prototype.isPrototypeOf.call({}, p)"})
