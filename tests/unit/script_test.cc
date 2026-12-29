@@ -14,6 +14,7 @@
 #include "xweb/script.h"
 #include "xweb/style.h"
 #include "xweb/text_places.h"
+#include "shared/web_identity.h"
 
 using namespace fbx::xweb;
 
@@ -202,6 +203,12 @@ TEST(Interfaces, MadeDocumentsAreWrittenToThemselves) {
            "console.log(g.documentElement.localName, g.documentElement.namespaceURI, document.implementation.createDocument(null, '').documentElement);"
            "</script>");
     EXPECT_EQ(p.console, "log:<select id=\"s\"></select><b>x</b> 0 1 3 null\nlog:<form></form> 1\nlog:svg http://www.w3.org/2000/svg null\n");
+}
+
+// The same as the site's server hears (xfetch sends shared::kWebUserAgent).
+TEST(Navigator, SaysTheBrowsersOneName) {
+    Page p("<!DOCTYPE html><body><script>console.log(navigator.userAgent); console.log('Mozilla/' + navigator.appVersion === navigator.userAgent);</script>");
+    EXPECT_EQ(p.console, "log:" + std::string(fbx::shared::kWebUserAgent) + "\nlog:true\n");
 }
 
 TEST(Interfaces, GettersAreOnThePrototypes) {

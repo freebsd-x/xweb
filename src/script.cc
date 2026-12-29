@@ -10,6 +10,7 @@
 #include "xweb/picture.h"
 #include "xweb/script.h"
 #include "xweb/xml_parser.h"
+#include "shared/web_identity.h"
 
 #include "inline_style.h"
 #include "script_impl.h"
@@ -1998,9 +1999,9 @@ void PageScript::Impl::installWindow() {
     Object* nav = rt.newObject();
     // Configurable, as their accessors are a browser's: a page may define its own over them
     // (tving.com's app redefines onLine, and stopped where it couldn't).
-    rt.put(nav, u"userAgent", str("Mozilla/5.0 (X11; FreeBSD amd64) AppleWebKit/537.36 (KHTML, like Gecko) xweb/1.0"), js::kEnumerable | js::kConfigurable);
+    rt.put(nav, u"userAgent", str(shared::kWebUserAgent), js::kEnumerable | js::kConfigurable);
     rt.put(nav, u"appName", str("Netscape"), js::kEnumerable | js::kConfigurable);
-    rt.put(nav, u"appVersion", str("5.0 (X11)"), js::kEnumerable | js::kConfigurable);
+    rt.put(nav, u"appVersion", str(shared::kWebUserAgent + 8), js::kEnumerable | js::kConfigurable);   // (without its "Mozilla/")
     rt.put(nav, u"platform", str("FreeBSD amd64"), js::kEnumerable | js::kConfigurable);
     rt.put(nav, u"vendor", str(""), js::kEnumerable | js::kConfigurable);
     rt.put(nav, u"language", str("en-US"), js::kEnumerable | js::kConfigurable);
