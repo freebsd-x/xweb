@@ -4,6 +4,7 @@
 
 #include <unistd.h>
 #include <cstdio>
+#include "xweb/animation.h"
 #include "xweb/focus.h"
 #include "xweb/paint.h"
 #include "xweb/picture.h"
@@ -2418,6 +2419,56 @@ void PageScript::Impl::installWindow() {
         self->showTokens(list);
         return Value::object(list);
     });
+    // What a script animates of an element (the prelude's Element.animate, which keeps the
+    // time): (el, id) none by that id any more; (el, id, "@keyframes ...", easing, duration,
+    // delay, iterations, direction 0-3, fill 1 forwards | 2 backwards, paused, how far in).
+    // In seconds.
+    method(g, u"__xwebMotion", 11, [self](Runtime& rt, const Value&, Args a) -> Value {
+        Node* el = self->thisElement(arg(a, 0));
+        const std::string id = "\x01motion-" + std::to_string(static_cast<int64_t>(rt.toNumber(arg(a, 1))));
+        auto now = el->motions ? std::make_shared<ScriptMotions>(*el->motions) : std::make_shared<ScriptMotions>();
+        const auto had = std::find_if(now->list.begin(), now->list.end(), [&](const ScriptMotions::One& o) { return o.spec.name == id; });
+        if (a.size() < 3) {
+            if (had == now->list.end()) return Value::undefined();
+            now->list.erase(had);
+        } else {
+            ScriptMotions::One o;
+            css::Stylesheet sheet = css::parseStylesheet(js::utf8(rt.toStringValue(arg(a, 2))));
+            if (!sheet.keyframes.empty()) o.frames = std::move(sheet.keyframes.front());
+            AnimationSpec& s = o.spec;
+            s.name = id;
+            s.scripts = true;
+            s.easing.kind = Easing::Kind::Linear;
+            for (const css::Declaration& d : css::parseDeclarations("animation-timing-function:" + js::utf8(rt.toStringValue(arg(a, 3))))) {
+                size_t i = 0;
+                while (i < d.value.size() && d.value[i].type == css::TokenType::Whitespace) ++i;
+                if (Easing e; easingAt(d.value, i, e) && e.kind != Easing::Kind::Linear) s.over = e;
+            }
+            const auto number = [&](size_t i) { const double v = rt.toNumber(arg(a, i)); return std::isnan(v) ? 0.0 : v; };
+            s.duration = static_cast<float>(std::max(0.0, number(4)));
+            s.delay = static_cast<float>(number(5));
+            s.iterations = static_cast<float>(std::max(0.0, number(6)));
+            s.direction = static_cast<AnimationSpec::Direction>(std::clamp(static_cast<int>(number(7)), 0, 3));
+            const int fill = static_cast<int>(number(8));
+            s.fill_forwards = fill & 1;
+            s.fill_backwards = fill & 2;
+            s.paused = rt.toBoolean(arg(a, 9));
+            s.held = number(10);
+            s.began = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count() - s.held;
+            if (had != now->list.end()) *had = std::move(o);
+            else now->list.push_back(std::move(o));
+            if (now->list.size() > 32) now->list.erase(now->list.begin());
+        }
+        static std::atomic<uint32_t> serial{0};
+        if (now->list.empty()) el->motions.reset(), el->motions_serial = 0;
+        else {
+            el->motions = std::move(now);
+            if (!(el->motions_serial = ++serial)) el->motions_serial = ++serial;
+        }
+        self->attributeChanged(el, "");
+        return Value::undefined();
+    });
+    method(g, u"__xwebMoves", 1, [](Runtime& rt, const Value&, Args a) -> Value { return Value::boolean(movingBits(js::utf8(rt.toStringValue(arg(a, 0)))) != 0); });
     // What's selected in a field, [anchor, caret] in UTF-16 units, or null when it never had the
     // caret; with two numbers, that is. (The prelude's selectionStart and the rest.)
     method(g, u"__xwebCaret", 3, [self](Runtime& rt, const Value&, Args a) -> Value {

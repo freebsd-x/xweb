@@ -27,6 +27,8 @@ struct Attribute {
     std::string value;
 };
 
+struct ScriptMotions;   // (animation.h)
+
 class Node {
 public:
     NodeType type = NodeType::Element;
@@ -58,10 +60,12 @@ public:
     uint8_t full_screen = 0;     // 1: shown by itself on the whole screen (requestFullscreen), 2: holds the one that is
     bool popover_open = false;   // a [popover] element shown (showPopover, a popovertarget button)
     std::shared_ptr<const XmlName> xml;   // an element of an XML document
+    std::shared_ptr<const ScriptMotions> motions;   // what a script animates of it (Element.animate); null: nothing
+    uint32_t motions_serial = 0;                    // another for each change of those; 0: none
     // What selectors see of it that isn't in its attributes (:defined, :modal,
     // :popover-open, :fullscreen): in the prints styles and layouts are kept by.
     [[nodiscard]] uint64_t state() const noexcept {
-        return custom_state | uint64_t{full_screen} << 8 | uint64_t{dialog_modal} << 16 | uint64_t{popover_open} << 17;
+        return custom_state | uint64_t{full_screen} << 8 | uint64_t{dialog_modal} << 16 | uint64_t{popover_open} << 17 | uint64_t{motions_serial} << 32;
     }
 
     [[nodiscard]] bool isElement() const noexcept { return type == NodeType::Element; }

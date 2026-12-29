@@ -1566,6 +1566,50 @@ TEST(Motion, KeyframesFillsDirectionsAndTurns) {
     EXPECT_EQ(ended, 3);
 }
 
+// A script's: over the rules' own, from when it says it began, and telling nothing.
+TEST(Motion, WhatAScriptAnimates) {
+    auto doc = parseHtml(R"(<!doctype html><style>p { opacity: .2; color: rgb(0, 0, 9) }</style><div><p id=a>a</p><p id=b>b</p></div>)");
+    Node* a = const_cast<Node*>(elementById(*doc, "a"));
+    const auto put = [&](uint32_t serial, bool paused) {
+        auto m = std::make_shared<ScriptMotions>();
+        ScriptMotions::One o;
+        o.frames = css::parseStylesheet("@keyframes m{0%{opacity:0;left:0px;}100%{opacity:1;left:100px;}}").keyframes.at(0);
+        o.spec.name = "m" + std::to_string(serial);
+        o.spec.scripts = o.spec.fill_forwards = true;
+        o.spec.easing.kind = Easing::Kind::Linear;
+        o.spec.duration = 2;
+        o.spec.began = 99;
+        o.spec.paused = paused;
+        o.spec.held = 0.5;
+        m->list.push_back(std::move(o));
+        a->motions = std::move(m);
+        a->motions_serial = serial;
+    };
+    put(1, false);
+    Animator an;
+    StyledDocument first(*doc, css::MediaContext{800, 600});
+    an.styled(first, nullptr, 100);
+    const auto of = [&](const StyledDocument& s, const char* id) { return s.styleOf(elementById(*doc, id)); };
+    EXPECT_FLOAT_EQ(of(first, "a")->opacity, 0.5f);            // (a second in already)
+    EXPECT_FLOAT_EQ(of(first, "a")->offset[Left].px, 50);
+    EXPECT_FLOAT_EQ(of(first, "b")->opacity, 0.2f);            // its twin isn't moved
+    EXPECT_TRUE(an.finiteRunning());
+    an.tick(first, 200);
+    EXPECT_FLOAT_EQ(of(first, "a")->opacity, 1);               // stays as it ended
+    EXPECT_TRUE(an.takeEvents().empty());
+    put(2, true);
+    StyledDocument second(*doc, css::MediaContext{800, 600});
+    an.styled(second, &first, 201);
+    EXPECT_FLOAT_EQ(of(second, "a")->opacity, 0.25f);          // held half a second in
+    an.tick(second, 205);
+    EXPECT_FLOAT_EQ(of(second, "a")->opacity, 0.25f);
+    a->motions.reset(), a->motions_serial = 0;
+    StyledDocument third(*doc, css::MediaContext{800, 600});
+    an.styled(third, &second, 206);
+    EXPECT_FLOAT_EQ(of(third, "a")->opacity, 0.2f);
+    EXPECT_FALSE(an.running());
+}
+
 TEST(Motion, Easings) {
     const auto easing = [](const char* css) {
         Easing e;

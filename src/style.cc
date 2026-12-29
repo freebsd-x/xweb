@@ -5824,6 +5824,58 @@ private:
         s.motion = std::move(m);
     }
 
+    // Keyframes' declarations made styles: the element's own, with each frame's.
+    std::shared_ptr<const std::vector<AnimationSpec::Frame>> framesOf(const std::vector<css::KeyframesRule::Frame>& rule, const ComputedStyle& s,
+                                                                      const ComputedStyle& parent) {
+        auto frames = std::make_shared<std::vector<AnimationSpec::Frame>>();
+        for (const css::KeyframesRule::Frame& k : rule) {
+            AnimationSpec::Frame f;
+            auto style = std::make_shared<ComputedStyle>(s);
+            style->transitions.reset();
+            style->animations.reset();
+            for (const Declaration& d : k.declarations) {
+                std::string name = d.name;
+                if (name.starts_with("-webkit-")) name = name.substr(8);
+                if (name == "animation-timing-function") {
+                    size_t w = 0;
+                    skipWs(d.value, w);
+                    if (easingAt(d.value, w, f.easing)) f.has_easing = true;
+                    continue;
+                }
+                const uint32_t bits = movingBits(name);
+                if (!bits || name == "border" || name == "all") continue;
+                if (name == "color" || name == "font-size") {
+                    Tokens sub;
+                    size_t budget = kMaxVarTokens;
+                    const Tokens* v = &d.value;
+                    if (hasVar(*v)) {
+                        if (!substitute(*v, *style, sub, 0, budget)) continue;
+                        v = &sub;
+                    }
+                    if (name == "color") {
+                        Color col;
+                        if (!parseColor(*v, parent.color, col)) continue;
+                        style->color = col;
+                    } else {
+                        size_t w = 0;
+                        skipWs(*v, w);
+                        setFontSize(*style, *v, w, parent.font_size, parent.font_keyword);
+                    }
+                } else {
+                    apply(*style, parent, name, d.value);
+                }
+                f.bits |= bits;
+            }
+            f.style = std::move(style);
+            for (const float at : k.offsets) {
+                f.offset = at;
+                frames->push_back(f);
+            }
+        }
+        std::stable_sort(frames->begin(), frames->end(), [](const auto& x, const auto& y) { return x.offset < y.offset; });
+        return frames;
+    }
+
     // Those properties put together, the keyframes' styles with them.
     void finishMotion(ComputedStyle& s, const ComputedStyle& parent) {
         if (!s.motion) return;
@@ -5863,53 +5915,7 @@ private:
             a.fill_forwards = fill & 1;
             a.fill_backwards = fill & 2;
             a.paused = !m.a_paused.empty() && m.a_paused[i % m.a_paused.size()];
-            auto frames = std::make_shared<std::vector<AnimationSpec::Frame>>();
-            for (const css::KeyframesRule::Frame& k : it->second->frames) {
-                AnimationSpec::Frame f;
-                auto style = std::make_shared<ComputedStyle>(s);
-                style->transitions.reset();
-                style->animations.reset();
-                for (const Declaration& d : k.declarations) {
-                    std::string name = d.name;
-                    if (name.starts_with("-webkit-")) name = name.substr(8);
-                    if (name == "animation-timing-function") {
-                        size_t w = 0;
-                        skipWs(d.value, w);
-                        if (easingAt(d.value, w, f.easing)) f.has_easing = true;
-                        continue;
-                    }
-                    const uint32_t bits = movingBits(name);
-                    if (!bits || name == "border" || name == "all") continue;
-                    if (name == "color" || name == "font-size") {
-                        Tokens sub;
-                        size_t budget = kMaxVarTokens;
-                        const Tokens* v = &d.value;
-                        if (hasVar(*v)) {
-                            if (!substitute(*v, *style, sub, 0, budget)) continue;
-                            v = &sub;
-                        }
-                        if (name == "color") {
-                            Color col;
-                            if (!parseColor(*v, parent.color, col)) continue;
-                            style->color = col;
-                        } else {
-                            size_t w = 0;
-                            skipWs(*v, w);
-                            setFontSize(*style, *v, w, parent.font_size, parent.font_keyword);
-                        }
-                    } else {
-                        apply(*style, parent, name, d.value);
-                    }
-                    f.bits |= bits;
-                }
-                f.style = std::move(style);
-                for (const float at : k.offsets) {
-                    f.offset = at;
-                    frames->push_back(f);
-                }
-            }
-            std::stable_sort(frames->begin(), frames->end(), [](const auto& x, const auto& y) { return x.offset < y.offset; });
-            a.frames = std::move(frames);
+            a.frames = framesOf(it->second->frames, s, parent);
             list->push_back(std::move(a));
         }
         if (!list->empty()) s.animations = std::move(list);
@@ -7051,7 +7057,7 @@ private:
         // XWEB_NO_STYLE_SHARING=1: each element's style worked out on its own (for telling
         // whether a wrong style came from sharing one).
         static const bool no_sharing = std::getenv("XWEB_NO_STYLE_SHARING") != nullptr;
-        bool shareable = !no_sharing && !resolving_pseudo_ && el->parent && el->parent->type != NodeType::Document;
+        bool shareable = !no_sharing && !resolving_pseudo_ && !el->motions && el->parent && el->parent->type != NodeType::Document;
         for (size_t i = 0; i < matched.size(); ++i) {
             const MatchedDecl& m = matched[i];
             if (i < from_rules) {
@@ -7416,6 +7422,17 @@ private:
             apply(s, parent, p, m.decl->value, &physicalOf(*m.decl));
         }
         finishMotion(s, parent);
+        // What a script animates of it, over its rules' animations.
+        if (el->motions && !resolving_pseudo_) {
+            auto list = s.animations ? std::make_shared<AnimationList>(*s.animations) : std::make_shared<AnimationList>();
+            const ComputedStyle plain = s;
+            for (const ScriptMotions::One& o : el->motions->list) {
+                AnimationSpec a = o.spec;
+                a.frames = framesOf(o.frames.frames, plain, parent);
+                list->push_back(std::move(a));
+            }
+            if (!list->empty()) s.animations = std::move(list);
+        }
 
         for (int side = 0; side < 4; ++side)
             if (border_none_[side]) s.border_width[side] = 0;

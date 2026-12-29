@@ -1911,15 +1911,29 @@ TEST(Script, TextNodesAreNotParents) {
     EXPECT_EQ(p.console, "log:undefined undefined function undefined function object function\n") << p.console;
 }
 
-TEST(Script, AnimateFinishesAtOnceAndTabIndexIsSettable) {
+TEST(Script, AnimateKeepsItsTime) {
     Page p(R"(<body><div id=d></div><button id=b></button><script>
         const d = document.getElementById('d');
-        const a = d.animate([{ opacity: 0 }, { opacity: 0.5 }], { duration: 300, fill: 'forwards' });
+        const a = d.animate([{ opacity: 0 }, { opacity: 0.5 }], { duration: 40, fill: 'forwards' });
         d.tabIndex = 3;
-        console.log(a instanceof Animation, a.playState, d.style.opacity, d.getAttribute('tabindex'), d.tabIndex,
-                    document.getElementById('b').tabIndex, typeof a.finished.then);
+        console.log(a instanceof Animation, a.playState, d.getAttribute('tabindex'), d.tabIndex, document.getElementById('b').tabIndex, d.getAnimations().length, document.getAnimations()[0] === a);
+        const b = d.animate({ width: ['1px', '2px', '5px'], easing: 'ease-in' }, { duration: 1000, delay: 100, iterations: 2, direction: 'alternate' });
+        console.log(JSON.stringify(b.effect.getKeyframes().map((k) => [k.computedOffset, k.width, k.easing])), b.effect.getComputedTiming().endTime);
+        b.pause(); b.currentTime = 1350;
+        console.log(b.playState, b.currentTime, b.effect.getComputedTiming().progress, b.effect.getComputedTiming().currentIteration);
+        b.oncancel = () => console.log('cancelled'); b.finished.catch((e) => console.log(e.name)); b.cancel();
+        const c = d.animate({ opacity: 1 }, { duration: 30, fill: 'both' }); c.onfinish = (e) => console.log('second', a.playState, e.currentTime);
+        a.onfinish = () => { console.log('first', a.playState, a.currentTime); a.reverse(); console.log(a.playState, a.playbackRate); a.finish(); console.log(a.currentTime);
+          const e = d.animate({ left: ['0px', '9px'] }, 1e6); e.finish(); e.finished.then((x) => console.log('last', x === e, d.getAnimations().includes(e))); };
+        for (const bad of [() => d.animate({ left: ['0px', '1px'] }, { duration: -1 }), () => d.animate([{ offset: 0.5 }, { offset: 0.2 }], 1), () => d.animate({}, { duration: 1, iterations: Infinity }).finish()])
+          try { bad(); console.log('no'); } catch (e) { console.log(e.name); }
         </script>)");
-    EXPECT_EQ(p.console, "log:true finished 0.5 3 3 0 function\n") << p.console;
+    for (int i = 0; i < 600 && p.console.find("last") == std::string::npos; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        p.script->tick();
+    }
+    EXPECT_EQ(p.console, "log:true running 3 3 0 1 true\nlog:[[0,\"1px\",\"ease-in\"],[0.5,\"2px\",\"ease-in\"],[1,\"5px\",\"ease-in\"]] 2100\nlog:paused 1350 0.75 1\n"
+                         "log:TypeError\nlog:TypeError\nlog:InvalidStateError\nlog:AbortError\nlog:cancelled\nlog:second running 30\nlog:first finished 40\nlog:running -1\nlog:0\nlog:last true false\n") << p.console;
 }
 
 TEST(Script, ConstraintValidation) {

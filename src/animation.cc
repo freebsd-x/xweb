@@ -381,10 +381,10 @@ bool Animator::advance(const Key& key, Entry& e, double seconds) {
                 p.start = seconds - p.held;
                 p.held = -1;
             }
-            const double t = (p.held >= 0 ? p.held : seconds - p.start) - a.delay;
+            const double t = (a.scripts ? (a.paused ? a.held : seconds - a.began) : p.held >= 0 ? p.held : seconds - p.start) - a.delay;
             const double total = a.duration <= 0 ? 0 : static_cast<double>(a.duration) * a.iterations;
             const auto tell = [&](const char* type, double elapsed) {
-                if (events_.size() < 10000) events_.push_back({key.first, key.second, type, a.name, static_cast<float>(elapsed)});
+                if (!a.scripts && events_.size() < 10000) events_.push_back({key.first, key.second, type, a.name, static_cast<float>(elapsed)});
             };
             double progress = 0;   // of the iteration it's in
             int iteration = 0;
@@ -422,7 +422,8 @@ bool Animator::advance(const Key& key, Entry& e, double seconds) {
             using D = AnimationSpec::Direction;
             const bool odd = iteration % 2 == 1;
             const bool back = a.direction == D::Reverse || (a.direction == D::Alternate && odd) || (a.direction == D::AlternateReverse && !odd);
-            const float at = static_cast<float>(back ? 1 - progress : progress);
+            float at = static_cast<float>(back ? 1 - progress : progress);
+            if (a.over) at = a.over->at(at);
             // Each group between the frames around it that set it (the element's own style
             // standing in for a first or last that doesn't).
             uint32_t all = 0;

@@ -4417,46 +4417,332 @@ const char* const kScriptPrelude = R"JS(
   if (typeof Element === 'function' && !Element.prototype.webkitMatchesSelector)
     Element.prototype.webkitMatchesSelector = Element.prototype.matches;
 
-  // Web Animations, without the animating: an animation finishes at once (as if it
-  // had zero duration), keeping its last frame when its fill says so.
+  // Web Animations. The time is kept here; what's seen is the engine's own animating, told
+  // of each change (__xwebMotion) and working out where it is from then on by itself.
   if (typeof Element === 'function' && !Element.prototype.animate) {
-    class Animation extends EventTarget {
-      constructor(effect) {
-        super();
-        this.effect = effect; this.id = ''; this.playbackRate = 1; this.startTime = null; this.currentTime = null;
-        this.playState = 'finished'; this.pending = false; this.onfinish = null; this.oncancel = null; this.onremove = null;
-        this.finished = Promise.resolve(this);
-        this.ready = Promise.resolve(this);
-      }
-      play() {} pause() {} finish() {} reverse() {} persist() {} commitStyles() {} updatePlaybackRate(r) { this.playbackRate = r; }
-      cancel() { this.playState = 'idle'; }
+    const motion = global.__xwebMotion, moves = global.__xwebMoves;
+    delete global.__xwebMotion;
+    delete global.__xwebMoves;
+    const now = () => performance.now(), all = new Set(), secret = {};
+    const kebab = (k) => k.startsWith('--') ? k : k === 'cssFloat' ? 'float' : k === 'cssOffset' ? 'offset' : k.replace(/[A-Z]/g, (c) => '-' + c.toLowerCase());
+    const badTime = (what, v) => { throw new TypeError(`${what} must be a number that isn't negative: ${v}`); };
+    class DocumentTimeline {
+      #from;
+      constructor({ originTime = 0 } = {}) { this.#from = Number(originTime) || 0; }
+      get currentTime() { return now() - this.#from; }
     }
-    const lastFrame = (frames) => {
-      if (Array.isArray(frames)) return frames.length ? frames[frames.length - 1] : {};
-      const out = {};
-      if (frames && typeof frames === 'object')
-        for (const k of Object.keys(frames)) { const v = frames[k]; out[k] = Array.isArray(v) ? v[v.length - 1] : v; }
+    // Keyframes, whichever way they're written, in order: [{offset, easing, composite, props: Map}].
+    const framesOf = (given) => {
+      const out = [], own = (k) => k !== 'offset' && k !== 'easing' && k !== 'composite';
+      if (given == null) return out;
+      if (typeof given !== 'object') throw new TypeError('Keyframes must be an object or a list of them.');
+      if (typeof given[Symbol.iterator] === 'function') {
+        for (const f of given) {
+          const o = f == null ? {} : f, props = new Map();
+          for (const k of Object.keys(o)) if (own(k) && o[k] != null) props.set(k, String(o[k]));
+          out.push({ offset: o.offset == null ? null : Number(o.offset), easing: o.easing == null ? 'linear' : String(o.easing), composite: o.composite || 'auto', props });
+        }
+      } else {
+        const listed = (v) => v == null ? [] : Array.isArray(v) ? v : [v], at = new Map(), offsets = listed(given.offset);
+        for (const k of Object.keys(given)) {
+          if (!own(k)) continue;
+          const v = listed(given[k]);
+          v.forEach((x, i) => {
+            const offset = offsets[i] != null ? Number(offsets[i]) : v.length === 1 ? 1 : i / (v.length - 1);
+            if (!at.has(offset)) at.set(offset, new Map());
+            at.get(offset).set(k, String(x));
+          });
+        }
+        const easings = listed(given.easing);
+        for (const [offset, props] of [...at].sort((a, b) => a[0] - b[0]))
+          out.push({ offset, easing: easings.length ? String(easings[out.length % easings.length]) : 'linear', composite: 'auto', props });
+      }
+      let last = 0;
+      for (const f of out) if (f.offset != null) {
+        if (!(f.offset >= 0 && f.offset <= 1) || f.offset < last) throw new TypeError('Offsets must be from 0 to 1, and in order.');
+        last = f.offset;
+      }
       return out;
     };
-    Element.prototype.animate = function animate(frames, options) {
-      const fill = options && typeof options === 'object' ? options.fill : undefined;
-      if ((fill === 'forwards' || fill === 'both') && this.style) {
-        const last = lastFrame(frames);
-        for (const k of Object.keys(last))
-          if (k !== 'offset' && k !== 'easing' && k !== 'composite') try { this.style[k] = last[k]; } catch (e) {}
+    // Where those that don't say are: the last at the end, the first at the start, others between.
+    const placed = (frames) => {
+      const at = frames.map((f) => f.offset), n = at.length;
+      if (n && at[n - 1] == null) at[n - 1] = 1;
+      if (n > 1 && at[0] == null) at[0] = 0;
+      for (let i = 1; i < n; i++) if (at[i] == null) {
+        let j = i;
+        while (at[j] == null) j++;
+        for (let k = i; k < j; k++) at[k] = at[i - 1] + (at[j] - at[i - 1]) * (k - i + 1) / (j - i + 1);
       }
-      const a = new Animation({ target: this, getKeyframes: () => [], getTiming: () => (typeof options === 'object' ? options : { duration: options }) });
-      setTimeout(() => {
-        if (a.playState === 'idle') return;   // (cancelled)
-        const e = new Event('finish');
-        a.dispatchEvent(e);
-        if (typeof a.onfinish === 'function') a.onfinish.call(a, e);
-      }, 0);
+      return at;
+    };
+    const kTiming = { delay: 0, endDelay: 0, fill: 'auto', iterationStart: 0, iterations: 1, duration: 'auto', direction: 'normal', easing: 'linear' };
+    const kDirections = ['normal', 'reverse', 'alternate', 'alternate-reverse'], kFills = ['none', 'forwards', 'backwards', 'both', 'auto'];
+    const timed = (into, o) => {
+      const t = { ...into };
+      for (const k of Object.keys(kTiming)) if (o[k] !== undefined) t[k] = o[k];
+      for (const k of ['delay', 'endDelay', 'iterationStart', 'iterations']) { t[k] = Number(t[k]); if (Number.isNaN(t[k])) throw new TypeError(`${k} must be a number.`); }
+      if (typeof t.duration === 'string' && t.duration !== 'auto') badTime('duration', t.duration);
+      if (t.duration !== 'auto' && !((t.duration = Number(t.duration)) >= 0)) badTime('duration', t.duration);
+      if (t.iterations < 0) badTime('iterations', t.iterations);
+      if (t.iterationStart < 0) badTime('iterationStart', t.iterationStart);
+      if (!kDirections.includes(t.direction)) throw new TypeError(`'${t.direction}' is not a direction.`);
+      if (!kFills.includes(t.fill)) throw new TypeError(`'${t.fill}' is not a fill.`);
+      t.easing = String(t.easing);
+      return t;
+    };
+    const kOf = new WeakMap();   // an effect's: {target, frames, timing, of: its animation}
+    class AnimationEffect {
+      constructor(key) { if (key !== secret) throw new TypeError('Illegal constructor'); }
+      getTiming() { return { ...kOf.get(this).timing }; }
+      updateTiming(o = {}) { const e = kOf.get(this); e.timing = timed(e.timing, o); if (e.of) changed(e.of); }
+      getComputedTiming() {
+        const { timing: t, of } = kOf.get(this), duration = t.duration === 'auto' ? 0 : t.duration, active = duration && t.iterations ? duration * t.iterations : 0;
+        const local = of ? of.currentTime : null, fill = t.fill === 'auto' ? 'none' : t.fill;
+        let progress = null, currentIteration = null;
+        if (local != null) {
+          const before = local < t.delay, after = local >= t.delay + active;
+          if (before ? fill === 'backwards' || fill === 'both' : !after || fill === 'forwards' || fill === 'both') {
+            const whole = (before ? 0 : after ? t.iterations : (local - t.delay) / duration) + t.iterationStart;
+            currentIteration = after && whole && whole % 1 === 0 ? whole - 1 : Math.floor(whole);
+            progress = whole === Infinity ? 1 : whole - currentIteration;
+            const odd = currentIteration % 2 === 1;
+            if (t.direction === 'reverse' || (t.direction === 'alternate' && odd) || (t.direction === 'alternate-reverse' && !odd)) progress = 1 - progress;
+          }
+        }
+        return { ...t, fill, duration, activeDuration: active, endTime: Math.max(0, t.delay + active + t.endDelay), localTime: local, progress, currentIteration };
+      }
+    }
+    class KeyframeEffect extends AnimationEffect {
+      constructor(target, frames, options) {
+        super(secret);
+        if (target instanceof KeyframeEffect) { const o = kOf.get(target); kOf.set(this, { ...o, of: null }); return; }
+        if (target != null && !(target instanceof Element)) throw new TypeError("The target isn't an element.");
+        const o = options == null ? {} : typeof options === 'object' ? options : { duration: options };
+        kOf.set(this, { target: target || null, frames: framesOf(frames), timing: timed(kTiming, o), of: null, pseudo: o.pseudoElement || null });
+      }
+      get target() { return kOf.get(this).target; }
+      set target(v) { const e = kOf.get(this), a = e.of; if (a) shown(a, false); e.target = v; if (a) changed(a); }
+      get pseudoElement() { return kOf.get(this).pseudo; }
+      get composite() { return 'replace'; }
+      get iterationComposite() { return 'replace'; }
+      getKeyframes() {
+        const { frames } = kOf.get(this), at = placed(frames);
+        return frames.map((f, i) => ({ offset: f.offset, computedOffset: at[i], easing: f.easing, composite: f.composite, ...Object.fromEntries(f.props) }));
+      }
+      setKeyframes(frames) { const e = kOf.get(this); e.frames = framesOf(frames); if (e.of) changed(e.of); }
+    }
+    const S = new WeakMap();   // an animation's: {effect, start, hold, rate, id, done, timer, ready, finished, ...}
+    let ids = 0;
+    const partsOf = (a) => { const s = S.get(a); return s.effect ? kOf.get(s.effect) : null; };
+    const lasts = (a) => {
+      const e = partsOf(a);
+      if (!e) return 0;
+      const t = e.timing, d = t.duration === 'auto' ? 0 : t.duration;
+      return Math.max(0, t.delay + (d && t.iterations ? d * t.iterations : 0) + t.endDelay);
+    };
+    const promised = (s, k) => { s[k] = Promise.withResolvers(); s[k].promise.catch(() => {}); s[k].open = true; };
+    // The engine's told how it goes from here; or (not `on`) that it's no longer there.
+    const shown = (a, on = true) => {
+      const s = S.get(a), e = partsOf(a);
+      if (s.told && (!on || s.told !== e?.target)) { motion(s.told, s.id); s.told = null; }
+      const cur = a.currentTime;
+      if (!on || !e || !e.target || e.pseudo || cur == null || !e.frames.length) return;
+      const t = e.timing, at = placed(e.frames), d = t.duration === 'auto' ? 0 : t.duration, rate = Math.abs(s.rate) || 1, back = s.rate < 0;
+      const whole = (v) => /^[^{};]*$/.test(v);
+      let text = '@keyframes m{';
+      e.frames.forEach((f, i) => {
+        text += `${at[i] * 100}%{`;
+        for (const [k, v] of f.props) if (whole(v)) text += `${kebab(k)}:${v};`;
+        if (f.easing !== 'linear' && whole(f.easing)) text += `animation-timing-function:${f.easing};`;
+        text += '}';
+      });
+      // Going backwards is going forwards through it turned round.
+      let way = kDirections.indexOf(t.direction), delay = t.delay, far = cur, fill = (t.fill === 'forwards' || t.fill === 'both' ? 1 : 0) | (t.fill === 'backwards' || t.fill === 'both' ? 2 : 0);
+      if (back) {
+        way = way < 2 ? 1 - way : t.iterations % 2 ? 5 - way : way;
+        delay = t.endDelay; far = lasts(a) - cur; fill = (fill & 1) << 1 | fill >> 1;
+      }
+      motion(e.target, s.id, text + '}', whole(t.easing) ? t.easing : 'linear', d / rate / 1000, delay / rate / 1000, t.iterations, way, fill, s.start == null || !s.rate, far / rate / 1000);
+      s.told = e.target;
+    };
+    const tell = (a, type) => {
+      const e = new Event(type);
+      e.currentTime = a.currentTime;
+      e.timelineTime = now();
+      const own = a['on' + type];
+      a.dispatchEvent(e);
+      if (typeof own === 'function') own.call(a, e);
+    };
+    const over = (a) => { const s = S.get(a), c = a.currentTime; return c != null && (s.rate > 0 ? c >= lasts(a) : s.rate < 0 ? c <= 0 : false); };
+    // Its last frame stays: what the engine can't move is put in the element's style, and those
+    // before it that show nothing any more under it are let go.
+    const settled = (a) => {
+      const s = S.get(a), e = partsOf(a), c = e && s.effect.getComputedTiming();
+      if (!e || !e.target || c.progress == null) { all.delete(a); shown(a, false); return; }
+      const last = e.frames[c.progress > 0.5 ? e.frames.length - 1 : 0];
+      if (last && e.target.style) for (const [k, v] of last.props) if (!moves(kebab(k))) try { e.target.style.setProperty(kebab(k), v); } catch (_) {}
+      const mine = new Set(e.frames.flatMap((f) => [...f.props.keys()]));
+      for (const b of [...all]) {
+        if (b === a) break;
+        const o = partsOf(b);
+        if (!o || o.target !== e.target || b.playState !== 'finished' || S.get(b).kept) continue;
+        if (o.frames.every((f) => [...f.props.keys()].every((k) => mine.has(k)))) { S.get(b).gone = true; all.delete(b); shown(b, false); queueMicrotask(() => tell(b, 'remove')); }
+      }
+    };
+    const watch = (a) => {
+      const s = S.get(a);
+      clearTimeout(s.timer);
+      s.timer = 0;
+      if (s.start == null || !s.rate) return;
+      if (over(a)) {
+        s.hold = s.rate > 0 ? lasts(a) : 0;
+        s.start = null; s.ended = true;
+        settled(a);
+        if (!s.finished.open) return;
+        s.finished.open = false;
+        s.finished.resolve(a);
+        // (As a microtask, unless it's played again before.)
+        const turn = s.turn;
+        queueMicrotask(() => { if (s.turn === turn && s.ended) tell(a, 'finish'); });
+        return;
+      }
+      const left = (s.rate > 0 ? lasts(a) - a.currentTime : a.currentTime) / Math.abs(s.rate);
+      if (left !== Infinity) s.timer = setTimeout(() => watch(a), Math.min(Math.max(1, Math.ceil(left)), 2 ** 30));
+    };
+    const changed = (a) => {
+      const s = S.get(a);
+      if (a.currentTime == null) return;
+      if (s.ended && !over(a)) { s.ended = false; s.start = now() - s.hold / s.rate; s.hold = null; if (!s.finished.open) promised(s, 'finished'); }
+      if (all.has(a)) shown(a);
+      watch(a);
+    };
+    class Animation extends EventTarget {
+      constructor(effect = null, timeline) {
+        super();
+        const s = { effect: null, start: null, hold: null, rate: 1, id: ++ids, timer: 0, told: null, turn: 0, ended: false, gone: false, kept: false };
+        S.set(this, s);
+        promised(s, 'finished');
+        s.ready = Promise.resolve(this);
+        this.id = '';
+        this.onfinish = this.oncancel = this.onremove = null;
+        this.timeline = timeline === undefined ? document.timeline : timeline;
+        if (effect) this.effect = effect;
+      }
+      get effect() { return S.get(this).effect; }
+      set effect(v) {
+        const s = S.get(this);
+        if (v === s.effect) return;
+        if (s.effect) { shown(this, false); kOf.get(s.effect).of = null; }
+        if (v) { const e = kOf.get(v); if (e.of) e.of.effect = null; e.of = this; }
+        s.effect = v || null;
+        changed(this);
+      }
+      get startTime() { return S.get(this).start; }
+      set startTime(v) {
+        const s = S.get(this);
+        s.turn++;
+        if (v == null) { s.hold = this.currentTime; s.start = null; } else { s.start = Number(v); s.hold = null; s.ended = false; all.add(this); }
+        if (!s.finished.open) promised(s, 'finished');
+        shown(this); watch(this);
+      }
+      get currentTime() { const s = S.get(this); return s.start != null ? (now() - s.start) * s.rate : s.hold; }
+      set currentTime(v) {
+        const s = S.get(this);
+        if (v == null) { if (this.currentTime != null) throw new TypeError("The time can't be taken away."); return; }
+        v = Number(v);
+        if (Number.isNaN(v)) throw new TypeError('The time must be a number.');
+        const going = s.start != null || s.ended;
+        s.turn++; s.ended = false;
+        if (going && s.rate) { s.start = now() - v / s.rate; s.hold = null; } else s.hold = v;
+        if (!s.finished.open && !over(this)) promised(s, 'finished');
+        all.add(this);
+        shown(this); watch(this);
+      }
+      get playbackRate() { return S.get(this).rate; }
+      set playbackRate(v) { this.updatePlaybackRate(v); }
+      get playState() { const s = S.get(this); return this.currentTime == null ? 'idle' : s.ended || (s.start != null && over(this)) ? 'finished' : s.start == null ? 'paused' : 'running'; }
+      get replaceState() { const s = S.get(this); return s.gone ? 'removed' : s.kept ? 'persisted' : 'active'; }
+      get pending() { return false; }
+      get ready() { return S.get(this).ready; }
+      get finished() { return S.get(this).finished.promise; }
+      play() {
+        const s = S.get(this), end = lasts(this), cur = this.currentTime;
+        if (s.rate < 0 && end === Infinity && (cur == null || cur <= 0)) throw new DOMException("It has no end to go back from.", 'InvalidStateError');
+        const from = s.rate >= 0 ? (cur == null || cur < 0 || cur >= end ? 0 : cur) : cur == null || cur <= 0 || cur > end ? end : cur;
+        s.turn++; s.ended = false; s.gone = false;
+        s.start = now() - (s.rate ? from / s.rate : 0); s.hold = null;
+        if (!s.rate) { s.start = null; s.hold = from; }
+        if (!s.finished.open) promised(s, 'finished');
+        all.delete(this); all.add(this);
+        shown(this); watch(this);
+      }
+      pause() {
+        const s = S.get(this);
+        if (this.playState === 'paused') return;
+        const cur = this.currentTime;
+        s.turn++; s.ended = false;
+        s.hold = cur == null ? (s.rate < 0 ? lasts(this) : 0) : cur; s.start = null;
+        if (!s.finished.open) promised(s, 'finished');
+        all.add(this);
+        shown(this); watch(this);
+      }
+      finish() {
+        const s = S.get(this), end = lasts(this);
+        if (!s.rate || (s.rate > 0 && end === Infinity)) throw new DOMException("It has no end to go to.", 'InvalidStateError');
+        s.ended = false; s.hold = null;
+        s.start = now() - (s.rate > 0 ? end : 0) / s.rate - 0.001;
+        all.add(this);
+        shown(this); watch(this);
+      }
+      cancel() {
+        const s = S.get(this);
+        if (this.currentTime == null) return;
+        s.turn++;
+        clearTimeout(s.timer);
+        if (s.finished.open) s.finished.reject(new DOMException('The animation was cancelled.', 'AbortError'));
+        promised(s, 'finished');
+        s.start = s.hold = null; s.ended = false;
+        all.delete(this);
+        shown(this, false);
+        queueMicrotask(() => tell(this, 'cancel'));
+      }
+      updatePlaybackRate(v) {
+        const s = S.get(this), cur = this.currentTime;
+        v = Number(v);
+        if (!Number.isFinite(v)) throw new TypeError('The rate must be a number.');
+        const going = s.start != null;
+        s.rate = v;
+        if (going) { if (v) s.start = now() - cur / v; else { s.start = null; s.hold = cur; } }
+        if (cur != null) changed(this);
+      }
+      reverse() { const s = S.get(this), was = s.rate; s.rate = -was || 0; if (s.start != null && s.rate) { const cur = (now() - s.start) * was; s.start = now() - cur / s.rate; } try { this.play(); } catch (e) { s.rate = was; throw e; } }
+      persist() { S.get(this).kept = true; }
+      commitStyles() {
+        const e = partsOf(this);
+        if (!e || !e.target || !e.target.style) throw new DOMException("There's no element to write to.", 'NoModificationAllowedError');
+        const seen = getComputedStyle(e.target), keys = new Set(e.frames.flatMap((f) => [...f.props.keys()].map(kebab)));
+        const values = [...keys].map((k) => [k, seen.getPropertyValue(k)]);
+        for (const [k, v] of values) if (v) e.target.style.setProperty(k, v);
+      }
+    }
+    Element.prototype.animate = function animate(frames, options) {
+      const a = new Animation(new KeyframeEffect(this, frames, options));
+      if (options && typeof options === 'object' && options.id != null) a.id = String(options.id);
+      a.play();
       return a;
     };
-    Element.prototype.getAnimations = function getAnimations() { return []; };
-    if (typeof Document === 'function') Document.prototype.getAnimations = function getAnimations() { return []; };
-    global.Animation = Animation;
+    const those = (is) => [...all].filter((a) => { const e = partsOf(a), s = a.playState; return e && e.target && is(e.target) && s !== 'idle' && !(s === 'finished' && e.timing.fill !== 'forwards' && e.timing.fill !== 'both'); });
+    Element.prototype.getAnimations = function getAnimations(o) { return those((t) => t === this || (o && o.subtree && this.contains(t))); };
+    if (typeof Document === 'function') {
+      Document.prototype.getAnimations = function getAnimations() { return those((t) => t.ownerDocument === this && t.isConnected); };
+      const line = new DocumentTimeline();
+      Object.defineProperty(Document.prototype, 'timeline', { get() { return line; }, configurable: true, enumerable: true });
+    }
+    for (const C of [Animation, AnimationEffect, KeyframeEffect, DocumentTimeline]) {
+      Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
+      Object.defineProperty(global, C.name, { value: C, writable: true, configurable: true });
+    }
   }
 
   // The element that scrolls the page: <html>, or <body> in quirks mode.

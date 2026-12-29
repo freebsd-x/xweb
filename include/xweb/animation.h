@@ -69,9 +69,25 @@ struct AnimationSpec {
     enum class Direction : uint8_t { Normal, Reverse, Alternate, AlternateReverse } direction = Direction::Normal;
     bool fill_forwards = false, fill_backwards = false, paused = false;
     Easing easing;
+    // A script's (Element.animate): it keeps the time, and is told of nothing here. When it
+    // began, by the clock ticks are given, or how far in it's held while paused; and an
+    // easing of each iteration as a whole.
+    bool scripts = false;
+    double began = 0, held = 0;
+    std::optional<Easing> over;
     std::shared_ptr<const std::vector<Frame>> frames;   // in order; empty: there are no such keyframes
 };
 using AnimationList = std::vector<AnimationSpec>;
+
+// What scripts animate of an element: each as it's to be, but for its frames, whose
+// declarations styling makes styles of.
+struct ScriptMotions {
+    struct One {
+        AnimationSpec spec;
+        css::KeyframesRule frames;
+    };
+    std::vector<One> list;   // the later over the earlier
+};
 
 class Animator {
 public:
