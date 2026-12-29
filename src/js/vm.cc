@@ -5603,7 +5603,8 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                             Object* obj = rt_.toObject(subject);
                             if (obj->cls != ObjectClass::Proxy) it->target = obj;
                             std::unordered_set<std::u16string> seen;
-                            for (Object* cur = obj; cur; cur = rt_.getPrototypeOf(cur)) {
+                            WayUp up{rt_};
+                            for (Object* cur = obj; cur; cur = rt_.getPrototypeOf(up.from(cur))) {
                                 for (const PropertyKey& k : rt_.ownPropertyKeys(cur)) {
                                     if (k.isSymbol() || !seen.insert(k.name).second) continue;
                                     Property p;

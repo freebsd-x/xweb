@@ -4,6 +4,7 @@
 // as functions. The object's internal methods dispatch here when they meet a proxy.
 
 #include "internal.h"
+#include "interpreter.h"
 
 namespace fbx::xweb::js {
 
@@ -17,10 +18,24 @@ Value keyValue(const PropertyKey& k) { return k.isSymbol() ? Value::symbol(k.sym
 
 std::string keyText(const PropertyKey& k) { return k.isSymbol() ? std::string("a symbol") : "'" + utf8(k.name) + "'"; }
 
-// The handler and target, or a TypeError for a revoked proxy.
-std::pair<Object*, Object*> parts(Runtime& rt, Object* p) {
+// The handler and target, or a TypeError for a revoked proxy. Without a trap, what's asked goes on
+// to the target, and up from there: round and round where the proxy is above its own target. So
+// it counts as a call while it lasts.
+struct Deeper {
+    Runtime& rt;
+    explicit Deeper(Runtime& r) : rt(r) {
+        if (rt.call_depth >= Runtime::kMaxCallDepth || stackTooDeep(rt, static_cast<char*>(__builtin_frame_address(0))))
+            rt.throwError("RangeError", "too much recursion");
+        ++rt.call_depth;
+    }
+    ~Deeper() { --rt.call_depth; }
+    Deeper(const Deeper&) = delete;
+    Deeper& operator=(const Deeper&) = delete;
+};
+struct Parts { Object *handler, *target; Deeper deeper; };
+Parts parts(Runtime& rt, Object* p) {
     if (!p->target || p->slots.empty() || !p->slots[0].isObject()) rt.throwError("TypeError", "the proxy has been revoked");
-    return {p->slots[0].asObject(), p->target};
+    return {p->slots[0].asObject(), p->target, Deeper(rt)};
 }
 
 Value trap(Runtime& rt, Object* handler, const char16_t* name) {
@@ -66,7 +81,7 @@ bool compatible(Runtime& rt, const Property& current, const Value& desc) {
 // ── The proxy's internal methods ──
 
 Object* proxyGetPrototypeOf(Runtime& rt, Object* p) {
-    auto [handler, target] = parts(rt, p);
+    const auto [handler, target, deeper] = parts(rt, p);
     const Value t = trap(rt, handler, u"getPrototypeOf");
     if (t.isUndefined()) return rt.getPrototypeOf(target);
     const Value r = call(rt, t, handler, {Value::object(target)});
@@ -78,7 +93,7 @@ Object* proxyGetPrototypeOf(Runtime& rt, Object* p) {
 }
 
 bool proxySetPrototypeOf(Runtime& rt, Object* p, Object* proto) {
-    auto [handler, target] = parts(rt, p);
+    const auto [handler, target, deeper] = parts(rt, p);
     const Value t = trap(rt, handler, u"setPrototypeOf");
     if (t.isUndefined()) return rt.setPrototypeOf(target, proto);
     const bool ok = rt.toBoolean(call(rt, t, handler, {Value::object(target), proto ? Value::object(proto) : Value::null()}));
@@ -89,7 +104,7 @@ bool proxySetPrototypeOf(Runtime& rt, Object* p, Object* proto) {
 }
 
 bool proxyIsExtensible(Runtime& rt, Object* p) {
-    auto [handler, target] = parts(rt, p);
+    const auto [handler, target, deeper] = parts(rt, p);
     const Value t = trap(rt, handler, u"isExtensible");
     if (t.isUndefined()) return rt.isExtensible(target);
     const bool r = rt.toBoolean(call(rt, t, handler, {Value::object(target)}));
@@ -98,7 +113,7 @@ bool proxyIsExtensible(Runtime& rt, Object* p) {
 }
 
 bool proxyPreventExtensions(Runtime& rt, Object* p) {
-    auto [handler, target] = parts(rt, p);
+    const auto [handler, target, deeper] = parts(rt, p);
     const Value t = trap(rt, handler, u"preventExtensions");
     if (t.isUndefined()) return rt.preventExtensions(target);
     const bool r = rt.toBoolean(call(rt, t, handler, {Value::object(target)}));
@@ -107,7 +122,7 @@ bool proxyPreventExtensions(Runtime& rt, Object* p) {
 }
 
 bool proxyGetOwnProperty(Runtime& rt, Object* p, const PropertyKey& key, Property& out) {
-    auto [handler, target] = parts(rt, p);
+    const auto [handler, target, deeper] = parts(rt, p);
     const Value t = trap(rt, handler, u"getOwnPropertyDescriptor");
     if (t.isUndefined()) return rt.getOwnProperty(target, key, out);
     const Value r = call(rt, t, handler, {Value::object(target), keyValue(key)});
@@ -134,7 +149,7 @@ bool proxyGetOwnProperty(Runtime& rt, Object* p, const PropertyKey& key, Propert
 }
 
 bool proxyDefineOwnProperty(Runtime& rt, Object* p, const PropertyKey& key, const Value& desc) {
-    auto [handler, target] = parts(rt, p);
+    const auto [handler, target, deeper] = parts(rt, p);
     const Value t = trap(rt, handler, u"defineProperty");
     if (t.isUndefined()) return rt.defineOwnProperty(target, key, desc, false);
     // The trap sees a fresh descriptor object, as ToPropertyDescriptor/FromPropertyDescriptor make it.
@@ -160,7 +175,7 @@ bool proxyDefineOwnProperty(Runtime& rt, Object* p, const PropertyKey& key, cons
 // (Private members aren't the handler's, nor the target's: a proxy has its own, if any.)
 bool proxyHas(Runtime& rt, Object* p, const PropertyKey& key) {
     if (isPrivateKey(key)) return p->own(key) != nullptr;
-    auto [handler, target] = parts(rt, p);
+    const auto [handler, target, deeper] = parts(rt, p);
     const Value t = trap(rt, handler, u"has");
     if (t.isUndefined()) return rt.has(target, key);
     const bool r = rt.toBoolean(call(rt, t, handler, {Value::object(target), keyValue(key)}));
@@ -183,7 +198,7 @@ Value proxyGet(Runtime& rt, Object* p, const PropertyKey& key, const Value& rece
         }
         rt.throwError("TypeError", "can't read private member " + shownKey(key) + " of a proxy, whose class didn't declare it");
     }
-    auto [handler, target] = parts(rt, p);
+    const auto [handler, target, deeper] = parts(rt, p);
     const Value t = trap(rt, handler, u"get");
     if (t.isUndefined()) return rt.get(target, key, receiver);
     const Value r = call(rt, t, handler, {Value::object(target), keyValue(key), receiver});
@@ -209,7 +224,7 @@ bool proxySet(Runtime& rt, Object* p, const PropertyKey& key, const Value& v, co
         own->value = v;
         return true;
     }
-    auto [handler, target] = parts(rt, p);
+    const auto [handler, target, deeper] = parts(rt, p);
     const Value t = trap(rt, handler, u"set");
     if (t.isUndefined()) return rt.set(target, key, v, receiver);
     if (!rt.toBoolean(call(rt, t, handler, {Value::object(target), keyValue(key), v, receiver}))) return false;
@@ -224,7 +239,7 @@ bool proxySet(Runtime& rt, Object* p, const PropertyKey& key, const Value& v, co
 }
 
 bool proxyDelete(Runtime& rt, Object* p, const PropertyKey& key) {
-    auto [handler, target] = parts(rt, p);
+    const auto [handler, target, deeper] = parts(rt, p);
     const Value t = trap(rt, handler, u"deleteProperty");
     if (t.isUndefined()) return rt.deleteProperty(target, key);
     if (!rt.toBoolean(call(rt, t, handler, {Value::object(target), keyValue(key)}))) return false;
@@ -237,7 +252,7 @@ bool proxyDelete(Runtime& rt, Object* p, const PropertyKey& key) {
 }
 
 std::vector<PropertyKey> proxyOwnKeys(Runtime& rt, Object* p) {
-    auto [handler, target] = parts(rt, p);
+    const auto [handler, target, deeper] = parts(rt, p);
     const Value t = trap(rt, handler, u"ownKeys");
     if (t.isUndefined()) return rt.ownPropertyKeys(target);
     const Value r = call(rt, t, handler, {Value::object(target)});
@@ -271,14 +286,14 @@ std::vector<PropertyKey> proxyOwnKeys(Runtime& rt, Object* p) {
 }
 
 Value proxyCall(Runtime& rt, Object* p, const Value& this_value, std::span<const Value> args) {
-    auto [handler, target] = parts(rt, p);
+    const auto [handler, target, deeper] = parts(rt, p);
     const Value t = trap(rt, handler, u"apply");
     if (t.isUndefined()) return rt.call(Value::object(target), this_value, args);
     return call(rt, t, handler, {Value::object(target), this_value, Value::object(rt.newArray(std::vector<Value>(args.begin(), args.end())))});
 }
 
 Value proxyConstruct(Runtime& rt, Object* p, std::span<const Value> args, Object* new_target) {
-    auto [handler, target] = parts(rt, p);
+    const auto [handler, target, deeper] = parts(rt, p);
     const Value t = trap(rt, handler, u"construct");
     if (t.isUndefined()) return rt.construct(Value::object(target), args, new_target == p ? target : new_target);
     const Value r = call(rt, t, handler, {Value::object(target), Value::object(rt.newArray(std::vector<Value>(args.begin(), args.end()))),

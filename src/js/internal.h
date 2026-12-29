@@ -244,6 +244,17 @@ Value rejectedPromise(Runtime& rt, const Value& reason);
 // A BigInt's value as the nearest number, for Number(1n) (bigint_builtins.cc).
 double bigintToNumber(const Value& v);
 
+// On the way up from object to prototype: a proxy may be above its own target, and then there's
+// no end to it. (Without proxies there always is one: setPrototypeOf sees to it.)
+struct WayUp {
+    Runtime& rt;
+    size_t proxies = 0;
+    Object* from(Object* o) {
+        if (o->cls == ObjectClass::Proxy && ++proxies > 100'000) rt.throwError("RangeError", "too much recursion");
+        return o;
+    }
+};
+
 // A proxy's internal methods (proxy.cc).
 Object* proxyGetPrototypeOf(Runtime& rt, Object* p);
 bool proxySetPrototypeOf(Runtime& rt, Object* p, Object* proto);

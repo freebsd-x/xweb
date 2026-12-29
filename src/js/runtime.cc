@@ -2897,7 +2897,8 @@ Completion Interpreter::forInOf(Node* n, Env* env, bool strict, const std::u16st
         // Enumerable string keys, own then inherited, each name once.
         Object* o = rt_.toObject(subject);
         std::unordered_set<std::u16string> seen;
-        for (Object* cur = o; cur; cur = rt_.getPrototypeOf(cur)) {
+        WayUp up{rt_};
+        for (Object* cur = o; cur; cur = rt_.getPrototypeOf(up.from(cur))) {
             for (const PropertyKey& k : rt_.ownPropertyKeys(cur)) {
                 if (k.isSymbol() || !seen.insert(k.name).second) continue;
                 Property p;
@@ -3488,7 +3489,8 @@ Value Interpreter::binaryOpSlow(Op op, const Value& l, const Value& r) {
             if (!l.isObject()) return Value::boolean(false);
             const Value proto = rt_.get(Value::object(f), u"prototype");
             if (!proto.isObject()) rt_.throwError("TypeError", "the function's prototype isn't an object");
-            for (Object* o = rt_.getPrototypeOf(l.asObject()); o; o = rt_.aboveForInstance(o))
+            WayUp up{rt_};
+            for (Object* o = rt_.getPrototypeOf(l.asObject()); o; o = rt_.aboveForInstance(up.from(o)))
                 if (o == proto.asObject()) return Value::boolean(true);
             return Value::boolean(false);
         }

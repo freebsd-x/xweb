@@ -92,6 +92,10 @@ TEST(Js, Functions) {
     EXPECT_EQ(run("var f = function g() { return typeof g; }; f()"), "function");
     EXPECT_EQ(run("let named = () => 1; named.name"), "named");
     EXPECT_EQ(run("function r() { return r(); } r()"), "throws: RangeError: too much recursion");
+    // A proxy above its own target: every lookup of what isn't there goes round for ever.
+    for (const char* what : {"p.x", "p.x = 1", "'x' in p", "for (const k in p);", "p instanceof Array", "`${p}`", "Object.create(p).x",
+                             "Object.prototype.isPrototypeOf.call({}, p)"})
+        EXPECT_EQ(run(std::string("const p = new Proxy({}, {}); Object.setPrototypeOf(p, p); ") + what), "throws: RangeError: too much recursion") << what;
 }
 
 TEST(Js, ObjectsAndDestructuring) {

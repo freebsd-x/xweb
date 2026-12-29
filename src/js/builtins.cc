@@ -1111,7 +1111,8 @@ void Runtime::installBuiltins() {
     method(object_prototype, u"isPrototypeOf", 1, [](Runtime& rt, const Value& t, Args a) {
         if (!arg(a, 0).isObject()) return Value::boolean(false);
         Object* self = thisObject(rt, t);
-        for (Object* o = rt.getPrototypeOf(arg(a, 0).asObject()); o; o = rt.aboveForInstance(o))
+        WayUp up{rt};
+        for (Object* o = rt.getPrototypeOf(arg(a, 0).asObject()); o; o = rt.aboveForInstance(up.from(o)))
             if (o == self) return Value::boolean(true);
         return Value::boolean(false);
     });
@@ -1222,7 +1223,8 @@ void Runtime::installBuiltins() {
         while (f->bound()) f = f->bound()->target;
         const Value proto = rt.get(Value::object(f), u"prototype");
         if (!proto.isObject()) rt.throwError("TypeError", "the function's prototype isn't an object");
-        for (Object* o = rt.getPrototypeOf(arg(a, 0).asObject()); o; o = rt.aboveForInstance(o))
+        WayUp up{rt};
+        for (Object* o = rt.getPrototypeOf(arg(a, 0).asObject()); o; o = rt.aboveForInstance(up.from(o)))
             if (o == proto.asObject()) return Value::boolean(true);
         return Value::boolean(false);
     })), nullptr, nullptr, 0});
