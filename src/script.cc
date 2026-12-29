@@ -2,6 +2,7 @@
 // Element, events and their dispatch, timers and animation frames, as the DOM and HTML
 // standards describe them, the parts pages use most first.
 
+#include <atomic>
 #include <unistd.h>
 #include <cstdio>
 #include "xweb/animation.h"
@@ -22,6 +23,7 @@
 namespace fbx::xweb {
 
 namespace {
+std::atomic<uint32_t> g_language{0};   // the person's (setLanguage)
 // The machine's time zone by name (Intl's default), read before any sandbox: TZ, else
 // FreeBSD's /var/db/zoneinfo, else where /etc/localtime points.
 const std::string g_local_zone = [] {
@@ -2020,8 +2022,11 @@ void PageScript::Impl::installWindow() {
     rt.put(nav, u"appVersion", str(shared::kWebUserAgent + 8), js::kEnumerable | js::kConfigurable);   // (without its "Mozilla/")
     rt.put(nav, u"platform", str("FreeBSD amd64"), js::kEnumerable | js::kConfigurable);
     rt.put(nav, u"vendor", str(""), js::kEnumerable | js::kConfigurable);
-    rt.put(nav, u"language", str("en-US"), js::kEnumerable | js::kConfigurable);
-    rt.put(nav, u"languages", Value::object(rt.newArray({str("en-US"), str("en")})), js::kEnumerable | js::kConfigurable);
+    const shared::WebLanguage& reads = shared::webLanguageAt(g_language.load());
+    rt.put(nav, u"language", str(reads.first), js::kEnumerable | js::kConfigurable);
+    Object* languages = rt.newArray(reads.third ? std::vector<Value>{str(reads.first), str(reads.second), str(reads.third)}
+                                                : std::vector<Value>{str(reads.first), str(reads.second)});
+    rt.put(nav, u"languages", Value::object(languages), js::kEnumerable | js::kConfigurable);
     rt.put(nav, u"onLine", Value::boolean(true), js::kEnumerable | js::kConfigurable);
     rt.put(nav, u"cookieEnabled", Value::boolean(true), js::kEnumerable | js::kConfigurable);
     rt.put(nav, u"hardwareConcurrency", Value::number(4), js::kEnumerable | js::kConfigurable);
@@ -2703,6 +2708,8 @@ void PageScript::Impl::install() {
 }
 
 // ── The public face ───────────────────────────────────────────────────────────
+
+void PageScript::setLanguage(std::string_view language) { g_language = shared::webLanguage(language); }
 
 PageScript::PageScript(Document& doc, Host host) : impl_(std::make_unique<Impl>(doc, std::move(host))) {
     setQueryForms(impl_->host.forms);

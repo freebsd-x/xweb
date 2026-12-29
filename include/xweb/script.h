@@ -420,6 +420,9 @@ public:
         bool premultiplied = false;
     };
     [[nodiscard]] std::optional<GpuFrame> canvasOnGpu(const Node* canvas) const;
+    // The language pages are told the person reads: "ko", "en" (any other: "en"). For pages
+    // opened from now on.
+    static void setLanguage(std::string_view language);
     // Where such images come from: the painter's (none till it's set).
     static void setGpuImages(std::function<std::shared_ptr<GpuImage>(uint32_t width, uint32_t height)> make);
 

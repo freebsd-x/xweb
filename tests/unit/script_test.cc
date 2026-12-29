@@ -5911,3 +5911,13 @@ TEST(Script, WebSocket) {
     EXPECT_EQ(console, "SyntaxError SecurityError SyntaxError SyntaxError wss://example.org/live?x=1 0 true InvalidStateError InvalidAccessError "
                        "open:v2:1 msg:hello:wss://example.org msg:4,5:wss://example.org 2 4 close:1000:bye:true:3 error fclose:1006:false\n");
 }
+
+TEST(Script, TheLanguageThePersonReads) {
+    const char* page = "<!DOCTYPE html><body><script>console.log(navigator.language, navigator.languages.join(), (1234.5).toLocaleString());</script>";
+    for (const auto& [language, said] : std::vector<std::pair<std::string, std::string>>{
+             {"ko", "ko-KR ko-KR,ko,en-US 1,234.5\n"}, {"ja", "en-US en-US,en 1,234.5\n"}, {"", "en-US en-US,en 1,234.5\n"}}) {
+        PageScript::setLanguage(language);
+        Page p(page);
+        EXPECT_EQ(p.console, said) << language;
+    }
+}

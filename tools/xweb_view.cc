@@ -9142,6 +9142,7 @@ private:
                 node_->scrollByScript(n, left, top, smooth);
             };
         }
+        web::PageScript::setLanguage(fbx::xkit::Translator::global().language());
         page->script = std::make_shared<web::PageScript>(*page->doc, std::move(host));
         page->script->begin([raw](const std::string& url) -> std::optional<std::string> {
             // One that has come since (not waited round the event loop for: Hani's ten in a
