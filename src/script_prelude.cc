@@ -8581,7 +8581,7 @@ const char* const kScriptPrelude = R"JS(
   if (typeof crypto === 'object' && crypto && !crypto.subtle && typeof __xwebSubtle === 'function') {
     const native = __xwebSubtle;
     const slots = new WeakMap();
-    const canonical = { 'aes-cbc': 'AES-CBC', 'aes-ctr': 'AES-CTR', 'aes-gcm': 'AES-GCM', 'hmac': 'HMAC', 'ecdh': 'ECDH',
+    const canonical = { 'aes-cbc': 'AES-CBC', 'aes-ctr': 'AES-CTR', 'aes-gcm': 'AES-GCM', 'hmac': 'HMAC', 'ecdh': 'ECDH', 'ecdsa': 'ECDSA', 'pbkdf2': 'PBKDF2', 'hkdf': 'HKDF',
                         'sha-1': 'SHA-1', 'sha-256': 'SHA-256', 'sha-384': 'SHA-384', 'sha-512': 'SHA-512' };
     const fail = (name, message) => { throw domException(message, name); };
     const algorithm = (a) => {
@@ -8605,15 +8605,19 @@ const char* const kScriptPrelude = R"JS(
       get usages() { return slots.get(this).usages.slice(); }
       get [Symbol.toStringTag]() { return 'CryptoKey'; }
     }
+    // What keys are made from: a password, or another secret.
+    const isKdf = (name) => name === 'PBKDF2' || name === 'HKDF';
+    const isEc = (name) => name === 'ECDH' || name === 'ECDSA';
     const makeKey = (alg, raw, extractable, usages) => {
       const k = Object.create(CryptoKey.prototype);
-      const shown = alg.name === 'HMAC' ? { name: 'HMAC', hash: { name: alg.hash }, length: raw.length * 8 } : { name: alg.name, length: raw.length * 8 };
+      const shown = alg.name === 'HMAC' ? { name: 'HMAC', hash: { name: alg.hash }, length: raw.length * 8 } : isKdf(alg.name) ? { name: alg.name } : { name: alg.name, length: raw.length * 8 };
       slots.set(k, { type: 'secret', extractable: !!extractable, algorithm: Object.freeze(shown), usages: Object.freeze([...usages]), raw, hash: alg.hash });
       return k;
     };
     const allowed = { 'AES-CBC': ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey'], 'AES-CTR': ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey'],
-                      'AES-GCM': ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey'], 'HMAC': ['sign', 'verify'], 'ECDH': ['deriveKey', 'deriveBits'] };
-    // ECDH keys: a public one is its point (04 || x || y); a private one its scalar, and
+                      'AES-GCM': ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey'], 'HMAC': ['sign', 'verify'], 'ECDH': ['deriveKey', 'deriveBits'],
+                      'ECDSA': ['sign'], 'PBKDF2': ['deriveKey', 'deriveBits'], 'HKDF': ['deriveKey', 'deriveBits'] };
+    // ECDH's and ECDSA's keys: a public one is its point (04 || x || y); a private one its scalar, and
     // its point (for jwk). Neither is a secret key's raw bytes.
     const curves = { 'P-256': 32, 'P-384': 48, 'P-521': 66 };
     const curveOf = (a) => {
@@ -8622,9 +8626,9 @@ const char* const kScriptPrelude = R"JS(
       if (!curves[c]) fail('NotSupportedError', 'Unrecognized namedCurve');
       return c;
     };
-    const makeEcKey = (curve, type, point, scalar, extractable, usages) => {
+    const makeEcKey = (name, curve, type, point, scalar, extractable, usages) => {
       const k = Object.create(CryptoKey.prototype);
-      slots.set(k, { type, extractable: !!extractable, algorithm: Object.freeze({ name: 'ECDH', namedCurve: curve }), usages: Object.freeze([...usages]),
+      slots.set(k, { type, extractable: !!extractable, algorithm: Object.freeze({ name, namedCurve: curve }), usages: Object.freeze([...usages]),
                      curve, point, scalar });
       return k;
     };
@@ -8636,18 +8640,23 @@ const char* const kScriptPrelude = R"JS(
       return Uint8Array.from(b, (c) => c.charCodeAt(0));
     };
     const nativeBytes = (op, curve, key, data) => { const out = native(op, curve, key, data); return out === null ? null : new Uint8Array(out); };
-    // ECDH usages: a public key has none; a private one deriveKey/deriveBits.
-    const ecUsages = (type, usages) => {
+    // Usages: ECDH's public key has none, its private one deriveKey/deriveBits; ECDSA's
+    // public one verify (or none), its private one sign.
+    const ecUsages = (name, type, usages) => {
       usages = [...usages];
-      if (type === 'public') { if (usages.length) fail('SyntaxError', 'Cannot create a key using the specified key usages.'); return usages; }
-      return checkUsages('ECDH', usages);
+      if (type === 'public') { if (usages.some((u) => name !== 'ECDSA' || u !== 'verify')) fail('SyntaxError', 'Cannot create a key using the specified key usages.'); return usages; }
+      return checkUsages(name, usages);
     };
     const importEc = (format, keyData, a, extractable, usages) => {
       const curve = curveOf(a), size = curves[curve];
       let type = 'public', point = null, scalar = null;
       if (format === 'raw') point = nativeBytes('ec-point', curve, null, bytesOf(keyData, 'importKey'));
       else if (format === 'spki') point = nativeBytes('ec-from-spki', curve, null, bytesOf(keyData, 'importKey'));
-      else if (format === 'jwk') {
+      else if (format === 'pkcs8') {
+        const both = nativeBytes('ec-from-pkcs8', curve, null, bytesOf(keyData, 'importKey'));
+        type = 'private';
+        if (both) { scalar = both.slice(0, size); point = both.slice(size); }
+      } else if (format === 'jwk') {
         if (!keyData || typeof keyData !== 'object' || keyData.kty !== 'EC') fail('DataError', 'The JWK "kty" member was not "EC"');
         if (keyData.crv !== curve) fail('DataError', 'The JWK "crv" member does not match the namedCurve');
         const x = unb64url(keyData.x, 'x'), y = unb64url(keyData.y, 'y');
@@ -8662,8 +8671,8 @@ const char* const kScriptPrelude = R"JS(
         }
       } else fail('NotSupportedError', 'The key format is not supported');
       if (!point) fail('DataError', 'The key is not a point of the curve');
-      const u = ecUsages(type, usages);
-      return () => makeEcKey(curve, type, point, scalar, type === 'public' ? true : extractable, u);
+      const u = ecUsages(a.name, type, usages);
+      return () => makeEcKey(a.name, curve, type, point, scalar, type === 'public' ? true : extractable, u);
     };
     // The shared secret's first `length` bits (all of it when null).
     const ecSecret = (a, s, length) => {
@@ -8682,11 +8691,24 @@ const char* const kScriptPrelude = R"JS(
         return out;
       };
     };
-    const privateEcKey = (key, usage) => {
-      const s = key && slots.get(key);
-      if (!s) throw new TypeError("parameter 2 is not of type 'CryptoKey'.");
-      if (s.algorithm.name !== 'ECDH' || s.type !== 'private' || !s.usages.includes(usage)) fail('InvalidAccessError', 'The requested operation is not valid for the provided key');
-      return s;
+    // What a key gives to deriveBits and deriveKey: the work that has its first `length` bits.
+    const derive = (a, key, usage, length) => {
+      if (a.name !== 'ECDH' && !isKdf(a.name)) fail('NotSupportedError', 'Unrecognized algorithm name');
+      const s = keyFor(key, a.name, usage);
+      if (a.name === 'ECDH') {
+        if (s.type !== 'private') fail('InvalidAccessError', 'The requested operation is not valid for the provided key');
+        return ecSecret(a, s, length);
+      }
+      const hash = hashOf(a), salt = bytesOf(a.salt, usage), pb = a.name === 'PBKDF2';
+      const info = pb ? null : bytesOf(a.info, usage), rounds = pb ? Number(a.iterations) >>> 0 : 0;
+      if (pb && a.iterations === undefined) throw new TypeError("Pbkdf2Params: the 'iterations' member is required");
+      if (length === null || length === undefined || length % 8) fail('OperationError', 'The length must be a multiple of 8');
+      if (pb && !rounds) fail('OperationError', 'Pbkdf2Params: iterations cannot be zero');
+      return () => {
+        const out = native(pb ? 'pbkdf2' : 'hkdf', hash, s.raw, salt, info, null, rounds, length / 8);
+        if (out === null) fail('OperationError', 'The operation failed for an operation-specific reason');
+        return new Uint8Array(out);
+      };
     };
     const checkUsages = (name, usages) => {
       usages = [...usages];
@@ -8735,14 +8757,20 @@ const char* const kScriptPrelude = R"JS(
         return run(() => {
           const a = algorithm(alg);
           if (a.name.startsWith('SHA-')) fail('NotSupportedError', 'Unrecognized algorithm name');
-          if (a.name === 'ECDH') return importEc(format, keyData, a, extractable, usages);
+          if (isEc(a.name)) return importEc(format, keyData, a, extractable, usages);
           let raw;
           if (format === 'raw') raw = bytesOf(keyData, 'importKey');
+          else if (isKdf(a.name)) fail('NotSupportedError', 'The key format is not supported');
           else if (format === 'jwk') {
             if (!keyData || keyData.kty !== 'oct' || typeof keyData.k !== 'string') fail('DataError', 'The JWK is not a secret key');
             const b = atob(keyData.k.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((keyData.k.length + 3) % 4));
             raw = Uint8Array.from(b, (c) => c.charCodeAt(0));
           } else fail('NotSupportedError', 'The key format is not supported');
+          if (isKdf(a.name)) {
+            const u = checkUsages(a.name, usages);
+            if (extractable) fail('SyntaxError', 'KDF keys must set extractable=false');
+            return () => makeKey(a, raw, false, u);
+          }
           if (a.name !== 'HMAC' && ![16, 24, 32].includes(raw.length)) fail('DataError', 'AES key data must be 128, 192 or 256 bits');
           const u = checkUsages(a.name, usages);
           const full = a.name === 'HMAC' ? Object.assign({}, a, { hash: hashOf(a) }) : a;
@@ -8753,14 +8781,16 @@ const char* const kScriptPrelude = R"JS(
       generateKey(alg, extractable, usages) {
         return run(() => {
           const a = algorithm(alg);
-          if (a.name.startsWith('SHA-')) fail('NotSupportedError', 'Unrecognized algorithm name');
-          if (a.name === 'ECDH') {
-            const curve = curveOf(a), u = ecUsages('private', usages);
+          if (a.name.startsWith('SHA-') || isKdf(a.name)) fail('NotSupportedError', 'Unrecognized algorithm name');
+          if (isEc(a.name)) {
+            usages = [...usages];
+            const verify = a.name === 'ECDSA' && usages.includes('verify') ? ['verify'] : [];
+            const curve = curveOf(a), u = ecUsages(a.name, 'private', usages.filter((x) => !verify.includes(x)));
             return () => {
               const both = nativeBytes('ec-generate', curve, null, new Uint8Array(0));
               if (!both) fail('OperationError', 'The key could not be made');
               const scalar = both.slice(0, curves[curve]), point = both.slice(curves[curve]);
-              return { publicKey: makeEcKey(curve, 'public', point, null, true, []), privateKey: makeEcKey(curve, 'private', point, scalar, extractable, u) };
+              return { publicKey: makeEcKey(a.name, curve, 'public', point, null, true, verify), privateKey: makeEcKey(a.name, curve, 'private', point, scalar, extractable, u) };
             };
           }
           const full = a.name === 'HMAC' ? Object.assign({}, a, { hash: hashOf(a) }) : a;
@@ -8774,13 +8804,18 @@ const char* const kScriptPrelude = R"JS(
         return run(() => {
           const s = key && slots.get(key);
           if (!s) throw new TypeError("parameter 2 is not of type 'CryptoKey'.");
+          if (isKdf(s.algorithm.name)) fail('NotSupportedError', 'The operation is not supported for this key');
           if (!s.extractable) fail('InvalidAccessError', 'key is not extractable');
-          if (s.algorithm.name === 'ECDH') {
+          if (isEc(s.algorithm.name)) {
             if (format === 'jwk') {
               const size = curves[s.curve];
               const jwk = { kty: 'EC', crv: s.curve, x: b64url(s.point.slice(1, 1 + size)), y: b64url(s.point.slice(1 + size)), ext: true, key_ops: [...s.usages] };
               if (s.type === 'private') jwk.d = b64url(s.scalar);
               return () => jwk;
+            }
+            if (format === 'pkcs8') {
+              if (s.type !== 'private') fail('InvalidAccessError', 'Only a private key can be exported as pkcs8');
+              return () => { const der = nativeBytes('ec-to-pkcs8', s.curve, null, s.scalar); if (!der) fail('OperationError', 'The key could not be exported'); return der.buffer; };
             }
             if (format === 'raw' || format === 'spki') {
               if (s.type !== 'public') fail('InvalidAccessError', 'Only a public key can be exported as ' + format);
@@ -8802,35 +8837,37 @@ const char* const kScriptPrelude = R"JS(
       decrypt: aes('decrypt'),
       deriveBits(alg, key, length) {
         return run(() => {
-          const a = algorithm(alg);
-          if (a.name !== 'ECDH') fail('NotSupportedError', 'Unrecognized algorithm name');
-          const secret = ecSecret(a, privateEcKey(key, 'deriveBits'), length === undefined ? null : length);
+          const secret = derive(algorithm(alg), key, 'deriveBits', length);
           return () => secret().buffer;
         });
       },
       deriveKey(alg, key, derivedKeyType, extractable, usages) {
         return run(() => {
           const a = algorithm(alg);
-          if (a.name !== 'ECDH') fail('NotSupportedError', 'Unrecognized algorithm name');
-          const s = privateEcKey(key, 'deriveKey');
           const d = algorithm(derivedKeyType);
-          if (d.name.startsWith('SHA-') || d.name === 'ECDH') fail('NotSupportedError', 'The derived key type is not supported');
+          if (d.name.startsWith('SHA-') || isEc(d.name)) fail('NotSupportedError', 'The derived key type is not supported');
           const full = d.name === 'HMAC' ? Object.assign({}, d, { hash: hashOf(d) }) : d;
           const bits = d.name === 'HMAC' ? (d.length || { 'SHA-1': 512, 'SHA-256': 512, 'SHA-384': 1024, 'SHA-512': 1024 }[full.hash]) : d.length;
-          if (d.name !== 'HMAC' && ![128, 192, 256].includes(bits)) fail('OperationError', 'AES key length must be 128, 192 or 256 bits');
+          if (d.name !== 'HMAC' && !isKdf(d.name) && ![128, 192, 256].includes(bits)) fail('OperationError', 'AES key length must be 128, 192 or 256 bits');
           const u = checkUsages(d.name, usages);
-          const secret = ecSecret(a, s, bits);
+          if (isKdf(d.name) && extractable) fail('SyntaxError', 'KDF keys must set extractable=false');
+          const secret = derive(a, key, 'deriveKey', isKdf(d.name) ? null : bits);
           return () => makeKey(full, secret(), extractable, u);
         });
       },
       sign(alg, key, data) {
         return run(() => { const a = algorithm(alg), d = bytesOf(data, 'sign'); const s = keyFor(key, a.name, 'sign');
+          if (a.name === 'ECDSA') {
+            const hash = hashOf(a);
+            return () => { const out = native('ecdsa-sign', s.curve, s.scalar, d, null, null, hash); if (out === null) fail('OperationError', 'The operation failed for an operation-specific reason'); return out; };
+          }
           return () => native('hmac', s.hash, s.raw, d); });
       },
       verify(alg, key, signature, data) {
         return run(() => {
           const a = algorithm(alg), sig = bytesOf(signature, 'verify'), d = bytesOf(data, 'verify');
           const s = keyFor(key, a.name, 'verify');
+          if (a.name === 'ECDSA') { const hash = hashOf(a); return () => native('ecdsa-verify', s.curve, s.point, d, sig, null, hash) !== null; }
           return () => {
             const mac = new Uint8Array(native('hmac', s.hash, s.raw, d));
             if (mac.length !== sig.length) return false;

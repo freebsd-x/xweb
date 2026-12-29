@@ -1089,8 +1089,12 @@ void PageScript::Impl::installDom() {
     //   ('digest', hash, _, data) | ('encrypt'|'decrypt', AES-*, key, data, iv, additional, tagBits)
     //   | ('hmac', hash, key, data)
     //   | ('ec-generate'|'ec-point'|'ec-from-spki'|'ec-to-spki'|'ec-public', curve, _, data)
+    //   | ('ec-from-pkcs8', curve, _, der) | ('ec-to-pkcs8', curve, _, private scalar)
     //   | ('ecdh', curve, private scalar, peer's point)
-    method(rt.global(), u"__xwebSubtle", 7, [](Runtime& rt, const Value&, Args a) {
+    //   | ('ecdsa-sign', curve, private scalar, data, _, _, hash)
+    //   | ('ecdsa-verify', curve, public point, data, signature, _, hash): empty when it's good
+    //   | ('pbkdf2', hash, password, salt, _, _, rounds, length) | ('hkdf', hash, secret, salt, info, _, _, length)
+    method(rt.global(), u"__xwebSubtle", 8, [](Runtime& rt, const Value&, Args a) {
         const std::string op = js::utf8(rt.toStringValue(arg(a, 0)));
         const std::string name = js::utf8(rt.toStringValue(arg(a, 1)));
         std::string key, data, iv, additional;
@@ -1109,7 +1113,14 @@ void PageScript::Impl::installDom() {
         else if (op == "ec-from-spki") out = web_crypto::ecFromSpki(name, data);
         else if (op == "ec-to-spki") out = web_crypto::ecToSpki(name, data);
         else if (op == "ec-public") out = web_crypto::ecPublicOf(name, data);
+        else if (op == "ec-from-pkcs8") out = web_crypto::ecFromPkcs8(name, data);
+        else if (op == "ec-to-pkcs8") out = web_crypto::ecToPkcs8(name, data);
         else if (op == "ecdh") out = web_crypto::ecdh(name, key, data);
+        else if (op == "ecdsa-sign") out = web_crypto::ecdsaSign(name, js::utf8(rt.toStringValue(arg(a, 6))), key, data);
+        else if (op == "ecdsa-verify") {
+            if (web_crypto::ecdsaVerify(name, js::utf8(rt.toStringValue(arg(a, 6))), key, iv, data)) out = "";
+        } else if (op == "pbkdf2") out = web_crypto::pbkdf2(name, key, data, rt.toNumber(arg(a, 6)), rt.toNumber(arg(a, 7)));
+        else if (op == "hkdf") out = web_crypto::hkdf(name, key, data, iv, rt.toNumber(arg(a, 7)));
         if (!out) return Value::null();
         return Value::object(rt.newArrayBuffer(*out));
     });

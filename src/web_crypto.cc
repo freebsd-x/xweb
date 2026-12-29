@@ -6,8 +6,10 @@
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 #include <openssl/obj_mac.h>
+#include <openssl/param_build.h>
 #include <openssl/x509.h>
 
+#include <climits>
 #include <memory>
 
 namespace fbx::xweb::web_crypto {
@@ -88,6 +90,31 @@ std::optional<std::string> hmac(std::string_view hash, std::string_view key, std
     if (!HMAC(md, key.data(), static_cast<int>(key.size()), bytes(data), data.size(), reinterpret_cast<unsigned char*>(out.data()), &n))
         return std::nullopt;
     out.resize(n);
+    return out;
+}
+
+std::optional<std::string> pbkdf2(std::string_view hash, std::string_view password, std::string_view salt, double rounds, double length) {
+    const EVP_MD* md = hashNamed(hash);
+    if (!md || !(rounds >= 1 && rounds <= INT_MAX) || !(length >= 0 && length <= 64e6)) return std::nullopt;
+    std::string out(static_cast<size_t>(length), '\0');
+    if (out.empty()) return out;
+    if (!PKCS5_PBKDF2_HMAC(password.data(), static_cast<int>(password.size()), bytes(salt), static_cast<int>(salt.size()), static_cast<int>(rounds), md,
+                           static_cast<int>(out.size()), reinterpret_cast<unsigned char*>(out.data())))
+        return std::nullopt;
+    return out;
+}
+
+std::optional<std::string> hkdf(std::string_view hash, std::string_view secret, std::string_view salt, std::string_view info, double length) {
+    const auto prk = hmac(hash, salt, secret);
+    if (!prk || !(length >= 0 && length <= 255.0 * static_cast<double>(prk->size()))) return std::nullopt;
+    const size_t want = static_cast<size_t>(length);
+    std::string out, last;
+    for (unsigned char n = 1; out.size() < want; ++n) {
+        const auto t = hmac(hash, *prk, last + std::string(info) + static_cast<char>(n));
+        if (!t) return std::nullopt;
+        out += last = *t;
+    }
+    out.resize(want);
     return out;
 }
 
@@ -232,6 +259,115 @@ std::optional<std::string> ecdh(std::string_view curve, std::string_view scalar,
         !EC_POINT_get_affine_coordinates(g.get(), r.get(), x.get(), nullptr, nullptr))
         return std::nullopt;
     return fixed(x.get(), c->bytes);
+}
+
+// ── ECDSA ───────────────────────────────────────────────────────────────────────
+
+namespace {
+
+using Key = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>;
+using Digest = std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)>;
+using Signature = std::unique_ptr<ECDSA_SIG, decltype(&ECDSA_SIG_free)>;
+
+// OpenSSL's key of a point, and of its scalar (null: a public key); or null.
+Key keyOf(const Curve& c, std::string_view point, const BIGNUM* scalar) {
+    const std::unique_ptr<OSSL_PARAM_BLD, decltype(&OSSL_PARAM_BLD_free)> b(OSSL_PARAM_BLD_new(), &OSSL_PARAM_BLD_free);
+    Key none(nullptr, &EVP_PKEY_free);
+    if (!b || !OSSL_PARAM_BLD_push_utf8_string(b.get(), OSSL_PKEY_PARAM_GROUP_NAME, OBJ_nid2sn(c.nid), 0) ||
+        !OSSL_PARAM_BLD_push_octet_string(b.get(), OSSL_PKEY_PARAM_PUB_KEY, point.data(), point.size()) ||
+        (scalar && !OSSL_PARAM_BLD_push_BN(b.get(), OSSL_PKEY_PARAM_PRIV_KEY, scalar)))
+        return none;
+    const std::unique_ptr<OSSL_PARAM, decltype(&OSSL_PARAM_free)> params(OSSL_PARAM_BLD_to_param(b.get()), &OSSL_PARAM_free);
+    const std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> ctx(EVP_PKEY_CTX_new_from_name(nullptr, "EC", nullptr), &EVP_PKEY_CTX_free);
+    EVP_PKEY* key = nullptr;
+    if (!params || !ctx || EVP_PKEY_fromdata_init(ctx.get()) <= 0 ||
+        EVP_PKEY_fromdata(ctx.get(), &key, scalar ? EVP_PKEY_KEYPAIR : EVP_PKEY_PUBLIC_KEY, params.get()) <= 0)
+        return none;
+    return Key(key, &EVP_PKEY_free);
+}
+
+Key privateKeyOf(const Curve& c, std::string_view curve, std::string_view scalar) {
+    const Group g = groupOf(c);
+    const auto point = ecPublicOf(curve, scalar);
+    if (!g || !point) return Key(nullptr, &EVP_PKEY_free);
+    return keyOf(c, *point, scalarOf(g.get(), c, scalar).get());
+}
+
+}  // namespace
+
+std::optional<std::string> ecdsaSign(std::string_view curve, std::string_view hash, std::string_view scalar, std::string_view data) {
+    const auto c = curveNamed(curve);
+    const EVP_MD* md = hashNamed(hash);
+    if (!c || !md) return std::nullopt;
+    const Key key = privateKeyOf(*c, curve, scalar);
+    const Digest ctx(EVP_MD_CTX_new(), &EVP_MD_CTX_free);
+    size_t n = 0;
+    if (!key || !ctx || EVP_DigestSignInit(ctx.get(), nullptr, md, nullptr, key.get()) <= 0 ||
+        EVP_DigestSign(ctx.get(), nullptr, &n, bytes(data), data.size()) <= 0)
+        return std::nullopt;
+    std::string der(n, '\0');
+    if (EVP_DigestSign(ctx.get(), reinterpret_cast<unsigned char*>(der.data()), &n, bytes(data), data.size()) <= 0) return std::nullopt;
+    const unsigned char* at = bytes(der);
+    const Signature sig(d2i_ECDSA_SIG(nullptr, &at, static_cast<long>(n)), &ECDSA_SIG_free);
+    if (!sig) return std::nullopt;
+    const auto r = fixed(ECDSA_SIG_get0_r(sig.get()), c->bytes), s = fixed(ECDSA_SIG_get0_s(sig.get()), c->bytes);
+    if (!r || !s) return std::nullopt;
+    return *r + *s;
+}
+
+bool ecdsaVerify(std::string_view curve, std::string_view hash, std::string_view point, std::string_view signature, std::string_view data) {
+    const auto c = curveNamed(curve);
+    const EVP_MD* md = hashNamed(hash);
+    if (!c || !md || signature.size() != 2 * c->bytes) return false;
+    const Key key = keyOf(*c, point, nullptr);
+    const Digest ctx(EVP_MD_CTX_new(), &EVP_MD_CTX_free);
+    const Signature sig(ECDSA_SIG_new(), &ECDSA_SIG_free);
+    BIGNUM* r = BN_bin2bn(bytes(signature), static_cast<int>(c->bytes), nullptr);
+    BIGNUM* s = BN_bin2bn(bytes(signature) + c->bytes, static_cast<int>(c->bytes), nullptr);
+    if (!sig || !r || !s || !ECDSA_SIG_set0(sig.get(), r, s)) {
+        BN_free(r);
+        BN_free(s);
+        return false;
+    }   // (from here on they're the signature's)
+    unsigned char* der = nullptr;
+    const int n = i2d_ECDSA_SIG(sig.get(), &der);
+    const bool good = n > 0 && key && ctx && EVP_DigestVerifyInit(ctx.get(), nullptr, md, nullptr, key.get()) > 0 &&
+                      EVP_DigestVerify(ctx.get(), der, static_cast<size_t>(n), bytes(data), data.size()) == 1;
+    OPENSSL_free(der);
+    return good;
+}
+
+std::optional<std::string> ecFromPkcs8(std::string_view curve, std::string_view der) {
+    const auto c = curveNamed(curve);
+    if (!c) return std::nullopt;
+    const unsigned char* at = bytes(der);
+    const std::unique_ptr<PKCS8_PRIV_KEY_INFO, decltype(&PKCS8_PRIV_KEY_INFO_free)> info(d2i_PKCS8_PRIV_KEY_INFO(nullptr, &at, static_cast<long>(der.size())), &PKCS8_PRIV_KEY_INFO_free);
+    if (!info || at != bytes(der) + der.size()) return std::nullopt;
+    const Key key(EVP_PKCS82PKEY(info.get()), &EVP_PKEY_free);
+    char group[64] = {};
+    BIGNUM* d = nullptr;
+    if (!key || EVP_PKEY_get_base_id(key.get()) != EVP_PKEY_EC ||
+        !EVP_PKEY_get_utf8_string_param(key.get(), OSSL_PKEY_PARAM_GROUP_NAME, group, sizeof group, nullptr) || OBJ_sn2nid(group) != c->nid ||
+        !EVP_PKEY_get_bn_param(key.get(), OSSL_PKEY_PARAM_PRIV_KEY, &d))
+        return std::nullopt;
+    const Num own(d, &BN_clear_free);
+    const auto scalar = fixed(own.get(), c->bytes);
+    const auto point = scalar ? ecPublicOf(curve, *scalar) : std::nullopt;
+    if (!point) return std::nullopt;
+    return *scalar + *point;
+}
+
+std::optional<std::string> ecToPkcs8(std::string_view curve, std::string_view scalar) {
+    const auto c = curveNamed(curve);
+    if (!c) return std::nullopt;
+    const Key key = privateKeyOf(*c, curve, scalar);
+    const std::unique_ptr<PKCS8_PRIV_KEY_INFO, decltype(&PKCS8_PRIV_KEY_INFO_free)> info(key ? EVP_PKEY2PKCS8(key.get()) : nullptr, &PKCS8_PRIV_KEY_INFO_free);
+    unsigned char* der = nullptr;
+    const int n = info ? i2d_PKCS8_PRIV_KEY_INFO(info.get(), &der) : 0;
+    if (n <= 0) return std::nullopt;
+    std::string out(reinterpret_cast<const char*>(der), static_cast<size_t>(n));
+    OPENSSL_free(der);
+    return out;
 }
 
 }  // namespace fbx::xweb::web_crypto

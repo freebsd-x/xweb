@@ -1,7 +1,7 @@
 #pragma once
 
-// The cryptography under a page's crypto.subtle (Web Cryptography): hashes, AES, HMAC and
-// ECDH, by OpenSSL's libcrypto. The SubtleCrypto interface itself (keys, promises, the checks on
+// The cryptography under a page's crypto.subtle (Web Cryptography): hashes, AES, HMAC,
+// PBKDF2, HKDF, ECDH and ECDSA, by OpenSSL's libcrypto. The SubtleCrypto interface itself (keys, promises, the checks on
 // what's asked) is the script prelude's; this is only the arithmetic, on bytes.
 
 #include <optional>
@@ -24,7 +24,12 @@ namespace fbx::xweb::web_crypto {
 // HMAC with that hash (as digest() names them).
 [[nodiscard]] std::optional<std::string> hmac(std::string_view hash, std::string_view key, std::string_view data);
 
-// ECDH on P-256, P-384 or P-521 (WebCrypto's namedCurve). A private key is its scalar, big-
+// `length` bytes from a password (PBKDF2) or from another secret (HKDF, RFC 5869). nullopt for
+// no rounds, or more bytes than it can give (64 MB; HKDF: 255 hashes).
+[[nodiscard]] std::optional<std::string> pbkdf2(std::string_view hash, std::string_view password, std::string_view salt, double rounds, double length);
+[[nodiscard]] std::optional<std::string> hkdf(std::string_view hash, std::string_view secret, std::string_view salt, std::string_view info, double length);
+
+// ECDH and ECDSA on P-256, P-384 or P-521 (WebCrypto's namedCurve). A private key is its scalar, big-
 // endian and the curve's size; a public one its uncompressed point (04 || x || y).
 // nullopt for another curve, or what isn't a key of it.
 
@@ -39,5 +44,11 @@ namespace fbx::xweb::web_crypto {
 [[nodiscard]] std::optional<std::string> ecPublicOf(std::string_view curve, std::string_view scalar);
 // The shared secret (the x coordinate of scalar × peer's point).
 [[nodiscard]] std::optional<std::string> ecdh(std::string_view curve, std::string_view scalar, std::string_view peer);
+// ECDSA: r || s, each the curve's size; and whether that's the public point's signature.
+[[nodiscard]] std::optional<std::string> ecdsaSign(std::string_view curve, std::string_view hash, std::string_view scalar, std::string_view data);
+[[nodiscard]] bool ecdsaVerify(std::string_view curve, std::string_view hash, std::string_view point, std::string_view signature, std::string_view data);
+// A private key in PKCS #8 (DER): the scalar, then the public point, as ecGenerate(); and back.
+[[nodiscard]] std::optional<std::string> ecFromPkcs8(std::string_view curve, std::string_view der);
+[[nodiscard]] std::optional<std::string> ecToPkcs8(std::string_view curve, std::string_view scalar);
 
 }  // namespace fbx::xweb::web_crypto

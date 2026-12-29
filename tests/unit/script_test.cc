@@ -4766,6 +4766,98 @@ TEST(Script, WebCryptoEcdh) {
               "DataError; NotSupportedError; InvalidAccessError; InvalidAccessError; OperationError; InvalidAccessError; SyntaxError\n");
 }
 
+// crypto.subtle's PBKDF2, HKDF and ECDSA, and private keys as PKCS #8: what Chrome's engine
+// answers to the same script (a signature of its among them).
+TEST(Script, WebCryptoDerivesAndSigns) {
+    auto doc = parseHtml(R"(<body><script>
+        const hex = (b) => [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join('');
+        const te = new TextEncoder(), s = crypto.subtle;
+        (async () => {
+          const out = [], text = te.encode('signed');
+          const pw = await s.importKey('raw', te.encode('password'), 'PBKDF2', false, ['deriveBits', 'deriveKey']);
+          const kdf = { name: 'PBKDF2', hash: 'SHA-256', salt: te.encode('salt'), iterations: 4096 };
+          out.push(pw.type + ' ' + JSON.stringify(pw.algorithm) + ' ' + pw.extractable, hex(await s.deriveBits(kdf, pw, 256)));
+          const aes = await s.deriveKey(kdf, pw, { name: 'AES-GCM', length: 128 }, true, ['encrypt']);
+          out.push(hex(await s.exportKey('raw', aes)));
+          const hk = await s.importKey('raw', te.encode('secret'), 'HKDF', false, ['deriveBits']);
+          out.push(hex(await s.deriveBits({ name: 'HKDF', hash: 'SHA-1', salt: new Uint8Array(0), info: te.encode('info') }, hk, 400)));
+          const pub = { kty: 'EC', crv: 'P-256', x: 'B2wFuAO5rY0Y4mBKjsxAx1wJ45JOYJcqsfQ8ZV7WFLA', y: 'm1G949j1LGJ2sPGVHKXJFnnLGMVcNSD5C5P0cnzVgqc' };
+          const ec = { name: 'ECDSA', namedCurve: 'P-256' }, how = { name: 'ECDSA', hash: 'SHA-256' };
+          const key = await s.importKey('jwk', { ...pub, d: 'm9OjD0zASLqjbMyiN08nC_adcI9QB7Lc5QLtUNQavnA' }, ec, true, ['sign']);
+          const its = await s.importKey('jwk', pub, ec, true, ['verify']);
+          const sig = new Uint8Array(await s.sign(how, key, text));
+          out.push(sig.length, await s.verify(how, its, sig, text), await s.verify(how, its, sig, te.encode('other')), await s.verify(how, its, sig.slice(1), text));
+          const known = Uint8Array.from('debc120674f9769ec99a158352baa5e25675f8a4d4dc9d9a0dfea0236f51b48b84cec1dce14327003046aa124d149986613a0d5ab4b7582d09605f6fe7d26409'.match(/../g), (x) => parseInt(x, 16));
+          out.push(await s.verify(how, its, known, text));
+          const der = await s.exportKey('pkcs8', key);
+          out.push(hex(der));
+          const again = await s.importKey('pkcs8', der, ec, true, ['sign']);
+          out.push((await s.exportKey('jwk', again)).d);
+          const pair = await s.generateKey({ name: 'ECDSA', namedCurve: 'P-521' }, false, ['sign', 'verify']);
+          const long = await s.sign({ name: 'ECDSA', hash: 'SHA-512' }, pair.privateKey, text);
+          out.push(pair.publicKey.usages.join() + ' ' + pair.privateKey.usages.join() + ' ' + long.byteLength + ' ' + await s.verify({ name: 'ECDSA', hash: 'SHA-512' }, pair.publicKey, long, text));
+          const a = await s.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveKey']), b = await s.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveKey']);
+          const via = async (me, you) => { const m = await s.deriveKey({ name: 'ECDH', public: you.publicKey }, me.privateKey, 'HKDF', false, ['deriveKey']);
+            return hex(await s.exportKey('raw', await s.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: te.encode('s'), info: te.encode('i') }, m, { name: 'AES-GCM', length: 256 }, true, ['encrypt']))); };
+          const one = await via(a, b);
+          out.push(one.length + ' ' + (one === await via(b, a)));
+          const tries = [
+            () => s.importKey('raw', te.encode('x'), 'PBKDF2', true, ['deriveBits']),
+            () => s.importKey('raw', te.encode('x'), 'PBKDF2', false, ['sign']),
+            () => s.importKey('jwk', pub, ec, true, ['sign']),
+            () => s.deriveBits({ ...kdf, iterations: 0 }, pw, 256),
+            () => s.deriveBits(kdf, pw, 12),
+            () => s.deriveBits(kdf, pw, null),
+            () => s.deriveBits({ name: 'HKDF', hash: 'SHA-1', salt: new Uint8Array(0), info: new Uint8Array(0) }, hk, 8 * 20 * 255 + 8),
+            () => s.sign(how, its, text),
+            () => s.exportKey('pkcs8', its),
+            () => s.importKey('pkcs8', new Uint8Array(40), ec, true, ['sign']),
+            () => s.exportKey('raw', pw),
+            () => s.generateKey(ec, true, ['verify']),
+          ];
+          for (const t of tries) { try { await t(); out.push('ok'); } catch (e) { out.push(e.name); } }
+          console.log('got ' + out.join('; '));
+        })().catch((e) => console.log('got ' + e));
+        </script>)");
+    std::string console;
+    PageScript::Host host;
+    host.url = "https://example.org/page.html";
+    host.base = host.url;
+    host.console = [&console](std::string_view, const std::string& text) { console += text + "\n"; };
+    PageScript script(*doc, host);
+    script.run([](const std::string&) { return std::nullopt; });
+    for (int i = 0; i < 2000 && console.find("got") == std::string::npos; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        script.tick();
+    }
+    EXPECT_EQ(console,
+              "got secret {\"name\":\"PBKDF2\"} false; "
+              "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a; "
+              "c5e478d59288c841aa530db6845c4c8d; "
+              "8f2a97a436dfe1a9a308b184d436633ec6953d1cc15b43263f625a77c64a6a59c20c8143c5eaecb7e54f81b428b40df799ec; "
+              "64; "
+              "true; "
+              "false; "
+              "false; "
+              "true; "
+              "308187020100301306072a8648ce3d020106082a8648ce3d030107046d306b02010104209bd3a30f4cc048baa36ccca2374f270bf69d708f5007b2dce502ed50d41abe70a14403420004076c05b803b9ad8d18e2604a8ecc40c75c09e3924e60972ab1f43c655ed614b09b51bde3d8f52c6276b0f1951ca5c91679cb18c55c3520f90b93f4727cd582a7; "
+              "m9OjD0zASLqjbMyiN08nC_adcI9QB7Lc5QLtUNQavnA; "
+              "verify sign 132 true; "
+              "64 true; "
+              "SyntaxError; "
+              "SyntaxError; "
+              "SyntaxError; "
+              "OperationError; "
+              "OperationError; "
+              "OperationError; "
+              "OperationError; "
+              "InvalidAccessError; "
+              "InvalidAccessError; "
+              "DataError; "
+              "NotSupportedError; "
+              "SyntaxError\n");
+}
+
 // navigator.mediaSession: handlers kept, the checks pages hit (chzzk.naver.com's live player
 // stopped at setActionHandler without it).
 TEST(Script, MediaSession) {
