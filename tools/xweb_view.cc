@@ -3291,7 +3291,8 @@ public:
         return it == box_at_.end() ? nullptr : &boxes[it->second];
     }
     // What the boxes that cut off what's in them leave to be seen of `node`, on the page: those
-    // from it out to `root` (that one too; null: all of them). As cutOff has it.
+    // from it out to `root` (that one too; null: all of them). As cutOff has it. (What's in a
+    // slot goes by its own parents: boxes round the slot, in the shadow tree, aren't asked.)
     [[nodiscard]] std::optional<web::ElementRect> clipOf(const web::Node* node, const web::Node* root) const {
         using web::Position;
         if (!styles_) return std::nullopt;
@@ -3312,7 +3313,7 @@ public:
                             const float x = b->x + to.x, y = b->y + to.y;
                             if (!left) {
                                 left = web::ElementRect{x, y, b->w, b->h};
-                            } else {   // (nothing in both: a box of less than no size)
+                            } else {   // (nothing in both: less than no size, on purpose; none at all would be touching, which is in view)
                                 const float r = std::min(left->x + left->w, x + b->w), d = std::min(left->y + left->h, y + b->h);
                                 left->x = std::max(left->x, x);
                                 left->y = std::max(left->y, y);
@@ -12447,6 +12448,14 @@ int webViewMain(int argc, char** argv) {
 
     // A page wants the camera: which site, and the user's answer, kept for it.
     static std::shared_ptr<FlexRow> camera_box;   // (its frame: a line round it)
+    static std::shared_ptr<FlexRow> lost_box;     // the question about lost tabs, below
+    static bool lost_asked = false, camera_asked = false;
+    // One question at a time: side by side they'd be over each other in a narrow window.
+    static const auto show_questions = [] {
+        camera_box->setVisibility(camera_asked);
+        lost_box->setVisibility(lost_asked && !camera_asked);
+        XApplication::requestFrame();
+    };
     static std::shared_ptr<TextWidget> camera_text;
     static std::shared_ptr<FlexColumn> camera_card;
     camera_text = std::make_shared<TextWidget>("", textSize(TextRole::Body));
@@ -12469,12 +12478,11 @@ int webViewMain(int argc, char** argv) {
     camera_box->setVisibility(false);
     browser.on_camera_question = [](const std::string& site) {
         if (!site.empty()) camera_text->setText(std::string(ICON_CAMERA) + "  " + fbx::xkit::trf("{0} wants to use your camera", {site}));
-        camera_box->setVisibility(!site.empty());
-        XApplication::requestFrame();
+        camera_asked = !site.empty();
+        show_questions();
     };
 
     // After a sudden end: whether to open the tabs it had.
-    static std::shared_ptr<FlexRow> lost_box;
     static std::shared_ptr<TextWidget> lost_text;
     static std::shared_ptr<FlexColumn> lost_card;
     lost_text = std::make_shared<TextWidget>("", textSize(TextRole::Body));
@@ -12498,8 +12506,8 @@ int webViewMain(int argc, char** argv) {
     browser.on_lost_tabs = [](size_t tabs) {
         if (tabs == 1) lost_text->setText(fbx::xkit::tr("The Browser ended suddenly. Open the page you had open?"));
         else if (tabs) lost_text->setText(fbx::xkit::trf("The Browser ended suddenly. Open the {0} tabs you had open?", {std::to_string(tabs)}));
-        lost_box->setVisibility(tabs != 0);
-        XApplication::requestFrame();
+        lost_asked = tabs != 0;
+        show_questions();
     };
 
     // Said when a page takes the whole screen: whose it is, and how to leave.
