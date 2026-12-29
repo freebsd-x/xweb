@@ -7135,7 +7135,7 @@ public:
             auto next = std::make_shared<std::function<void()>>();
             *next = [rest, weak = std::weak_ptr<std::function<void()>>(next)] {
                 if (rest->empty()) return tabsChanged(true);
-                std::string s = std::move(rest->back());
+                std::string s = waiting(std::move(rest->back()));
                 rest->pop_back();
                 fbx::xkit::openTab(s, [weak](bool) { if (auto n = weak.lock()) (*n)(); }, true);
             };
@@ -7145,6 +7145,37 @@ public:
     }
     std::shared_ptr<std::function<void()>> pending_restore_;
 
+
+    // A tab from last time opened behind loads once it's looked at (as Edge's do): all at
+    // once, six of 11st.co.kr took most of the machine for a while, and 4 GB. Its state says
+    // so after the bounces, where a Browser that doesn't know of it sees nothing.
+    static constexpr std::string_view kWaits = " wait";
+    [[nodiscard]] static std::string waiting(std::string state) {
+        const size_t at = state.find('\n');
+        const size_t end = at == std::string::npos ? at : state.find('\n', at + 1);
+        if (end != std::string::npos && state.find(' ', at) > end) state.insert(end, kWaits);
+        return state;
+    }
+    [[nodiscard]] static bool isWaiting(const std::string& state) {
+        const size_t at = state.find('\n');
+        const size_t end = at == std::string::npos ? at : state.find('\n', at + 1);
+        return end != std::string::npos && std::string_view(state).substr(at, end - at).ends_with(kWaits);
+    }
+    // (A window opened behind is in front for a moment, till the one before it is again.)
+    void loadsIn(std::chrono::milliseconds ms) {
+        loads_at_ = std::chrono::steady_clock::now() + ms;
+        XApplication::wakeIn(static_cast<double>(ms.count()));
+    }
+    void loadIfShown() {
+        if (!waits_ || hidden_) return;
+        if (const auto left = loads_at_ - std::chrono::steady_clock::now(); left > left.zero()) {
+            XApplication::wakeIn(std::chrono::duration<double, std::milli>(left).count() + 1);
+            return;
+        }
+        navigate(history_[index_].url, Mode::History);
+    }
+    bool waits_ = false;   // nothing loaded yet: once it's looked at
+    std::chrono::steady_clock::time_point loads_at_{};
 
     // Started to carry on from another process ("xweb-handoff:<token>"): its history,
     // and the page it was going to.
@@ -7156,8 +7187,18 @@ public:
                 return;
             }
             keep_bounces_ = true;
-            navigate(history_[index_].url, Mode::History);
-            if (history_[index_].url == kNewTab && address_) XApplication::focusWidget(address_);
+            const std::string& url = history_[index_].url;
+            if (isWaiting(*state) && url != kNewTab) {
+                // Nothing of it loaded yet, only its address: kept, as it was.
+                waits_ = true;
+                loadsIn(std::chrono::milliseconds(1500));
+                showAddress(url);
+                XApplication::setTitle(web::parseUrl(sourceOf(url)).authority);
+                fbx::xkit::saveTabState(this->state(history_, index_, bounces_));
+            } else {
+                navigate(url, Mode::History);
+                if (url == kNewTab && address_) XApplication::focusWidget(address_);
+            }
             tabsChanged();   // (this process's place in the group is known now)
         });
     }
@@ -7406,6 +7447,7 @@ public:
     // This tab in front again, or behind another: its page's scripts told (and its frames').
     void setShown(bool shown) {
         hidden_ = !shown;
+        if (waits_ && shown) loadsIn(std::chrono::milliseconds(150));   // (there to stay: not on its way behind another)
         if (hidden_ && XApplication::isFullscreen()) XApplication::setFullscreen(false);   // (another tab, with its bars)
         const std::shared_ptr<Page> page = node_->sharedPage();
         if (!page || !page->script) return;
@@ -7483,6 +7525,7 @@ public:
     }
 
     void onFrame() {
+        loadIfShown();
         refreshIfDue();
         followTitle();
         zoomForSite();
@@ -7888,6 +7931,7 @@ private:
             handOff(url, mode, false);
             return;
         }
+        waits_ = false;
         if (keep_bounces_) keep_bounces_ = false;
         else bounces_ = 0;   // somewhere the user went, not a redirect
         const bool source = url.starts_with(kViewSource);
