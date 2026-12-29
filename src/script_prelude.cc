@@ -6589,6 +6589,7 @@ const char* const kScriptPrelude = R"JS(
     Path2D.prototype.arc = function (x, y, r, a0, a1, ccw = false) { this._cmds.push({ op: 'ellipse', args: [x, y, r, r, 0, a0, a1, !!ccw] }); };
     Path2D.prototype.closePath = function () { this._cmds.push({ op: 'closePath', args: [] }); };
 
+    const patternKey = {}, patterns = new WeakMap();   // a pattern's: {tile (a canvas), repeat (across 1, down 2), at}
     class CanvasGradient {
       constructor(kind, coords) { this._kind = kind; this._coords = coords; this._stops = []; }
       addColorStop(offset, color) {
@@ -6597,7 +6598,17 @@ const char* const kScriptPrelude = R"JS(
         this._stops.push([offset, String(color)]);
       }
     }
-    class CanvasPattern { setTransform() {} }
+    class CanvasPattern {
+      constructor(key, tile, repeat) {
+        if (key !== patternKey) throw new TypeError('Illegal constructor');
+        patterns.set(this, { tile, repeat, at: new Float32Array([1, 0, 0, 1, 0, 0]) });
+      }
+      setTransform(t) {
+        const m = t === undefined || t === null ? [1, 0, 0, 1, 0, 0]
+          : [t.a ?? t.m11 ?? 1, t.b ?? t.m12 ?? 0, t.c ?? t.m21 ?? 0, t.d ?? t.m22 ?? 1, t.e ?? t.m41 ?? 0, t.f ?? t.m42 ?? 0].map(Number);
+        if (finite(...m)) patterns.set(this, Object.assign({}, patterns.get(this), { at: new Float32Array(m) }));
+      }
+    }
 
     class ImageData {
       constructor(a, b, c) {
@@ -6622,7 +6633,7 @@ const char* const kScriptPrelude = R"JS(
                            clips: [] });
     const styleValue = (v) => {
       if (v instanceof CanvasGradient) return { kind: v._kind, coords: new Float32Array(v._coords), stops: v._stops };
-      return v instanceof CanvasPattern ? '#000000' : v;
+      return v instanceof CanvasPattern ? patterns.get(v) : v;
     };
     // (#F00 is given back as #ff0000.)
     const said = (v) => typeof v !== 'string' || v[0] !== '#' ? v : (v.length === 4 ? '#' + v[1] + v[1] + v[2] + v[2] + v[3] + v[3] : v).toLowerCase();
@@ -6693,7 +6704,25 @@ const char* const kScriptPrelude = R"JS(
         return new CanvasGradient('radial', [x0, y0, r0, x1, y1, r1]);
       }
       createConicGradient(a, x, y) { return new CanvasGradient('conic', [a, x, y]); }
-      createPattern() { return new CanvasPattern(); }
+      // (Its picture as it is now, on a canvas of its own.)
+      createPattern(src, repetition) {
+        const kind = repetition === null || repetition === '' ? 'repeat' : String(repetition);
+        const repeat = { 'repeat': 3, 'repeat-x': 1, 'repeat-y': 2, 'no-repeat': 0 }[kind];
+        if (repeat === undefined) throw new DOMException("Failed to execute 'createPattern' on 'CanvasRenderingContext2D': The provided type ('" + kind + "') is not one of 'repeat', 'no-repeat', 'repeat-x', or 'repeat-y'.", 'SyntaxError');
+        const isVideo = typeof HTMLVideoElement === 'function' && src instanceof HTMLVideoElement;
+        const isImage = isVideo || (typeof HTMLImageElement === 'function' && src instanceof HTMLImageElement);
+        const from = src && isCanvas(src._xwebBitmapOf) ? src._xwebBitmapOf : src;
+        if (!isImage && !isCanvas(from)) throw new TypeError("Failed to execute 'createPattern' on 'CanvasRenderingContext2D': parameter 1 is not a picture.");
+        const [w, h] = isImage ? N.imageSize(isVideo ? N.videoKey(src) : src.currentSrc || src.src) : N.size(from);
+        if (!w || !h) {
+          if (isImage) return null;   // not loaded (yet)
+          throw new DOMException("Failed to execute 'createPattern' on 'CanvasRenderingContext2D': The canvas has no size.", 'InvalidStateError');
+        }
+        const tile = document.createElement('canvas');
+        tile.width = w; tile.height = h;
+        tile.getContext('2d').drawImage(src, 0, 0);
+        return new CanvasPattern(patternKey, tile, repeat);
+      }
       // Paths.
       beginPath() { this._path = new Builder(); }
       closePath() { this._path.closePath(); }
@@ -6788,7 +6817,13 @@ const char* const kScriptPrelude = R"JS(
         const [x, y, rule] = path ? [b, c, d] : [a, b, c];
         return this._shape(path).contains(+x, +y, rule === 'evenodd');
       }
-      isPointInStroke() { return false; }
+      isPointInStroke(a, b, c) {
+        const path = a instanceof Path2D ? a : null, [x, y] = path ? [+b, +c] : [+a, +b];
+        if (!finite(x, y)) return false;
+        const dashed = this._s.dash.length && !this._s.dash.every(d => d === 0);
+        const { pts, counts, closed } = path && !dashed ? this._pathPacked(path) : this._dashed(this._shape(path)).packed();
+        return counts.length > 0 && N.strokeHas(this.canvas, pts, counts, closed, this._s.lineWidth * scaleOf(this._s.m), CAPS[this._s.cap], JOINS[this._s.join], this._s.miter, x, y);
+      }
       // Rectangles.
       fillRect(x, y, w, h) {
         if (!finite(x, y, w, h)) return;
@@ -8167,22 +8202,61 @@ const char* const kScriptPrelude = R"JS(
     }
   }
 
-  // FontFace and document.fonts. The page's web fonts are loaded by the renderer, not
-  // through here; to scripts every face is loaded, and asking to load one answers with
-  // a face for that family at once (FontFaceObserver and friends wait on this).
+  // FontFace and document.fonts. A style sheet's fonts are loaded by the renderer, and to
+  // scripts are loaded always. A face a script makes is fetched when it's asked to load, and
+  // is the page's once it's in document.fonts: the renderer has it as an @font-face of its
+  // own (__xwebFontRules). (They were all said to be loaded and none was ever used: text in
+  // one was in another font, an icon font's icons were boxes.)
+  const faceRules = new WeakMap();   // a face's {source: as an src descriptor's, resolve, reject}
+  const fontRules = global.__xwebFontRules || (() => {});
+  delete global.__xwebFontRules;
   class FontFace {
-    constructor(family, source, descriptors = {}) {
+    constructor(family, source, descriptors) {
+      if (arguments.length < 2) throw new TypeError("Failed to construct 'FontFace': 2 arguments required, but only " + arguments.length + ' present.');
+      const d = descriptors || {};
       this.family = String(family).replace(/^["']|["']$/g, '');
-      this.style = descriptors.style || 'normal';
-      this.weight = String(descriptors.weight || 'normal');
-      this.stretch = descriptors.stretch || 'normal';
-      this.unicodeRange = descriptors.unicodeRange || 'U+0-10FFFF';
-      this.display = descriptors.display || 'auto';
-      this.featureSettings = descriptors.featureSettings || 'normal';
-      this.status = 'loaded';
-      this.loaded = Promise.resolve(this);
+      this.style = d.style || 'normal';
+      this.weight = String(d.weight || 'normal');
+      this.stretch = d.stretch || 'normal';
+      this.unicodeRange = d.unicodeRange || 'U+0-10FFFF';
+      this.display = d.display || 'auto';
+      this.featureSettings = d.featureSettings || 'normal';
+      this.variant = d.variant || 'normal';
+      this.status = 'unloaded';
+      const own = {};
+      this.loaded = new Promise((resolve, reject) => { own.resolve = resolve; own.reject = reject; });
+      this.loaded.catch(() => {});
+      const buffer = source instanceof ArrayBuffer ? new Uint8Array(source) : ArrayBuffer.isView(source) ? new Uint8Array(source.buffer, source.byteOffset, source.byteLength) : null;
+      if (buffer) {
+        let text = '';
+        for (let i = 0; i < buffer.length; i += 8192) text += String.fromCharCode.apply(null, buffer.subarray(i, i + 8192));
+        own.source = 'url("data:font/otf;base64,' + btoa(text) + '")';
+      } else {
+        const base = typeof document === 'object' && document ? document.baseURI : location.href;
+        own.source = String(source).replace(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)'"\s]*))\s*\)/g, (all, a, b, c) => {
+          const at = a ?? b ?? c;
+          try { return 'url("' + new URL(at, base).href + '")'; } catch (e) { return all; }
+        });
+      }
+      faceRules.set(this, own);
+      if (buffer) { this.status = 'loaded'; own.resolve(this); }
     }
-    load() { return Promise.resolve(this); }
+    load() {
+      if (this.status !== 'unloaded') return this.loaded;
+      const own = faceRules.get(this), urls = Array.from(own.source.matchAll(/url\("([^"]*)"\)/g), m => m[1]);
+      this.status = 'loading';
+      const failed = () => {
+        this.status = 'error';
+        own.reject(new DOMException('A network error occurred.', 'NetworkError'));
+      };
+      const next = () => {
+        if (!urls.length) return failed();
+        fetch(urls.shift()).then(r => r.ok ? r.arrayBuffer() : Promise.reject()).then(() => { this.status = 'loaded'; own.resolve(this); }).catch(next);
+      };
+      if (/(^|,)\s*local\(/.test(own.source)) { this.status = 'loaded'; own.resolve(this); }   // (one of the system's, if it has it)
+      else next();
+      return this.loaded;
+    }
   }
   {
     const familiesOf = (font) => {
@@ -8192,16 +8266,32 @@ const char* const kScriptPrelude = R"JS(
       return list.split(',').map(f => f.trim().replace(/^["']|["']$/g, '')).filter(Boolean);
     };
     const added = new Set();
+    const tellRules = () => {
+      let text = '';
+      const plain = (v) => String(v).replace(/[;{}\\<]/g, '');   // (a descriptor's, and no more than that)
+      for (const f of added)
+        text += '@font-face{font-family:"' + f.family.replace(/[\\"\n\r\f]/g, (c) => '\\' + c.charCodeAt(0).toString(16) + ' ') + '";src:' + faceRules.get(f).source.replace(/[{}<]/g, '') +
+          ';font-style:' + plain(f.style) + ';font-weight:' + plain(f.weight) + ';font-stretch:' + plain(f.stretch) + ';unicode-range:' + plain(f.unicodeRange) + '}\n';
+      fontRules(text);
+    };
     const fonts = new (class FontFaceSet extends EventTarget {
       constructor() { super(); this.status = 'loaded'; this.onloading = this.onloadingdone = this.onloadingerror = null; }
       get ready() { return Promise.resolve(this); }
       get size() { return added.size; }
-      load(font) { const fam = familiesOf(font)[0]; return Promise.resolve(fam ? [new FontFace(fam, '')] : []); }
+      load(font) {
+        const names = familiesOf(font), mine = Array.from(added).filter(f => names.some(n => n.toLowerCase() === f.family.toLowerCase()));
+        if (mine.length) return Promise.all(mine.map(f => f.load()));
+        return Promise.resolve(names.length ? [new FontFace(names[0], new ArrayBuffer(0))] : []);
+      }
       check() { return true; }
-      add(face) { added.add(face); return this; }
-      delete(face) { return added.delete(face); }
+      add(face) {
+        if (!faceRules.has(face)) throw new TypeError("Failed to execute 'add' on 'FontFaceSet': parameter 1 is not of type 'FontFace'.");
+        if (!added.has(face)) { added.add(face); tellRules(); }
+        return this;
+      }
+      delete(face) { const had = added.delete(face); if (had) tellRules(); return had; }
       has(face) { return added.has(face); }
-      clear() { added.clear(); }
+      clear() { if (added.size) { added.clear(); tellRules(); } }
       forEach(cb, thisArg) { for (const f of added) cb.call(thisArg, f, f, this); }
       values() { return added.values(); }
       keys() { return added.values(); }

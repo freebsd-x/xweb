@@ -1931,7 +1931,9 @@ struct PageScript::Impl {
             if (!text) text = std::make_shared<const std::string>(js::utf8(v.asObject()->primitive.asString()));
             node->adopted_css.push_back(text);
         }
+        if (node == doc.root() && font_rules) node->adopted_css.push_back(font_rules);
     }
+    SheetText font_rules;   // the faces scripts put in document.fonts, as a sheet; null: none
     void domRoots(std::vector<Value>& roots);
     void afterInsert(Node* parent, Node* child, Node* prev, Node* next);
     void afterRemove(Node* parent, Node* child, Node* prev, Node* next, bool was_connected);

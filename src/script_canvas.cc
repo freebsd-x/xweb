@@ -136,6 +136,72 @@ bool paintOf(Runtime& rt, const Value& style, const Value& matrix, float alpha, 
     return true;
 }
 
+// A picture repeated: its pixels, how it goes across the canvas, and which ways it repeats.
+struct PatternPaint {
+    std::shared_ptr<const Raster> tile;
+    Matrix to_canvas;
+    bool across = true, down = true;
+};
+
+// `x0`, `y0` on, w by h: what's of it there (bilinear; the very pixels where they fall on the canvas's).
+Raster patternAt(const PatternPaint& p, int x0, int y0, int w, int h) {
+    Raster out;
+    const std::optional<Matrix> back = p.to_canvas.inverse();
+    if (!back || w <= 0 || h <= 0) return out;
+    out.width = static_cast<uint32_t>(w);
+    out.height = static_cast<uint32_t>(h);
+    out.rgba.assign(static_cast<size_t>(w) * static_cast<size_t>(h) * 4, 0);
+    const Raster& t = *p.tile;
+    const int64_t tw = t.width, th = t.height;
+    // A pixel of it by place, wrapped the ways it repeats; null: there's none there.
+    const auto at = [&](int64_t x, int64_t y) -> const uint8_t* {
+        if (p.across) x = ((x % tw) + tw) % tw;
+        else if (x < 0 || x >= tw) return nullptr;
+        if (p.down) y = ((y % th) + th) % th;
+        else if (y < 0 || y >= th) return nullptr;
+        return &t.rgba[static_cast<size_t>(y * tw + x) * 4];
+    };
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            const Point q = back->apply({static_cast<float>(x0 + x) + 0.5f, static_cast<float>(y0 + y) + 0.5f});
+            const float u = q.x - 0.5f, v = q.y - 0.5f;
+            if (!(std::abs(u) < 1e9f && std::abs(v) < 1e9f)) continue;
+            const float fu = std::floor(u + 1.0f / 512), fv = std::floor(v + 1.0f / 512);
+            const float du = std::max(0.0f, u - fu), dv = std::max(0.0f, v - fv);
+            const auto iu = static_cast<int64_t>(fu), iv = static_cast<int64_t>(fv);
+            uint8_t* to = &out.rgba[(static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * 4];
+            if (du < 1.0f / 256 && dv < 1.0f / 256) {
+                if (const uint8_t* c = at(iu, iv)) std::memcpy(to, c, 4);
+                continue;
+            }
+            float rgb[3] = {}, a = 0;   // (by how much of each there is: a clear pixel's colour counts for nothing)
+            for (int k = 0; k < 4; ++k) {
+                const float part = (k & 1 ? du : 1 - du) * (k & 2 ? dv : 1 - dv);
+                const uint8_t* c = part > 0 ? at(iu + (k & 1), iv + (k >> 1)) : nullptr;
+                if (!c) continue;
+                const float weight = part * static_cast<float>(c[3]);
+                a += weight;
+                for (int i = 0; i < 3; ++i) rgb[i] += weight * static_cast<float>(c[i]);
+            }
+            if (a <= 0) continue;
+            for (int i = 0; i < 3; ++i) to[i] = static_cast<uint8_t>(std::clamp(rgb[i] / a + 0.5f, 0.0f, 255.0f));
+            to[3] = static_cast<uint8_t>(std::clamp(a + 0.5f, 0.0f, 255.0f));
+        }
+    return out;
+}
+
+// Whether a point is in what these go round (nonzero).
+bool goRound(const Contours& contours, float x, float y) {
+    int winding = 0;
+    for (const auto& c : contours)
+        for (size_t i = 0; i < c.size(); ++i) {
+            const Point a = c[i], b = c[(i + 1) % c.size()];
+            if ((a.y <= y) == (b.y <= y)) continue;
+            if (a.x + (y - a.y) / (b.y - a.y) * (b.x - a.x) > x) winding += a.y <= y ? 1 : -1;
+        }
+    return winding != 0;
+}
+
 // A PNG of these pixels, each row filtered as it packs smallest and the whole deflated, as
 // browsers make them: a canvas's data URL is a few KB, not its 4 bytes a pixel (daum.net
 // hashes one in script: 240 KB of it took 0.6 s).
@@ -266,6 +332,40 @@ void PageScript::Impl::installCanvas() {
         }
         s.pixels->resetClip();
     };
+    // A pattern's style ({tile: a canvas, repeat: 0 to 3 (across 1, down 2), at: its transform}); none: another's.
+    const auto patternOf = [self](Runtime& r, const Value& style, const Value& matrix) -> std::optional<PatternPaint> {
+        if (!style.isObject()) return std::nullopt;
+        const Value tile = r.get(style, u"tile");
+        Node* const from = tile.isObject() ? self->node(tile) : nullptr;
+        if (!from || !from->isHtml("canvas")) return std::nullopt;
+        PatternPaint p;
+        p.tile = self->canvasPixels(from);
+        p.to_canvas = matrixOf(r, matrix).after(matrixOf(r, r.get(style, u"at")));
+        const int repeat = static_cast<int>(std::clamp(r.toNumber(r.get(style, u"repeat")), 0.0, 3.0));
+        p.across = repeat & 1;
+        p.down = repeat & 2;
+        return p;
+    };
+    // The shape in it, `alpha` of it.
+    const auto fillPattern = [clipped](CanvasSurface& s, const Contours& shape, bool even_odd, const PatternPaint& p, float alpha) {
+        if (!p.tile || p.tile->empty()) return;
+        if (p.tile->tainted) s.tainted = true;
+        const float w = static_cast<float>(s.pixels->width()), h = static_cast<float>(s.pixels->height());
+        float x0 = w, y0 = h, x1 = 0, y1 = 0;
+        for (const auto& c : shape)
+            for (const Point& q : c) x0 = std::min(x0, q.x), y0 = std::min(y0, q.y), x1 = std::max(x1, q.x), y1 = std::max(y1, q.y);
+        if (const auto& b = s.clip_box) {
+            x0 = std::max(x0, static_cast<float>((*b)[0])), y0 = std::max(y0, static_cast<float>((*b)[1]));
+            x1 = std::min(x1, static_cast<float>((*b)[2])), y1 = std::min(y1, static_cast<float>((*b)[3]));
+        }
+        const int left = static_cast<int>(std::floor(std::max(0.0f, x0))), top = static_cast<int>(std::floor(std::max(0.0f, y0)));
+        const int right = static_cast<int>(std::ceil(std::min(w, x1))), bottom = static_cast<int>(std::ceil(std::min(h, y1)));
+        if (right <= left || bottom <= top) return;
+        Canvas layer(s.pixels->width(), s.pixels->height());
+        layer.writeRect(patternAt(p, left, top, right - left, bottom - top), left, top);
+        const Canvas cover = Canvas::coverage(s.pixels->width(), s.pixels->height(), shape, even_odd);
+        clipped(s, [&](Canvas& c) { c.composite(layer, std::clamp(alpha, 0.0f, 1.0f), &cover); });
+    };
     // composite(canvas, name): the context's globalCompositeOperation; false for one that
     // isn't one (left as it was). (swift.org's hero stroked each swoop and drew its picture
     // source-in, only where the stroke was: drawn over it, the swoops were black.)
@@ -314,9 +414,14 @@ void PageScript::Impl::installCanvas() {
         return Value::undefined();
     });
     // fill(canvas, points, counts, evenOdd, style, matrix, alpha)
-    rt.method(n, u"fill", 7, [self, canvasArg, changed, clipped](Runtime& r, const Value&, Args a) {
+    rt.method(n, u"fill", 7, [self, canvasArg, changed, clipped, patternOf, fillPattern](Runtime& r, const Value&, Args a) {
         CanvasSurface& s = self->surfaceOf(canvasArg(r, a));
         const Contours shape = contoursOf(r, arg(a, 1), arg(a, 2));
+        if (const auto p = shape.empty() ? std::nullopt : patternOf(r, arg(a, 4), arg(a, 5))) {
+            fillPattern(s, shape, r.toBoolean(arg(a, 3)), *p, static_cast<float>(r.toNumber(arg(a, 6))));
+            changed(s);
+            return Value::undefined();
+        }
         Paint paint;
         if (shape.empty() || !paintOf(r, arg(a, 4), arg(a, 5), static_cast<float>(r.toNumber(arg(a, 6))), paint)) return Value::undefined();
         const bool even_odd = r.toBoolean(arg(a, 3));
@@ -325,8 +430,8 @@ void PageScript::Impl::installCanvas() {
         return Value::undefined();
     });
     // stroke(canvas, points, counts, closed (Int32Array), width, cap, join, miter, style, matrix, alpha)
-    rt.method(n, u"stroke", 11, [self, canvasArg, changed, clipped](Runtime& r, const Value&, Args a) {
-        CanvasSurface& s = self->surfaceOf(canvasArg(r, a));
+    // The outline of a line drawn along these: the arguments from the points to the miter.
+    const auto strokeOf = [](Runtime& r, Args a) {
         const Contours lines = contoursOf(r, arg(a, 1), arg(a, 2));
         const std::vector<float> closed = floatsOf(r, arg(a, 3), true);
         StrokeStyle style;
@@ -334,15 +439,32 @@ void PageScript::Impl::installCanvas() {
         style.cap = static_cast<uint8_t>(std::clamp(r.toNumber(arg(a, 5)), 0.0, 2.0));
         style.join = static_cast<uint8_t>(std::clamp(r.toNumber(arg(a, 6)), 0.0, 2.0));
         style.miter_limit = static_cast<float>(r.toNumber(arg(a, 7)));
-        Paint paint;
-        if (lines.empty() || style.width <= 0 || !paintOf(r, arg(a, 8), arg(a, 9), static_cast<float>(r.toNumber(arg(a, 10))), paint))
-            return Value::undefined();
         Contours outline;
-        for (size_t i = 0; i < lines.size(); ++i) {
+        for (size_t i = 0; style.width > 0 && i < lines.size(); ++i) {
             if (lines[i].size() < 2) continue;
             Contours part = strokeOutline(lines[i], i < closed.size() && closed[i] != 0, style, 1);
             outline.insert(outline.end(), part.begin(), part.end());
         }
+        return outline;
+    };
+    // strokeHas(canvas, points, counts, closed, width, cap, join, miter, x, y): whether the line covers that point.
+    rt.method(n, u"strokeHas", 10, [strokeOf](Runtime& r, const Value&, Args a) {
+        const Contours outline = strokeOf(r, a);
+        const auto x = static_cast<float>(r.toNumber(arg(a, 8))), y = static_cast<float>(r.toNumber(arg(a, 9)));
+        // (Its pieces may go round either way: in any of them.)
+        return Value::boolean(std::ranges::any_of(outline, [&](const auto& c) { return goRound({c}, x, y); }));
+    });
+    rt.method(n, u"stroke", 11, [self, canvasArg, changed, clipped, strokeOf, patternOf, fillPattern](Runtime& r, const Value&, Args a) {
+        CanvasSurface& s = self->surfaceOf(canvasArg(r, a));
+        const Contours outline = strokeOf(r, a);
+        if (outline.empty()) return Value::undefined();
+        if (const auto p = patternOf(r, arg(a, 8), arg(a, 9))) {
+            fillPattern(s, outline, false, *p, static_cast<float>(r.toNumber(arg(a, 10))));
+            changed(s);
+            return Value::undefined();
+        }
+        Paint paint;
+        if (!paintOf(r, arg(a, 8), arg(a, 9), static_cast<float>(r.toNumber(arg(a, 10))), paint)) return Value::undefined();
         clipped(s, [&](Canvas& c) { c.fill(outline, false, paint); });
         changed(s);
         return Value::undefined();
@@ -422,7 +544,7 @@ void PageScript::Impl::installCanvas() {
     });
     // text(canvas, text, font, x, y, align (-1 left, 0 centre, 1 right), baseline shift
     // (fraction: 0 alphabetic, 1 top, 0.5 middle, -1 bottom), matrix, style, alpha, maxWidth)
-    rt.method(n, u"text", 11, [self, canvasArg, changed, clipped](Runtime& r, const Value&, Args a) {
+    rt.method(n, u"text", 11, [self, canvasArg, changed, clipped, patternOf](Runtime& r, const Value&, Args a) {
         CanvasSurface& s = self->surfaceOf(canvasArg(r, a));
         if (!self->host.canvas_text) return Value::undefined();
         const std::string text = js::utf8(r.toStringValue(arg(a, 1)));
@@ -432,7 +554,22 @@ void PageScript::Impl::installCanvas() {
         const auto got = self->host.canvas_text(text, font, scale, true);
         if (!got || got->mask.empty()) return Value::undefined();
         Paint paint;
-        if (!paintOf(r, arg(a, 8), arg(a, 7), static_cast<float>(r.toNumber(arg(a, 9))), paint)) return Value::undefined();
+        if (const auto p = patternOf(r, arg(a, 8), arg(a, 7))) {
+            // (Text in a pattern: in what its colours come to, as a mask takes one colour.)
+            if (!p->tile || p->tile->empty()) return Value::undefined();
+            if (p->tile->tainted) s.tainted = true;
+            uint64_t sum[4] = {};
+            for (size_t i = 0; i + 3 < p->tile->rgba.size(); i += 4) {
+                const uint64_t w = p->tile->rgba[i + 3];
+                for (size_t k = 0; k < 3; ++k) sum[k] += w * p->tile->rgba[i + k];
+                sum[3] += w;
+            }
+            if (!sum[3]) return Value::undefined();
+            paint.opacity = std::clamp(static_cast<float>(r.toNumber(arg(a, 9))), 0.0f, 1.0f);
+            paint.color = {static_cast<uint8_t>(sum[0] / sum[3]), static_cast<uint8_t>(sum[1] / sum[3]), static_cast<uint8_t>(sum[2] / sum[3]), 255};
+        } else if (!paintOf(r, arg(a, 8), arg(a, 7), static_cast<float>(r.toNumber(arg(a, 9))), paint)) {
+            return Value::undefined();
+        }
         // A gradient's text is drawn in its first colour (as a mask takes one colour).
         Color color = paint.gradient && !paint.gradient->stops.empty() ? paint.gradient->stops.front().color : paint.color;
         const float x = static_cast<float>(r.toNumber(arg(a, 3))), y = static_cast<float>(r.toNumber(arg(a, 4)));

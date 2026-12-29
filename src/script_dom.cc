@@ -1498,6 +1498,16 @@ void PageScript::Impl::installDom() {
         for (auto& [node, arr] : self->adopters) self->syncAdopted(node, arr);
         self->dirty = true;
     };
+    // __xwebFontRules(css): the @font-face rules of what's in document.fonts, in the place of the last.
+    method(g, u"__xwebFontRules", 1, [self](Runtime& rt, const Value&, Args a) {
+        const std::string css = js::utf8(rt.toStringValue(arg(a, 0)));
+        std::vector<SheetText>& sheets = self->doc.root()->adopted_css;
+        std::erase(sheets, self->font_rules);
+        self->font_rules = css.empty() ? nullptr : std::make_shared<const std::string>(css);
+        if (self->font_rules) sheets.push_back(self->font_rules);
+        self->dirty = true;
+        return Value::undefined();
+    });
     method(sheet_proto, u"replaceSync", 1, [self, resync](Runtime& rt, const Value& t, Args a) {
         if (!t.isObject()) rt.throwError("TypeError", "not a CSSStyleSheet");
         t.asObject()->primitive = Value::string(rt.toString(arg(a, 0)));

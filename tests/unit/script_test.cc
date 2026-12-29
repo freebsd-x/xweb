@@ -2252,6 +2252,62 @@ TEST(Script, IntersectionObserversLookAgainByTheLastLayout) {
     EXPECT_EQ(forced, 0);
 }
 
+// A pattern repeats its picture, under the context's transform and its own (all of them were
+// painted black); and a point is in a line's stroke or not.
+TEST(Script, CanvasPatternsRepeat) {
+    Page p(R"(<body><script>
+        const tile = document.createElement('canvas'); tile.width = tile.height = 2;
+        const t = tile.getContext('2d'); t.fillStyle = '#f00'; t.fillRect(0, 0, 1, 2); t.fillStyle = '#00f'; t.fillRect(1, 0, 1, 1);
+        const c = document.createElement('canvas'); c.width = c.height = 20;
+        const x = c.getContext('2d'), at = (px, py) => Array.from(x.getImageData(px, py, 1, 1).data).join();
+        const pattern = x.createPattern(tile, 'repeat');
+        t.clearRect(0, 0, 2, 2);                                     // (as it was when it was made)
+        x.fillStyle = pattern; x.fillRect(0, 0, 10, 10);
+        console.log('repeat', at(0, 0), at(1, 0), at(1, 1), at(8, 9), at(9, 8), at(10, 0), x.fillStyle === pattern);
+        x.clearRect(0, 0, 20, 20); x.translate(1, 0); x.fillRect(0, 0, 10, 10); x.resetTransform();
+        console.log('moved', at(0, 0), at(1, 0), at(2, 0));
+        x.clearRect(0, 0, 20, 20); pattern.setTransform({a: 2, d: 2}); x.fillRect(0, 0, 20, 20);
+        console.log('scaled', at(0, 0).split(',')[3], at(4, 0), at(8, 8).split(',')[0] > 200);
+        x.clearRect(0, 0, 20, 20); t.fillStyle = '#0f0'; t.fillRect(0, 0, 2, 2); x.fillStyle = x.createPattern(tile, 'repeat-x'); x.fillRect(0, 0, 20, 20);
+        console.log('across', at(19, 1), at(0, 2));
+        x.globalAlpha = .5; x.clearRect(0, 0, 20, 20); x.strokeStyle = x.createPattern(tile, ''); x.lineWidth = 4; x.strokeRect(4, 4, 10, 10);
+        console.log('stroke', at(4, 8), at(9, 9));
+        for (const bad of [() => x.createPattern(tile, 'twice'), () => x.createPattern({}, 'repeat'), () => new CanvasPattern()])
+          try { bad(); console.log('made'); } catch (e) { console.log(e.name); }
+        console.log('unloaded', x.createPattern(new Image(), 'repeat'));
+        x.beginPath(); x.moveTo(2, 10); x.lineTo(18, 10); x.lineWidth = 4;
+        const line = new Path2D(); line.moveTo(2, 3); line.lineTo(18, 3);
+        console.log('in stroke', x.isPointInStroke(10, 11), x.isPointInStroke(10, 13), x.isPointInStroke(1, 10), x.isPointInStroke(line, 10, 4), x.isPointInStroke(NaN, 1));
+        </script>)");
+    for (const char* want : {"log:repeat 255,0,0,255 0,0,255,255 0,0,0,0 255,0,0,255 0,0,255,255 0,0,0,0 true\n", "log:moved 0,0,0,0 255,0,0,255 0,0,255,255\n",
+                             "log:scaled 255 255,0,0,255 true\n", "log:across 0,255,0,255 0,0,0,0\n", "log:stroke 0,255,0,128 0,0,0,0\n",
+                             "log:SyntaxError\nlog:TypeError\nlog:TypeError\n", "log:unloaded null\n", "log:in stroke true false false true false\n"})
+        EXPECT_NE(p.console.find(want), std::string::npos) << want << p.console;
+}
+
+// A face a script puts in document.fonts is among the page's sheets, as an @font-face.
+TEST(Script, FontsFromScriptsAreThePages) {
+    Page p(R"(<body><script>
+        const a = new FontFace('My "Font', 'url("f/a.woff2") format("woff2")', {weight: '700'}), b = new FontFace('Bytes', new Uint8Array([1, 2, 3]).buffer);
+        console.log(a.status, b.status, document.fonts.size);
+        document.fonts.add(a); document.fonts.add(a); document.fonts.add(b);
+        console.log('sizes', document.fonts.size, document.fonts.has(a), document.adoptedStyleSheets.length);
+        const gone = new FontFace('Gone', 'url(x.woff)'); document.fonts.add(gone); document.fonts.delete(gone);
+        try { document.fonts.add({}); } catch (e) { console.log(e.name); }
+        document.fonts.load('16px Bytes').then(l => console.log('asked', l[0] === b));
+        document.fonts.load('16px Arial').then(l => console.log('system', l.length));
+        </script>)");
+    for (int i = 0; i < 5; ++i) p.script->tick();
+    for (const char* want : {"log:unloaded loaded 0\n", "log:sizes 2 true 0\n", "log:TypeError\n", "log:asked true\n", "log:system 1\n"})
+        EXPECT_NE(p.console.find(want), std::string::npos) << want << p.console;
+    ASSERT_EQ(p.doc->root()->adopted_css.size(), 1u);
+    const std::string& css = *p.doc->root()->adopted_css[0];
+    EXPECT_NE(css.find(R"(@font-face{font-family:"My \22 Font";src:url(")"), std::string::npos) << css;
+    EXPECT_NE(css.find(R"(/f/a.woff2") format("woff2");font-style:normal;font-weight:700;)"), std::string::npos) << css;
+    EXPECT_NE(css.find(R"(font-family:"Bytes";src:url("data:font/otf;base64,AQID");)"), std::string::npos) << css;
+    EXPECT_EQ(css.find("Gone"), std::string::npos) << css;
+}
+
 TEST(Script, DOMParserMakesDocumentsOfItsOwn) {
     Page p(R"(<body><p id=x>page</p><script>
         const d = new DOMParser().parseFromString('<title>T</title><p id=x>parsed<script>console.log("ran!")<\/script>', 'text/html');
