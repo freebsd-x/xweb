@@ -1569,8 +1569,11 @@ TEST(Script, MutationObserversLetGo) {
             try { MutationObserver.prototype.observe.call(bad, a, {childList: true}); console.log('wrong'); } catch (e) { console.log(e.name); }
           let gone, kept;
           (() => {
-            const big = {}, small = {};
+            const big = {};
             const o = new MutationObserver(() => big); o.observe(a, {attributes: true}); o.disconnect(); gone = new WeakRef(big);
+          })();
+          (() => {                                              // (a scope of its own: a callback keeps all of its scope)
+            const small = {};
             new MutationObserver(() => small).observe(a, {attributes: true}); kept = new WeakRef(small);
           })();
           setTimeout(() => {
@@ -5954,7 +5957,7 @@ TEST(Script, WebSocket) {
 TEST(Script, TheLanguageThePersonReads) {
     const char* page = "<!DOCTYPE html><body><script>console.log(navigator.language, navigator.languages.join(), (1234.5).toLocaleString());</script>";
     for (const auto& [language, said] : std::vector<std::pair<std::string, std::string>>{
-             {"ko", "ko-KR ko-KR,ko,en-US 1,234.5\n"}, {"ja", "en-US en-US,en 1,234.5\n"}, {"", "en-US en-US,en 1,234.5\n"}}) {
+             {"ko", "log:ko-KR ko-KR,ko,en-US 1,234.5\n"}, {"ja", "log:en-US en-US,en 1,234.5\n"}, {"", "log:en-US en-US,en 1,234.5\n"}}) {
         PageScript::setLanguage(language);
         Page p(page);
         EXPECT_EQ(p.console, said) << language;
