@@ -7533,6 +7533,8 @@ public:
     [[nodiscard]] bool canGoBack() const { return index_ > 0 && index_ < history_.size(); }
     [[nodiscard]] bool canGoForward() const { return index_ + 1 < history_.size(); }
     std::function<void()> on_find;   // (the find box opened: main() has it)
+    std::function<void()> on_field;   // (a script has moved the keyboard: the input method follows)
+    [[nodiscard]] bool behind() const { return hidden_; }
     std::function<void(const std::shared_ptr<Page>&)> on_keys_to;   // (the keyboard to a frame: the page's element has it)
     // The Home button (and Alt+Home, as in Edge): the home page picked in Settings, or the
     // page a new tab starts with, with the favourites; where it is already, nothing.
@@ -7702,6 +7704,7 @@ public:
             if (child->script && !child->live_in) child->script->setHidden(hidden_);
         if (dirtied(page)) node_->scriptChanged();
         if (shown) tabsChanged();
+        if (shown && on_field) on_field();   // (its page may have moved the keyboard meanwhile)
     }
 
     // A page has the whole screen now, or not any more: the bars go, and it's told (and
@@ -8704,8 +8707,11 @@ private:
         };
         host.focus = [this, raw](const web::Node* n) {
             if (!web::isFocusable(n) || raw->forms.focused == n) return;
+            // (Out of a frame, if that had it.)
+            if (const Page* has = node_->keysPage(); has != raw && has && !has->live_in && node_->page() == raw && on_keys_to) on_keys_to(nullptr);
             auto* from = const_cast<web::Node*>(raw->forms.focused);
             raw->forms.moveTo(n);
+            if (on_field) on_field();
             // (The ring, when it was a key that led to it: a menu opened by Enter.)
             const bool editable = web::editingHost(n) == n && web::controlKind(n) == web::ControlKind::None;
             const bool ring = g_keys_last && !editable && !web::isTypedInto(web::controlKind(n)) && node_->page() == raw;
@@ -8730,6 +8736,7 @@ private:
         host.blur = [this, raw](const web::Node* n) {
             if (!n || raw->forms.focused != n) return;
             raw->forms.moveTo(nullptr);
+            if (on_field) on_field();
             node_->setRing(nullptr, nullptr);
             node_->invalidate();
             tellFocus(*raw, const_cast<web::Node*>(n), nullptr);
@@ -9314,6 +9321,7 @@ private:
                 }
                 auto* from = const_cast<web::Node*>(in->forms.focused);
                 in->forms.moveTo(n);
+                if (on_field) on_field();
                 node_->setRing(nullptr, nullptr);
                 node_->frameChanged();
                 node_->invalidate();
@@ -9322,6 +9330,7 @@ private:
             host.blur = [this, raw = page.get()](const web::Node* n) {
                 if (!n || raw->forms.focused != n) return;
                 raw->forms.moveTo(nullptr);
+                if (on_field) on_field();
                 node_->setRing(nullptr, nullptr);
                 node_->frameChanged();
                 node_->invalidate();
@@ -10729,6 +10738,9 @@ public:
         if (browser_) browser_->on_keys_to = [weak = weak_from_this()](const std::shared_ptr<Page>& frame) {
             if (const auto self = weak.lock()) static_cast<WebPageElement*>(self.get())->keysTo(frame);
         };
+        if (browser_) browser_->on_field = [weak = weak_from_this()] {
+            if (const auto self = weak.lock()) static_cast<WebPageElement*>(self.get())->imeFollows();
+        };
     }
     void update(std::shared_ptr<Widget> w) noexcept override { widget_ = std::move(w); }
     void unmount() noexcept override {}
@@ -11645,6 +11657,24 @@ private:
         if (dirtied(page)) changed();
         return go_on;
     }
+
+    // The input method to the field the keyboard is in, or off: where a script has put it.
+    // (Not while the address or another of the window's own has the keyboard, nor for a password.)
+    void imeFollows() {
+        const auto focused = XApplication::getFocusedElement();
+        auto* bus = XApplication::getBus();
+        const Page* page = inputPage();
+        if (!bus || !page || (focused && focused != shared_from_this()) || (browser_ && browser_->behind())) return;
+        const web::Node* n = page->forms.focused;
+        const web::ControlKind kind = web::controlKind(n);
+        const bool on = n && (kind == web::ControlKind::None ? web::editingHost(n) == n : web::isTypedInto(kind) && kind != web::ControlKind::Password);
+        // (With nothing of the window's holding the keyboard, what's composed would go nowhere: the page takes it.)
+        if (on && !focused) return XApplication::requestFocus(shared_from_this());   // (and comes back here)
+        const fbx::shared::IMEActivateRequest req{};
+        if (on) bus->Call("com.freebsdx.IME", static_cast<uint32_t>(fbx::shared::IMEOpcode::Activate), {reinterpret_cast<const uint8_t*>(&req), sizeof(req)}, [](const fbx::shared::XBusMessage&) {});
+        else bus->Call("com.freebsdx.IME", static_cast<uint32_t>(fbx::shared::IMEOpcode::Deactivate), {}, [](const fbx::shared::XBusMessage&) {});
+    }
+    void onFocused() noexcept override { imeFollows(); }
 
     // Keyboard focus to a field, and the input method with it (but not for a password).
     // The page typed into: the frame last pressed in (while it's still shown), or the page.
