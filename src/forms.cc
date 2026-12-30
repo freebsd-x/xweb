@@ -127,6 +127,8 @@ ControlKind controlKind(const Node* n) {
         const std::string t = lower(attrOr(n, "type"));
         if (t == "reset") return ControlKind::Reset;
         if (t == "button") return ControlKind::Button;
+        // (One that opens or closes something sends no form, unless it says it does.)
+        if (t != "submit" && (n->attr("commandfor") || n->attr("command"))) return ControlKind::Button;
         return ControlKind::Submit;
     }
     if (n->name != "input") return ControlKind::None;

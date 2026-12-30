@@ -1170,7 +1170,7 @@ void PageScript::Impl::installElement() {
         if (n->isHtml("select")) return str(n->attr("multiple") ? "select-multiple" : "select-one");
         if (n->isHtml("textarea")) return str("textarea");
         const std::string v = lower(self->attr(n, "type"));
-        if (n->isHtml("button")) return str(v == "reset" || v == "button" ? v : "submit");
+        if (n->isHtml("button")) return str(controlKind(n) == ControlKind::Submit ? "submit" : controlKind(n) == ControlKind::Reset ? "reset" : "button");
         if (n->isHtml("fieldset")) return str("fieldset");
         if (n->isHtml("output")) return str("output");
         if (n->isHtml("input")) {

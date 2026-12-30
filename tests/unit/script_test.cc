@@ -287,6 +287,13 @@ TEST(Script, ButtonsOpenAndCloseBoxesByThemselves) {
     EXPECT_FALSE(open());
 }
 
+TEST(Script, AButtonThatOpensSomethingSendsNoForm) {
+    Page p(R"HTML(<!DOCTYPE html><body><form><button commandfor=d command=show-modal>a</button><button commandfor=d type=submit>b</button><button>c</button>
+        <button type=odd>d</button><button type=reset command=--x>e</button></form><dialog id=d></dialog><script>
+        console.log([...document.querySelectorAll('button')].map((b) => b.type).join());</script>)HTML");
+    EXPECT_EQ(p.console, "log:button,submit,submit,submit,reset\n");
+}
+
 TEST(Script, AScrolledBoxTellsOnceItRests) {
     Page p(R"HTML(<!DOCTYPE html><body onscrollend="console.log('body', 'onscrollend' in window)"><div id=scrolls style="overflow:auto"></div><script>
         const b = document.getElementById('scrolls'); let n = 0, m = 0;
