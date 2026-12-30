@@ -3547,6 +3547,24 @@ TEST(Inline, HyphensNone) {
     EXPECT_EQ((Lines{{"hy-", LineJoin::None}, {"phen", LineJoin::Hyphen}}), linesOf("<div style='width:25px;hyphens:none'><p style='hyphens:manual'>hy&shy;phen</div>"));
 }
 
+// overflow-wrap: a word too long for a line of its own is broken anywhere, if it says so.
+TEST(Inline, WordsTooLongForALine) {
+    const Lines whole{{"aa", LineJoin::None}, {"bbbbbbbbbbbbbb", LineJoin::Space}, {"c", LineJoin::Space}};
+    EXPECT_EQ(whole, linesOf("<div style='width:30px'>aa bbbbbbbbbbbbbb c</div>"));
+    const Lines broken{{"aa", LineJoin::None}, {"bbbbbb", LineJoin::Space}, {"bbbbbb", LineJoin::Inside}, {"bb c", LineJoin::Inside}};
+    for (const char* style : {"overflow-wrap:break-word", "word-wrap:break-word", "overflow-wrap:anywhere", "word-break:break-word"})
+        EXPECT_EQ(broken, linesOf((std::string("<div style='width:30px;") + style + "'>aa bbbbbbbbbbbbbb c</div>").c_str())) << style;
+    EXPECT_EQ((Lines{{"aaaaaaaaaa", LineJoin::None}}), linesOf("<div style='width:30px;overflow-wrap:anywhere;white-space:nowrap'>aaaaaaaaaa</div>"));
+    EXPECT_EQ((Lines{{"aaaaaa", LineJoin::None}, {"aabbbb", LineJoin::Inside}, {"b", LineJoin::Inside}}), linesOf("<div style='width:30px;overflow-wrap:anywhere'>aaaaaaaa<b>bbbbb</b></div>"));
+    EXPECT_EQ((Lines{{"a", LineJoin::None}, {"b", LineJoin::Inside}}), linesOf("<div style='width:1px;overflow-wrap:anywhere'>ab</div>"));
+    // How narrow its box may be: a letter with anywhere, the word with break-word.
+    const auto r = layout("<div id=a style='width:min-content;overflow-wrap:anywhere'>aaaaaa</div><div id=b style='width:min-content;overflow-wrap:break-word'>aaaaaa</div>"
+                          "<div style='display:flex;width:30px'><div id=c style='overflow-wrap:break-word;min-width:0'>aaaaaaaaaaaa</div></div>");
+    EXPECT_FLOAT_EQ(5, r.box("a").w);
+    EXPECT_FLOAT_EQ(30, r.box("b").w);
+    EXPECT_FLOAT_EQ(30, r.box("c").w);
+}
+
 // quotes: a <q> in a <q> has the inner marks; a page may give its own, or none.
 TEST(Inline, QuoteMarks) {
     const auto text = [](const char* html) {

@@ -5593,7 +5593,8 @@ private:
             to.rtl = from.rtl;
         }
         else if (p == "text-transform") to.text_transform = from.text_transform;
-        else if (p == "word-break") to.word_break = from.word_break;
+        else if (p == "word-break") to.word_break = from.word_break, to.break_word = from.break_word;
+        else if (p == "overflow-wrap" || p == "word-wrap") to.overflow_wrap = from.overflow_wrap;
         else if (p == "white-space") to.white_space = from.white_space;
         else if (p == "text-overflow") to.text_overflow_ellipsis = from.text_overflow_ellipsis;
         else if (p == "pointer-events") to.pointer_events_none = from.pointer_events_none;
@@ -6983,9 +6984,16 @@ private:
             return;
         }
         if (p == "word-break") {
+            if (kw == "normal" || kw == "break-word" || kw == "break-all" || kw == "keep-all" || kw == "initial") s.break_word = kw == "break-word";
             if (kw == "normal" || kw == "break-word") s.word_break = ComputedStyle::WordBreak::Normal;
             else if (kw == "break-all") s.word_break = ComputedStyle::WordBreak::BreakAll;
             else if (kw == "keep-all") s.word_break = ComputedStyle::WordBreak::KeepAll;
+            return;
+        }
+        if (p == "overflow-wrap" || p == "word-wrap") {
+            if (kw == "normal" || kw == "initial") s.overflow_wrap = ComputedStyle::OverflowWrap::Normal;
+            else if (kw == "break-word") s.overflow_wrap = ComputedStyle::OverflowWrap::BreakWord;
+            else if (kw == "anywhere") s.overflow_wrap = ComputedStyle::OverflowWrap::Anywhere;
             return;
         }
         if (p == "text-transform") {
@@ -7235,6 +7243,8 @@ private:
         s.parent_block_align = parent.block_align;
         s.text_transform = parent.text_transform;
         s.word_break = parent.word_break;
+        s.overflow_wrap = parent.overflow_wrap;
+        s.break_word = parent.break_word;
         s.white_space = parent.white_space;
         s.list_style = parent.list_style;
         s.list_inside = parent.list_inside;

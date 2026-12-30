@@ -2723,6 +2723,9 @@ public:
         static const char* kLastLine[] = {"auto", "start", "end", "left", "right", "center", "justify"};
         if (want("text-align-last")) out["text-align-last"] = kLastLine[static_cast<size_t>(s->last_line)];
         if (want("hyphens")) out["hyphens"] = s->hyphens_none ? "none" : "manual";
+        static const char* kOverflowWrap[] = {"normal", "break-word", "anywhere"};
+        for (const char* name : {"overflow-wrap", "word-wrap"})
+            if (want(name)) out[name] = kOverflowWrap[static_cast<size_t>(s->overflow_wrap)];
         if (want("image-rendering")) out["image-rendering"] = s->pixelated ? "pixelated" : "auto";
         if (want("empty-cells")) out["empty-cells"] = s->hides_empty_cells ? "hide" : "show";
         if (want("user-select")) out["user-select"] = s->unselectable ? "none" : "auto";

@@ -594,6 +594,7 @@ private:
     std::deque<ComputedStyle>& anonStyles();
     std::deque<Node>& syntheticNodes();
     bool percent_as_auto_ = false;   // measuring a min-content: an inline-block's percentage width is auto
+    bool measuring_least_ = false;   // working out a box's min-content width
     int measuring_cells_ = 0;   // a table's cells' min-content being measured (pictures keep their % max-width out)
     void startKeeping(const Node* root_el);
     void checkPrints(const Node* root_el, NodeMap<uint64_t>& prints);
@@ -642,6 +643,8 @@ private:
         s.parent_block_align = parent.block_align;
         s.balance = parent.balance;
         s.word_break = parent.word_break;
+        s.overflow_wrap = parent.overflow_wrap;
+        s.break_word = parent.break_word;
         s.letter_spacing = parent.letter_spacing;
         s.tab_size = parent.tab_size;
         s.tab_px = parent.tab_px;
@@ -1952,8 +1955,9 @@ private:
             // Measured at no width, an inline-block's percentage width is as auto, as for the
             // whole of it: its content's (nextcloud.com's width: 100% buttons came out as
             // just their padding, and the box they're in that narrow).
-            const bool outer_percent_as_auto = std::exchange(percent_as_auto_, !max_content);
+            const bool outer_percent_as_auto = std::exchange(percent_as_auto_, !max_content), outer_least = std::exchange(measuring_least_, !max_content);
             (void)layoutInline(b, Flow{&scratch, 0, 0});
+            measuring_least_ = outer_least;
             percent_as_auto_ = outer_percent_as_auto;
             for (const auto& f : b.fragments)
                 if (f.x + f.w < kUnbounded / 2) result = std::max(result, f.x + f.w);
@@ -4513,8 +4517,60 @@ private:
                 place(line_space_);
                 has_line_space_ = false;
             }
+            if (wrap_allowed && b_.width < kUnbounded && x_ + run_w > line_right_ + kFitSlack && std::ranges::any_of(run_, [&](const Chunk& c) { return mayBreak(c); })) {
+                const std::vector<Chunk> run = std::exchange(run_, {});
+                for (const Chunk& c : run) placeBroken(c);
+                return;
+            }
             for (Chunk& c : run_) place(c);
             run_.clear();
+        }
+
+        // Whether a word may be broken anywhere, if it's too long for a line (overflow-wrap).
+        [[nodiscard]] bool mayBreak(const Chunk& c) const {
+            if (c.kind != Chunk::Word || !c.style) return false;
+            using O = ComputedStyle::OverflowWrap;
+            return c.style->break_word || c.style->overflow_wrap == O::Anywhere || (c.style->overflow_wrap == O::BreakWord && !l_.measuring_least_);
+        }
+        // A piece of a run too long for a line: as much of it as fits on each.
+        void placeBroken(const Chunk& c) {
+            if (!mayBreak(c)) return place(c);
+            const FontSpec font = fontOf(*c.style);
+            // Where it may be broken: before each character, but not one that belongs to the one before.
+            std::vector<size_t> places;
+            uint32_t before = 0;
+            for (size_t i = 0, len = 1; i < c.text.size(); i += len) {
+                const uint32_t cp = decodeAt(c.text, i, len);
+                const bool joined = (cp >= 0x300 && cp <= 0x36F) || cp == 0x200D || (cp >= 0xFE00 && cp <= 0xFE0F) || (cp >= 0x1F3FB && cp <= 0x1F3FF) || before == 0x200D;
+                if (i > 0 && !joined) places.push_back(i);
+                before = cp;
+            }
+            places.push_back(c.text.size());
+            size_t from = 0, next = 0;
+            while (from < c.text.size()) {
+                const auto width = [&](size_t to) { return l_.text_.width(std::string_view(c.text).substr(from, to - from), font); };
+                // The last of the places that fits (the widths only grow).
+                size_t lo = next, hi = places.size();
+                while (lo < hi) {
+                    const size_t mid = (lo + hi) / 2;
+                    if (x_ + width(places[mid]) <= line_right_ + kFitSlack) lo = mid + 1;
+                    else hi = mid;
+                }
+                if (lo == next) {
+                    if (!line_.empty() || line_has_content_) {
+                        wrapLine(LineJoin::Inside);
+                        continue;
+                    }
+                    ++lo;   // (one at least, or it would never end)
+                }
+                Chunk piece = c;
+                piece.text = c.text.substr(from, places[lo - 1] - from);
+                piece.width = width(places[lo - 1]);
+                place(piece);
+                from = places[lo - 1];
+                next = lo;
+                if (from < c.text.size()) wrapLine(LineJoin::Inside);
+            }
         }
 
         void place(const Chunk& c) {

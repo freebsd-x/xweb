@@ -366,6 +366,10 @@ struct ComputedStyle {
     // word-break: where lines may break inside words. KeepAll: not between CJK
     // characters (Korean sites' body { word-break: keep-all }); BreakAll: anywhere.
     enum class WordBreak : uint8_t { Normal, BreakAll, KeepAll } word_break = WordBreak::Normal;
+    // overflow-wrap: whether a word too long for a line of its own may be broken anywhere.
+    // Anywhere: also as the narrowest its box can be is worked out. (word-break: break-word is that.)
+    enum class OverflowWrap : uint8_t { Normal, BreakWord, Anywhere } overflow_wrap = OverflowWrap::Normal;
+    bool break_word = false;     // word-break: break-word
     WhiteSpace white_space = WhiteSpace::Normal;
     ListStyle list_style = ListStyle::Disc;
     bool list_inside = false;    // list-style-position
