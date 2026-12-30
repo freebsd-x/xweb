@@ -498,6 +498,19 @@ void FormState::activate(const Node* control) {
     s.checked = true;
 }
 
+const Node* FormState::chosenOf(const Node* radio) const {
+    if (checked(radio)) return radio;
+    const std::string name = attrOr(radio, "name");
+    if (name.empty()) return nullptr;
+    const Node* form = formOwner(radio);
+    const Node* found = nullptr;
+    eachElement(topOf(radio), [&](const Node* n) {
+        if (controlKind(n) == ControlKind::Radio && attrOr(n, "name") == name && formOwner(n) == form && checked(n)) found = n;
+        return !found;
+    });
+    return found;
+}
+
 void FormState::setChecked(const Node* control, bool on) {
     ++version;
     if (on && controlKind(control) == ControlKind::Radio) {

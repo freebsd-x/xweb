@@ -1776,6 +1776,69 @@ TEST(Script, CustomElementsMadeOutsideThePageUpgraded) {
     EXPECT_EQ(p.console.find("error"), std::string::npos) << p.console;
 }
 
+// Script run in a page that's there: its #do is clicked, which runs what it's given.
+void runIn(Page& p, const std::string& js) {
+    Node* n = const_cast<Node*>(p.byId("do"));
+    std::erase_if(n->attrs, [](const Attribute& a) { return a.name == "js"; });
+    n->attrs.push_back({"js", js});
+    p.script->click(n, 0, 0);
+}
+
+TEST(Script, AClickChangesABoxBeforeItsPageHears) {
+    Page p(R"(<body><i id=do onclick="new Function(this.getAttribute('js'))();"></i><form id=f><input type=checkbox id=c><label id=l>all <input type=checkbox id=d></label>
+        <input type=radio name=r id=r1 checked><input type=radio name=r id=r2><input type=checkbox id=no disabled></form><script>
+        window.$ = (i) => document.getElementById(i);
+        for (const i of ['c', 'd', 'r1', 'r2', 'l', 'no'])
+            for (const t of ['click', 'input', 'change'])
+                $(i).addEventListener(t, (e) => { if (e.target === $(i)) console.log(i, t, $(i).checked); });
+        window.cancel = false;
+        $('f').addEventListener('click', (e) => { if (window.cancel) e.preventDefault(); });
+        $('c').indeterminate = true;
+        </script>)");
+    const auto click = [&](const char* id) { p.console.clear(); p.script->click(p.byId(id), 0, 0); return p.console; };
+    const auto run = [&](const std::string& js) { p.console.clear(); runIn(p, js); return p.console; };
+    EXPECT_EQ(click("c"), "log:c click true\nlog:c input true\nlog:c change true\n");
+    EXPECT_EQ(run("console.log($('c').indeterminate)"), "log:false\n");
+    // A label's click is one on its box as well, and the box's own is one.
+    EXPECT_EQ(click("l"), "log:l click undefined\nlog:d click true\nlog:d input true\nlog:d change true\n");
+    EXPECT_EQ(click("d"), "log:d click false\nlog:d input false\nlog:d change false\n");
+    // A radio button that's chosen already hears of the click only.
+    EXPECT_EQ(click("r2"), "log:r2 click true\nlog:r2 input true\nlog:r2 change true\n");
+    EXPECT_EQ(click("r2"), "log:r2 click true\n");
+    // Cancelled: as it was, and nothing's told of a change.
+    EXPECT_EQ(run("window.cancel = true; $('r1').click(); console.log($('r1').checked, $('r2').checked)"), "log:r1 click true\nlog:false true\n");
+    EXPECT_FALSE(p.script->click(p.byId("c"), 0, 0));
+    EXPECT_TRUE(p.forms.checked(p.byId("c")));
+    // By a script, the same.
+    EXPECT_EQ(run("window.cancel = false; $('l').click()"), "log:l click undefined\nlog:d click true\nlog:d input true\nlog:d change true\n");
+    EXPECT_EQ(run("$('no').click(); console.log($('no').checked)"), "log:false\n");
+}
+
+TEST(Script, AScriptsClickDoesWhatOneDoes) {
+    Page p(R"(<body><i id=do onclick="new Function(this.getAttribute('js'))();"></i><form id=f><input id=t value=a><button id=b><span id=in>Send</span></button><button type=reset id=again>x</button>
+        <label id=pick for=file>Upload</label><input type=file id=file hidden><button type=button id=off disabled><i id=dead>x</i></button></form>
+        <a id=a href="/x"><b id=deep>x</b></a><script>
+        window.$ = (i) => document.getElementById(i);
+        $('f').addEventListener('reset', (e) => { console.log('reset', $('t').value); if (window.keep) e.preventDefault(); });
+        </script>)");
+    const auto activated = [&](const std::string& js) {
+        p.activated.clear();
+        runIn(p, js);
+        return p.activated.size() == 1 && p.activated[0]->attr("id") ? *p.activated[0]->attr("id") : std::to_string(p.activated.size());
+    };
+    EXPECT_EQ(activated("$('in').click()"), "b");
+    EXPECT_EQ(activated("$('pick').click()"), "file");
+    EXPECT_EQ(activated("$('dead').click()"), "0");
+    EXPECT_EQ(activated("$('deep').click()"), "a");
+    // Sent, as a script saves a file: only a mouse's does anything, unless it's cancelled.
+    EXPECT_EQ(activated("$('a').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))"), "a");
+    EXPECT_EQ(activated("$('a').dispatchEvent(new Event('click', { bubbles: true }))"), "0");
+    EXPECT_EQ(activated("$('a').addEventListener('click', (e) => { e.preventDefault(); $('a').click(); }); $('a').dispatchEvent(new MouseEvent('click', { cancelable: true }))"), "0");
+    // A reset is told of first, and may be kept from happening.
+    EXPECT_EQ(activated("window.keep = true; $('t').value = 'b'; $('again').click(); console.log($('t').value); window.keep = false; $('f').reset(); console.log($('t').value)"), "0");
+    EXPECT_EQ(p.console, "log:reset b\nlog:b\nlog:reset b\nlog:a\n");
+}
+
 TEST(Script, Popovers) {
     // notion.com's language menu: <div popover> hidden until shown, by showPopover() or a
     // popovertarget button; :popover-open while it is; Escape puts an auto one away.

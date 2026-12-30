@@ -9939,11 +9939,6 @@ private:
                 }
         switch (web::controlKind(n)) {
             case web::ControlKind::File: chooseFile(node_->sharedPage(), n); break;   // (a page's own "Upload" button)
-            case web::ControlKind::Checkbox:
-            case web::ControlKind::Radio:
-                page->forms.activate(n);
-                node_->invalidate();
-                break;
             case web::ControlKind::Submit:
             case web::ControlKind::Image:
                 if (const web::Node* form = web::formOwner(n)) {
@@ -10610,6 +10605,7 @@ public:
                 web::Node* target = node_->nodeAt(x, y);
                 (void)page->script->pointerPressed(target, false, x, y, button);
                 while (pressed_on && target && !web::isOrHolds(target, pressed_on)) target = target->parent ? target->parent : target->shadow_host;
+                if (!pressed_on) target = nullptr;   // (the press was for something else: a list that was open over the page)
                 const bool go_on = button == 1 ? page->script->auxClick(target, x, y) : page->script->click(target, x, y);
                 if (dirtied(page)) changed();
                 if (!go_on) {
@@ -11614,11 +11610,7 @@ private:
         switch (web::controlKind(control)) {
             case web::ControlKind::Checkbox:
             case web::ControlKind::Radio:
-                page->forms.activate(control);
-                if (page->script) {
-                    page->script->input(const_cast<web::Node*>(control));
-                    page->script->change(const_cast<web::Node*>(control));
-                }
+                if (!page->script) page->forms.activate(control);   // (else its click did)
                 changed();
                 break;
             case web::ControlKind::Select:
@@ -11633,7 +11625,8 @@ private:
             case web::ControlKind::File: browser_->chooseFile(inputShared(), control); break;
             case web::ControlKind::Reset:
                 if (const web::Node* form = web::formOwner(control)) {
-                    page->forms.reset(form);
+                    if (page->script) page->script->reset(const_cast<web::Node*>(form));
+                    else page->forms.reset(form);
                     changed();
                 }
                 break;

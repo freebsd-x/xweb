@@ -1084,7 +1084,7 @@ void PageScript::Impl::installElement() {
     method(p, u"click", 0, [self](Runtime&, const Value& t, Args) {
         Node* n = self->thisElement(t);
         if (controlKind(n) != ControlKind::None && isDisabled(n)) return Value::undefined();   // (one that's off can't be)
-        if (self->fire(n, u"click", true, true) && self->host.activate) self->host.activate(n);
+        self->clickByScript(n, [&] { return self->fire(n, u"click", true, true); });
         return Value::undefined();
     });
     // Form controls, through the page's form state.
@@ -1226,8 +1226,7 @@ void PageScript::Impl::installElement() {
         return Value::undefined();
     });
     method(p, u"reset", 0, [self](Runtime&, const Value& t, Args) {
-        if (self->host.forms) self->host.forms->reset(self->thisElement(t));
-        self->dirty = true;
+        self->resetForm(self->thisElement(t));
         return Value::undefined();
     });
     // style and classList: objects that read and write the element's attributes.
@@ -2436,6 +2435,17 @@ void PageScript::Impl::installWindow() {
             Object* target = t.isObject() ? t.asObject() : self->rt.global();
             Object* ev = arg(a, 0).asObject();
             rt.put(ev, u"isTrusted", Value::boolean(false), js::kEnumerable);
+            // A click that's a MouseEvent does what one does (how a script saves a file: a click
+            // sent to a link it made).
+            if (Node* n = self->node(t); n && n->type == NodeType::Element) {
+                bool mouse = false;
+                for (const Object* p = ev->prototype; p && !mouse; p = p->prototype) mouse = p == self->event_protos[u"MouseEvent"];
+                if (mouse && rt.toStringValue(rt.get(Value::object(ev), u"type")) == u"click") {
+                    bool go_on = true;
+                    self->clickByScript(n, [&] { return go_on = self->dispatch(target, ev); });
+                    return Value::boolean(go_on);
+                }
+            }
             return Value::boolean(self->dispatch(target, ev));
         });
     }
@@ -2969,8 +2979,84 @@ bool PageScript::click(Node* target, float page_x, float page_y) {
     const bool held = impl_->pointer.locked != nullptr;
     if (held) target = impl_->pointer.locked;
     if (!target) return true;
-    return impl_->firePointer(target, u"click", true, page_x, page_y, impl_->pointer.buttons, nullptr, true) && !held;
+    return impl_->clicked(target, [&] { return impl_->firePointer(target, u"click", true, page_x, page_y, impl_->pointer.buttons, nullptr, true); }) && !held;
 }
+
+namespace {
+const Node* above(const Node* n) { return n->parent ? n->parent : n->shadow_host; }
+// What a click at `n` is for: a control or a link it's in, or a label's control (`by_label`).
+const Node* clickedFor(const Node* n, bool& by_label) {
+    by_label = false;
+    for (const Node* a = n; a; a = above(a)) {
+        if (const ControlKind k = controlKind(a); k != ControlKind::None && k != ControlKind::Hidden) return a;
+        if ((a->isHtml("a") || a->isHtml("area")) && a->attr("href")) return a;
+        if (a->isHtml("label")) {
+            by_label = true;
+            return labelledControl(a);
+        }
+    }
+    return nullptr;
+}
+}  // namespace
+
+bool PageScript::Impl::clicked(Node* n, const std::function<bool()>& tell) {
+    const ControlKind kind = controlKind(n);
+    const bool box = (kind == ControlKind::Checkbox || kind == ControlKind::Radio) && host.forms && !isDisabled(n);
+    const bool was = box && host.forms->checked(n);
+    const Node* other = nullptr;   // the radio button of its group that was chosen
+    if (box) {
+        if (kind == ControlKind::Radio && !was) other = host.forms->chosenOf(n);
+        if (kind == ControlKind::Checkbox) rt.set(wrap(n), u"indeterminate", Value::boolean(false), false);
+        host.forms->activate(n);
+        dirty = true;
+    }
+    const bool go_on = tell();
+    if (box && !go_on) {
+        host.forms->setChecked(n, was);
+        if (other) host.forms->setChecked(other, true);
+        dirty = true;
+    } else if (box && (kind == ControlKind::Checkbox || !was) && connected(n)) {
+        fire(n, u"input", true, false);
+        fire(n, u"change", true, false);
+    }
+    if (!go_on || box) return go_on;
+    bool by_label = false;
+    Node* control = const_cast<Node*>(clickedFor(n, by_label));
+    if (!by_label || !control || isDisabled(control)) return true;
+    return clicked(control, [&] { return fire(control, u"click", true, true); });
+}
+
+void PageScript::Impl::clickByScript(Node* n, const std::function<bool()>& tell) {
+    if (std::ranges::find(clicking, n) != clicking.end()) return;
+    clicking.push_back(n);
+    const bool go_on = clicked(n, tell);
+    std::erase(clicking, n);
+    if (!go_on) return;
+    bool by_label = false;
+    Node* on = const_cast<Node*>(clickedFor(n, by_label));
+    const ControlKind kind = on ? controlKind(on) : ControlKind::None;
+    if (kind != ControlKind::None && isDisabled(on)) return;
+    if (kind == ControlKind::Checkbox || kind == ControlKind::Radio) return;   // (done)
+    if (kind == ControlKind::Reset) {
+        if (const Node* form = formOwner(on)) resetForm(const_cast<Node*>(form));
+        return;
+    }
+    if (by_label && isTypedInto(kind)) {
+        if (host.focus) host.focus(on);
+        return;
+    }
+    if (host.activate) host.activate(on ? on : n);
+}
+
+void PageScript::Impl::resetForm(Node* form) {
+    if (!host.forms || std::ranges::find(resetting, form) != resetting.end()) return;
+    resetting.push_back(form);
+    if (fire(form, u"reset", true, true)) host.forms->reset(form);
+    std::erase(resetting, form);
+    dirty = true;
+}
+
+void PageScript::reset(Node* form) { impl_->resetForm(form); }
 
 bool PageScript::auxClick(Node* target, float page_x, float page_y) {
     if (impl_->pointer.locked) target = impl_->pointer.locked;

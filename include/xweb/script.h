@@ -276,6 +276,8 @@ public:
     [[nodiscard]] bool runSome(double ms);
 
     // The user's doing, as events. Each returns false if a script cancelled the default.
+    // (A click changes a checkbox or a radio button itself, and tells of it: its page hears of
+    // the click with it changed.)
     bool click(Node* target, float page_x, float page_y);
     // A right click: contextmenu (button 2). False: the page shows its own menu.
     bool contextMenu(Node* target, float page_x, float page_y);
@@ -299,6 +301,8 @@ public:
     // Typing goes to `to` now, from `from` (either null).
     void focusMoved(Node* from, Node* to);
     bool submit(Node* form, Node* submitter);
+    // A form's fields as they were in the page, if its scripts, which are asked, don't mind.
+    void reset(Node* form);
     void input(Node* control);
     // What's typed (or pasted, or deleted) in an editable box, by its InputEvent.inputType: the
     // page hears of it first (beforeinput) and may keep it from being done. `back`: this many

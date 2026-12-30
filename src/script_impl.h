@@ -1524,6 +1524,16 @@ struct PageScript::Impl {
         return dispatch(target ? wrap(target).asObject() : rt.global(), e);
     }
 
+    // A click, by the user or a script, told by `tell` (false: cancelled), with what it does to
+    // what it's on: a box is changed before its page hears of it, and as it was if that cancels
+    // it; a label's is a click on what it labels too.
+    bool clicked(Node* n, const std::function<bool()>& tell);
+    // A script's own: click(), or an event it sent. What it's on does what it does.
+    void clickByScript(Node* n, const std::function<bool()>& tell);
+    std::vector<const Node*> clicking;   // (by scripts, now: not again from inside)
+    // Its fields as they were in the page, unless what hears of it says no.
+    void resetForm(Node* form);
+    std::vector<const Node*> resetting;
     bool firePointer(Node* target, const std::u16string& type, bool bubbles, float page_x, float page_y, int buttons, Node* related, bool cancelable);
     int pointer_button = 0;   // (event.button: 2 for a right click's contextmenu)
     // The pointer, as it was last told: the keys and buttons held, where, and who has it.
