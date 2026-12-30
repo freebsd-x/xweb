@@ -726,6 +726,7 @@ public:
         Value value;          // the last statement's, as eval would give
         std::string error;    // for a failure: what was thrown, as text
         std::string where;    // and where, " (url:line)", if it was an error that knows
+        Value thrown;         // and itself (kept by nobody: to be used at once, or put where it is)
     };
     // Runs a script in the global scope. `want_value`: whether its completion value is
     // wanted (the result's value); a page's scripts don't need one, and keeping each
@@ -785,6 +786,7 @@ public:
     // A promise rejected with nobody handling it, first offered here (a page's
     // "unhandledrejection"); true: it was dealt with, nothing to report.
     std::function<bool(const Value& promise, const Value& reason)> unhandled_rejection;
+    std::function<void(const Value& thrown)> uncaught_error;   // a job let one out (else the error reporter has its text)
     void reportError(const std::string& message) {
         if (error_reporter_) error_reporter_(message);
         else emitConsole("error", message);

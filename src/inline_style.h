@@ -101,6 +101,39 @@ using InlineStyle = std::vector<std::pair<std::string, std::string>>;
     if (shorthand == "background" && name == "background-color" && w.size() == 1 && w[0] != "none" &&
         (w[0].find('(') == std::string::npos || w[0].starts_with("rgb") || w[0].starts_with("hsl")))
         return w[0];
+    if (shorthand == "border-radius" && w.size() == 1) return w[0];
+    if (shorthand == "font") {
+        // [style, small-caps, weight, stretch] size[/line height] families
+        std::string style = "normal", weight = "normal", caps = "normal", stretch = "normal", line = "normal";
+        size_t i = 0;
+        for (; i < w.size(); ++i) {
+            const std::string& x = w[i];
+            if (x == "normal") continue;
+            if (x == "italic" || x == "oblique") style = x;
+            else if (x == "bold" || x == "bolder" || x == "lighter" || (x.size() <= 4 && x.find_first_not_of("0123456789") == std::string::npos)) weight = x;
+            else if (x == "small-caps") caps = x;
+            else if (x.ends_with("condensed") || x.ends_with("expanded")) stretch = x;
+            else break;
+        }
+        if (i >= w.size()) return {};
+        std::string size = w[i++];
+        if (const size_t slash = size.find('/'); slash != std::string::npos) {
+            line = size.substr(slash + 1);
+            size.resize(slash);
+        } else if (i < w.size() && w[i].starts_with("/")) {
+            line = w[i++].substr(1);
+        } else {
+            line.clear();
+        }
+        const bool said = !line.empty() || (i > 0 && w[i - 1].find('/') != std::string::npos);
+        if (line.empty() && said && i < w.size()) line = w[i++];
+        if (line.empty()) line = "normal";
+        if (i >= w.size()) return {};   // (no family: a system's font, or nothing at all)
+        std::string family;
+        for (; i < w.size(); ++i) family += (family.empty() ? "" : " ") + w[i];
+        return name == "font-size" ? size : name == "line-height" ? line : name == "font-family" ? family : name == "font-weight" ? weight :
+               name == "font-style" ? style : name == "font-stretch" ? stretch : name.starts_with("font-variant") ? caps : "";
+    }
     if (shorthand == "flex" && w.size() == 1 && w[0].find_first_not_of("0123456789.") == std::string::npos)
         return name == "flex-grow" ? w[0] : name == "flex-shrink" ? "1" : "0%";
     return {};

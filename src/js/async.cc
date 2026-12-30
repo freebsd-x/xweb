@@ -644,7 +644,8 @@ void Runtime::runJobs() {
                 message = "Uncaught " + describeValue(*this, failed.value);
             } catch (const Thrown&) {
             }
-            reportError(message);
+            if (uncaught_error) uncaught_error(failed.value);
+            else reportError(message);
         }
     }
     // Rejections still unhandled now that everything ran.

@@ -55,6 +55,8 @@ inline constexpr int kMaxCloneDepth = 512;
 inline Value arg(Args a, size_t i) { return i < a.size() ? a[i] : Value::undefined(); }
 inline Value str(const std::string& s) { return Value::string(js::utf16(s)); }
 
+// scheme://host[:port], or "null" for what has no origin.
+[[nodiscard]] std::string siteOf(const std::string& url);
 [[noreturn]] inline void domError(Runtime& rt, const char* name, const std::string& message) {
     // A DOMException (the prelude's), or an Error by that name before it's there.
     const Value ctor = rt.get(Value::object(rt.global()), u"DOMException");
@@ -181,6 +183,94 @@ inline std::string cssValueText(const std::string& v) {
     return out;
 }
 
+// A style's value as a page is given it back: `name`'s, as it was written, but for a colour by
+// its numbers (rgb(255, 0, 0)) and a length of nothing (0px), as browsers have them.
+inline std::string givenValue(std::string_view name, const std::string& value) {
+    if (name.starts_with("--")) return value;
+    const std::string v = cssValueText(value);
+    const auto part = [&](std::string_view w) { return name.find(w) != std::string_view::npos; };
+    const bool length = name == "width" || name == "height" || name == "top" || name == "right" || name == "bottom" || name == "left" || name == "gap" || name == "border" ||
+                        name == "font-size" || name == "letter-spacing" || name == "text-indent" || name == "outline-width" || name == "outline-offset" ||
+                        name.starts_with("margin") || name.starts_with("padding") || name.starts_with("min-") || name.starts_with("max-") || name.starts_with("inset") ||
+                        name.ends_with("-gap") || name.ends_with("-radius") || (name.starts_with("border") && name.ends_with("-width"));
+    const bool coloured = part("color") || part("background") || part("border") || part("shadow") || part("outline") || name == "fill" || name == "stroke" || part("decoration");
+    if (!length && !coloured) return v;
+    std::string out;
+    out.reserve(v.size() + 16);
+    const auto rgb = [&out](double r, double g, double b, double a) {
+        char text[64];
+        // (Two decimals, when they say the same of 255.)
+        a = std::clamp(a, 0.0, 1.0);
+        if (const double two = std::round(a * 100) / 100; std::lround(two * 255) == std::lround(a * 255)) a = two;
+        if (a >= 1) std::snprintf(text, sizeof(text), "rgb(%d, %d, %d)", static_cast<int>(std::lround(r)), static_cast<int>(std::lround(g)), static_cast<int>(std::lround(b)));
+        else std::snprintf(text, sizeof(text), "rgba(%d, %d, %d, %.3g)", static_cast<int>(std::lround(r)), static_cast<int>(std::lround(g)), static_cast<int>(std::lround(b)), a);
+        out += text;
+    };
+    char quote = 0;
+    int deep = 0;
+    for (size_t i = 0; i < v.size(); ++i) {
+        const char c = v[i];
+        const bool begins = i == 0 || v[i - 1] == ' ' || v[i - 1] == ',' || v[i - 1] == '(';
+        if (quote) {
+            if (c == quote) quote = 0;
+        } else if (c == '"' || c == '\'') {
+            quote = c;
+        } else if (begins && lower(v.substr(i, 4)) == "url(") {
+            const size_t end = v.find(')', i);
+            out += v.substr(i, end == std::string::npos ? end : end - i);
+            if (end == std::string::npos) break;
+            i = end - 1;
+            ++deep;
+            continue;
+        } else if (coloured && begins && c == '#') {
+            size_t end = i + 1;
+            while (end < v.size() && std::isxdigit(static_cast<unsigned char>(v[end]))) ++end;
+            const size_t n = end - i - 1;
+            if (n == 3 || n == 4 || n == 6 || n == 8) {
+                double p[4] = {0, 0, 0, 255};
+                const size_t each = n < 6 ? 1 : 2;
+                for (size_t k = 0; k * each < n; ++k) {
+                    const std::string h = v.substr(i + 1 + k * each, each);
+                    p[k] = static_cast<double>(std::strtol((each == 1 ? h + h : h).c_str(), nullptr, 16));
+                }
+                rgb(p[0], p[1], p[2], p[3] / 255);
+                i = end - 1;
+                continue;
+            }
+        } else if (coloured && begins && (c == 'r' || c == 'R') && (lower(v.substr(i, 4)) == "rgb(" || lower(v.substr(i, 5)) == "rgba(")) {
+            // (With plain numbers only: one worked out from another is left as it is.)
+            const size_t open = v.find('(', i), end = v.find(')', i);
+            if (end != std::string::npos && v.find_first_not_of("0123456789., /", open + 1) == end) {
+                double p[4] = {0, 0, 0, 1};
+                size_t n = 0;
+                for (const char* at = v.c_str() + open + 1; n < 5;) {
+                    while (*at == ' ' || *at == ',' || *at == '/') ++at;
+                    char* to = nullptr;
+                    const double x = std::strtod(at, &to);
+                    if (to == at) break;
+                    if (n < 4) p[n] = x;
+                    ++n;
+                    at = to;
+                }
+                if (n == 3 || n == 4) {
+                    rgb(std::clamp(p[0], 0.0, 255.0), std::clamp(p[1], 0.0, 255.0), std::clamp(p[2], 0.0, 255.0), p[3]);
+                    i = end;
+                    continue;
+                }
+            }
+        } else if (c == '(') {
+            ++deep;
+        } else if (c == ')') {
+            --deep;
+        } else if (length && deep == 0 && begins && c == '0' && (i + 1 == v.size() || v[i + 1] == ' ')) {
+            out += "0px";
+            continue;
+        }
+        out += c;
+    }
+    return out;
+}
+
 inline std::string serializeStyle(const std::vector<std::pair<std::string, std::string>>& decls) {
     std::string out;
     for (const auto& [n, v] : decls) {
@@ -195,6 +285,7 @@ inline std::string escapeAttr(const std::string& v) {
     for (char c : v) {
         if (c == '&') out += "&amp;";
         else if (c == '"') out += "&quot;";
+        else if (static_cast<unsigned char>(c) == 0xA0 && !out.empty() && static_cast<unsigned char>(out.back()) == 0xC2) out.pop_back(), out += "&nbsp;";
         else out += c;
     }
     return out;
@@ -811,6 +902,61 @@ struct PageScript::Impl {
         if (host.console) host.console("error", message);
     }
 
+    // What escaped a script: said in the log, and to the page itself (`error` at its window),
+    // which may load something else in its place, or tell whoever made it. One from another
+    // site's script says only that there was one, as in every browser.
+    // `in`: where it was, when it doesn't say itself (one that can't be read as a script).
+    void uncaught(const Value& thrown, const std::string& in = {}) {
+        std::string what = "Uncaught exception", where;
+        std::vector<Value> held{thrown};
+        rt.temp_lists.push_back(&held);
+        struct Unroot { Runtime& rt; ~Unroot() { rt.temp_lists.pop_back(); } } unroot{rt};
+        try {
+            what = "Uncaught " + js::describeValue(rt, thrown);
+            where = js::describeWhere(rt, thrown);
+        } catch (const js::Thrown&) {
+        }
+        if (where.empty() && !in.empty()) where = " (" + in + ")";
+        report(what + where);
+        if (host.worker || telling_error) return;   // (a worker's: its Worker hears; one in a listener for these: only said)
+        struct Telling { bool& now; ~Telling() { now = false; } } over{telling_error = true};
+        // " (address:line:column)"
+        std::string file = where.size() > 3 ? where.substr(2, where.size() - 3) : std::string{};
+        double at[2] = {0, 0};
+        size_t numbers = 0;
+        for (; numbers < 2; ++numbers) {
+            const size_t colon = file.rfind(':');
+            if (colon == std::string::npos || colon + 1 == file.size() || file.find_first_not_of("0123456789", colon + 1) != std::string::npos) break;
+            at[1] = at[0];
+            at[0] = std::strtod(file.c_str() + colon + 1, nullptr);
+            file.resize(colon);
+        }
+        const bool of_site = file.starts_with("https://") || file.starts_with("http://");
+        const bool others = of_site && siteOf(file) != siteOf(host.url);
+        if (!of_site) file = host.url;
+        fire(nullptr, u"error", false, true, [&](Object* e) {
+            const auto put = [&](const char16_t* name, const Value& v) { rt.put(e, name, v, js::kEnumerable | js::kConfigurable); };
+            put(u"message", str(others ? "Script error." : what));
+            put(u"filename", str(others ? std::string{} : file));
+            put(u"lineno", Value::number(others ? 0 : at[0]));
+            put(u"colno", Value::number(others ? 0 : at[1]));
+            put(u"error", others ? Value::null() : held[0]);
+        });
+    }
+    bool telling_error = false;
+    // A script that ended with an error, or was stopped.
+    void notRun(const Runtime::Result& r, const std::string& name) {
+        constexpr std::string_view kUnread = "SyntaxError: ";
+        if (r.thrown.isUndefined() && r.error.starts_with(kUnread)) {   // (it couldn't be read at all)
+            try {
+                rt.throwError("SyntaxError", r.error.substr(kUnread.size()));
+            } catch (const js::Thrown& t) {
+                uncaught(t.value, name);
+            }
+        } else if (r.thrown.isUndefined()) report(r.error + (r.where.empty() ? " (" + name + ")" : r.where));
+        else uncaught(r.thrown, name);
+    }
+
     // Runs one task's call, reporting what escapes it.
     template <typename F>
     void task(F&& f) {
@@ -820,11 +966,7 @@ struct PageScript::Impl {
         try {
             f();
         } catch (const js::Thrown& t) {
-            try {
-                report("Uncaught " + js::describeValue(rt, t.value) + js::describeWhere(rt, t.value));
-            } catch (...) {
-                report("Uncaught exception");
-            }
+            uncaught(t.value);
         } catch (const js::Terminated& t) {
             report("Script stopped: " + t.why);
         } catch (...) {
@@ -1358,6 +1500,15 @@ struct PageScript::Impl {
             if (rt.isCallable(handler)) {
                 const Value ev = Value::object(event);
                 task([&] {
+                    if (type == u"error" && target == rt.global()) {
+                        // (window.onerror is given what the event has, and says true to have dealt with it.)
+                        const std::vector<Value> args{rt.get(ev, u"message"), rt.get(ev, u"filename"), rt.get(ev, u"lineno"), rt.get(ev, u"colno"), rt.get(ev, u"error")};
+                        if (!args[2].isUndefined()) {
+                            const Value r = rt.call(handler, Value::object(target), args);
+                            if (r.isBoolean() && r.asBoolean()) preventDefault(event);
+                            return;
+                        }
+                    }
                     const Value r = rt.call(handler, Value::object(target), std::span<const Value>(&ev, 1));
                     if (r.isBoolean() && !r.asBoolean()) preventDefault(event);
                 });
@@ -1826,7 +1977,7 @@ struct PageScript::Impl {
             const bool has_src = s->attr("src") != nullptr;
             current_script = nullptr;
             rt.evaluateModule(code, url, [this, name](Runtime::Result r) {
-                if (!r.ok) report(r.error + (r.where.empty() ? " (" + name + ")" : r.where));
+                if (!r.ok) notRun(r, name);
             });
             current_script = saved;
             drainMicrotasks();
@@ -1835,7 +1986,8 @@ struct PageScript::Impl {
         }
         current_script = s;
         const Runtime::Result r = scope ? rt.evaluateIn(code, name, scope) : rt.evaluate(code, name, false);
-        if (!r.ok) report(r.error + (r.where.empty() ? " (" + name + ")" : r.where));
+        if (!r.ok && !scope) notRun(r, name);
+        else if (!r.ok) report(r.error + (r.where.empty() ? " (" + name + ")" : r.where));
         // The microtask checkpoint is part of running the script, before currentScript is
         // put back: what a script's promises do next still sees it (Turbopack's runtime
         // awaits its chunks, then reads currentScript; Next.js stopped there).

@@ -379,7 +379,10 @@ private:
             }
         }
         if (name == u"undefined") return Value::undefined();
+        // (Asking a window may run code of its own, for an element by that name: the error's place is here still.)
+        const ThrowSite here = throwSite();
         if (rt_.has(g, key)) return rt_.get(g, key, Value::object(g));
+        throwSite() = here;
         rt_.throwError("ReferenceError", utf8(name) + " is not defined");
     }
 

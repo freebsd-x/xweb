@@ -484,7 +484,7 @@ void PageScript::Impl::installElement() {
         return n->xml && !n->xml->prefix.empty() ? str(n->xml->prefix) : Value::null();
     });
     // Attributes reflected as properties.
-    for (const char16_t* name : {u"id", u"title", u"lang", u"dir", u"name", u"placeholder", u"alt", u"rel", u"target", u"role", u"slot"}) {
+    for (const char16_t* name : {u"id", u"title", u"lang", u"name", u"placeholder", u"alt", u"rel", u"target", u"role", u"slot"}) {
         const std::string a = js::utf8(name);
         accessor(p, name, [self, a](Runtime&, const Value& t, Args) { return str(self->attr(self->thisElement(t), a.c_str())); },
                  [self, a](Runtime& rt, const Value& t, Args v) {
@@ -498,7 +498,7 @@ void PageScript::Impl::installElement() {
              {u"as", "as"}, {u"sizes", "sizes"}, {u"srcset", "srcset"}, {u"charset", "charset"}, {u"accept", "accept"},
              {u"autocomplete", "autocomplete"}, {u"pattern", "pattern"}, {u"wrap", "wrap"}, {u"headers", "headers"}, {u"scope", "scope"},
              {u"abbr", "abbr"}, {u"accessKey", "accesskey"}, {u"enterKeyHint", "enterkeyhint"}, {u"inputMode", "inputmode"},
-             {u"referrerPolicy", "referrerpolicy"}, {u"decoding", "decoding"}, {u"loading", "loading"}, {u"fetchPriority", "fetchpriority"},
+             {u"referrerPolicy", "referrerpolicy"}, 
              {u"nonce", "nonce"}, {u"content", "content"}, {u"httpEquiv", "http-equiv"}, {u"dateTime", "datetime"}, {u"cite", "cite"}}) {
         const std::string a = attr_name;
         accessor(p, prop, [self, a](Runtime&, const Value& t, Args) { return str(self->attr(self->thisElement(t), a.c_str())); },
@@ -507,6 +507,17 @@ void PageScript::Impl::installElement() {
                      return Value::undefined();
                  });
     }
+    // Those with a few words to choose from: the word in small letters, or what it is without one.
+    struct Words { const char16_t* prop; const char* attr; std::vector<std::string_view> known; const char* none; };
+    for (const Words& w : std::initializer_list<Words>{{u"dir", "dir", {"ltr", "rtl", "auto"}, ""}, {u"decoding", "decoding", {"sync", "async", "auto"}, "auto"},
+                                                       {u"loading", "loading", {"lazy", "eager"}, "eager"}, {u"fetchPriority", "fetchpriority", {"high", "low", "auto"}, "auto"}})
+        accessor(p, w.prop, [self, w](Runtime&, const Value& t, Args) {
+            const std::string said = lower(self->attr(self->thisElement(t), w.attr));
+            return str(std::ranges::find(w.known, std::string_view(said)) != w.known.end() ? said : w.none);
+        }, [self, w](Runtime& rt, const Value& t, Args v) {
+            self->setAttr(self->thisElement(t), w.attr, js::utf8(rt.toStringValue(arg(v, 0))));
+            return Value::undefined();
+        });
     // crossOrigin: null when the attribute's absent.
     accessor(p, u"crossOrigin", [self](Runtime&, const Value& t, Args) {
         const std::string* v = self->thisElement(t)->attr("crossorigin");
@@ -1296,7 +1307,7 @@ void PageScript::Impl::installElement() {
     const auto getProp = [self, styleNode](const Value& t, const std::string& name) {
         auto decls = parseStyle(self->attr(styleNode(t), "style"));
         for (auto& d : decls) (void)takePriority(d.second);
-        return cssValueText(inlineValue(decls, name));
+        return givenValue(name, inlineValue(decls, name));
     };
     const auto setProp = [self, styleNode](const Value& t, const std::string& name, const std::string& value, bool important = false) {
         Node* n = styleNode(t);
@@ -1353,7 +1364,7 @@ void PageScript::Impl::installElement() {
     accessor(st, u"cssText", [self, styleNode](Runtime&, const Value& t, Args) {
                  // As browsers give it: each declaration once, "name: value;".
                  auto decls = parseStyle(self->attr(styleNode(t), "style"));
-                 for (auto& d : decls) d.second = cssValueText(d.second);
+                 for (auto& d : decls) d.second = givenValue(d.first, d.second);
                  return str(serializeStyle(decls));
              },
              [self, styleNode](Runtime& rt, const Value& t, Args a) {
@@ -2737,6 +2748,7 @@ void PageScript::Impl::install() {
         if (host.console) host.console(level, text);
     });
     rt.setErrorReporter([this](const std::string& message) { report(message); });
+    rt.uncaught_error = [this](const Value& thrown) { uncaught(thrown); };
     // "unhandledrejection" at the window; preventDefault() means it's been seen to.
     rt.unhandled_rejection = [this](const Value& promise, const Value& reason) {
         return !fire(nullptr, u"unhandledrejection", false, true, [&](Object* e) {

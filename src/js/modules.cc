@@ -989,6 +989,7 @@ void Runtime::evaluateModule(std::string_view source, const std::string& url, st
         } catch (const Thrown&) {
             r.error = "Uncaught exception";
         }
+        r.thrown = error;
         if (done) done(r);
     };
     if (rec->status == Status::FetchFailed) {

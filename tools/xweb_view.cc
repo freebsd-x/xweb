@@ -9944,7 +9944,7 @@ private:
             c->now = colour;
             give(colour, false);
         };
-        const auto label = [](const std::string& text, float width) {
+        const auto column = [](const std::string& text, float width) {
             auto t = std::make_shared<TextWidget>(text, textSize(TextRole::Caption));
             t->setFixedSize(width * std::max(1.0f, textScale()), 0);
             return t;
@@ -9975,11 +9975,11 @@ private:
                 auto dot = std::make_shared<FlexRow>();
                 dot->setFixedSize(26, 26);
                 dot->setBackgroundColor(colourOf(colour));
-                dot->setBorderRadius(13);
+                dot->setBorderRadius(radius::pill(26));
                 auto edge = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{dot});   // (or white isn't seen)
                 edge->setFixedSize(28, 28);
                 edge->setBackgroundColor(ThemeRole::Border);
-                edge->setBorderRadius(14);
+                edge->setBorderRadius(radius::pill(28));
                 edge->setMainAxisAlignment(MainAxisAlignment::Center);
                 edge->setCrossAxisAlignment(CrossAxisAlignment::Center);
                 auto button = std::make_shared<ButtonWidget>(edge, [c, colour = std::string(colour), hsvOf, tried, show] {
@@ -9996,7 +9996,7 @@ private:
         c->hsv = hsvOf(c->now);
         const std::string names[3] = {tr("Hue"), tr("Saturation"), tr("Brightness")};
         for (size_t i = 0; i < 3; ++i) {
-            c->amounts[i] = label("", 40);
+            c->amounts[i] = column("", 40);
             c->sliders[i] = std::make_shared<SliderWidget>(c->hsv[i], 0.0f, i == 0 ? 360.0f : 100.0f, [c, i, codeOf, tried, show](float v) {
                 c->hsv[i] = v;
                 tried(codeOf(c->hsv));
@@ -10004,7 +10004,7 @@ private:
             });
             c->sliders[i]->setFlexGrow(1.0f);
             c->sliders[i]->setAccessibilityLabel(names[i]);
-            auto row = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{label(names[i], 70), c->sliders[i], c->amounts[i]});
+            auto row = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{column(names[i], 70), c->sliders[i], c->amounts[i]});
             row->setGap(8.0f);
             row->setCrossAxisAlignment(CrossAxisAlignment::Center);
             card->addChild(row);

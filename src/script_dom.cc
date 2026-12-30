@@ -227,13 +227,7 @@ void PageScript::Impl::callReaction(Node* el, const Value& callback, std::vector
     try {
         rt.call(callback, wrap(el), args);
     } catch (const js::Thrown& t) {
-        // A reaction's error is reported, not thrown at whoever changed the tree.
-        std::string message = "Uncaught exception";
-        try {
-            message = "Uncaught " + js::describeValue(rt, t.value) + js::describeWhere(rt, t.value);
-        } catch (const js::Thrown&) {
-        }
-        report(message);
+        uncaught(t.value);   // reported, not thrown at whoever changed the tree
     }
 }
 
@@ -461,12 +455,7 @@ void PageScript::Impl::queueMutation(const char16_t* type, Node* target, const s
             try {
                 rt.call(o->object->slots[0], Value::object(o->object), args);
             } catch (const js::Thrown& t) {
-                std::string message = "Uncaught exception";
-                try {
-                    message = "Uncaught " + js::describeValue(rt, t.value) + js::describeWhere(rt, t.value);
-                } catch (const js::Thrown&) {
-                }
-                self->report(message);
+                self->uncaught(t.value);
             }
         }
         return Value::undefined();
@@ -1752,10 +1741,14 @@ void PageScript::Impl::installDom() {
         size_t at = 0;
         while (at < rules.size() && !(rules[at].isObject() && rules[at].asObject() == arg(a, 0).asObject())) ++at;
         if (at == rules.size()) return Value::undefined();   // (taken out of the sheet: nothing shows it)
+        std::vector<Value> as_was = rules;
+        rt.temp_lists.push_back(&as_was);
+        struct Unroot { Runtime& rt; ~Unroot() { rt.temp_lists.pop_back(); } } unroot{rt};
         changeRules(rt, t, [&](std::vector<SheetText>& texts) {
             if (at < texts.size()) texts[at] = std::make_shared<const std::string>(js::utf8(text));
         });
         // The list as it was, that rule with it: made of this now.
+        list.asObject()->elements = as_was;
         Impl::SheetRules& made_of = self->sheet_rules[t.asObject()];
         if (Node* n = owner(t)) {
             made_of.adopted = n->adopted_css;

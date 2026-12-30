@@ -1821,6 +1821,7 @@ Runtime::Result Runtime::evaluateScript(std::string_view source, std::string_vie
             result.error = t.value.isObject() && t.value.asObject()->cls == ObjectClass::Error ? describe(*this, t.value)
                                                                                                 : "Uncaught " + describeValue(*this, t.value);
             result.where = describeWhere(*this, t.value);
+            result.thrown = t.value;
         } catch (...) {
             result.error = "Uncaught exception";
         }
@@ -1853,8 +1854,14 @@ std::string describeWhere(Runtime& rt, const Value& thrown) {
     const Property* p = thrown.asObject()->own(PropertyKey(u"stack"));
     if (!p || (p->flags & kAccessor) || !p->value.isString()) return {};
     const std::u16string& stack = p->value.asString();
-    const size_t at = stack.find(u"\n    at ");
+    // (Where the page's own script was: not in what's between it and the engine.)
+    size_t at = stack.find(u"\n    at ");
     if (at == std::u16string::npos) return {};
+    for (size_t next = at; next != std::u16string::npos; next = stack.find(u"\n    at ", next + 1))
+        if (stack.substr(next, stack.find(u'\n', next + 1) - next).find(u"prelude:") == std::u16string::npos) {
+            at = next;
+            break;
+        }
     const size_t from = at + 8, to = stack.find(u'\n', from);
     std::string where = utf8(stack.substr(from, to == std::u16string::npos ? std::u16string::npos : to - from));
     // "name (url:line:col)": the place.

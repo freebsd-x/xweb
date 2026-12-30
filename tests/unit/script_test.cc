@@ -228,7 +228,7 @@ const d=document.getElementById('d'),s=d.style,de=document.getElementById('de'),
 L('NaNpx',()=>{s.width=NaN+'px';return s.width},'10px');
         L('undefinedpx',()=>{s.width='undefinedpx';return s.width},'10px');
         L('bare',()=>{s.width=5;return s.width},'10px');
-        L('0',()=>{s.width=0;return s.width},'0');
+        L('0',()=>{s.width=0;return s.width},'0px');
         L('auto',()=>{s.width='auto';return s.width},'auto');
         L('calc',()=>{s.width='calc(100% - 5px)';return s.width},'calc(100% - 5px)');
         L('fit',()=>{s.width='fit-content';return s.width},'fit-content');
@@ -238,7 +238,7 @@ L('NaNpx',()=>{s.width=NaN+'px';return s.width},'10px');
         L('semi',()=>{s.height='5px;';return s.height},'');
         L('pct',()=>{s.height='50%';return s.height},'50%');
         L('minus',()=>{s.left='-5px';return s.left},'-5px');
-L('zork',()=>{s.color='zork';return s.color},'red');for(const c of ['blue','#abc','rgb(1,2,3)','hsl(1 2% 3%)','oklch(0.5 0.1 20)','currentColor','transparent','inherit','color-mix(in srgb, red, blue)','var(--q)','rebeccapurple','Canvas','ButtonText','light-dark(red, blue)','#12345678'])L('color '+c,()=>{s.color='red';s.color=c;return s.color},c);
+L('zork',()=>{s.color='zork';return s.color},'red');for(const c of ['blue','rgb(170, 187, 204)','rgb(1, 2, 3)','hsl(1 2% 3%)','oklch(0.5 0.1 20)','currentColor','transparent','inherit','color-mix(in srgb, red, blue)','var(--q)','rebeccapurple','Canvas','ButtonText','light-dark(red, blue)','rgba(18, 52, 86, 0.47)'])L('color '+c,()=>{s.color='red';s.color=c;return s.color},c);
 L('hash bad',()=>{s.color='red';s.color='#12';return s.color},'red');
 L('important',()=>{s.setProperty('display','none','important');return s.display+s.getPropertyPriority('display')+s.getPropertyValue('display')},'noneimportantnone');
         L('attr',()=>/display: none !important;/.test(d.getAttribute('style')),true);
@@ -1531,7 +1531,7 @@ TEST(Script, FormsAndExternalScripts) {
 TEST(Script, ErrorsAreReportedNotFatal) {
     Page p(R"(<body><script>undefinedFunction();</script><script>console.log('second ran'); location.href = 'next.html';</script>
         <script src=missing.js></script><script type=text/template>not code</script>)");
-    EXPECT_NE(p.console.find("error:ReferenceError: undefinedFunction is not defined"), std::string::npos) << p.console;
+    EXPECT_NE(p.console.find("error:Uncaught ReferenceError: undefinedFunction is not defined (inline script:1:"), std::string::npos) << p.console;
     EXPECT_NE(p.console.find("log:second ran"), std::string::npos);
     EXPECT_EQ(p.navigated, "https://example.org/dir/next.html");
 }
@@ -1900,12 +1900,47 @@ TEST(Script, FieldsHaveWhatTheirTypeCan) {
     EXPECT_EQ(sent->url, "https://example.org/go?r=50&c=%23000000&in=1");
 }
 
+TEST(Script, APageHearsOfItsErrors) {
+    Page p(R"(<body><script>
+        const said = [];
+        window.onerror = (...a) => { said.push(a.length, a[0], a[1] === location.href, a[2] > 0, a[3] > 0, a[4] && a[4].message); return a[0].includes('dealt'); };
+        addEventListener('error', (e) => { said.push(e instanceof ErrorEvent, e.defaultPrevented); if (e.message.includes('twice')) throw new Error('not a loop'); });
+        const b = document.body;
+        b.addEventListener('q', () => { throw new Error('boom'); });
+        b.addEventListener('q', () => said.push('next'));
+        b.dispatchEvent(new Event('q'));
+        console.log(said.splice(0).join());
+        </script><script>throw new TypeError('dealt with');</script><script>console.log(said.splice(0).join()); queueMicrotask(() => { throw 'twice'; });</script>
+        <script>console.log(said.splice(0).join());</script><script>syntax error here</script><script>console.log(said.length, said[0]);</script>)");
+    p.deliver();
+    EXPECT_NE(p.console.find("log:5,Uncaught Error: boom,true,true,true,boom,true,false,next\n"), std::string::npos) << p.console;
+    EXPECT_NE(p.console.find("log:5,Uncaught TypeError: dealt with,true,true,true,dealt with,true,true\n"), std::string::npos) << p.console;
+    EXPECT_NE(p.console.find("log:5,Uncaught twice,true,false,false,,true,false\n"), std::string::npos) << p.console;
+    EXPECT_NE(p.console.find("log:8 5\n"), std::string::npos) << p.console;
+}
+
+TEST(Script, StylesAreGivenBackAsBrowsersDo) {
+    Page p(R"(<body><div id=d></div><img id=i loading=LAZY decoding=bad><script>
+        const d = document.getElementById('d'), s = d.style, i = document.getElementById('i');
+        s.color = '#F00'; s.backgroundColor = 'RGBA(1,2,3,.5)'; s.boxShadow = '0 1px 2px #00000080'; s.margin = '0 auto'; s.top = 0; s.zIndex = 0;
+        s.backgroundImage = 'url(a#b0c.png)'; s.setProperty('--c', '#F00');
+        console.log(s.color, s.backgroundColor, s.boxShadow, s.margin, s.top, s.zIndex, s.backgroundImage, s.getPropertyValue('--c'));
+        s.cssText = 'font: italic bold 12px/1.5 "A B", serif; border-radius: 0';
+        console.log(s.fontSize, s.fontWeight, s.fontStyle, s.lineHeight, s.fontFamily, s.borderTopLeftRadius);
+        s.font = '14px / 2 Arial'; console.log(s.fontSize, s.lineHeight, s.fontFamily, s.fontWeight); s.font = 'menu'; console.log('[' + s.fontSize + ']');
+        console.log(i.loading, i.decoding, i.fetchPriority, '[' + d.dir + ']'); d.dir = 'RTL'; d.title = '\u00a0'; d.style = ''; console.log(d.dir, d.outerHTML);
+        </script>)");
+    EXPECT_EQ(p.console, "log:rgb(255, 0, 0) rgba(1, 2, 3, 0.5) 0 1px 2px rgba(0, 0, 0, 0.5) 0px auto 0px 0 url(a#b0c.png) #F00\n"
+                         "log:12px bold italic 1.5 \"A B\", serif 0px\nlog:14px 2 Arial normal\nlog:[]\n"
+                         "log:lazy auto auto []\nlog:rtl <div id=\"d\" style=\"\" dir=\"RTL\" title=\"&nbsp;\"></div>\n");
+}
+
 TEST(Script, EveryLetterHasItsOtherCase) {
     Page p(R"(<body><script>
         console.log('čőşÿµіա'.toUpperCase(), 'ČŐŞŸІԱ'.toLowerCase(), 'straße ﬁ'.toUpperCase(), 'İ'.toLowerCase().length, 'ΟΔΟΣ ΣΑΣ Σ'.toLowerCase());
         console.log('한글 漢字 \u{10428}'.toUpperCase() === '한글 漢字 \u{10400}', '\ud801x'.toUpperCase() === '\ud801X', 'aZ09'.toUpperCase(), 'aZ09'.toLowerCase());
         </script>)");
-    EXPECT_EQ(p.console, "log:ČŐŞŸΜІԱ čőşÿіա STRASSE FI 3 οδος σας σ\nlog:true true AZ09 az09\n");
+    EXPECT_EQ(p.console, "log:ČŐŞŸΜІԱ čőşÿіա STRASSE FI 2 οδος σας σ\nlog:true true AZ09 az09\n");
 }
 
 TEST(Script, AListOfRulesIsLive) {

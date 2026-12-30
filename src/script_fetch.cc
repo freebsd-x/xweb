@@ -92,6 +92,8 @@ std::string corsCheck(const PageScript::Host::Response& r, const std::string& or
 
 }  // namespace
 
+std::string script_detail::siteOf(const std::string& url) { return originOf(url); }
+
 // __xwebFetch(url, method, headers [[name, value]...], body, mode, credentials, sync) → a
 // promise of [status, url, contentType, ArrayBuffer, [[name, value]...], type], rejected
 // with a TypeError when there's no response the page may have. With `sync` (and a host that
