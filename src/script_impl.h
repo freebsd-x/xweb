@@ -1536,6 +1536,19 @@ struct PageScript::Impl {
     std::vector<const Node*> resetting;
     bool firePointer(Node* target, const std::u16string& type, bool bubbles, float page_x, float page_y, int buttons, Node* related, bool cancelable);
     int pointer_button = 0;   // (event.button: 2 for a right click's contextmenu)
+    // Presses of the left button near each other in place and time: which one this is
+    // (event.detail), and whether it's been let go of and not clicked yet.
+    struct Presses {
+        int count = 0;
+        bool let_go = false;
+        double when = -1e9;
+        float x = 0, y = 0;
+    } presses;
+    // The first field a form's own rules don't let be sent (a "required" one that's empty), and
+    // what to say of it. None if all's well, or if its page says that itself.
+    bool mayGo(Node* form, Node* submitter);   // (its fields right, and its page not against it)
+    Node* refusedField(Node* form, std::string& why);
+    bool refused_ = false;   // (one was, whether or not there's anything to say)
     // The pointer, as it was last told: the keys and buttons held, where, and who has it.
     struct Pointer {
         uint32_t modifiers = 0;

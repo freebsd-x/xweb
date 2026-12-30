@@ -8662,6 +8662,12 @@ private:
             }
             tellFocus(*raw, from, const_cast<web::Node*>(n));
         };
+        // A form that isn't sent for what's in a field: which, and why.
+        host.refused = [this, raw, focus = host.focus](const web::Node* n, const std::string& why) {
+            focus(n);
+            node_->reveal(raw, n);
+            if (!why.empty()) Toast::show(why, 4000);
+        };
         host.blur = [this, raw](const web::Node* n) {
             if (!n || raw->forms.focused != n) return;
             raw->forms.moveTo(nullptr);
@@ -9204,6 +9210,7 @@ private:
             host.submit = nullptr;
             host.focus = nullptr;
             host.blur = nullptr;
+            host.refused = [](const web::Node*, const std::string& why) { if (!why.empty()) Toast::show(why, 4000); };
             // Its page scrolls in the frame, if it's longer.
             host.scroll_to = [this, raw = page.get()](float left, float top) {
                 node_->freshFrame(*raw);
@@ -10568,9 +10575,11 @@ public:
                     }
                 }
                 node_->closeSelect();
+                press_taken_ = true;
                 changed();
                 return true;
             }
+            if (down) press_taken_ = false;
             // While it's held the moves come here, wherever it goes: a drag doesn't end at
             // the window's edge.
             if (down && page) XApplication::capturePointerBeyond(shared_from_this());
@@ -10605,7 +10614,7 @@ public:
                 web::Node* target = node_->nodeAt(x, y);
                 (void)page->script->pointerPressed(target, false, x, y, button);
                 while (pressed_on && target && !web::isOrHolds(target, pressed_on)) target = target->parent ? target->parent : target->shadow_host;
-                if (!pressed_on) target = nullptr;   // (the press was for something else: a list that was open over the page)
+                if (std::exchange(press_taken_, false)) target = nullptr;   // (the press was for a list that was open over the page)
                 const bool go_on = button == 1 ? page->script->auxClick(target, x, y) : page->script->click(target, x, y);
                 if (dirtied(page)) changed();
                 if (!go_on) {
@@ -11602,6 +11611,7 @@ private:
         changed();
     }
 
+    bool press_taken_ = false;   // the button that's down was pressed on an open list, not on the page
     // A click that does something to a control (its press already took the focus).
     void activate(const web::Node* control) {
         Page* page = inputPage();

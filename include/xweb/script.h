@@ -145,6 +145,8 @@ public:
         std::function<void(const Node*)> submit;       // form.submit(): no event, straight off
         std::function<void(const Node*)> focus;
         std::function<void(const Node*)> blur;
+        // A form wasn't sent, for what's in this field (or isn't): the person is told, and led to it.
+        std::function<void(const Node*, const std::string& why)> refused;
         std::function<void(float x, float y)> scroll_to;
         std::function<float()> scroll_y;
         std::function<float()> scroll_x;   // (none: it isn't scrolled across)

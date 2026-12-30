@@ -1220,9 +1220,9 @@ void PageScript::Impl::installElement() {
         if (self->host.submit) self->host.submit(self->thisElement(t));
         return Value::undefined();
     });
-    method(p, u"requestSubmit", 0, [self](Runtime&, const Value& t, Args) {
+    method(p, u"requestSubmit", 0, [self](Runtime&, const Value& t, Args a) {
         Node* f = self->thisElement(t);
-        if (self->fire(f, u"submit", true, true) && self->host.submit) self->host.submit(f);
+        if (self->mayGo(f, self->node(arg(a, 0))) && self->host.submit) self->host.submit(f);
         return Value::undefined();
     });
     method(p, u"reset", 0, [self](Runtime&, const Value& t, Args) {
@@ -2942,7 +2942,7 @@ bool PageScript::Impl::firePointer(Node* target, const std::u16string& type, boo
         for (auto [k, v] : std::initializer_list<std::pair<const char16_t*, double>>{
                  {u"clientX", page_x - sx}, {u"clientY", page_y - sy}, {u"x", page_x - sx}, {u"y", page_y - sy}, {u"pageX", page_x}, {u"pageY", page_y},
                  {u"screenX", page_x - sx}, {u"screenY", page_y - sy}, {u"movementX", moves ? pointer.moved_x : 0}, {u"movementY", moves ? pointer.moved_y : 0},
-                 {u"button", static_cast<double>(pointer_button < 0 && type.starts_with(u"mouse") ? 0 : pointer_button)}, {u"buttons", static_cast<double>(buttons)}, {u"detail", type == u"click" || type == u"mousedown" || type == u"mouseup" ? 1 : 0}})
+                 {u"button", static_cast<double>(pointer_button < 0 && type.starts_with(u"mouse") ? 0 : pointer_button)}, {u"buttons", static_cast<double>(buttons)}, {u"detail", type == u"click" || type == u"dblclick" || ((type == u"mousedown" || type == u"mouseup") && pointer_button == 0) ? presses.count : type.starts_with(u"mouse") && pointer_button > 0 ? 1 : 0}})
             rt.put(e, k, Value::number(v), js::kEnumerable | js::kConfigurable);
         for (auto [k, bit] : std::initializer_list<std::pair<const char16_t*, uint32_t>>{{u"shiftKey", 1}, {u"ctrlKey", 2}, {u"altKey", 4}, {u"metaKey", 8}})
             rt.put(e, k, Value::boolean(pointer.modifiers & bit), js::kEnumerable | js::kConfigurable);
@@ -2979,7 +2979,13 @@ bool PageScript::click(Node* target, float page_x, float page_y) {
     const bool held = impl_->pointer.locked != nullptr;
     if (held) target = impl_->pointer.locked;
     if (!target) return true;
-    return impl_->clicked(target, [&] { return impl_->firePointer(target, u"click", true, page_x, page_y, impl_->pointer.buttons, nullptr, true); }) && !held;
+    // (By a key, it's no press of the pointer's.)
+    const bool pressed = std::exchange(impl_->presses.let_go, false);
+    if (!pressed) impl_->presses.count = 0;
+    const bool go_on = impl_->clicked(target, [&] { return impl_->firePointer(target, u"click", true, page_x, page_y, impl_->pointer.buttons, nullptr, true); });
+    if (pressed && impl_->presses.count % 2 == 0 && impl_->connected(target))
+        impl_->firePointer(target, u"dblclick", true, page_x, page_y, impl_->pointer.buttons, nullptr, true);
+    return go_on && !held;
 }
 
 namespace {
@@ -3159,6 +3165,15 @@ bool PageScript::pointerPressed(Node* target, bool down, float page_x, float pag
     // Let go outside the page: whoever heard of the press hears of this.
     if (!down && (p.captured || (!target && held))) target = p.captured ? p.captured : s.doc.documentElement();
     bool go_on = true;
+    if (button == 0) {
+        Impl::Presses& n = s.presses;
+        if (const double now = s.now(); down) {
+            const bool again = now - n.when < 500 && std::abs(page_x - n.x) < 5 && std::abs(page_y - n.y) < 5;
+            n = {again ? n.count + 1 : 1, false, now, page_x, page_y};
+        } else {
+            n.let_go = true;
+        }
+    }
     if (target) {
         s.pointer_button = button;
         s.firePointer(target, down ? u"pointerdown" : u"pointerup", true, page_x, page_y, p.buttons, nullptr, true);
@@ -3196,10 +3211,34 @@ void PageScript::focusMoved(Node* from, Node* to) {
     }
 }
 
-bool PageScript::submit(Node* form, Node* submitter) {
-    Impl& s = *impl_;
-    return s.fire(form, u"submit", true, true, [&](Object* e) { s.rt.put(e, u"submitter", s.wrap(submitter), js::kEnumerable | js::kConfigurable); });
+Node* PageScript::Impl::refusedField(Node* form, std::string& why) {
+    refused_ = false;
+    try {
+        const Value w = wrap(form), check = rt.get(w, u"[[refused fields]]");
+        if (!check.isObject()) return nullptr;
+        const Value got = rt.call(check, w, {});
+        if (!got.isObject()) return nullptr;
+        refused_ = true;
+        why = js::utf8(rt.toStringValue(rt.get(got, u"why")));
+        return node(rt.get(got, u"field"));
+    } catch (const js::Thrown&) {   // (not to be told: it's sent, as it was before there were rules)
+        refused_ = false;
+        return nullptr;
+    }
 }
+
+bool PageScript::Impl::mayGo(Node* form, Node* submitter) {
+    if (!form->attr("novalidate") && !(submitter && submitter->attr("formnovalidate"))) {
+        std::string why;
+        if (Node* field = refusedField(form, why)) {
+            if (host.refused) host.refused(field, why);
+            return false;
+        }
+        if (refused_) return false;
+    }
+    return fire(form, u"submit", true, true, [&](Object* e) { rt.put(e, u"submitter", wrap(submitter), js::kEnumerable | js::kConfigurable); });
+}
+bool PageScript::submit(Node* form, Node* submitter) { return impl_->mayGo(form, submitter); }
 
 std::string PageScript::copied(const Node* root) {
     Impl& s = *impl_;
@@ -3351,7 +3390,7 @@ bool PageScript::key(Node* target, bool down, const std::string& given, int key_
     const std::string code = name.code ? name.code : key.size() == 1 && std::isalpha(static_cast<unsigned char>(key[0])) ? "Key" + upper(key) : key;
     const int location = code.ends_with("Left") && !code.starts_with("A") && !code.starts_with("B") ? 1 : code.ends_with("Right") && !code.starts_with("A") && !code.starts_with("B") ? 2
                          : code == "AltLeft" ? 1 : code == "AltRight" ? 2 : code.starts_with("Numpad") ? 3 : 0;
-    return s.fire(target, down ? u"keydown" : u"keyup", true, true, [&](Object* e) {
+    const bool go_on = s.fire(target, down ? u"keydown" : u"keyup", true, true, [&](Object* e) {
         s.rt.put(e, u"key", str(key), js::kEnumerable | js::kConfigurable);
         s.rt.put(e, u"code", str(code), js::kEnumerable | js::kConfigurable);
         s.rt.put(e, u"keyCode", Value::number(name.key_code ? name.key_code : key_code), js::kEnumerable | js::kConfigurable);
@@ -3361,6 +3400,20 @@ bool PageScript::key(Node* target, bool down, const std::string& given, int key_
         s.rt.put(e, u"ctrlKey", Value::boolean(modifiers & 2), js::kEnumerable | js::kConfigurable);
         s.rt.put(e, u"altKey", Value::boolean(modifiers & 4), js::kEnumerable | js::kConfigurable);
         s.rt.put(e, u"metaKey", Value::boolean(modifiers & 8), js::kEnumerable | js::kConfigurable);
+        s.rt.put(e, u"repeat", Value::boolean(repeat), js::kEnumerable | js::kConfigurable);
+    });
+    // A key that types something: keypress too, with the character (what many a page's "Enter
+    // searches" listens for). Not a Korean letter: those are put together first.
+    if (!down || !go_on || (modifiers & (2u | 4u | 8u)) || !s.connected(target)) return go_on;
+    const std::u16string typed = js::utf16(key);
+    const int ch = key == "Enter" ? 13 : typed.size() == 1 && !(typed[0] >= 0x1100 && typed[0] < 0x1200) && !(typed[0] >= 0x3130 && typed[0] < 0x3190) && !(typed[0] >= 0xAC00 && typed[0] < 0xD7A4) ? typed[0] : 0;
+    if (!ch) return go_on;
+    return s.fire(target, u"keypress", true, true, [&](Object* e) {
+        s.rt.put(e, u"key", str(key), js::kEnumerable | js::kConfigurable);
+        s.rt.put(e, u"code", str(code), js::kEnumerable | js::kConfigurable);
+        for (const char16_t* k : {u"keyCode", u"charCode", u"which"}) s.rt.put(e, k, Value::number(ch), js::kEnumerable | js::kConfigurable);
+        s.rt.put(e, u"location", Value::number(location), js::kEnumerable | js::kConfigurable);
+        s.rt.put(e, u"shiftKey", Value::boolean(modifiers & 1), js::kEnumerable | js::kConfigurable);
         s.rt.put(e, u"repeat", Value::boolean(repeat), js::kEnumerable | js::kConfigurable);
     });
 }

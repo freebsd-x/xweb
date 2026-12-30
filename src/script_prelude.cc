@@ -5175,6 +5175,22 @@ const char* const kScriptPrelude = R"JS(
         for (const el of Array.from(form.elements)) if (typeof el.checkValidity === 'function' && !el.checkValidity()) ok = false;
         return ok;
       };
+      // Asked when a form is to be sent. (A length only counts for what's been typed.)
+      Object.defineProperty(HTMLFormElement.prototype, '[[refused fields]]', { value() {
+        let first = null, any = false;
+        for (const el of Array.from(this.elements)) {
+          let f = null;
+          if (typeof el.setCustomValidity === 'function') {
+            f = flagsOf(el);
+            f.tooLong = false;
+            if (f.tooShort && el.value === el.defaultValue) f.tooShort = false;
+            if (new ValidityState(f).valid) continue;
+          } else if (typeof el.checkValidity !== 'function' || el.checkValidity()) continue;
+          any = true;
+          if (f && el.dispatchEvent(new Event('invalid', { cancelable: true })) && !first) first = { field: el, why: message(el, f) };
+        }
+        return any ? first || { field: null, why: '' } : null;
+      } });
       HTMLFormElement.prototype.checkValidity = function checkValidity() { return all(this); };
       HTMLFormElement.prototype.reportValidity = function reportValidity() { return all(this); };
     }

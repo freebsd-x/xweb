@@ -24,7 +24,7 @@ struct Page {
     std::unique_ptr<Document> doc;
     FormState forms;
     std::string console;
-    std::string navigated;
+    std::string navigated, refused;
     std::vector<std::string> opened;   // window.open's, as the browser was asked
     std::vector<const Node*> activated, submitted;
     std::vector<std::string> fetched;
@@ -103,6 +103,7 @@ struct Page {
             }
             return std::optional<PageScript::Host::CanvasText>(t);
         };
+        host.refused = [this](const Node* n, const std::string& why) { refused = *n->attr("id") + ": " + why; };
         host.submit = [this](const Node* n) { submitted.push_back(n); };
         // A network that answers at once, from a table; what was asked is kept.
         host.fetch = [this](const PageScript::Host::Request& r, std::function<void(PageScript::Host::Response)> done) {
@@ -1837,6 +1838,60 @@ TEST(Script, AScriptsClickDoesWhatOneDoes) {
     // A reset is told of first, and may be kept from happening.
     EXPECT_EQ(activated("window.keep = true; $('t').value = 'b'; $('again').click(); console.log($('t').value); window.keep = false; $('f').reset(); console.log($('t').value)"), "0");
     EXPECT_EQ(p.console, "log:reset b\nlog:b\nlog:reset b\nlog:a\n");
+}
+
+TEST(Script, DoubleClicksAndKeysThatType) {
+    Page p(R"(<body><input id=t><p id=x>x</p><script>
+        for (const t of ['mousedown', 'click', 'dblclick']) document.getElementById('x').addEventListener(t, (e) => console.log(t, e.detail));
+        const say = (e) => console.log(e.type, e.key, e.keyCode, e.charCode);
+        document.getElementById('t').addEventListener('keypress', (e) => { say(e); if (e.key === 'n') e.preventDefault(); });
+        </script>)");
+    Node* x = const_cast<Node*>(p.byId("x"));
+    const auto press = [&](float at) {
+        p.console.clear();
+        p.script->pointerPressed(x, true, at, 10);
+        p.script->pointerPressed(x, false, at, 10);
+        p.script->click(x, at, 10);
+        return p.console;
+    };
+    EXPECT_EQ(press(10), "log:mousedown 1\nlog:click 1\n");
+    EXPECT_EQ(press(11), "log:mousedown 2\nlog:click 2\nlog:dblclick 2\n");
+    EXPECT_EQ(press(11), "log:mousedown 3\nlog:click 3\n");
+    EXPECT_EQ(press(40), "log:mousedown 1\nlog:click 1\n");   // (elsewhere)
+    p.console.clear();
+    p.script->click(x, 40, 10);                                // by a key: none
+    EXPECT_EQ(p.console, "log:click 0\n");
+    Node* t = const_cast<Node*>(p.byId("t"));
+    const auto key = [&](const std::string& k, int code, uint32_t held = 0) { p.console.clear(); const bool on = p.script->key(t, true, k, code, held); return p.console + (on ? "" : "no\n"); };
+    EXPECT_EQ(key("a", 'A'), "log:keypress a 97 97\n");
+    EXPECT_EQ(key("Enter", 13), "log:keypress Enter 13 13\n");
+    EXPECT_EQ(key("n", 'N'), "log:keypress n 110 110\nno\n");
+    EXPECT_EQ(key("a", 'A', 2), "");                           // Ctrl+A types nothing
+    EXPECT_EQ(key("ArrowLeft", 37), "");
+    EXPECT_EQ(key("\xE3\x85\x88", 0), "");                    // ㅈ
+}
+
+TEST(Script, AFormWithARequiredFieldEmptyIsntSent) {
+    Page p(R"(<body><form id=f><input id=a required><input id=b type=email value=x><input id=s minlength=5 value=abc><button id=go></button><button id=any formnovalidate></button></form>
+        <form id=g><input id=own required></form><script>
+        window.$ = (i) => document.getElementById(i);
+        for (const i of ['a', 'b']) $(i).addEventListener('invalid', () => console.log('invalid', i));
+        $('own').addEventListener('invalid', (e) => { e.preventDefault(); console.log('mine'); });
+        for (const i of ['f', 'g']) $(i).addEventListener('submit', (e) => console.log('submit', i));
+        </script>)");
+    const auto send = [&](const char* form, const char* by) {
+        p.console.clear();
+        p.refused.clear();
+        const bool sent = p.script->submit(const_cast<Node*>(p.byId(form)), by ? const_cast<Node*>(p.byId(by)) : nullptr);
+        return p.console + p.refused + (sent ? "sent" : "kept");
+    };
+    EXPECT_EQ(send("f", "go"), "log:invalid a\nlog:invalid b\na: Please fill out this field.kept");
+    EXPECT_EQ(send("f", "any"), "log:submit f\nsent");
+    p.forms.setValue(p.byId("a"), "me");
+    EXPECT_EQ(send("f", "go"), "log:invalid b\nb: Please enter an email address.kept");
+    p.forms.setValue(p.byId("b"), "me@example.org");
+    EXPECT_EQ(send("f", "go"), "log:submit f\nsent");          // (a length is asked of what's typed only)
+    EXPECT_EQ(send("g", nullptr), "log:mine\nkept");          // its page says so itself
 }
 
 TEST(Script, Popovers) {
