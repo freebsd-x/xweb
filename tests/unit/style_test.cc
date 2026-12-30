@@ -274,8 +274,8 @@ TEST(Colors, Forms) {
 
 TEST(Values, MathsFunctions) {
     const auto px = [](const std::string& v) {
-        const auto s = style(("<style>#a{width:7777px;width:" + v + "}</style><div id=a></div>").c_str());
-        return s.of("a").width.px;
+        const auto s = style(("<style>#a{margin-left:7777px;margin-left:" + v + "}</style><div id=a></div>").c_str());   // (a width is never below 0)
+        return s.of("a").margin[Left].px;
     };
     EXPECT_FLOAT_EQ(20, px("calc(max(1, 2) * 10px)"));       // (was dropped)
     EXPECT_FLOAT_EQ(100, px("round(101px, 10px)"));

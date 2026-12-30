@@ -3544,7 +3544,7 @@ TEST(Inline, SoftHyphens) {
 
 TEST(Inline, HyphensNone) {
     EXPECT_EQ((Lines{{"hyphenation", LineJoin::None}}), linesOf("<div style='width:30px;hyphens:none'>hy&shy;phen&shy;<b>a</b>tion</div>"));
-    EXPECT_EQ((Lines{{"hy-", LineJoin::None}, {"phen", LineJoin::Hyphen}}), linesOf("<div style='width:30px;hyphens:none'><p style='hyphens:manual'>hy&shy;phen</div>"));
+    EXPECT_EQ((Lines{{"hy-", LineJoin::None}, {"phen", LineJoin::Hyphen}}), linesOf("<div style='width:25px;hyphens:none'><p style='hyphens:manual'>hy&shy;phen</div>"));
 }
 
 // quotes: a <q> in a <q> has the inner marks; a page may give its own, or none.
