@@ -64,6 +64,7 @@ struct BoxPaint {
     enum class Part : uint8_t {
         Background, Border, OuterShadow, InsetShadow,
         Checkbox, Radio, SelectArrow,   // form controls, as Chromium draws them; `checked` says which way
+        Slider,     // `at` of the way along; `checked`: only its handle (the page draws the rest)
         // `background` then `gradients` (bottom first, each over the whole box), only in the
         // band `border` wide inside its edge: a mask-composite ring.
         Ring,
@@ -75,6 +76,8 @@ struct BoxPaint {
     std::vector<std::shared_ptr<const Gradient>> masks;
     uint8_t mask_composite = 0;   // add, subtract, intersect, exclude
     bool checked = false;
+    bool off = false;     // (a slider that's switched off)
+    float at = 0;
     float w = 0, h = 0;      // the border box
     float ox = 0, oy = 0;    // where its top left is in the area drawn
     float radii[4][2] = {};  // corners clockwise from top left, x and y, already fitted to the box

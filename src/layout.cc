@@ -2061,6 +2061,13 @@ private:
             if (ty && (*ty == "checkbox" || *ty == "radio")) {
                 natural_w = natural_h = 13;
                 b.last_baseline = 13;   // its bottom edge sits on the baseline
+            } else if (controlKind(n) == ControlKind::Range) {
+                natural_w = 129;
+                natural_h = 16;
+                b.last_baseline = 13;   // (its middle about where small letters' is)
+            } else if (controlKind(n) == ControlKind::Color) {
+                natural_w = 44;
+                natural_h = 23;
             } else if (controlKind(n) == ControlKind::File) {
                 // As wide as 34 digits, its button among them, as Chromium's; on the line by its words.
                 const FontSpec font = fontOf(s);
@@ -5524,9 +5531,43 @@ private:
             out_->ops.back().opacity = opacity;   // (its colours are its own)
             return;
         }
+        if (kind == ControlKind::Range) {
+            // (appearance: none: the page draws the bar, by its background; the handle is ours,
+            // or there'd be nothing to hold.)
+            auto p = std::make_shared<BoxPaint>();
+            p->part = BoxPaint::Part::Slider;
+            p->w = b.width;
+            p->h = std::max(b.height, 16.0f);
+            p->at = sliderAt(n, st.value(n));
+            p->checked = s.appearance_none;
+            p->off = isDisabled(n);
+            if (p->w >= 1) {
+                const float w = p->w, h = p->h;
+                addBoxPaint(cx, cy + (b.height - h) / 2, w, h, std::move(p));
+                out_->ops.back().opacity = opacity;
+            }
+            return;
+        }
         const FontSpec font = fontOf(s);
         const float line_h = lineHeightOf(s);
         const Rect content{cx, cy, b.width, b.height};
+        if (kind == ControlKind::Color) {
+            // Its colour, with a thin edge round it.
+            const std::string v = st.value(n);
+            const auto part = [&](int from) { return static_cast<uint8_t>(std::strtoul(v.substr(static_cast<size_t>(from), 2).c_str(), nullptr, 16)); };
+            const Color picked = v.size() == 7 ? Color{part(1), part(3), part(5), 255} : Color{0, 0, 0, 255};
+            const auto fill = [&](float in, Color c) {
+                if (b.width <= 2 * in || b.height <= 2 * in) return;
+                PaintOp op;
+                op.kind = PaintKind::Rect;
+                op.x = cx + in, op.y = cy + in, op.w = b.width - 2 * in, op.h = b.height - 2 * in;
+                op.color = faded(c, opacity);
+                out_->ops.push_back(op);
+            };
+            fill(0, Color{0x76, 0x76, 0x76, 255});
+            fill(1, picked);
+            return;
+        }
         const auto clipped = [&](auto&& draw) {
             PaintOp begin;
             begin.kind = PaintKind::ClipBegin;

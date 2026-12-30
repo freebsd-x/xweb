@@ -2,6 +2,10 @@
 // Symbol, Math, JSON, the Error types, Map, Set, iterators, the global functions and
 // console. Written from the ECMAScript specification, the common paths first.
 
+#include <wctype.h>
+#include <xlocale.h>
+
+#include <array>
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -688,19 +692,49 @@ void sortValues(Runtime& rt, std::vector<Value>& items, const Value& cmp) {
     });
 }
 
+// Every letter's other case, by the system's own table; the few that become more than one
+// letter, and a word's last sigma, by hand (as Unicode's SpecialCasing has them).
 std::u16string toCase(const std::u16string& s, bool upper) {
+    static const locale_t kAll = newlocale(LC_CTYPE_MASK, "C.UTF-8", nullptr);
+    const auto caseless = [](char16_t c) { return (c >= 0x2E80 && c < 0xA640) || (c >= 0xAC00 && c < 0xD800); };   // (Hangul, Han, kana)
     std::u16string out = s;
-    for (char16_t& c : out) {
+    for (size_t i = 0; i < out.size(); ++i) {
+        const char16_t c = out[i];
+        if (c < 0x80) {
+            if (upper ? c >= u'a' && c <= u'z' : c >= u'A' && c <= u'Z') out[i] = static_cast<char16_t>(c ^ 32);
+            continue;
+        }
+        if (caseless(c)) continue;
+        std::u16string_view more;
         if (upper) {
-            if (c >= u'a' && c <= u'z') c = static_cast<char16_t>(c - 32);
-            else if (c >= 0xE0 && c <= 0xFE && c != 0xF7) c = static_cast<char16_t>(c - 32);
-            else if (c >= 0x3B1 && c <= 0x3C9 && c != 0x3C2) c = static_cast<char16_t>(c - 32);
-            else if (c >= 0x430 && c <= 0x44F) c = static_cast<char16_t>(c - 32);
-        } else {
-            if (c >= u'A' && c <= u'Z') c = static_cast<char16_t>(c + 32);
-            else if (c >= 0xC0 && c <= 0xDE && c != 0xD7) c = static_cast<char16_t>(c + 32);
-            else if (c >= 0x391 && c <= 0x3A9) c = static_cast<char16_t>(c + 32);
-            else if (c >= 0x410 && c <= 0x42F) c = static_cast<char16_t>(c + 32);
+            if (c == 0xDF) more = u"SS";
+            else if (c == 0x149) more = u"\u02BCN";
+            else if (c == 0x1F0) more = u"J\u030C";
+            else if (c == 0x587) more = u"\u0535\u0552";
+            else if (c >= 0xFB00 && c <= 0xFB06) more = std::array<std::u16string_view, 7>{u"FF", u"FI", u"FL", u"FFI", u"FFL", u"ST", u"ST"}[c - 0xFB00u];
+        } else if (c == 0x130) {
+            more = u"i\u0307";
+        } else if (c == 0x3A3) {
+            // (A capital sigma that ends a word: a letter before it, and none after.)
+            const auto letter = [&](size_t at) { return at < out.size() && (out[at] < 0x80 ? std::isalpha(out[at]) != 0 : kAll && iswalpha_l(out[at], kAll)); };
+            out[i] = i > 0 && letter(i - 1) && !letter(i + 1) ? u'\u03C2' : u'\u03C3';
+            continue;
+        }
+        if (!more.empty()) {
+            out.replace(i, 1, more);
+            i += more.size() - 1;
+            continue;
+        }
+        if (!kAll) continue;
+        const bool pair = c >= 0xD800 && c < 0xDC00 && i + 1 < out.size() && out[i + 1] >= 0xDC00 && out[i + 1] < 0xE000;
+        if (c >= 0xD800 && c < 0xE000 && !pair) continue;
+        const wchar_t whole = pair ? 0x10000 + ((c - 0xD800) << 10) + (out[i + 1] - 0xDC00) : static_cast<wchar_t>(c);
+        const wchar_t to = static_cast<wchar_t>(upper ? towupper_l(whole, kAll) : towlower_l(whole, kAll));
+        if (pair) {
+            if (to >= 0x10000) out[i] = static_cast<char16_t>(0xD800 + ((to - 0x10000) >> 10)), out[i + 1] = static_cast<char16_t>(0xDC00 + ((to - 0x10000) & 0x3FF));
+            ++i;
+        } else if (to > 0 && to < 0x10000) {
+            out[i] = static_cast<char16_t>(to);
         }
     }
     return out;

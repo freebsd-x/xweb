@@ -28,6 +28,8 @@ enum class ControlKind {
     Image,      // <input type=image>: a submit button
     Reset,      // <input type=reset>, <button type=reset>
     Button,     // <input type=button>, <button type=button>: does nothing without scripts
+    Range,      // <input type=range>: a slider
+    Color,      // <input type=color>
     Hidden,
     File,       // <input type=file>: the browser asks which, and gives them with setFiles()
     TextArea,
@@ -63,6 +65,12 @@ struct Typed {
 // What a field of its type can have of `v`: a slider's is a number in its range, a colour's
 // is one, a day there isn't is nothing.
 [[nodiscard]] std::string fieldValue(const Node* control, std::string v);
+// A slider: how far along `value` is (0 to 1), what's at a place along it, and what is some of
+// its steps on. sliderPage: how many steps Page Up is.
+[[nodiscard]] float sliderAt(const Node* slider, const std::string& value);
+[[nodiscard]] std::string sliderValue(const Node* slider, float at);
+[[nodiscard]] std::string sliderMoved(const Node* slider, const std::string& value, int steps);
+[[nodiscard]] int sliderPage(const Node* slider);
 [[nodiscard]] Typed typedInto(const std::string& was, size_t caret, const std::string& now);
 // An <option>'s value: its value="" or else its text, whitespace collapsed.
 [[nodiscard]] std::string optionValue(const Node* option);

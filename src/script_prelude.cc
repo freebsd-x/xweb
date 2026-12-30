@@ -2656,6 +2656,21 @@ const char* const kScriptPrelude = R"JS(
       Object.defineProperty(Document.prototype, 'getSelection', { value: function getSelection() { return selectionOf(this); }, writable: true, configurable: true });
   }
 
+  // What a text, or a comment, can have done to a part of it.
+  if (typeof CharacterData === 'function') {
+    const part = (n, at, count) => {
+      at >>>= 0; count >>>= 0;
+      if (at > n.data.length) throw new DOMException('the offset is past the end of the text', 'IndexSizeError');
+      return [at, Math.min(n.data.length, at + count)];
+    };
+    const own = { substringData(offset, count) { const [a, b] = part(this, offset, count); return this.data.slice(a, b); },
+      appendData(data) { this.data += data; },
+      insertData(offset, data) { this.replaceData(offset, 0, data); },
+      deleteData(offset, count) { this.replaceData(offset, count, ''); },
+      replaceData(offset, count, data) { const [a, b] = part(this, offset, count), was = this.data; this.data = was.slice(0, a) + data + was.slice(b); } };
+    for (const name of Object.keys(own))
+      if (!CharacterData.prototype[name]) Object.defineProperty(CharacterData.prototype, name, { value: own[name], writable: true, configurable: true, enumerable: true });
+  }
   // Text.splitText (Svelte's hydration splits text nodes: news.daum.net).
   if (typeof Text === 'function' && !Text.prototype.splitText)
     Object.defineProperty(Text.prototype, 'splitText', { configurable: true, writable: true, value: function splitText(offset) {
@@ -4371,9 +4386,12 @@ const char* const kScriptPrelude = R"JS(
         const t = String(type);
         if (!['text/html', 'text/xml', 'application/xml', 'application/xhtml+xml', 'image/svg+xml'].includes(t))
           throw new TypeError("DOMParser can't parse " + t);
-        return parse.call(impl, String(text), t);
+        const d = parse.call(impl, String(text), t);
+        if (t !== 'text/html') Object.defineProperty(d, 'contentType', { value: t, configurable: true });
+        return d;
       }
     }
+    Object.defineProperty(Document.prototype, Symbol.toStringTag, { get() { return this.contentType === 'text/html' ? 'HTMLDocument' : 'Document'; }, configurable: true });
     class XMLSerializer {
       serializeToString(node) {
         // As XML: each element closed, a namespace said where it changes.

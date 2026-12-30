@@ -396,13 +396,13 @@ void PageScript::Impl::installNode() {
         accessor(o, u"previousElementSibling", sibling(-1, true));
         method(o, u"querySelector", 1, [self](Runtime& rt, const Value& t, Args a) {
             const auto sel = parseSelectors(js::utf8(rt.toStringValue(arg(a, 0))));
-            if (!sel) rt.throwError("SyntaxError", "'" + js::utf8(rt.toStringValue(arg(a, 0))) + "' isn't a valid selector");
+            if (!sel) domError(rt, "SyntaxError", "'" + js::utf8(rt.toStringValue(arg(a, 0))) + "' isn't a valid selector");
             const auto found = querySelectorAll(self->thisNode(t), *sel, true);
             return found.empty() ? Value::null() : self->wrap(found[0]);
         });
         method(o, u"querySelectorAll", 1, [self](Runtime& rt, const Value& t, Args a) {
             const auto sel = parseSelectors(js::utf8(rt.toStringValue(arg(a, 0))));
-            if (!sel) rt.throwError("SyntaxError", "'" + js::utf8(rt.toStringValue(arg(a, 0))) + "' isn't a valid selector");
+            if (!sel) domError(rt, "SyntaxError", "'" + js::utf8(rt.toStringValue(arg(a, 0))) + "' isn't a valid selector");
             return self->list(querySelectorAll(self->thisNode(t), *sel));
         });
         const auto byWalk = [self](std::function<bool(const Node*, const std::string&)> keep) {
@@ -548,6 +548,8 @@ void PageScript::Impl::installElement() {
         const std::string a = js::utf8(name);
         accessor(p, name, [self, a](Runtime&, const Value& t, Args) {
             const std::string* v = self->thisElement(t)->attr(a);
+            // (A form without one goes to the page itself.)
+            if (a == "action" && (!v || v->empty()) && self->thisElement(t)->isHtml("form")) return str(self->host.url);
             return v ? str(resolveUrl(self->host.base, *v)) : str("");
         }, [self, a](Runtime& rt, const Value& t, Args v) {
             self->setAttr(self->thisElement(t), a, js::utf8(rt.toStringValue(arg(v, 0))));
@@ -683,12 +685,12 @@ void PageScript::Impl::installElement() {
     });
     method(p, u"matches", 1, [self](Runtime& rt, const Value& t, Args a) {
         const auto sel = parseSelectors(js::utf8(rt.toStringValue(arg(a, 0))));
-        if (!sel) rt.throwError("SyntaxError", "invalid selector");
+        if (!sel) domError(rt, "SyntaxError", "invalid selector");
         return Value::boolean(matchesSelectors(self->thisElement(t), *sel));
     });
     method(p, u"closest", 1, [self](Runtime& rt, const Value& t, Args a) {
         const auto sel = parseSelectors(js::utf8(rt.toStringValue(arg(a, 0))));
-        if (!sel) rt.throwError("SyntaxError", "invalid selector");
+        if (!sel) domError(rt, "SyntaxError", "invalid selector");
         for (const Node* n = self->thisElement(t); n && n->isElement(); n = n->parent)
             if (matchesSelectors(n, *sel)) return self->wrap(n);
         return Value::null();
@@ -1117,7 +1119,7 @@ void PageScript::Impl::installElement() {
             self->host.forms->setValue(n, fieldValue(n, v));
             // (The caret goes to its end, but stays, and what's selected, when it's the same again.)
             if (const size_t end = self->host.forms->value(n).size(); self->host.forms->value(n) != was) self->host.forms->setSelection(n, {end, end}), self->selectionMoved(n);
-        } else if (k == ControlKind::Button && self->host.forms && n->isHtml("input") && lower(self->attr(n, "type")) != "button") {
+        } else if ((k == ControlKind::Range || k == ControlKind::Color) && self->host.forms) {
             self->host.forms->setValue(n, fieldValue(n, v));   // (a slider, a colour: the attribute is what a reset goes back to)
         } else if (k == ControlKind::File) {
             // (Emptied, so that the same file can be chosen again; a page can't choose one.)
@@ -2331,7 +2333,7 @@ void PageScript::Impl::installWindow() {
         const std::u16string s = rt.toStringValue(arg(a, 0));
         std::string bytes;
         for (char16_t c : s) {
-            if (c > 255) rt.throwError("Error", "InvalidCharacterError: btoa takes Latin-1 only");
+            if (c > 255) domError(rt, "InvalidCharacterError", "btoa takes Latin-1 only");
             bytes += static_cast<char>(c);
         }
         std::string out;

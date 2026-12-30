@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 #include <xkit/application.h>
+#include "xkit/overlay.h"
 #include <xkit/app_settings.h>
 #include <xkit/clipboard.h>
 #include <xkit/text_edit.h>
@@ -5277,6 +5278,7 @@ private:
 
     static std::string boxKey(const web::BoxPaint& b) {
         std::string k = keyNum(static_cast<int>(b.part)) + (b.checked ? "x" : "o");
+        if (b.part == web::BoxPaint::Part::Slider) k += (b.off ? "-" : "+") + keyNum(b.at);
         for (const auto& g : b.gradients)
             if (g) k += "[" + gradientKey(*g) + "]";
         for (const auto& g : b.masks) k += "m[" + (g ? gradientKey(*g) : std::string()) + "]";
@@ -9206,6 +9208,7 @@ private:
             host.computed_value = [this, whose](const web::Node* n, const std::string& name) { return node_->frameComputedValue(whose(n).get(), n, name); };
             host.activate = [this, weak = std::weak_ptr<Page>(page)](const web::Node* n) {   // (a frame's "Attach" button)
                 if (web::controlKind(n) == web::ControlKind::File) chooseFile(weak.lock(), n);
+                else if (web::controlKind(n) == web::ControlKind::Color) chooseColour(weak.lock(), n);
             };
             host.submit = nullptr;
             host.focus = nullptr;
@@ -9877,6 +9880,164 @@ private:
         });
     }
     uint64_t choosing_file_ = 0;   // the latest time one was asked for
+
+    // An <input type=color> pressed: a window to choose in. The page sees each colour as it's
+    // tried (`input`), and hears `change` once it's chosen; Cancel puts back the one it had.
+    void chooseColour(const std::shared_ptr<Page>& page, const web::Node* n) {
+        if (!page || choosing_colour_ || web::isDisabled(n) || std::chrono::steady_clock::now() - g_last_activation > std::chrono::seconds(5)) return;
+        g_last_activation = {};
+        struct Choice {
+            std::array<float, 3> hsv{};   // 0-360, 0-100, 0-100
+            std::string now, was;
+            std::shared_ptr<TextWidget> code, amounts[3];
+            std::shared_ptr<FlexRow> sample;
+            std::shared_ptr<SliderWidget> sliders[3];
+            uint64_t window = 0;
+            bool chosen = false;
+        };
+        auto c = std::make_shared<Choice>();
+        c->was = c->now = page->forms.value(n);
+        const auto rgbOf = [](const std::string& s) {
+            const auto part = [&](size_t at) { return s.size() == 7 ? static_cast<float>(std::strtoul(s.substr(at, 2).c_str(), nullptr, 16)) / 255.0f : 0.0f; };
+            return std::array<float, 3>{part(1), part(3), part(5)};
+        };
+        const auto hsvOf = [rgbOf](const std::string& s) {
+            const auto [r, g, b] = rgbOf(s);
+            const float most = std::max({r, g, b}), range = most - std::min({r, g, b});
+            float h = 0;
+            if (range > 0) h = most == r ? (g - b) / range : most == g ? (b - r) / range + 2 : (r - g) / range + 4;
+            return std::array<float, 3>{h < 0 ? h * 60 + 360 : h * 60, most > 0 ? range / most * 100 : 0.0f, most * 100};
+        };
+        const auto codeOf = [](const std::array<float, 3>& hsv) {
+            const float v = hsv[2] / 100, s = hsv[1] / 100;
+            const auto part = [&](float k) {
+                const float at = std::fmod(k + hsv[0] / 60, 6.0f);
+                return static_cast<int>(std::lround(255 * (v - v * s * std::clamp(std::min(at, 4 - at), 0.0f, 1.0f))));
+            };
+            char out[8];
+            std::snprintf(out, sizeof(out), "#%02x%02x%02x", part(5), part(3), part(1));
+            return std::string(out);
+        };
+        const auto colourOf = [rgbOf](const std::string& s) {
+            const auto [r, g, b] = rgbOf(s);
+            return Color{r, g, b, 1.0f};
+        };
+        const auto show = [c, colourOf] {
+            c->sample->setBackgroundColor(colourOf(c->now));
+            c->code->setText(c->now);
+            for (size_t i = 0; i < 3; ++i) c->amounts[i]->setText(std::to_string(std::lround(c->hsv[i])) + (i == 0 ? "°" : "%"));
+        };
+        const auto give = [this, n, weak = std::weak_ptr<Page>(page)](const std::string& colour, bool chosen) {
+            const std::shared_ptr<Page> in = weak.lock();
+            if (!in) return;
+            const bool other = in->forms.value(n) != colour;
+            in->forms.setValue(n, colour);
+            if (in->script) {
+                if (other) in->script->input(const_cast<web::Node*>(n));
+                if (chosen) in->script->change(const_cast<web::Node*>(n));
+                (void)dirtied(in.get());
+            }
+            node_->invalidate();
+        };
+        const auto tried = [c, show, give](const std::string& colour) {
+            if (colour == c->now) return;
+            c->now = colour;
+            give(colour, false);
+        };
+        const auto label = [](const std::string& text, float width) {
+            auto t = std::make_shared<TextWidget>(text, textSize(TextRole::Caption));
+            t->setFixedSize(width * std::max(1.0f, textScale()), 0);
+            return t;
+        };
+        auto card = std::make_shared<FlexColumn>();
+        card->setFixedSize(340.0f * std::max(1.0f, textScale()), 0);
+        card->setGap(12.0f);
+        card->setPadding(20.0f);
+        card->setBackgroundColor(ThemeRole::SurfaceRaised);
+        card->setRaised(true);
+        card->setBorderRadius(radius::card);
+        card->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
+        card->addChild(std::make_shared<TextWidget>(tr("Choose a colour"), textSize(TextRole::Title)));
+        c->sample = std::make_shared<FlexRow>();
+        c->sample->setFixedSize(0, 48);
+        c->sample->setBorderRadius(radius::control);
+        c->sample->setMainAxisAlignment(MainAxisAlignment::Center);
+        c->sample->setCrossAxisAlignment(CrossAxisAlignment::Center);
+        c->code = std::make_shared<TextWidget>(c->now, textSize(TextRole::Body));   // (white or black, whichever reads on it)
+        c->sample->addChild(c->code);
+        card->addChild(c->sample);
+        // Ready-made ones.
+        for (const auto& line : {std::array{"#000000", "#5f6368", "#9aa0a6", "#dadce0", "#ffffff", "#795548", "#a1662f", "#f5deb3"},
+                                 std::array{"#e53935", "#fb8c00", "#fdd835", "#43a047", "#00acc1", "#1e88e5", "#5e35b1", "#d81b60"}}) {
+            auto row = std::make_shared<FlexRow>();
+            row->setMainAxisAlignment(MainAxisAlignment::SpaceBetween);
+            for (const char* colour : line) {
+                auto dot = std::make_shared<FlexRow>();
+                dot->setFixedSize(26, 26);
+                dot->setBackgroundColor(colourOf(colour));
+                dot->setBorderRadius(13);
+                auto edge = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{dot});   // (or white isn't seen)
+                edge->setFixedSize(28, 28);
+                edge->setBackgroundColor(ThemeRole::Border);
+                edge->setBorderRadius(14);
+                edge->setMainAxisAlignment(MainAxisAlignment::Center);
+                edge->setCrossAxisAlignment(CrossAxisAlignment::Center);
+                auto button = std::make_shared<ButtonWidget>(edge, [c, colour = std::string(colour), hsvOf, tried, show] {
+                    c->hsv = hsvOf(colour);
+                    for (size_t i = 0; i < 3; ++i) c->sliders[i]->setValue(c->hsv[i]);
+                    tried(colour);
+                    show();
+                });
+                button->setAccessibilityLabel(colour);
+                row->addChild(button);
+            }
+            card->addChild(row);
+        }
+        c->hsv = hsvOf(c->now);
+        const std::string names[3] = {tr("Hue"), tr("Saturation"), tr("Brightness")};
+        for (size_t i = 0; i < 3; ++i) {
+            c->amounts[i] = label("", 40);
+            c->sliders[i] = std::make_shared<SliderWidget>(c->hsv[i], 0.0f, i == 0 ? 360.0f : 100.0f, [c, i, codeOf, tried, show](float v) {
+                c->hsv[i] = v;
+                tried(codeOf(c->hsv));
+                show();
+            });
+            c->sliders[i]->setFlexGrow(1.0f);
+            c->sliders[i]->setAccessibilityLabel(names[i]);
+            auto row = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{label(names[i], 70), c->sliders[i], c->amounts[i]});
+            row->setGap(8.0f);
+            row->setCrossAxisAlignment(CrossAxisAlignment::Center);
+            card->addChild(row);
+        }
+        show();
+        const auto close = [c](bool chosen) {
+            c->chosen = chosen;
+            OverlayManager::instance().dismiss(c->window);
+        };
+        auto cancel = std::make_shared<ButtonWidget>(tr("Cancel"), [close] { close(false); });
+        auto ok = std::make_shared<ButtonWidget>(tr("OK"), [close] { close(true); });
+        cancel->setFontSize(textSize(TextRole::Body));
+        ok->setFontSize(textSize(TextRole::Body));
+        ok->setColor(ThemeRole::Accent);
+        auto buttons = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{cancel, ok});
+        buttons->setGap(8.0f);
+        buttons->setMainAxisAlignment(MainAxisAlignment::End);
+        card->addChild(buttons);
+        OverlaySpec spec;
+        spec.content = card;
+        spec.centered = true;
+        spec.modal = true;
+        spec.escapes = true;
+        spec.on_dismiss = [this, c, give] {
+            choosing_colour_ = false;
+            if (!c->chosen) give(c->was, false);
+            else if (c->now != c->was) give(c->now, true);
+        };
+        choosing_colour_ = true;
+        c->window = OverlayManager::instance().show(std::move(spec));
+        XApplication::requestFrame();
+    }
+    bool choosing_colour_ = false;
     // The file picked, all of it: "" or why not. On any thread.
     static std::string readChosen(const XFileDialog::Picked& p, web::ChosenFile& f) {
         constexpr off_t kMost = 30 << 20;                            // (what may be sent at once is 32 MB)
@@ -9946,6 +10107,7 @@ private:
                 }
         switch (web::controlKind(n)) {
             case web::ControlKind::File: chooseFile(node_->sharedPage(), n); break;   // (a page's own "Upload" button)
+            case web::ControlKind::Color: chooseColour(node_->sharedPage(), n); break;
             case web::ControlKind::Submit:
             case web::ControlKind::Image:
                 if (const web::Node* form = web::formOwner(n)) {
@@ -10546,6 +10708,7 @@ public:
             }
             node_->setCursor(shapeAt(x, y));
             if (page && !node_->openPopup()) {
+                if (slide_.node) slideTo(x);
                 web::Node* over = node_->nodeAt(x, y);
                 auto* from = const_cast<web::Node*>(page->forms.hovered);
                 if (over != from) {
@@ -10607,6 +10770,7 @@ public:
                     return true;
                 }
             }
+            if (!down) slideEnd();                    // (its `change` before the click, as in Chromium)
             if (!down) released_ = linkHere(x, y);   // (before the scripts: one may change the link, or take it away)
             if (!down && page && page->script) {
                 // Scripts hear the click first, and may cancel what it would do. It's at what
@@ -10665,6 +10829,11 @@ public:
                         selecting_text_ = on || clicks_ == 1;
                     }
                     focusHost(host);
+                    return true;
+                }
+                if (kind == web::ControlKind::Range && !web::isDisabled(control)) {
+                    holdControl(node_->sharedPage(), control);
+                    if (!middle) slideFrom(node_->sharedPage(), control, x);
                     return true;
                 }
                 blur();
@@ -10969,6 +11138,7 @@ private:
         // (Pressed in a frame: its letting go is the frame's too, wherever it is.)
         std::optional<RenderWebPage::FrameHit> hit = frameUnder(x, y);
         const int button = (event.modifiers_ >> 16) == 274 ? 1 : 0;
+        if (slide_.node && event.type_ == InputEventType::MouseMove) slideTo(x);
         // Text being selected, in a frame or the page: wherever the pointer goes.
         if (event.type_ == InputEventType::MouseMove && selecting_text_) node_->extendSelection(x, y);
         // A drag begun in a frame, now out of it: it's still the frame's.
@@ -10990,6 +11160,7 @@ private:
             std::shared_ptr<Page> child = frame_press_.page.lock();
             const FramePress press = std::move(frame_press_);
             frame_press_ = {};
+            slideEnd();
             if (!hit || hit->page != child) hit = node_->frameAt(press.iframe, x, y);
             web::Node* target = hit && hit->page == child ? hit->node : nullptr;
             bool go_on = true;
@@ -11068,7 +11239,10 @@ private:
             const web::Node* host = control ? nullptr : web::editingHost(hit->node);
             const bool on = host && (event.modifiers_ & 1) && child.forms.focused == host && node_->selectionHost() == host;
             if (control && web::isTypedInto(web::controlKind(control)) && !web::isDisabled(control)) focusField(control, child.forms.value(control).size());
-            else if (!host) blur();
+            else if (control && web::controlKind(control) == web::ControlKind::Range && !web::isDisabled(control)) {
+                holdControl(hit->page, control);
+                if (button == 0) slideFrom(hit->page, control, x);
+            } else if (!host) blur();
             frame_press_.control = control;
             // Its text, as the page's: a drag selects, two presses a word, three the paragraph.
             selecting_field_ = nullptr;
@@ -11644,6 +11818,7 @@ private:
                 submit(web::formOwner(control), control);
                 break;
             case web::ControlKind::File: browser_->chooseFile(inputShared(), control); break;
+            case web::ControlKind::Color: browser_->chooseColour(inputShared(), control); break;
             case web::ControlKind::Reset:
                 if (const web::Node* form = web::formOwner(control)) {
                     if (page->script) page->script->reset(const_cast<web::Node*>(form));
@@ -11781,6 +11956,58 @@ private:
         node_->reveal(page.get(), n);
     }
 
+    // The keyboard to a control that was pressed (no ring: it wasn't by a key).
+    void holdControl(const std::shared_ptr<Page>& page, const web::Node* n) {
+        if (!page || page->forms.focused == n) return;
+        auto* from = const_cast<web::Node*>(page->forms.focused);
+        keysFrom(n);
+        page->forms.moveTo(n);
+        node_->setRing(nullptr, nullptr);
+        if (page->script) page->script->focusMoved(from, const_cast<web::Node*>(n));
+        XApplication::requestFocus(shared_from_this());
+        if (auto* bus = XApplication::getBus())
+            bus->Call("com.freebsdx.IME", static_cast<uint32_t>(fbx::shared::IMEOpcode::Deactivate), {}, [](const fbx::shared::XBusMessage&) {});
+        changed();
+    }
+
+    // A slider held by the pointer: it goes where that is, and its page hears each step
+    // (`input`); let go, `change` if it's somewhere else than it was.
+    struct Slide {
+        std::weak_ptr<Page> page;
+        const web::Node* node = nullptr;
+        std::string was;
+    } slide_;
+    void slideFrom(const std::shared_ptr<Page>& page, const web::Node* n, float x) {
+        if (!page) return;
+        slide_ = {page, n, page->forms.value(n)};
+        slideTo(x);
+    }
+    void slideTo(float x) {
+        const std::shared_ptr<Page> page = slide_.page.lock();
+        const auto at = page ? node_->placeOf(page.get(), slide_.node) : std::nullopt;
+        if (!at || web::isDisabled(slide_.node)) return;
+        const float half = std::min(8.0f, at->first.w / 2), way = at->first.w - 2 * half;   // (its handle's middle, end to end)
+        setSlider(page.get(), slide_.node, web::sliderValue(slide_.node, way > 0 ? (x - at->first.x - half) / way : 0));
+    }
+    void slideEnd() {
+        const Slide s = std::exchange(slide_, {});
+        const std::shared_ptr<Page> page = s.page.lock();
+        if (!page || !s.node || !page->script || page->forms.value(s.node) == s.was) return;
+        page->script->change(const_cast<web::Node*>(s.node));
+        if (dirtied(page.get())) changed();
+    }
+    bool setSlider(Page* page, const web::Node* n, const std::string& value) {
+        if (page->forms.value(n) == value) return false;
+        page->forms.setValue(n, value);
+        if (page->script) {
+            page->script->input(const_cast<web::Node*>(n));
+            (void)dirtied(page);
+        }
+        if (page != node_->page()) node_->frameChanged();
+        changed();
+        return true;
+    }
+
     // A key on what has the ring: Enter and Space press it, the arrows go through a group of
     // radio buttons and open a list, Esc lets go of it. Else false: the keys scroll.
     bool keyOn(Page* page, const web::Node* n, const fbx::shared::InputMessage& event) {
@@ -11800,6 +12027,19 @@ private:
             if (const std::shared_ptr<Page> in = inputShared(); in.get() == page) focusStop(in, to);
             pressByKey(page, to, event.modifiers_);
             return true;
+        }
+        if (kind == web::ControlKind::Range) {   // the arrows a step, Page Up and Down more, Home and End to its ends
+            constexpr int kHome = 102, kEnd = 107, kPageUp = 104, kPageDown = 109;
+            const int steps = key == kUp || key == kRight ? 1 : key == kDown || key == kLeft ? -1 : key == kPageUp ? web::sliderPage(n) : key == kPageDown ? -web::sliderPage(n) : 0;
+            if (steps || key == kHome || key == kEnd) {
+                if (web::isDisabled(n)) return true;
+                const std::string to = steps ? web::sliderMoved(n, page->forms.value(n), steps) : web::sliderValue(n, key == kEnd ? 1.0f : 0.0f);
+                if (setSlider(page, n, to) && page->script) {
+                    page->script->change(const_cast<web::Node*>(n));
+                    if (dirtied(page)) changed();
+                }
+                return true;
+            }
         }
         if ((key == kUp || key == kDown) && kind == web::ControlKind::Select) {
             node_->openSelect(n, page);

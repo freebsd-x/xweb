@@ -916,7 +916,8 @@ Raster renderBoxPaint(const BoxPaint& box, float area_w, float area_h, uint32_t 
     switch (box.part) {
         case BoxPaint::Part::Checkbox:
         case BoxPaint::Part::Radio:
-        case BoxPaint::Part::SelectArrow: {
+        case BoxPaint::Part::SelectArrow:
+        case BoxPaint::Part::Slider: {
             // Chromium's light theme: #767676 outlines, #0075ff when on.
             const Color grey{0x76, 0x76, 0x76, 255}, blue{0x00, 0x75, 0xff, 255}, white{255, 255, 255, 255};
             const float x0 = box.ox, y0 = box.oy, w = box.w, h = box.h;
@@ -934,6 +935,23 @@ Raster renderBoxPaint(const BoxPaint& box, float area_w, float area_h, uint32_t 
             if (box.part == BoxPaint::Part::SelectArrow) {
                 strokeLine({{x0 + w * 0.3f, y0 + h * 0.4f}, {x0 + w * 0.5f, y0 + h * 0.6f}, {x0 + w * 0.7f, y0 + h * 0.4f}},
                            std::max(1.0f, w * 0.12f), box.colors[0]);
+                break;
+            }
+            if (box.part == BoxPaint::Part::Slider) {
+                // The handle's middle goes from half its width in to half its width before the end.
+                const float r = std::min({8.0f, h / 2, w / 2}), cx = x0 + r + (w - 2 * r) * box.at, cy = y0 + h / 2;
+                const Color on = box.off ? Color{0xcb, 0xcb, 0xcb, 255} : blue;
+                if (!box.checked) {
+                    const auto bar = [&](float from, float to, float half) {
+                        const float round = std::max(0.0f, std::min(half, (to - from) / 2)), e[4][2] = {{round, round}, {round, round}, {round, round}, {round, round}};
+                        return roundedRect(from, cy - half, to - from, 2 * half, e);
+                    };
+                    const float half = std::min(4.0f, h / 2);
+                    fillShape(bar(x0, x0 + w, half), Color{0xb2, 0xb2, 0xb2, 255});
+                    fillShape(bar(x0 + 1, x0 + w - 1, half - 1), Color{0xef, 0xef, 0xef, 255});
+                    fillShape(bar(x0, cx, half), on);
+                }
+                fillShape(ellipse(cx, cy, r, r, kx), on);
                 break;
             }
             if (box.part == BoxPaint::Part::Checkbox) {

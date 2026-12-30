@@ -25,6 +25,26 @@ const Node* byId(const Document& doc, const std::string& id) {
 
 }  // namespace
 
+TEST(Forms, ASliderGoesByItsSteps) {
+    const auto doc = parseHtml(R"H(<input type=range id=a><input type=range id=b min=-1 max=1 step=0.25><input type=range id=c max=0><input type=range id=d step=any max=1>)H");
+    const Node *a = byId(*doc, "a"), *b = byId(*doc, "b"), *c = byId(*doc, "c"), *d = byId(*doc, "d");
+    EXPECT_EQ(controlKind(a), ControlKind::Range);
+    EXPECT_EQ(sliderValue(a, 0.304f), "30");
+    EXPECT_EQ(sliderValue(a, -3), "0");
+    EXPECT_EQ(sliderValue(a, 3), "100");
+    EXPECT_FLOAT_EQ(sliderAt(a, "25"), 0.25f);
+    EXPECT_EQ(sliderMoved(a, "50", 1), "51");
+    EXPECT_EQ(sliderMoved(a, "100", 1), "100");
+    EXPECT_EQ(sliderPage(a), 10);
+    EXPECT_EQ(sliderValue(b, 0.6f), "0.25");
+    EXPECT_EQ(sliderMoved(b, "0.25", -2), "-0.25");
+    EXPECT_FLOAT_EQ(sliderAt(b, "0"), 0.5f);
+    EXPECT_EQ(sliderPage(b), 1);
+    EXPECT_FLOAT_EQ(sliderAt(c, "0"), 0.0f);
+    EXPECT_EQ(sliderValue(c, 0.5f), "0");
+    EXPECT_EQ(sliderMoved(d, "0.5", 1), "0.51");
+}
+
 TEST(Forms, UrlEncoding) {
     EXPECT_EQ(urlEncodeForm({{"q", "a b&c=d"}, {"x", "*-._~"}}), "q=a+b%26c%3Dd&x=*-._%7E");
     EXPECT_EQ(urlEncodeForm({{"k", "한"}}), "k=%ED%95%9C");

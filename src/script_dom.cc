@@ -4,6 +4,7 @@
 // stylesheets, DocumentFragment and <template>'s content.
 
 #include "script_impl.h"
+#include "style_check.h"
 #include "xweb/picture.h"
 #include "xweb/web_crypto.h"
 
@@ -1110,6 +1111,7 @@ void PageScript::Impl::installDom() {
         rt.put(css, PropertyKey(rt.sym_to_string_tag), str("CSS"), js::kConfigurable);
         method(css, u"supports", 1, [](Runtime& rt, const Value&, Args a) {
             std::string cond = js::utf8(rt.toStringValue(arg(a, 0)));
+            if (a.size() > 1 && !scriptMaySet(cond, js::utf8(rt.toStringValue(a[1])), false)) return Value::boolean(false);
             if (a.size() > 1) cond = "(" + cond + ": " + js::utf8(rt.toStringValue(a[1])) + ")";
             else if (cond.find('(') == std::string::npos) cond = "(" + cond + ")";
             return Value::boolean(css::supportsCondition(cond));
@@ -1663,7 +1665,13 @@ void PageScript::Impl::installDom() {
                     while (same < made_of.adopted.size() && same < n->adopted_css.size() && made_of.adopted[same] == n->adopted_css[same]) ++same;
                 const bool more_only = kept && same > 0 && same == made_of.adopted.size();
                 if (!more_only && same > 0) rules.assign(kept->elements.begin(), kept->elements.begin() + static_cast<ptrdiff_t>(same));
-                for (size_t i = same; i < n->adopted_css.size(); ++i) add(js::utf16(*n->adopted_css[i]));
+                // (And those after a rule put in or taken out.)
+                size_t after = 0;
+                if (kept && !more_only && !made_of.from_text && kept->elements.size() == made_of.adopted.size())
+                    while (after < made_of.adopted.size() - same && after < n->adopted_css.size() - same &&
+                           made_of.adopted[made_of.adopted.size() - 1 - after] == n->adopted_css[n->adopted_css.size() - 1 - after]) ++after;
+                for (size_t i = same; i < n->adopted_css.size() - after; ++i) add(js::utf16(*n->adopted_css[i]));
+                if (after) rules.insert(rules.end(), kept->elements.end() - static_cast<ptrdiff_t>(after), kept->elements.end());
                 made_of.from_text = false;
                 made_of.adopted.resize(same);
                 made_of.adopted.insert(made_of.adopted.end(), n->adopted_css.begin() + static_cast<ptrdiff_t>(same), n->adopted_css.end());
@@ -1703,6 +1711,7 @@ void PageScript::Impl::installDom() {
             }
             change(n->adopted_css);
             self->dirty = true;
+            (void)rulesOf(rt, t);   // (a list a script holds has the change)
             return;
         }
         std::vector<SheetText> texts;
@@ -1712,6 +1721,7 @@ void PageScript::Impl::installDom() {
         for (const SheetText& x : texts) all += (all.empty() ? "" : "\n") + *x;
         t.asObject()->primitive = Value::string(js::utf16(all));
         self->sheet_texts.erase(t.asObject());
+        (void)rulesOf(rt, t);
         resync();
     };
     method(sheet_proto, u"insertRule", 1, [changeRules](Runtime& rt, const Value& t, Args a) {

@@ -1900,6 +1900,33 @@ TEST(Script, FieldsHaveWhatTheirTypeCan) {
     EXPECT_EQ(sent->url, "https://example.org/go?r=50&c=%23000000&in=1");
 }
 
+TEST(Script, EveryLetterHasItsOtherCase) {
+    Page p(R"(<body><script>
+        console.log('čőşÿµіա'.toUpperCase(), 'ČŐŞŸІԱ'.toLowerCase(), 'straße ﬁ'.toUpperCase(), 'İ'.toLowerCase().length, 'ΟΔΟΣ ΣΑΣ Σ'.toLowerCase());
+        console.log('한글 漢字 \u{10428}'.toUpperCase() === '한글 漢字 \u{10400}', '\ud801x'.toUpperCase() === '\ud801X', 'aZ09'.toUpperCase(), 'aZ09'.toLowerCase());
+        </script>)");
+    EXPECT_EQ(p.console, "log:ČŐŞŸΜІԱ čőşÿіա STRASSE FI 3 οδος σας σ\nlog:true true AZ09 az09\n");
+}
+
+TEST(Script, AListOfRulesIsLive) {
+    Page p(R"(<style id=s>.a{top:0} .b{top:1px} .c{top:2px}</style><body><script>
+        const list = (r) => Array.from(r, (x) => x.selectorText).join();
+        const own = new CSSStyleSheet(); own.replaceSync('.x{top:0} .y{top:0}');
+        for (const s of [document.getElementById('s').sheet, own]) {
+            const r = s.cssRules, last = r[r.length - 1], said = [];
+            s.insertRule('.n{left:0}', 0); said.push(list(r));
+            s.deleteRule(1); said.push(list(r), r === s.cssRules);
+            console.log(...said, s === own || r[r.length - 1] === last);
+        }
+        const d = new DOMParser().parseFromString('<a/>', 'text/xml');
+        console.log(d.contentType, document.contentType, String(document), Object.prototype.toString.call(d));
+        console.log(CSS.supports('color', 'nope'), CSS.supports('color', 'red'), CSS.supports('width', '1px'), CSS.supports('display', 'grid'));
+        try { btoa('한'); } catch (e) { console.log(e.name); }
+        </script>)");
+    EXPECT_EQ(p.console, "log:.n,.a,.b,.c .n,.b,.c true true\nlog:.n,.x,.y .n,.y true true\n"
+                         "log:text/xml text/html [object HTMLDocument] [object Document]\nlog:false true true true\nlog:InvalidCharacterError\n");
+}
+
 TEST(Script, HandlersRunInTheOrderTheyreGiven) {
     Page p(R"(<body><a id=a onclick="log('attribute');"></a><b id=b></b><script>
         const said = []; window.log = (x) => { said.push(x); };

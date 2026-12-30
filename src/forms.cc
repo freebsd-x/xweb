@@ -137,7 +137,9 @@ ControlKind controlKind(const Node* n) {
     if (t == "submit") return ControlKind::Submit;
     if (t == "image") return ControlKind::Image;
     if (t == "reset") return ControlKind::Reset;
-    if (t == "button" || t == "range" || t == "color") return ControlKind::Button;
+    if (t == "button") return ControlKind::Button;
+    if (t == "range") return ControlKind::Range;
+    if (t == "color") return ControlKind::Color;
     if (t == "hidden") return ControlKind::Hidden;
     if (t == "file") return ControlKind::File;
     return ControlKind::Text;
@@ -492,6 +494,45 @@ std::string fieldValue(const Node* control, std::string v) {
     return v;
 }
 
+namespace {
+struct Ends { double lo, hi; };
+Ends endsOf(const Node* slider) {
+    const double lo = numberOf(slider->attr("min")).value_or(0);
+    return {lo, std::max(lo, numberOf(slider->attr("max")).value_or(100))};
+}
+std::string numberText(double n) {
+    char out[32];
+    std::snprintf(out, sizeof(out), "%.10g", n);
+    return out;
+}
+}  // namespace
+
+float sliderAt(const Node* slider, const std::string& value) {
+    const auto [lo, hi] = endsOf(slider);
+    return hi > lo ? static_cast<float>(std::clamp((numberOf(&value).value_or(lo) - lo) / (hi - lo), 0.0, 1.0)) : 0.0f;
+}
+
+std::string sliderValue(const Node* slider, float at) {
+    const auto [lo, hi] = endsOf(slider);
+    return fieldValue(slider, numberText(lo + (hi - lo) * std::clamp(at, 0.0f, 1.0f)));
+}
+
+std::string sliderMoved(const Node* slider, const std::string& value, int steps) {
+    const auto [lo, hi] = endsOf(slider);
+    const std::string* step = slider->attr("step");
+    const bool any = step && lower(*step) == "any";
+    const double given = any ? 0 : numberOf(step).value_or(1), by = any ? (hi - lo) / 100 : given > 0 ? given : 1;
+    return fieldValue(slider, numberText(std::clamp(numberOf(&value).value_or(lo) + by * steps, lo, hi)));
+}
+
+int sliderPage(const Node* slider) {
+    const auto [lo, hi] = endsOf(slider);
+    const std::string* step = slider->attr("step");
+    if (step && lower(*step) == "any") return 10;
+    const double given = numberOf(step).value_or(1), by = given > 0 ? given : 1;
+    return static_cast<int>(std::clamp((hi - lo) / 10 / by, 1.0, 1e6));
+}
+
 void FormState::copy(const Node* from, const Node* to) {
     const auto it = states_.find(from);
     if (it == states_.end() || !(from->isHtml("input") || from->isHtml("textarea"))) return;
@@ -782,12 +823,7 @@ std::optional<FormSubmission> submitForm(const Node* form, const Node* submitter
         const ControlKind k = controlKind(c);
         if (isDisabled(c)) continue;
         if ((k == ControlKind::Submit || k == ControlKind::Image) && c != submitter) continue;
-        // (A slider and a colour are pressed like buttons, but have a value to send.)
-        if (k == ControlKind::Reset || k == ControlKind::Button) {
-            const std::string type = c->isHtml("input") ? lower(attrOr(c, "type")) : std::string{};
-            if (const std::string name = attrOr(c, "name"); !name.empty() && (type == "range" || type == "color")) add(name, state.value(c));
-            continue;
-        }
+        if (k == ControlKind::Reset || k == ControlKind::Button) continue;
         if ((k == ControlKind::Checkbox || k == ControlKind::Radio) && !state.checked(c)) continue;
         const std::string name = attrOr(c, "name");
         if (k == ControlKind::Image) {

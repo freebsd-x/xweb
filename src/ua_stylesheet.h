@@ -88,6 +88,8 @@ input[type=radio] { margin: 3px 3px 0 5px; }
 input[type=submit], input[type=reset], input[type=button] { padding: 1px 6px; border: 2px outset gray; background-color: #efefef; color: black; box-sizing: border-box; text-align: center; }
 button { border: 2px outset gray; padding: 1px 6px; background-color: #efefef; color: black; box-sizing: border-box; text-align: center; }
 fieldset { margin-left: 2px; margin-right: 2px; padding: 0.35em 0.75em 0.625em; border: 2px groove gray; }
+input[type=range i] { border: none; padding: 0; margin: 2px; background-color: transparent; }
+input[type=color i] { border: 1px solid #767676; padding: 1px 2px; background-color: #efefef; box-sizing: border-box; }
 input[type=file i] { border: none; padding: 0; background-color: transparent; }
 input[type=hidden i] { display: none !important; }
 )css";
