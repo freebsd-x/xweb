@@ -1396,7 +1396,7 @@ const char* const kScriptPrelude = R"JS(
   for (const t of ['abort', 'blur', 'cancel', 'change', 'click', 'close', 'contextmenu', 'dblclick', 'drag', 'dragend', 'dragenter', 'dragleave',
                    'dragover', 'dragstart', 'drop', 'error', 'focus', 'input', 'invalid', 'keydown', 'keypress', 'keyup', 'load', 'mousedown',
                    'mouseenter', 'mouseleave', 'mousemove', 'mouseout', 'mouseover', 'mouseup', 'pointerdown', 'pointermove', 'pointerup',
-                   'reset', 'resize', 'scroll', 'scrollend', 'select', 'selectionchange', 'submit', 'toggle', 'wheel', 'beforeunload', 'hashchange', 'message', 'offline',
+                   'reset', 'resize', 'scroll', 'scrollend', 'select', 'selectionchange', 'selectstart', 'submit', 'toggle', 'wheel', 'beforeunload', 'hashchange', 'message', 'offline',
                    'online', 'pagehide', 'pageshow', 'popstate', 'storage', 'unload', 'unhandledrejection', 'animationend', 'transitionend'])
     if (!(('on' + t) in global)) global['on' + t] = null;
   // And an element's and the document's: which events there are is asked by them (Google Maps
@@ -1409,7 +1409,7 @@ const char* const kScriptPrelude = R"JS(
                        'keypress', 'keyup', 'load', 'loadeddata', 'loadedmetadata', 'loadstart', 'lostpointercapture', 'mousedown', 'mouseenter',
                        'mouseleave', 'mousemove', 'mouseout', 'mouseover', 'mouseup', 'pause', 'play', 'playing', 'pointercancel', 'pointerdown',
                        'pointerenter', 'pointerleave', 'pointermove', 'pointerout', 'pointerover', 'pointerup', 'progress', 'ratechange', 'reset',
-                       'resize', 'scroll', 'scrollend', 'seeked', 'seeking', 'select', 'selectionchange', 'submit', 'timeupdate', 'toggle', 'transitioncancel', 'transitionend',
+                       'resize', 'scroll', 'scrollend', 'seeked', 'seeking', 'select', 'selectionchange', 'selectstart', 'submit', 'timeupdate', 'toggle', 'transitioncancel', 'transitionend',
                        'transitionrun', 'transitionstart', 'volumechange', 'waiting', 'wheel'])
         if (!(('on' + t) in C.prototype)) Object.defineProperty(C.prototype, 'on' + t, { value: null, writable: true, configurable: true, enumerable: true });
 

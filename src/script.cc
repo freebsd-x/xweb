@@ -3121,6 +3121,10 @@ bool PageScript::auxClick(Node* target, float page_x, float page_y) {
     return go_on;
 }
 
+bool PageScript::selectionStarts(Node* target) {
+    return !target || !impl_->connected(target) || impl_->fire(target, u"selectstart", true, true);
+}
+
 bool PageScript::contextMenu(Node* target, float page_x, float page_y) {
     if (impl_->pointer.locked) target = impl_->pointer.locked;
     if (!target) return true;

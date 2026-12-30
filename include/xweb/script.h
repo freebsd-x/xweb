@@ -293,6 +293,8 @@ public:
     // (A click changes a checkbox or a radio button itself, and tells of it: its page hears of
     // the click with it changed.)
     bool click(Node* target, float page_x, float page_y);
+    // A press begins a selection on it: selectstart. False: the page won't have it.
+    bool selectionStarts(Node* target);
     // A right click: contextmenu (button 2). False: the page shows its own menu.
     bool contextMenu(Node* target, float page_x, float page_y);
     // The pointer moved over `target` from `from` (what it was over): mousemove, and

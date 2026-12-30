@@ -6725,6 +6725,14 @@ TEST(Script, TheLanguageThePersonReads) {
     }
 }
 
+TEST(Script, APageMayRefuseSelecting) {
+    Page p("<!DOCTYPE html><body><p id=a onselectstart='return false'>a</p><p id=b>b</p><script>document.onselectstart = (e) => console.log(e.type, e.target.id, e.cancelable, e.defaultPrevented);</script>");
+    EXPECT_FALSE(p.script->selectionStarts(p.byId("a")));
+    EXPECT_TRUE(p.script->selectionStarts(p.byId("b")));
+    EXPECT_TRUE(p.script->selectionStarts(nullptr));
+    EXPECT_EQ(p.console, "log:selectstart a true true\nlog:selectstart b true false\n");
+}
+
 TEST(Script, CookiesOneAtATime) {
     Page p(R"HTML(<!DOCTYPE html><body><form><button id=a type=button></button><button id=b></button><button id=c></button></form><script>
         (async () => {

@@ -3859,12 +3859,18 @@ public:
         std::string out;
         float last_right = 0, last_y = 0, last_h = 0;
         bool any = false;
+        const web::Node* last_block = nullptr;   // what the run before is a paragraph of
+        // (A paragraph or a heading has a blank line around it, as it does to look at.)
+        const auto apart = [](const web::Node* block) {
+            return block && std::ranges::any_of(std::initializer_list<const char*>{"p", "h1", "h2", "h3", "h4", "h5", "h6"}, [&](const char* t) { return block->isHtml(t); });
+        };
         for (size_t i = from.op; i <= to.op && i < layout_.ops.size(); ++i) {
             const web::PaintOp& op = layout_.ops[i];
             if (!inReach(i)) continue;
             const size_t b0 = i == from.op ? std::min(from.byte, op.text.size()) : 0;
             const size_t b1 = i == to.op ? std::min(to.byte, op.text.size()) : op.text.size();
             if (b1 <= b0 && !blankLine(op)) continue;
+            const web::Node* block = blockOf(op.node);
             if (any) {
                 const bool same_line = std::abs(op.y - last_y) < std::max(2.0f, std::min(op.h, last_h) / 2);
                 if (!same_line) {
@@ -3872,7 +3878,7 @@ public:
                     if (op.join == web::LineJoin::Hyphen && !out.empty() && out.back() == '-') out.pop_back();
                     if (op.join == web::LineJoin::None || op.join == web::LineJoin::Space) {
                         while (!out.empty() && out.back() == ' ') out.pop_back();
-                        out += op.join == web::LineJoin::Space ? ' ' : '\n';
+                        out += op.join == web::LineJoin::Space ? " " : block != last_block && (apart(block) || apart(last_block)) ? "\n\n" : "\n";
                     }
                 } else if (op.x - last_right > 2 && !out.empty() && out.back() != ' ' && op.text[b0] != ' ') {
                     out += ' ';
@@ -3880,6 +3886,7 @@ public:
             }
             out.append(op.text, b0, b1 - b0);
             any = true;
+            last_block = block;
             last_right = op.x + op.w;
             last_y = op.y;
             last_h = op.h;
@@ -11116,9 +11123,13 @@ public:
                 // The left button on text: a selection begins (a link's text is clicked, not
                 // selected); twice, the word; three times, the paragraph.
                 if (!middle) {
-                    const bool link = node_->linkAt(x, y) != nullptr;
-                    node_->beginSelection(x, y, link ? 0 : clicks_);
-                    selecting_text_ = !link && clicks_ == 1;
+                    bool none = node_->linkAt(x, y) != nullptr;
+                    if (!none && page && page->script) {   // (a page may say no: selectstart)
+                        none = !page->script->selectionStarts(node_->nodeAt(x, y));
+                        if (dirtied(page)) changed();
+                    }
+                    node_->beginSelection(x, y, none ? 0 : clicks_);
+                    selecting_text_ = !none && clicks_ == 1;
                 }
             } else if (control && control == pressed_control_) {
                 pressed_control_ = nullptr;
@@ -11522,14 +11533,21 @@ private:
             // Its text, as the page's: a drag selects, two presses a word, three the paragraph.
             selecting_field_ = nullptr;
             if (button == 0) countPress(x, y);
+            bool refused = false;   // (by the page: selectstart)
             if (host) {
                 frame_press_.link.clear();
                 if (button == 0 && on) node_->extendSelection(x, y);
                 else if (button == 0) node_->beginSelection(x, y, clicks_, hit->iframe, host);
                 focusHost(host);
-            } else if (!control) node_->beginSelection(x, y, button != 0 || !hit->link.empty() ? 0 : clicks_, hit->iframe);
+            } else if (!control) {
+                if (button == 0 && hit->link.empty() && child.script) {
+                    refused = !child.script->selectionStarts(hit->node);
+                    if (dirtied(&child)) node_->frameChanged();
+                }
+                node_->beginSelection(x, y, button != 0 || !hit->link.empty() || refused ? 0 : clicks_, hit->iframe);
+            }
             else if (web::isTypedInto(web::controlKind(control))) node_->clearSelection();
-            selecting_text_ = !control && button == 0 && (host || hit->link.empty()) && (on || clicks_ == 1);
+            selecting_text_ = !control && !refused && button == 0 && (host || hit->link.empty()) && (on || clicks_ == 1);
         }
         return true;
     }
