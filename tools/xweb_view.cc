@@ -3812,7 +3812,8 @@ public:
         return sel_anchor_ && sel_focus_ && !(*sel_anchor_ == *sel_focus_);
     }
     // What's selected, as text: a run that goes on where the last one stopped joined to
-    // it, one further along its line after a space, one on another line after a line end.
+    // it, one further along its line after a space, one on another line after a line end,
+    // unless that line only goes on from the one before.
     [[nodiscard]] std::string selectedText() {
         if (!hasSelection()) return {};
         const TextSpot from = std::min(*sel_anchor_, *sel_focus_), to = std::max(*sel_anchor_, *sel_focus_);
@@ -3828,8 +3829,12 @@ public:
             if (any) {
                 const bool same_line = std::abs(op.y - last_y) < std::max(2.0f, std::min(op.h, last_h) / 2);
                 if (!same_line) {
-                    while (!out.empty() && out.back() == ' ') out.pop_back();
-                    out += '\n';
+                    // (One that only ran out of room goes on: in a paragraph.)
+                    if (op.join == web::LineJoin::Hyphen && !out.empty() && out.back() == '-') out.pop_back();
+                    if (op.join == web::LineJoin::None || op.join == web::LineJoin::Space) {
+                        while (!out.empty() && out.back() == ' ') out.pop_back();
+                        out += op.join == web::LineJoin::Space ? ' ' : '\n';
+                    }
                 } else if (op.x - last_right > 2 && !out.empty() && out.back() != ' ' && op.text[b0] != ' ') {
                     out += ' ';
                 }
@@ -4406,8 +4411,8 @@ private:
     }
 
     // The matches in the page as laid out now: its text runs in the order they're drawn, as
-    // one text (a run that goes on where the last one stopped joined to it, others with a
-    // space between), so "free software" is found across "free <b>software</b>".
+    // one text (a run that goes on where the last one stopped joined to it, and one that goes on
+    // with a word broken at a line's end, others with a space between), so "free software" is found across "free <b>software</b>".
     void findAgain() {
         find_gen_ = layout_gen_;
         find_ops_ = layout_.ops.size();
@@ -4429,7 +4434,14 @@ private:
             if (op.kind == web::PaintKind::PinBegin) pins.push_back(op.pin);
             else if (op.kind == web::PaintKind::PinEnd) { if (!pins.empty()) pins.pop_back(); }
             if (op.kind != web::PaintKind::Text || op.text.empty()) continue;
-            const bool goes_on = !runs.empty() && std::abs(op.y - last_y) < 1 && std::abs(op.x - last_right) < 2;
+            // (Broken off in the middle of a word, it goes on there on the next line.)
+            const bool broken = !runs.empty() && op.y > last_y && (op.join == web::LineJoin::Inside || op.join == web::LineJoin::Hyphen);
+            const bool goes_on = broken || (!runs.empty() && std::abs(op.y - last_y) < 1 && std::abs(op.x - last_right) < 2);
+            if (broken && op.join == web::LineJoin::Hyphen && !all.empty() && all.back() == '-') {
+                all.pop_back();
+                byte.pop_back();
+                run.pop_back();
+            }
             if (!goes_on && !all.empty() && all.back() != ' ') {
                 all.push_back(' ');
                 byte.push_back(static_cast<uint32_t>(layout_.ops[runs.back().op].text.size()));

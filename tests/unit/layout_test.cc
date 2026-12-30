@@ -3506,6 +3506,42 @@ TEST(Inline, JustifiedLines) {
     EXPECT_FLOAT_EQ(0, at("g h"));     // (whole: not shared out)
 }
 
+// The lines of a text: how each is drawn, and how it goes on from the one before.
+static std::vector<std::pair<std::string, LineJoin>> linesOf(const char* html) {
+    std::vector<std::pair<std::string, LineJoin>> out;
+    float y = -1;
+    const auto r = layout(html);
+    for (const PaintOp& op : r.page.ops) {
+        if (op.kind != PaintKind::Text) continue;
+        if (out.empty() || op.y != y) out.emplace_back(op.text, op.join);
+        else out.back().first += op.text;
+        y = op.y;
+    }
+    return out;
+}
+using Lines = std::vector<std::pair<std::string, LineJoin>>;
+
+TEST(Inline, LinesSayHowTheyGoOn) {
+    // (5px a character, 10 a line.)
+    EXPECT_EQ((Lines{{"aaaa bbbb", LineJoin::None}, {"cccc", LineJoin::Space}, {"dd", LineJoin::None}}), linesOf("<div style='width:50px'>aaaa bbbb cccc<br>dd</div>"));
+    EXPECT_EQ((Lines{{"aaaaaaa-", LineJoin::None}, {"bbbbbbb", LineJoin::Inside}}), linesOf("<div style='width:50px'>aaaaaaa-bbbbbbb</div>"));
+    EXPECT_EQ((Lines{{"aaaa", LineJoin::None}, {"bbbb", LineJoin::None}}), linesOf("<div style='width:50px'><p>aaaa</p><p>bbbb</p></div>"));
+    EXPECT_EQ((Lines{{"aa bb", LineJoin::None}, {"cccccccc", LineJoin::Space}}), linesOf("<div style='width:50px;text-align:justify'>aa bb cccccccc</div>"));
+}
+
+// Soft hyphens and zero width spaces: not drawn, and a line may end there, with a hyphen or not.
+TEST(Inline, SoftHyphens) {
+    EXPECT_EQ((Lines{{"hyphenation", LineJoin::None}}), linesOf("<div style='width:100px'>hy&shy;phen&shy;ation</div>"));
+    EXPECT_EQ((Lines{{"hyphen-", LineJoin::None}, {"ation", LineJoin::Hyphen}}), linesOf("<div style='width:50px'>hy&shy;phen&shy;ation</div>"));
+    EXPECT_EQ((Lines{{"a hyphen-", LineJoin::None}, {"ation b", LineJoin::Hyphen}}), linesOf("<div style='width:50px'>a hy&shy;phen&shy;ation b</div>"));
+    EXPECT_EQ((Lines{{"abcdefg", LineJoin::None}, {"hyphen-", LineJoin::Space}, {"ation", LineJoin::Hyphen}}), linesOf("<div style='width:50px'>abcdefg hy&shy;phen&shy;ation</div>"));
+    EXPECT_EQ((Lines{{"hy-", LineJoin::None}, {"phen-", LineJoin::Hyphen}, {"ation", LineJoin::Hyphen}}), linesOf("<div style='width:5px'>hy&shy;phen&shy;ation</div>"));
+    EXPECT_EQ((Lines{{"hyphenation", LineJoin::None}}), linesOf("<div style='width:5px;white-space:nowrap'>hy&shy;phen&shy;ation</div>"));
+    EXPECT_EQ((Lines{{"ab", LineJoin::None}}), linesOf("<div style='width:50px'>&shy;a&shy;&shy;b&shy;</div>"));
+    EXPECT_EQ((Lines{{"aaaaaa", LineJoin::None}, {"bbbbbb", LineJoin::Inside}}), linesOf("<div style='width:50px'>aaaaaa&#8203;bbbbbb</div>"));
+    EXPECT_EQ((Lines{{"aaabbb", LineJoin::None}}), linesOf("<div style='width:50px'>aaa&#8203;bbb</div>"));
+}
+
 // user-select: none: its text says so, and what's in it, but for what says text.
 TEST(Inline, UnselectableText) {
     const auto r = layout("<p><span style='user-select:none'>one <b>two</b> <i style='user-select:text'>three</i></span> four</p>"

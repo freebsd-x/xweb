@@ -1,7 +1,7 @@
 #pragma once
 
 // Between a text node and how it's drawn: its spaces collapse, a line's last ones go, a soft
-// hyphen isn't seen, letters may be capitals (a..z only, see layout's transformed()), and an
+// hyphen or a zero width space isn't seen, letters may be capitals (a..z only, see layout's transformed()), and an
 // ellipsis or a hyphen is drawn that isn't in it.
 
 #include <cstddef>
@@ -17,6 +17,10 @@ template <typename F>
 void alignText(std::string_view data, const std::vector<std::string_view>& runs, F&& f) {
     const auto space = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f'; };
     const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c; };
+    // A character that's never drawn begins there: its bytes.
+    const auto unseen = [&](size_t at) -> size_t {
+        return data.substr(at, 2) == "\xC2\xAD" ? 2 : data.substr(at, 3) == "\xE2\x80\x8B" ? 3 : 0;
+    };
     size_t pos = 0;
     for (size_t r = 0; r < runs.size(); ++r) {
         const std::string_view run = runs[r];
@@ -26,10 +30,11 @@ void alignText(std::string_view data, const std::vector<std::string_view>& runs,
             size_t at = pos;
             bool found;
             if (space(run[j])) {
+                while (at < data.size() && unseen(at)) at += unseen(at);
                 found = at < data.size() && space(data[at]);
             } else {
-                while (at < data.size() && (space(data[at]) || data.substr(at, 2) == "\xC2\xAD") && data.substr(at, len) != run.substr(j, len))
-                    at += space(data[at]) ? 1 : 2;
+                while (at < data.size() && (space(data[at]) || unseen(at)) && data.substr(at, len) != run.substr(j, len))
+                    at += space(data[at]) ? 1 : unseen(at);
                 found = data.size() - at >= len && (len == 1 ? lower(data[at]) == lower(run[j]) : data.substr(at, len) == run.substr(j, len));
             }
             if (!f(r, j, found ? at : pos, found ? at + len : pos)) return;

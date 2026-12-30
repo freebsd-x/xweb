@@ -135,6 +135,14 @@ const Node* videoOfSource(std::string_view src);
 // page there (op.node is the iframe).
 inline constexpr const char* kFrameSource = "xweb:frame";
 
+// Why a line of text begins where it does: how it's put together again (copied, searched).
+enum class LineJoin : uint8_t {
+    None,     // a line of its own
+    Space,    // broken at a space, not drawn
+    Inside,   // broken between two characters
+    Hyphen,   // broken at a soft hyphen: the line before ends in a "-" that isn't in the text
+};
+
 struct PaintOp {
     PaintKind kind = PaintKind::Rect;
     float x = 0, y = 0, w = 0, h = 0;
@@ -146,6 +154,7 @@ struct PaintOp {
     std::string text;      // Text: the run. Image: its source.
     FontSpec font;
     bool unselectable = false;   // Text: user-select: none
+    LineJoin join = LineJoin::None;   // Text: how its line, begun by it, goes on from the one before
     bool tint = false;     // Image: only its alpha, in `color` (a mask over a background colour)
     std::shared_ptr<const Gradient> gradient;   // Gradient. Text: what fills it (background-clip: text)
     float gx = 0, gy = 0, gw = 0, gh = 0;       // Text with a gradient: the box the gradient's laid over

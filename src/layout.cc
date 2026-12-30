@@ -192,6 +192,7 @@ struct Box {
         float baseline = 0;             // its line's
         uint32_t line = 0;              // which line of the block
         const Node* space = nullptr;    // a space by itself, no word beside it: whose it is
+        LineJoin join = LineJoin::None;   // the first of a line: how that goes on from the one before
     };
     std::vector<Fragment> fragments;
 
@@ -4459,6 +4460,13 @@ private:
             has_line_space_ = true;
         }
 
+        // On to a next line of the same text.
+        void wrapLine(LineJoin join) {
+            has_line_space_ = false;
+            endLine(false, b_.style->justify && !b_.style->rtl);
+            next_join_ = join;
+        }
+
         void flushRun() {
             if (run_.empty()) return;
             float run_w = 0;
@@ -4473,8 +4481,7 @@ private:
             });
             // A box sized to fit exactly must not wrap on a rounding error.
             if (wrap_allowed && (!line_.empty() || line_has_content_) && x_ + space_w + run_w > line_right_ + kFitSlack) {
-                has_line_space_ = false;
-                endLine(false, b_.style->justify && !b_.style->rtl);
+                wrapLine(has_line_space_ ? LineJoin::Space : LineJoin::Inside);
             }
             // Nothing on the line yet and floats leave too little: go below them.
             if (wrap_allowed && line_.empty() && flow_.bfc) {
@@ -4505,6 +4512,7 @@ private:
             f.space = c.space;
             if (c.kind == Chunk::Atomic) {
                 f.atomic = c.atomic;
+                f.join = std::exchange(next_join_, LineJoin::None);
                 line_has_content_ = true;
                 line_.push_back(std::move(f));
             } else if (!c.text.empty()) {
@@ -4519,6 +4527,7 @@ private:
                     if (!line_.back().source) line_.back().source = c.source;
                 } else {
                     f.text = c.text;
+                    f.join = std::exchange(next_join_, LineJoin::None);
                     line_.push_back(std::move(f));
                 }
                 line_has_content_ = true;
@@ -4546,10 +4555,68 @@ private:
             after_space_ = false;
         }
 
+        static constexpr std::string_view kSoftHyphen = "\xC2\xAD", kZeroSpace = "\xE2\x80\x8B";
+        static std::string withoutSoftHyphens(std::string_view word) {
+            std::string out(word);
+            for (size_t at = 0; (at = out.find(kSoftHyphen, at)) != std::string::npos;) out.erase(at, kSoftHyphen.size());
+            return out;
+        }
+
+        // A word that may have soft hyphens: they aren't drawn, but where the line runs out as
+        // much of the word as fits stays on it, up to one of them, with a "-".
+        void addHyphenable(std::string_view word, const InlineItem& it) {
+            if (word.find(kSoftHyphen) == std::string_view::npos) return addWord(word, it);
+            std::string rest;             // of the word, without them
+            std::vector<size_t> places;   // where in that they were
+            for (size_t from = 0;;) {
+                const size_t to = word.find(kSoftHyphen, from);
+                rest += word.substr(from, to - from);
+                if (to == std::string_view::npos) break;
+                if (!rest.empty() && (places.empty() || places.back() != rest.size())) places.push_back(rest.size());
+                from = to + kSoftHyphen.size();
+            }
+            if (!places.empty() && places.back() == rest.size()) places.pop_back();
+            if (rest.empty()) return;
+            addSpaceIfPending();
+            const FontSpec font = fontOf(*it.style);
+            size_t from = 0, next = 0;    // what's on lines before, and the first place after it
+            while (next < places.size()) {
+                float before = x_ + (has_line_space_ ? line_space_.width : 0);
+                for (const Chunk& c : run_) before += c.width;
+                const auto fits = [&](const std::string& text) { return before + l_.text_.width(text, font) <= line_right_ + kFitSlack; };
+                if (fits(rest.substr(from))) break;
+                size_t upto = places.size();
+                while (upto > next && !fits(rest.substr(from, places[upto - 1] - from) + "-")) --upto;
+                if (upto == next) {
+                    if (!line_.empty() || line_has_content_) {
+                        wrapLine(has_line_space_ ? LineJoin::Space : LineJoin::Inside);
+                        continue;
+                    }
+                    ++upto;   // (a line to itself, too narrow all the same)
+                }
+                addWord(rest.substr(from, places[upto - 1] - from) + "-", it);
+                flushRun();
+                wrapLine(LineJoin::Hyphen);
+                from = places[upto - 1];
+                next = upto;
+            }
+            addWord(std::string_view(rest).substr(from), it);
+        }
+
         // Splits a word at the opportunities inside it: after a hyphen, around CJK.
         void addBreakableWord(std::string_view word, const InlineItem& it, bool wrap) {
+            if (word.find(kZeroSpace) != std::string_view::npos) {
+                // Zero width spaces: not drawn, and a line may end at each.
+                for (size_t from = 0;;) {
+                    const size_t to = word.find(kZeroSpace, from);
+                    addBreakableWord(word.substr(from, to - from), it, wrap);
+                    if (to == std::string_view::npos) return;
+                    if (wrap) flushRun();
+                    from = to + kZeroSpace.size();
+                }
+            }
             if (!wrap) {
-                addWord(word, it);
+                addWord(word.find(kSoftHyphen) == std::string_view::npos ? word : std::string_view(withoutSoftHyphens(word)), it);
                 return;
             }
             // word-break: keep-all, no breaks between CJK characters (Korean words stay
@@ -4596,14 +4663,14 @@ private:
                 // onto the next line).
                 const bool after_ellipsis = prev == 0x2026 || prev == 0x2025 || prev == 0x22EF;
                 if ((cjkChar(prev) || cjkChar(cp) || hyphen || after_ellipsis) && !noBreakBefore(cp) && !noBreakAfter(prev)) {
-                    addWord(word.substr(start, i - start), it);
+                    addHyphenable(word.substr(start, i - start), it);
                     flushRun();
                     start = i;
                 }
                 prev = cp;
                 i += next_len;
             }
-            if (start < word.size()) addWord(word.substr(start), it);
+            if (start < word.size()) addHyphenable(word.substr(start), it);
         }
 
         void addText(const InlineItem& it) {
@@ -4704,6 +4771,7 @@ private:
                     piece.x = f.x + at;
                     piece.w = end - at + (space == std::string::npos ? 0 : each);   // (an underline goes on under the gap)
                     if (space != std::string::npos) f.x += each, moved += each;
+                    if (from > 0) piece.join = LineJoin::None;
                     out.push_back(std::move(piece));
                     at = end;
                     from = to;
@@ -4856,6 +4924,7 @@ private:
             y_ = clampCoord(y_ + above + below);
             line_has_content_ = false;
             after_space_ = true;
+            next_join_ = LineJoin::None;
             for (Box* k : deferred_floats_) l_.placeFloat(*k, flow_, b_.width, y_);
             deferred_floats_.clear();
             beginLine();
@@ -4877,6 +4946,7 @@ private:
         bool after_space_ = true;
         bool line_has_content_ = false;
         bool prev_was_word_ = false;
+        LineJoin next_join_ = LineJoin::None;   // for the first of the line now begun
         const ComputedStyle* space_style_ = nullptr;
         const Node* space_source_ = nullptr;
         Color space_background_{0, 0, 0, 0};
@@ -6064,6 +6134,7 @@ private:
                 } else {
                     addText(fx, fy, f.text, s, opacity, f.source ? f.source : f.space);
                 }
+                out_->ops.back().join = f.join;
             }
             const float thickness = s.line_thickness >= 0 ? std::max(1.0f, s.line_thickness) : std::max(1.0f, s.font_size / 14.0f);
             const Color line = faded(s.line_color_set ? s.line_color : s.color, opacity);   // (transparent: links till they're pointed at)

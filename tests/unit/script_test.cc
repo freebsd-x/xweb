@@ -649,6 +649,10 @@ TEST(Interfaces, WhereDrawnTextIsInItsNode) {
     EXPECT_EQ(placeInRuns(data, runs, 12, false), (Spot{1, 0}));
     EXPECT_EQ(placeInRuns(data, runs, data.size(), true), (Spot{3, 3}));
     EXPECT_EQ(placeInRuns(data, {}, 3, false), (Spot{0, 0}));
+    // Zero width spaces and soft hyphens before a space.
+    const std::string unseen = "a\xE2\x80\x8B b\xC2\xAD c";
+    EXPECT_EQ(placeInData(unseen, {"a b c"}, 0, 2), 5u);
+    EXPECT_EQ(placeInData(unseen, {"a b c"}, 0, 4), 9u);
 }
 
 TEST(Interfaces, TextSelectedOnThePage) {
