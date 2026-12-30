@@ -9,7 +9,9 @@
 #include <random>
 #include <string>
 
+#include <sys/capsicum.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "xweb/js.h"
 
@@ -28,6 +30,17 @@ std::string run(const std::string& src) {
 }
 
 }  // namespace
+
+// (In a process of its own, where nothing has asked for a letter's other case before.)
+TEST(JsDeathTest, LettersHaveTheirCasesInTheSandbox) {
+    testing::FLAGS_gtest_death_test_style = "threadsafe";
+    EXPECT_EXIT(
+        {
+            if (cap_enter() != 0) _exit(2);
+            _exit(run("'\\u00e9\\u03b1\\u0436'.toUpperCase() === '\\u00c9\\u0391\\u0416' && '\\u00c9'.toLowerCase() === '\\u00e9'") == "true" ? 0 : 1);
+        },
+        testing::ExitedWithCode(0), "");
+}
 
 TEST(Js, Arithmetic) {
     EXPECT_EQ(run("1 + 2 * 3"), "7");

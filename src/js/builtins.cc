@@ -695,8 +695,10 @@ void sortValues(Runtime& rt, std::vector<Value>& items, const Value& cmp) {
 
 // Every letter's other case, by the system's own table; the few that become more than one
 // letter, and a word's last sigma, by hand (as Unicode's SpecialCasing has them).
+// (The table is a file: opened as the program starts, since the Browser can't open one once
+// it's in its sandbox.)
+const locale_t kAll = newlocale(LC_CTYPE_MASK, "C.UTF-8", nullptr);
 std::u16string toCase(const std::u16string& s, bool upper) {
-    static const locale_t kAll = newlocale(LC_CTYPE_MASK, "C.UTF-8", nullptr);
     const auto caseless = [](char16_t c) { return (c >= 0x2E80 && c < 0xA640) || (c >= 0xAC00 && c < 0xD800); };   // (Hangul, Han, kana)
     std::u16string out = s;
     for (size_t i = 0; i < out.size(); ++i) {
