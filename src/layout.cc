@@ -653,6 +653,7 @@ private:
         s.white_space = parent.white_space;
         s.list_style = parent.list_style;
         s.list_inside = parent.list_inside;
+        s.list_image = parent.list_image;
         s.unselectable = parent.unselectable;
         s.hidden = parent.hidden;
         s.underline = parent.underline;
@@ -779,25 +780,35 @@ private:
         return out;
     }
 
+    // An <img> of our own.
+    std::unique_ptr<Box> pictureBox(const std::string& src, const ComputedStyle* style) {
+        Node& img = syntheticNodes().emplace_back();
+        img.type = NodeType::Element;
+        img.ns = Namespace::Html;
+        img.name = "img";
+        img.attrs.push_back({"src", src});
+        auto pic = std::make_unique<Box>();
+        pic->kind = BoxKind::Replaced;
+        pic->node = &img;
+        pic->style = style;
+        pic->synthetic = true;
+        return pic;
+    }
+    // list-style-image: how big it is, if this has one and it's here (its symbol's shown till then).
+    std::optional<std::pair<float, float>> listPicture(const ComputedStyle& style) {
+        if (style.display != Display::ListItem || !style.list_image || !images_ || syntheticNodes().size() >= 10000) return std::nullopt;
+        const auto size = images_->imageSize(*style.list_image);
+        return size && size->first > 0 && size->second > 0 ? size : std::nullopt;
+    }
+
     std::unique_ptr<Box> pseudoBox(const ComputedStyle& style) {
         if (style.counter_reset || style.counter_set || style.counter_increment) applyCounters(style);
         auto box = std::make_unique<Box>();
         box->style = &style;
         box->kind = kindFor(style.display);
         // content: url(icon.svg): a picture, as an <img> of its own would be.
-        if (!style.content_image.empty() && syntheticNodes().size() < 10000) {
-            Node& img = syntheticNodes().emplace_back();
-            img.type = NodeType::Element;
-            img.ns = Namespace::Html;
-            img.name = "img";
-            img.attrs.push_back({"src", style.content_image});
-            auto pic = std::make_unique<Box>();
-            pic->kind = BoxKind::Replaced;
-            pic->node = &img;
-            pic->style = anonymousStyle(style, Display::Inline);
-            pic->synthetic = true;
-            box->kids.push_back(std::move(pic));
-        }
+        if (!style.content_image.empty() && syntheticNodes().size() < 10000)
+            box->kids.push_back(pictureBox(style.content_image, anonymousStyle(style, Display::Inline)));
         std::string text = style.content_parts ? contentText(style) : style.content;
         if (!text.empty()) {
             auto t = std::make_unique<Box>();
@@ -846,6 +857,10 @@ private:
             marker->letter_spacing = std::max(0.0f, style.font_size * 1.0594f - text_.width(t->text, fontOf(*marker)));
             t->style = marker;
             box.kids.push_back(std::move(t));
+        } else if (style.list_inside && !(own_marker && own_marker->has_content) && listPicture(style)) {
+            auto* space = const_cast<ComputedStyle*>(anonymousStyle(style, Display::Inline));
+            space->margin[Right].px = 7;
+            box.kids.push_back(pictureBox(*style.list_image, space));
         } else if (style.display == Display::ListItem && style.list_inside && ((own_marker && own_marker->has_content) || style.list_style != ListStyle::None)) {
             // list-style-position: inside: on its first line, before the text. A symbol is a
             // space here as wide as it is with its margins, and drawn there by paintMarker.
@@ -6123,8 +6138,11 @@ private:
         // style's have) and colour and font (jquery.com's grey "●").
         const ComputedStyle* ms = b.node ? styles_.markerOf(b.node) : nullptr;
         const bool own = ms && ms->has_content;
+        const auto shown = own ? std::nullopt : listPicture(s);
+        if (!own && !shown && s.list_image && images_ && !images_->imageSize(*s.list_image)) wantImage(*s.list_image, cx, cy);
+        if (shown && s.list_inside) return;   // (a box of its own)
         const std::string marker = own ? ms->content : markerText(s.list_style, b.list_number);
-        if (marker.empty()) return;
+        if (marker.empty() && !shown) return;
         if (s.list_inside && (own || !isSymbol(s.list_style))) return;   // (as text)
         const ComputedStyle& ts = ms ? *ms : s;
         const FontSpec font = fontOf(s), mfont = fontOf(ts);
@@ -6151,6 +6169,19 @@ private:
         // the item's padding or border).
         const float edge = cx - b.border[Left] - b.padding[Left];
         const ListStyle ls = s.list_style;
+        if (shown) {   // on the baseline, 7px off, as Blink has it
+            PaintOp op;
+            op.kind = PaintKind::Image;
+            op.text = *s.list_image;
+            op.x = edge - shown->first - 7;
+            op.y = baseline - shown->second;
+            op.w = shown->first;
+            op.h = shown->second;
+            op.color = fadedRaw(Color{255, 255, 255, 255}, opacity);
+            op.filter = pictureFilters(s);
+            out_->ops.push_back(std::move(op));
+            return;
+        }
         if (!own && (ls == ListStyle::Disc || ls == ListStyle::Circle || ls == ListStyle::Square)) {
             // Drawn, as Blink does (ListMarker::RelativeSymbolMarkerRect and its margins):
             // a shape a third of the ascent across, the glyph • was half its size.
@@ -7276,6 +7307,7 @@ uint64_t Layouter::printOf(const Node* el, NodeMap<uint64_t>& prints, const Layo
         };
         for (const ComputedStyle* p : {before, after})
             if (p && !p->content_image.empty()) picture(p->content_image);
+        if (st && st->list_image && st->display == Display::ListItem) picture(*st->list_image);
         if (whole || n->ns != Namespace::Html || madeByAttributes(n->name)) {
             for (const Attribute& a : n->attrs) {
                 h = mix(h, std::hash<std::string>{}(a.name));

@@ -5488,7 +5488,8 @@ private:
         else if (p == "-webkit-line-clamp" || p == "line-clamp") to.line_clamp = from.line_clamp;
         else if (p == "-webkit-box-orient" || p == "box-orient") to.box_orient_vertical = from.box_orient_vertical;
         else if (p == "list-style-type") to.list_style = from.list_style;
-        else if (p == "list-style") to.list_style = from.list_style, to.list_inside = from.list_inside;
+        else if (p == "list-style") to.list_style = from.list_style, to.list_inside = from.list_inside, to.list_image = from.list_image;
+        else if (p == "list-style-image") to.list_image = from.list_image;
         else if (p == "list-style-position") to.list_inside = from.list_inside;
         else if (p == "text-indent") to.text_indent = from.text_indent;
         else if (p == "text-wrap" || p == "text-wrap-style") to.balance = from.balance;
@@ -7009,6 +7010,17 @@ private:
             if (kw == "inside" || kw == "outside") s.list_inside = kw == "inside";
             return;
         }
+        if (p == "list-style-image" || p == "list-style") {
+            if (!v.empty()) s.list_image.reset();
+            for (size_t start : valueStarts(v)) {
+                std::string src;
+                if (v[start].type == TokenType::Url) src = v[start].text;
+                else if (v[start].type == TokenType::Function && lower(v[start].text) == "url" && start + 1 < v.size() && v[start + 1].type == TokenType::String) src = v[start + 1].text;
+                if (!src.empty()) s.list_image = std::make_shared<const std::string>(std::move(src));
+            }
+            if (p == "list-style-image") return;
+            if (!v.empty()) s.list_style = ListStyle::Disc;   // (what the shorthand doesn't say is as at first)
+        }
         if (p == "list-style-type" || p == "list-style") {
             if (p == "list-style") s.list_inside = std::ranges::any_of(v, [](const Token& t) { return t.type == TokenType::Ident && lower(t.text) == "inside"; });
             for (size_t start : valueStarts(v)) {
@@ -7053,6 +7065,7 @@ private:
         s.white_space = parent.white_space;
         s.list_style = parent.list_style;
         s.list_inside = parent.list_inside;
+        s.list_image = parent.list_image;
         s.unselectable = parent.unselectable;
         s.text_indent = parent.text_indent;
         s.letter_spacing = parent.letter_spacing;

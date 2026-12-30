@@ -368,6 +368,7 @@ struct ComputedStyle {
     WhiteSpace white_space = WhiteSpace::Normal;
     ListStyle list_style = ListStyle::Disc;
     bool list_inside = false;    // list-style-position
+    std::shared_ptr<const std::string> list_image;   // list-style-image: its picture, instead of the symbol once it's here
     bool unselectable = false;   // user-select: none (it, and what's in it that doesn't say otherwise)
     Length text_indent;
     float letter_spacing = 0;

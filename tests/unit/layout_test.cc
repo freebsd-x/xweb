@@ -3521,3 +3521,26 @@ TEST(Inline, UnselectableText) {
     }
     EXPECT_EQ(5, seen);
 }
+
+// list-style-image: the picture where the symbol was, or inside as a picture of the line's;
+// one that isn't here leaves the symbol; the shorthand without a type is a disc's again.
+TEST(Lists, PicturesForSymbols) {
+    const auto r = layout("<style>body{margin:0}ul{margin:0;padding:0 0 0 40px}</style>"
+                          "<ul style='list-style-image:url(tile.png)'><li>a</li></ul>"
+                          "<ul style='list-style:none inside url(tile.png)'><li><b>b</b></li></ul>"
+                          "<ul style='list-style:url(gone.png)'><li>c</li></ul>"
+                          "<ul style='list-style:none'><li style='list-style:outside'>d</li></ul>");
+    std::vector<const PaintOp*> pictures, dots;
+    float b = -1;
+    for (const PaintOp& op : r.page.ops) {
+        if (op.kind == PaintKind::Image) pictures.push_back(&op);
+        if (op.kind == PaintKind::Rect && op.radius > 0) dots.push_back(&op);
+        if (op.kind == PaintKind::Text && op.text == "b") b = op.x;
+    }
+    ASSERT_EQ(2u, pictures.size());
+    EXPECT_FLOAT_EQ(40 - 10 - 7, pictures[0]->x);
+    EXPECT_FLOAT_EQ(40, pictures[1]->x);
+    EXPECT_FLOAT_EQ(40 + 10 + 7, b);
+    EXPECT_EQ(2u, dots.size());
+    EXPECT_NE(std::ranges::find(r.page.images_wanted, "gone.png"), r.page.images_wanted.end());
+}
