@@ -4634,9 +4634,10 @@ private:
                     sp.text = c == '\t' ? std::string("    ") : std::string(" ");
                     sp.width = l_.text_.width(" ", fontOf(*it.style));
                     if (c == '\t') {
-                        // To the next stop, so many spaces (of the block's) or px apart, from
-                        // the block's edge; the one after if that's hardly any way.
-                        const float space = l_.text_.width(" ", fontOf(*b_.style)), stop = b_.style->tab_px ? b_.style->tab_size : b_.style->tab_size * space;
+                        // To the next stop, so many spaces or px apart (its own: a <pre>'s
+                        // <code> may say), from the block's edge; the one after if that's
+                        // hardly any way.
+                        const float space = sp.width, stop = it.style->tab_px ? it.style->tab_size : it.style->tab_size * space;
                         const float gone = x_ + (has_line_space_ ? line_space_.width : 0);
                         sp.width = stop > 0 ? stop - std::fmod(std::max(0.0f, gone), stop) : 0;
                         if (stop > 0 && sp.width < space / 2) sp.width += stop;

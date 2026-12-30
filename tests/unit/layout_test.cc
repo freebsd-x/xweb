@@ -3428,7 +3428,7 @@ TEST(Keep, AVideosFirstFrame) {
 TEST(Inline, TabsGoToTheNextStop) {
     const auto r = layout("<style>pre{margin:0}</style><pre>a\t<b id=a>x</b>\nabc\t<b id=b>x</b>\n12345678\t<b id=c>x</b></pre>"
                           "<pre style='tab-size:4'>a\t<b id=d>x</b></pre><pre style='tab-size:30px'>a\t<b id=e>x</b></pre>"
-                          "<pre id=p>        <b id=space>x</b></pre>");
+                          "<pre id=p>        <b id=space>x</b></pre><pre><code style='tab-size:4'>a\t<b id=f>x</b></code></pre>");
     const float eight = r.box("space").x;
     EXPECT_GT(eight, 0);
     EXPECT_FLOAT_EQ(eight, r.box("a").x);
@@ -3436,6 +3436,7 @@ TEST(Inline, TabsGoToTheNextStop) {
     EXPECT_FLOAT_EQ(eight * 2, r.box("c").x);
     EXPECT_FLOAT_EQ(eight / 2, r.box("d").x);
     EXPECT_FLOAT_EQ(30, r.box("e").x);
+    EXPECT_FLOAT_EQ(eight / 2, r.box("f").x);
 }
 
 // An underline has a colour, a thickness and a distance of its own: none is seen of a
