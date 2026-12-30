@@ -4364,12 +4364,69 @@ const char* const kScriptPrelude = R"JS(
         } catch (x) {}
       }
       for (const p of openAuto())
-        if (!p.contains(e.target) && p !== target && !(b && document.getElementById(b.getAttribute('popovertarget')) === p)) p.hidePopover();
+        if (!p.contains(e.target) && p !== target && p !== commanded(e) && !(b && document.getElementById(b.getAttribute('popovertarget')) === p)) p.hidePopover();
+      // closedby=any: a press outside the topmost dialog asks it to go. (On what's behind a
+      // modal one, the press is the dialog's own, beside its box.)
+      const top = was && Array.from(document.querySelectorAll('dialog[open]')).pop();
+      if (top && top === was && !e.defaultPrevented && top.closedBy === 'any' && e.detail > 0) {
+        const at = top.getBoundingClientRect();
+        const beside = e.clientX < at.left || e.clientX >= at.right || e.clientY < at.top || e.clientY >= at.bottom;
+        if (e.target === top ? beside : !top.contains(e.target)) top.requestClose();
+      }
+    });
+    // A button with commandfor: what it's for hears `command`, and unless that's called off
+    // does it (a dialog's or popover's own; one of the page's, --its-name, is only told).
+    const commanded = e => {
+      let b = e.target;
+      while (b && b.nodeType === 1 && b.localName !== 'button') b = b.parentNode;
+      const id = b && b.nodeType === 1 && !b.disabled && b.getAttribute('commandfor');
+      return (id && b.getRootNode().getElementById?.(id)) || null;
+    };
+    global.CommandEvent = class CommandEvent extends Event {
+      #source; #command;
+      constructor(type, init = {}) { super(type, init); this.#source = init.source ?? null; this.#command = String(init.command ?? ''); }
+      get source() { return this.#source; }
+      get command() { return this.#command; }
+      get [Symbol.toStringTag]() { return 'CommandEvent'; }
+    };
+    // (Pages bring their own stand-in where a button hasn't these, and it'd be done twice.)
+    if (typeof HTMLButtonElement === 'function') Object.defineProperties(HTMLButtonElement.prototype, {
+      commandForElement: {
+        get() { const id = this.getAttribute('commandfor'); return id ? this.getRootNode().getElementById?.(id) ?? null : null; },
+        set(v) { if (!v) { this.removeAttribute('commandfor'); return; } if (!v.id) v.id = 'command-' + Math.random().toString(36).slice(2); this.setAttribute('commandfor', v.id); },
+        enumerable: true, configurable: true },
+      command: {
+        get() { const v = this.getAttribute('command') || '', k = v.toLowerCase(); return v.startsWith('--') || ['show-modal', 'close', 'request-close', 'show-popover', 'hide-popover', 'toggle-popover'].includes(k) ? (v.startsWith('--') ? v : k) : ''; },
+        set(v) { this.setAttribute('command', String(v)); },
+        enumerable: true, configurable: true },
+    });
+    let was = null;   // the topmost dialog as the press began: one it opened stays
+    document.addEventListener('click', () => { was = Array.from(document.querySelectorAll('dialog[open]')).pop() || null; }, true);
+    document.addEventListener('click', e => {
+      const target = !e.defaultPrevented && commanded(e);
+      if (!target) return;
+      let b = e.target;
+      while (b.localName !== 'button') b = b.parentNode;
+      const said = b.getAttribute('command') || '', known = said.toLowerCase();
+      const does = {
+        'show-modal': () => target.localName === 'dialog' && !target.open && target.showModal(),
+        'close': () => target.localName === 'dialog' && target.open && target.close(b.getAttribute('value') ?? undefined),
+        'request-close': () => target.localName === 'dialog' && target.open && target.requestClose(b.getAttribute('value') ?? undefined),
+        'show-popover': () => target.hasAttribute('popover') && !target.matches(':popover-open') && target.showPopover(),
+        'hide-popover': () => target.hasAttribute('popover') && target.matches(':popover-open') && target.hidePopover(),
+        'toggle-popover': () => target.hasAttribute('popover') && target.togglePopover(),
+      };
+      const own = Object.hasOwn(does, known);
+      if (!own && !said.startsWith('--')) return;
+      const told = new CommandEvent('command', { cancelable: true, source: b, command: own ? known : said });
+      if (target.dispatchEvent(told) && own) try { does[known](); } catch (x) {}
     });
     document.addEventListener('keydown', e => {
-      if (e.key === 'Escape' && !e.defaultPrevented) for (const p of openAuto()) p.hidePopover();
+      const menus = e.key === 'Escape' && !e.defaultPrevented ? openAuto() : [];
+      for (const p of menus) p.hidePopover();
       // Escape asks the topmost modal dialog to go: a cancel it may call off, then close.
-      if (e.key === 'Escape' && !e.defaultPrevented) {
+      // (A menu over it goes first, by a press of its own.)
+      if (e.key === 'Escape' && !e.defaultPrevented && !menus.length) {
         const modal = Array.from(document.querySelectorAll('dialog:modal')).pop();
         if (modal && modal.closedBy !== 'none') modal.requestClose();
       }

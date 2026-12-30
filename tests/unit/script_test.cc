@@ -256,6 +256,37 @@ TEST(Script, ADialogsOwnButtonsCloseIt) {
     Page::more = nullptr;
 }
 
+TEST(Script, ButtonsOpenAndCloseBoxesByThemselves) {
+    Page p(R"HTML(<!DOCTYPE html><body><p id=out>x</p>
+        <button id=open commandfor=d command=show-modal><i id=in>open</i></button><button id=own commandfor=d command=--shake>own</button>
+        <button id=odd commandfor=d command=explode>odd</button>
+        <dialog id=d closedby=any><button id=shut commandfor=d command=close value=bye>shut</button><b id=menu onclick="m.showPopover()">more</b><div id=m popover>menu</div></dialog><script>
+        const d = document.getElementById('d'), m = document.getElementById('m');
+        d.addEventListener('command', (e) => console.log(e.command, e.source.id, e instanceof CommandEvent));
+        d.addEventListener('close', () => console.log('closed', d.returnValue));
+        console.log('commandForElement' in HTMLButtonElement.prototype, document.getElementById('open').commandForElement === d, document.getElementById('odd').command === '');
+        </script>)HTML");
+    const auto open = [&] { return p.byId("d")->attr("open") != nullptr; };
+    const auto settle = [&] { for (int i = 0; i < 3; ++i) p.script->tick(); };
+    p.script->click(p.byId("in"), 1, 1);
+    EXPECT_TRUE(open());                                  // (and the press that opened it didn't close it)
+    p.script->click(p.byId("shut"), 1, 1);
+    settle();
+    EXPECT_FALSE(open());
+    p.script->click(p.byId("own"), 1, 1);
+    p.script->click(p.byId("odd"), 1, 1);
+    EXPECT_EQ(p.console, "log:true true true\nlog:show-modal open true\nlog:close shut true\nlog:closed bye\nlog:--shake own true\n");
+    // Escape: the menu over it, then it.
+    p.script->click(p.byId("open"), 1, 1);
+    p.script->click(p.byId("menu"), 1, 1);
+    EXPECT_TRUE(p.byId("m")->popover_open);
+    p.script->key(nullptr, true, "Escape", 27, 0, 1);
+    EXPECT_FALSE(p.byId("m")->popover_open);
+    EXPECT_TRUE(open());
+    p.script->key(nullptr, true, "Escape", 27, 0, 1);
+    EXPECT_FALSE(open());
+}
+
 TEST(Script, AScrolledBoxTellsOnceItRests) {
     Page p(R"HTML(<!DOCTYPE html><body onscrollend="console.log('body', 'onscrollend' in window)"><div id=scrolls style="overflow:auto"></div><script>
         const b = document.getElementById('scrolls'); let n = 0, m = 0;
