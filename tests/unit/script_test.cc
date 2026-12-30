@@ -1900,6 +1900,33 @@ TEST(Script, FieldsHaveWhatTheirTypeCan) {
     EXPECT_EQ(sent->url, "https://example.org/go?r=50&c=%23000000&in=1");
 }
 
+TEST(Script, HandlersRunInTheOrderTheyreGiven) {
+    Page p(R"(<body><a id=a onclick="log('attribute');"></a><b id=b></b><script>
+        const said = []; window.log = (x) => { said.push(x); };
+        const a = document.getElementById('a'), b = document.getElementById('b');
+        a.addEventListener('click', () => log('listener'));
+        a.click();
+        const late = () => log('late');
+        b.addEventListener('click', () => { log('first'); b.removeEventListener('click', late); });
+        b.onclick = () => log('then');
+        b.addEventListener('click', () => log('last'));
+        b.addEventListener('click', late);
+        b.onclick = () => log('second');
+        b.click();
+        b.addEventListener('click', (e) => { log('stop'); e.stopImmediatePropagation(); });
+        b.addEventListener('click', () => log('never'));
+        b.click();
+        console.log(said.join(' '));
+        const threw = (f) => { try { f(); return 'took it'; } catch (e) { return e.name; } };
+        console.log(threw(() => a.classList.add('x y')), threw(() => a.classList.add('')), threw(() => a.setAttribute('1 2', '')), threw(() => a.append(document.body)));
+        b.style.width = '5px'; b.style.width = 'bogus'; b.style.height = 'fit-content'; b.style.margin = '1px auto';
+        console.log(b.style.cssText);
+        </script>)");
+    EXPECT_EQ(p.console, "log:attribute listener first second last first second last stop\n"
+                         "log:InvalidCharacterError SyntaxError InvalidCharacterError HierarchyRequestError\n"
+                         "log:width: 5px; height: fit-content; margin: 1px auto;\n");
+}
+
 TEST(Script, AFieldLeftTellsOfItsChange) {
     Page p(R"(<body><input id=a value=1><input id=b><script>
         for (const t of ['input', 'change', 'blur']) document.getElementById('a').addEventListener(t, (e) => console.log(t, e.target.value, e.inputType, e.data));
@@ -3292,7 +3319,7 @@ TEST(Script, BlankFramesAreLive) {
     p.script->change(find("", "go"));
     EXPECT_EQ(p.script->frameChanges(), before + 1);
     EXPECT_FALSE(p.script->takeDirty());   // (the frame's to draw again, not the page)
-    EXPECT_EQ(p.console, "log:true true true true true false  element 7 string own true document window the page hears it true i\n") << p.console;
+    EXPECT_EQ(p.console, "log:true true true true true false  string own true element 7 document window the page hears it true i\n") << p.console;
 }
 
 // Scripts written into a blank frame together run in order, an external one waited for;

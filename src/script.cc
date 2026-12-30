@@ -591,7 +591,9 @@ void PageScript::Impl::installElement() {
     });
     method(p, u"setAttribute", 2, [self, attrName](Runtime& rt, const Value& t, Args a) {
         Node* el = self->thisElement(t);
-        self->setAttr(el, attrName(el, js::utf8(rt.toStringValue(arg(a, 0)))), js::utf8(rt.toStringValue(arg(a, 1))));
+        const std::string name = attrName(el, js::utf8(rt.toStringValue(arg(a, 0))));
+        if (name.empty() || name.find_first_of(" \t\n\r\f/=>") != std::string::npos) domError(rt, "InvalidCharacterError", "'" + name + "' isn't an attribute's name");
+        self->setAttr(el, name, js::utf8(rt.toStringValue(arg(a, 1))));
         return Value::undefined();
     });
     method(p, u"removeAttribute", 1, [self, attrName](Runtime& rt, const Value& t, Args a) {
@@ -1374,6 +1376,8 @@ void PageScript::Impl::installElement() {
         auto list = self->tokensOf(o);
         for (const Value& v : a) {
             const std::string c = js::utf8(rt.toStringValue(v));
+            if (c.empty()) domError(rt, "SyntaxError", "a class has a name");
+            if (c.find_first_of(" \t\n\r\f") != std::string::npos) domError(rt, "InvalidCharacterError", "a class's name has no spaces");
             if (std::find(list.begin(), list.end(), c) == list.end()) list.push_back(c);
         }
         store(o, list);

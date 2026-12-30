@@ -958,12 +958,12 @@ struct PageScript::Impl {
 
     void insert(Node* parent, Node* child, Node* before) {
         ++dom_version;
-        if (child == parent) rt.throwError("Error", "HierarchyRequestError: a node can't contain itself");
+        if (child == parent) domError(rt, "HierarchyRequestError", "a node can't contain itself");
         for (const Node* p = parent; p; p = p->parent)
-            if (p == child) rt.throwError("Error", "HierarchyRequestError: a node can't contain its ancestor");
+            if (p == child) domError(rt, "HierarchyRequestError", "a node can't contain its ancestor");
         if (before && before->parent != parent) rt.throwError("Error", "NotFoundError: the reference node isn't a child");
         if (child->type == NodeType::Fragment) {
-            if (child->shadow_host) rt.throwError("Error", "HierarchyRequestError: a shadow root can't be inserted");
+            if (child->shadow_host) domError(rt, "HierarchyRequestError", "a shadow root can't be inserted");
             const std::vector<Node*> kids = child->children;
             for (Node* k : kids) insert(parent, k, before);
             return;
@@ -1249,8 +1249,15 @@ struct PageScript::Impl {
         rt.put(entry, u"capture", Value::boolean(capture), js::kDefaultFlags);
         rt.put(entry, u"once", Value::boolean(once), js::kDefaultFlags);
         rt.put(entry, u"passive", Value::boolean(passive), js::kDefaultFlags);
+        if (hasHandler(target, t)) rt.put(entry, u"later", Value::boolean(true), js::kDefaultFlags);
         if (signal.isObject()) rt.put(entry, u"signal", signal, js::kDefaultFlags);
         if (l->elements.size() < 10'000) l->elements.push_back(Value::object(entry));
+    }
+    // Whether something has an on<type> now (it's called before the listeners added after it).
+    bool hasHandler(Object* target, const std::u16string& type) {
+        const std::u16string on = u"on" + type;
+        if (const js::Property* p = target->own(PropertyKey(on)); p && !(p->flags & js::kAccessor)) return rt.isCallable(p->value);
+        return target->host_kind == kNodeWrapper && static_cast<const Node*>(target->host)->attr(js::utf8(on));
     }
     // Whether a listener's signal has been aborted.
     bool ended(const Value& entry) {
@@ -1288,16 +1295,23 @@ struct PageScript::Impl {
         } current(rt, event);
         setEvent(event, u"currentTarget", Value::object(target));
         setEvent(event, u"eventPhase", Value::number(phase));
-        const auto listen = [&](Object* l, const std::u16string& type) {
+        Object* const l = listenerList(target, false);
+        // A copy, as the list was when dispatch reached here: rooted, since a listener
+        // removed meanwhile is held by nothing else (a collection mid-dispatch freed
+        // it, and the next turn of the loop read freed memory: tistory.com).
+        std::vector<Value> snapshot;
+        if (l) snapshot = l->elements;
+        rt.temp_lists.push_back(&snapshot);
+        struct Unroot { Runtime& rt; ~Unroot() { rt.temp_lists.pop_back(); } } unroot{rt};
+        // (on<type>'s turn is before those added after it.)
+        const bool on_between = l && phase != 1 && std::ranges::any_of(snapshot, [&](const Value& e) { return e.isObject() && rt.toBoolean(rt.get(e, u"later")) && rt.toStringValue(rt.get(e, u"type")) == type; });
+        const auto listen = [&](const std::u16string& type, int turn) {
             bool found = false;
-            // A copy, as the list was when dispatch reached here: rooted, since a listener
-            // removed meanwhile is held by nothing else (a collection mid-dispatch freed
-            // it, and the next turn of the loop read freed memory: tistory.com).
-            std::vector<Value> snapshot = l->elements;
-            rt.temp_lists.push_back(&snapshot);
-            struct Unroot { Runtime& rt; ~Unroot() { rt.temp_lists.pop_back(); } } unroot{rt};
             for (const Value& e : snapshot) {
                 if (!e.isObject() || rt.toStringValue(rt.get(e, u"type")) != type || ended(e)) continue;
+                if (on_between && rt.toBoolean(rt.get(e, u"later")) != (turn == 1)) { found = true; continue; }
+                // (One an earlier one took away isn't called.)
+                if (std::ranges::none_of(l->elements, [&](const Value& x) { return Runtime::strictEquals(x, e); })) continue;
                 const bool capture = rt.toBoolean(rt.get(e, u"capture"));
                 if ((phase == 1 && !capture) || (phase == 3 && capture)) continue;
                 if (rt.toBoolean(rt.get(e, u"once"))) std::erase_if(l->elements, [&](const Value& x) { return Runtime::strictEquals(x, e); });
@@ -1314,7 +1328,7 @@ struct PageScript::Impl {
             }
             return found;
         };
-        if (Object* l = listenerList(target, false); l && !listen(l, type)) {
+        if (l && !listen(type, 0)) {
             // Nobody there for a browser's own event: by its older name, as browsers do
             // (Google Maps listens for mousewheel).
             static const std::unordered_map<std::u16string, std::u16string> kOlder = {
@@ -1324,7 +1338,7 @@ struct PageScript::Impl {
             const auto old = kOlder.find(type);
             if (js::Property* name = event->own(PropertyKey(u"type")); name && old != kOlder.end() && rt.toBoolean(rt.get(Value::object(event), u"isTrusted"))) {
                 name->value = Value::string(old->second);
-                (void)listen(l, old->second);
+                (void)listen(old->second, 0);
                 if (js::Property* again = event->own(PropertyKey(u"type"))) again->value = Value::string(type);
             }
         }
@@ -1349,6 +1363,7 @@ struct PageScript::Impl {
                 });
             }
         }
+        if (on_between && !event->own(PropertyKey(stop_now_flag))) (void)listen(type, 1);
     }
 
     // The events whose handler attributes on a <body> are its window's handlers.

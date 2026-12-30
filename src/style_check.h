@@ -53,6 +53,15 @@ namespace fbx::xweb {
             if (t.type == css::TokenType::Number && t.number != 0 && !quirks) return false;
             if (t.type != css::TokenType::Ident) continue;
             const std::string word = low(t.text);
+            // (Alone, it's one of the words a length can be.)
+            if (words == 1 && !word.starts_with("-")) {
+                bool known = false;
+                for (const std::string_view any : {"auto", "none", "inherit", "initial", "unset", "revert", "revert-layer", "min-content", "max-content", "fit-content", "stretch",
+                                                   "contain", "intrinsic", "min-intrinsic", "xx-small", "x-small", "small", "medium", "large", "x-large", "xx-large", "xxx-large",
+                                                   "smaller", "larger", "math", "normal"})
+                    known = known || word == any;
+                if (!known) return false;
+            }
             for (const std::string_view wrong : {"nan", "undefined", "infinity", "-infinity", "null", "true", "false"})
                 if (word.starts_with(wrong)) return false;
         }
