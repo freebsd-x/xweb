@@ -3062,3 +3062,47 @@ TEST(Query, ClassWordsWhole) {
     EXPECT_EQ(ids("[data-k~=b]"), "g");
     EXPECT_EQ(ids("[class~='']"), "");
 }
+
+// @scope (roots) to (limits): its rules hold in the roots, down to the limits. Dropped
+// whole before, they left that part of a page without its styles.
+TEST(Style, ScopedRules) {
+    const Styled s = style(R"HTML(<style>
+        p { color: rgb(1, 1, 1) }
+        .theme em { color: rgb(9, 9, 9) }
+        @scope (.card) to (.content) {
+            :scope { color: rgb(2, 2, 2) }
+            p { color: rgb(3, 3, 3) }
+            .theme b, > i { color: rgb(4, 4, 4) }
+            p { & u, span { color: rgb(5, 5, 5) } }
+            em { color: rgb(8, 8, 8) }
+            @media all { s { color: rgb(6, 6, 6) } }
+        }
+        @scope (.outer) { @scope (.inner) { q { color: rgb(7, 7, 7) } } }
+        @scope (.lim) to (> .stop) { q { color: rgb(10, 10, 10) } }
+        </style>
+        <p id=out>o</p>
+        <div class=theme><div class=card id=card>
+            <p id=in>i<span id=nested>n</span></p><b id=b>b</b><i id=child>c</i><s id=s>s</s><em id=em>e</em>
+            <div><i id=deeper>d</i></div>
+            <div class=content id=content><p id=below>b</p></div>
+        </div></div>
+        <div class=inner><q id=q1>1</q></div>
+        <div class=outer><div class=inner><q id=q2>2</q></div></div>
+        <div class=lim><div class=stop><q id=q3>3</q></div><div><div class=stop><q id=q4>4</q></div></div></div>)HTML");
+    const auto red = [&](const char* id) { return int(s.of(id).color.r); };
+    EXPECT_EQ(1, red("out"));
+    EXPECT_EQ(2, red("card"));
+    EXPECT_EQ(3, red("in"));
+    EXPECT_EQ(5, red("nested"));
+    EXPECT_EQ(4, red("b"));        // (.theme is outside: only what's selected must be in)
+    EXPECT_EQ(4, red("child"));
+    EXPECT_EQ(2, red("deeper"));
+    EXPECT_EQ(6, red("s"));
+    EXPECT_EQ(9, red("em"));       // (the scope doesn't make it any more specific)
+    EXPECT_EQ(1, red("below"));
+    EXPECT_EQ(2, red("content"));  // (inherited)
+    EXPECT_NE(7, red("q1"));
+    EXPECT_EQ(7, red("q2"));
+    EXPECT_NE(10, red("q3"));
+    EXPECT_EQ(10, red("q4"));
+}

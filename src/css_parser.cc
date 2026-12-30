@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -997,6 +998,13 @@ private:
                 containers_.pop_back();
             }
         }
+        else if (name == "scope") {
+            if (auto scope = scopeOf(prelude, prelude_end)) {
+                scopes_.push_back(std::move(*scope));
+                parseRange(begin, end, media, out, depth + 1);
+                scopes_.pop_back();
+            }
+        }
         else if (name == "font-face") {
             FontFaceRule face;
             parseDeclarationsInto(tokens_, begin, end, face.declarations);
@@ -1062,6 +1070,11 @@ private:
         const size_t block = s.pos() + 1;
         s.skipComponent();
         const size_t block_end = s.pos() > block ? s.pos() - 1 : block;
+        if (!scopes_.empty()) {
+            if (const std::string sel = scopedSelectors(sourceOf(begin, prelude_end), scopes_.back()); !sel.empty())
+                styleRule(sel, block, block_end, media, out, 1);
+            return;
+        }
         Rule rule;
         SelectorParser selectors(tokens_, begin, prelude_end, 0);
         if (!selectors.list(rule.selectors)) return;
@@ -1073,6 +1086,97 @@ private:
             out.rules.push_back(std::move(rule));
         }
         nestedRules(sourceOf(begin, prelude_end), block, block_end, media, out, 1);
+    }
+
+    // ── @scope (roots) to (limits) ──
+    // Its rules, flattened: what each selects must be a root or in one, and not a limit
+    // or in one. Neither counts for how specific it is.
+
+    struct Scope { std::string roots, limits; };   // selectors, as :where() takes them; limits may be empty
+
+    static std::string scopedSelectors(const std::string& inner, const Scope& scope) {
+        const std::string root = ":where(" + scope.roots + ")";
+        std::string within = ":where(" + root + ", " + root + " *)";
+        if (!scope.limits.empty()) within += ":not(:where(" + scope.limits + ", :is(" + scope.limits + ") *))";
+        return eachScoped(inner, root, false, within);
+    }
+
+    // Each selector of a list with :scope and & made `root`; one that starts with a combinator
+    // (or any that names no root, if `relative`) after it; `within` put on what's selected.
+    static std::string eachScoped(const std::string& list, const std::string& root, bool relative, const std::string& within) {
+        const std::vector<Token> t = tokenize(list);
+        std::string out, part;
+        bool named = false, combinator = false;
+        size_t element = std::string::npos;   // where its ::before or the like begins
+        int depth = 0;
+        const auto finish = [&] {
+            const size_t end = part.find_last_not_of(" \t\n\r\f");
+            if (end != std::string::npos) {
+                part.resize(end + 1);
+                part.insert(std::min(element, part.size()), within);
+                if (!out.empty()) out += ", ";
+                out += (combinator || (relative && !named) ? root + " " : std::string{}) + part;
+            }
+            part.clear();
+            named = combinator = false;
+            element = std::string::npos;
+        };
+        for (size_t i = 0; i < t.size() && t[i].type != TokenType::Eof; ++i) {
+            const Token& tok = t[i];
+            if (tok.type == TokenType::Function || tok.type == TokenType::LeftParen || tok.type == TokenType::LeftBracket) ++depth;
+            else if ((tok.type == TokenType::RightParen || tok.type == TokenType::RightBracket) && depth > 0) --depth;
+            if (tok.type == TokenType::Comma && depth == 0) {
+                finish();
+                continue;
+            }
+            if (part.empty() && tok.type == TokenType::Whitespace) continue;
+            if (tok.type == TokenType::Delim && tok.text == "&") {
+                part += root;
+                named = true;
+                continue;
+            }
+            if (tok.type == TokenType::Delim && part.empty() && (tok.text == ">" || tok.text == "+" || tok.text == "~")) combinator = true;
+            if (tok.type == TokenType::Colon && i + 1 < t.size()) {
+                const std::string name = t[i + 1].type == TokenType::Ident ? lower(t[i + 1].text) : std::string{};
+                const bool second = i > 0 && t[i - 1].type == TokenType::Colon;
+                if (name == "scope" && !second) {
+                    part += root + ":not([-x-none])";   // (as specific as a pseudo-class)
+                    named = true;
+                    ++i;
+                    continue;
+                }
+                if (depth == 0 && element == std::string::npos &&
+                    (t[i + 1].type == TokenType::Colon || name == "before" || name == "after" || name == "first-line" || name == "first-letter"))
+                    element = part.size();
+            }
+            part += tok.end <= list.size() && tok.begin <= tok.end ? list.substr(tok.begin, tok.end - tok.begin) : tok.text;
+        }
+        finish();
+        return out;
+    }
+
+    // The scope a prelude names. None without roots (it'd be the <style>'s parent) or if it can't be read.
+    [[nodiscard]] std::optional<Scope> scopeOf(size_t begin, size_t end) const {
+        std::string parts[2];
+        Stream s(tokens_, begin, end);
+        for (int i = 0; i < 2; ++i) {
+            s.skipWs();
+            if (i == 1) {
+                if (s.done()) break;
+                if (s.type() != TokenType::Ident || lower(s.take().text) != "to") return std::nullopt;
+                s.skipWs();
+            }
+            if (s.done() || s.type() != TokenType::LeftParen) return std::nullopt;
+            const size_t from = s.pos() + 1;
+            s.skipComponent();
+            parts[i] = sourceOf(from, s.pos() > from ? s.pos() - 1 : from);
+            if (parts[i].empty()) return std::nullopt;
+        }
+        s.skipWs();
+        if (!s.done()) return std::nullopt;
+        Scope scope{scopes_.empty() ? parts[0] : scopedSelectors(parts[0], scopes_.back()), {}};
+        if (!parts[1].empty()) scope.limits = eachScoped(parts[1], ":where(" + scope.roots + ")", true, {});
+        return scope;
     }
 
     // ── Nesting (CSS Nesting) ──
@@ -1235,6 +1339,7 @@ private:
     std::vector<Rule::Container> containers_;
     uint16_t layer_ = 0;   // the @layer rules are in now (see Rule::layer)
     int anonymous_layers_ = 0;
+    std::vector<Scope> scopes_;   // the @scope rules are in now, innermost last
     // The names in an @layer prelude ("a.b, c"), each with the enclosing layer's before it.
     std::vector<std::string> layerNames(const std::vector<Token>& prelude, const Stylesheet& sheet) const {
         std::vector<std::string> out;
