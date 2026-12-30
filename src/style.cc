@@ -5486,7 +5486,9 @@ private:
         else if (p == "cursor") to.cursor = from.cursor;
         else if (p == "-webkit-line-clamp" || p == "line-clamp") to.line_clamp = from.line_clamp;
         else if (p == "-webkit-box-orient" || p == "box-orient") to.box_orient_vertical = from.box_orient_vertical;
-        else if (p == "list-style-type" || p == "list-style") to.list_style = from.list_style;
+        else if (p == "list-style-type") to.list_style = from.list_style;
+        else if (p == "list-style") to.list_style = from.list_style, to.list_inside = from.list_inside;
+        else if (p == "list-style-position") to.list_inside = from.list_inside;
         else if (p == "text-indent") to.text_indent = from.text_indent;
         else if (p == "text-wrap" || p == "text-wrap-style") to.balance = from.balance;
         else if (p == "letter-spacing") to.letter_spacing = from.letter_spacing;
@@ -6994,7 +6996,12 @@ private:
             }
             return;
         }
+        if (p == "list-style-position") {
+            if (kw == "inside" || kw == "outside") s.list_inside = kw == "inside";
+            return;
+        }
         if (p == "list-style-type" || p == "list-style") {
+            if (p == "list-style") s.list_inside = std::ranges::any_of(v, [](const Token& t) { return t.type == TokenType::Ident && lower(t.text) == "inside"; });
             for (size_t start : valueStarts(v)) {
                 if (v[start].type != TokenType::Ident) continue;
                 const std::string k = lower(v[start].text);
@@ -7035,6 +7042,7 @@ private:
         s.word_break = parent.word_break;
         s.white_space = parent.white_space;
         s.list_style = parent.list_style;
+        s.list_inside = parent.list_inside;
         s.text_indent = parent.text_indent;
         s.letter_spacing = parent.letter_spacing;
         s.tab_size = parent.tab_size;

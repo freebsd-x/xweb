@@ -3468,3 +3468,17 @@ TEST(Table, ACaptionBelow) {
     EXPECT_GE(r.box("c").y, r.box("d").y + r.box("d").h);
     EXPECT_GE(r.box("after").y, r.box("c").y + r.box("c").h);
 }
+
+// list-style-position: inside: the marker's on the item's first line, before its text.
+TEST(Lists, MarkersInside) {
+    const auto r = layout("<style>ul,ol{padding:0;margin:0;list-style-position:inside}</style><ol><li id=n>a<li>b</ol><ul><li id=d><b id=t>c</b></ul>"
+                          "<ul style='list-style:none inside'><li><b id=none>d</b></ul>");
+    const std::vector<std::string> t = r.texts();
+    EXPECT_NE(t.end(), std::ranges::find_if(t, [](const std::string& x) { return x.starts_with("1."); }));
+    EXPECT_NE(t.end(), std::ranges::find_if(t, [](const std::string& x) { return x.starts_with("2."); }));
+    for (const PaintOp& op : r.page.ops) EXPECT_GE(op.x, -1);   // (none of it to the left)
+    const auto disc = std::ranges::find_if(r.page.ops, [](const PaintOp& op) { return op.kind == PaintKind::Rect && op.radius > 0 && op.w == op.h; });
+    ASSERT_NE(disc, r.page.ops.end());
+    EXPECT_GE(r.box("t").x, disc->x + disc->w);
+    EXPECT_FLOAT_EQ(0, r.box("none").x);
+}

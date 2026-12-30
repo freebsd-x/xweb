@@ -366,6 +366,7 @@ struct ComputedStyle {
     enum class WordBreak : uint8_t { Normal, BreakAll, KeepAll } word_break = WordBreak::Normal;
     WhiteSpace white_space = WhiteSpace::Normal;
     ListStyle list_style = ListStyle::Disc;
+    bool list_inside = false;    // list-style-position
     Length text_indent;
     float letter_spacing = 0;
     float tab_size = 8;          // of spaces (inherited), or px if tab_px

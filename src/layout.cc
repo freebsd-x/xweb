@@ -368,6 +368,7 @@ std::string romanNumeral(int n) {
     return out;
 }
 
+bool isSymbol(ListStyle style) { return style == ListStyle::Disc || style == ListStyle::Circle || style == ListStyle::Square; }
 bool isDisclosure(ListStyle style) { return style == ListStyle::DisclosureClosed || style == ListStyle::DisclosureOpen; }
 
 std::string markerText(ListStyle style, int number) {
@@ -650,6 +651,7 @@ private:
         s.text_transform = parent.text_transform;
         s.white_space = parent.white_space;
         s.list_style = parent.list_style;
+        s.list_inside = parent.list_inside;
         s.hidden = parent.hidden;
         s.underline = parent.underline;
         s.line_through = parent.line_through;
@@ -806,6 +808,13 @@ private:
         return box;
     }
 
+    int item_number_ = 0;   // the number of the list item build() is about to make
+    // A list symbol's place in its font, as Blink has it (a third of the ascent across):
+    // from its left to the edge its margin begins at, and how wide it is.
+    [[nodiscard]] std::pair<int, float> symbolSize(const ComputedStyle& s) const {
+        const int offset = static_cast<int>(std::lround(text_.ascent(fontOf(s)))) * 2 / 3;
+        return {offset, static_cast<float>((offset + 1) / 2)};
+    }
     // An element's content as boxes in `box`, which is its own unless it has none.
     void addChildren(const Node* el, const ComputedStyle& style, Box& box, int depth, int& counter) {
         const size_t counter_mark = counter_scopes_.size();
@@ -835,6 +844,24 @@ private:
             marker->letter_spacing = std::max(0.0f, style.font_size * 1.0594f - text_.width(t->text, fontOf(*marker)));
             t->style = marker;
             box.kids.push_back(std::move(t));
+        } else if (style.display == Display::ListItem && style.list_inside && ((own_marker && own_marker->has_content) || style.list_style != ListStyle::None)) {
+            // list-style-position: inside: on its first line, before the text. A symbol is a
+            // space here as wide as it is with its margins, and drawn there by paintMarker.
+            auto t = std::make_unique<Box>();
+            t->kind = BoxKind::Text;
+            t->style = own_marker;
+            if (own_marker && own_marker->has_content) t->text = own_marker->content;
+            else if (isSymbol(style.list_style)) {
+                auto* space = const_cast<ComputedStyle*>(anonymousStyle(style, Display::Inline));
+                t->text = "\xC2\xA0";
+                space->letter_spacing = 0;
+                space->letter_spacing = symbolSize(own_marker ? *own_marker : style).second + 7 - text_.width(t->text, fontOf(*space));
+                t->style = space;
+            } else {
+                t->text = markerText(style.list_style, box.list_number) + " ";
+                if (!own_marker) t->style = anonymousStyle(style, Display::Inline);
+            }
+            if (!t->text.empty()) box.kids.push_back(std::move(t));
         }
         if (const ComputedStyle* before = styles_.beforeOf(el)) box.kids.push_back(pseudoBox(*before));
         // The composed tree: a host's shadow tree, a slot's assigned nodes.
@@ -868,14 +895,18 @@ private:
                 if ((c->dialog_modal || (c->full_screen == 1 && c->parent && c->parent->isElement())) && cs->display != Display::None)
                     if (const ComputedStyle* backdrop = styles_.backdropOf(c)) box.kids.push_back(pseudoBox(*backdrop));
                 auto kid = kept(c, *box.style);
-                if (!kid) kid = build(c, *cs, depth + 1);
-                if (kid && state_) kid->print = printFor(c, *box.style);
-                if (!kid) continue;
+                item_number_ = 0;
                 if (cs->display == Display::ListItem) {
                     if (const std::string* v = c->attr("value"))
                         counter = static_cast<int>(std::strtol(v->c_str(), nullptr, 10));
-                    kid->list_number = counter++;
+                    item_number_ = counter;
+                    // (Its number inside it, as text: another number, another text.)
+                    if (kid && cs->list_inside && kid->list_number != counter && !isSymbol(cs->list_style)) kid.reset();
                 }
+                if (!kid) kid = build(c, *cs, depth + 1);
+                if (kid && state_) kid->print = printFor(c, *box.style);
+                if (!kid) continue;
+                if (cs->display == Display::ListItem) kid->list_number = counter++;
                 box.kids.push_back(std::move(kid));
             }
         }
@@ -892,6 +923,7 @@ private:
         box->node = el;
         box->style = &style;
         box->kind = kindFor(style.display);
+        box->list_number = std::exchange(item_number_, 0);
         if (el->isHtml("br")) {
             box->kind = BoxKind::LineBreak;
             return box;
@@ -6049,23 +6081,26 @@ private:
         const bool own = ms && ms->has_content;
         const std::string marker = own ? ms->content : markerText(s.list_style, b.list_number);
         if (marker.empty()) return;
+        if (s.list_inside && (own || !isSymbol(s.list_style))) return;   // (as text)
         const ComputedStyle& ts = ms ? *ms : s;
         const FontSpec font = fontOf(s), mfont = fontOf(ts);
         // On the first line of content, or where it would be if there's none.
         float top = cy + (lineHeightOf(s) - (text_.ascent(font) + text_.descent(font))) / 2;
         const Box* first = &b;
-        float origin = cy;
+        float origin = cy, across = cx;
         while (first && first->fragments.empty()) {
             const Box* next = nullptr;
             for (const auto& k : first->kids) {
                 if (k->inFlowBlock()) {
                     next = k.get();
                     origin += k->y + k->border[Top] + k->padding[Top];
+                    across += k->x + k->border[Left] + k->padding[Left];
                     break;
                 }
             }
             first = next;
         }
+        if (first && !first->fragments.empty()) across += first->fragments.front().x;
         if (first && !first->fragments.empty() && !first->fragments.front().atomic) top = origin + first->fragments.front().box_top;
         const float baseline = top + text_.ascent(font);
         // Outside: against the border box's start, not its content's (Chromium's, whatever
@@ -6076,9 +6111,8 @@ private:
             // Drawn, as Blink does (ListMarker::RelativeSymbolMarkerRect and its margins):
             // a shape a third of the ascent across, the glyph • was half its size.
             const int ascent = static_cast<int>(std::lround(text_.ascent(mfont)));
-            const int offset = ascent * 2 / 3;
-            const float d = static_cast<float>((offset + 1) / 2);
-            const float bx = edge - static_cast<float>(offset) - 7 + 1;
+            const auto [offset, d] = symbolSize(ts);
+            const float bx = s.list_inside ? across - 1 : edge - static_cast<float>(offset) - 7 + 1;
             const float by = baseline - static_cast<float>(ascent) + static_cast<float>(3 * (ascent - offset) / 2);
             // (In the text's fill colour, as Blink paints it: -webkit-text-fill-color too.)
             const Color c = faded(ts.has_text_fill ? ts.text_fill : ts.color, opacity);
