@@ -23,7 +23,6 @@
 #include <xkit/text_edit.h>
 #include <xkit/translator.h>
 #include <xkit/element.h>
-#include <xkit/dialog.h>
 #include <xkit/fetch.h>
 #include <xkit/file_dialog.h>
 #include <xkit/media_file.h>
@@ -9850,48 +9849,64 @@ private:
     }
 
     // An <input type=file> pressed: the desktop asks which file, and hands over that one only.
-    // For a page's script, only just after the person did something in it.
+    // For a page's script, only just after the person did something in it; and once for each
+    // time they did (a label's press is its button's too).
     void chooseFile(const std::shared_ptr<Page>& page, const web::Node* n) {
         auto* bus = XApplication::getBus();
-        if (!bus || !page || choosing_file_ || web::isDisabled(n) || std::chrono::steady_clock::now() - g_last_activation > std::chrono::seconds(5)) return;
-        choosing_file_ = true;
-        XFileDialog::pickToOpen(*bus, fbx::xkit::tr("Choose File"), "", [this, n, weak = std::weak_ptr<Page>(page)](XFileDialog::Picked p) {
-            choosing_file_ = false;
-            const std::shared_ptr<Page> page = weak.lock();
-            const auto frames = node_->framePages();
-            const bool here = page && (page == node_->sharedPage() || std::ranges::any_of(frames, [&](const auto& f) { return f.second == page; }));
-            if (!here || p.cancelled || web::controlKind(n) != web::ControlKind::File) return;   // (gone on meanwhile)
-            constexpr off_t kMost = 30 << 20;                    // (what may be sent at once is 32 MB)
-            struct stat st{};
-            web::ChosenFile f;
-            f.name = p.path.substr(p.path.rfind('/') + 1);
-            const auto cant = [&](const std::string& why) { Dialog::alert(fbx::xkit::trf("{0} can't be used here", {f.name}), why); };
-            if (!p.fd) { cant(p.error); return; }
-            if (::fstat(p.fd.get(), &st) != 0 || !S_ISREG(st.st_mode)) { cant(fbx::xkit::tr("It's no ordinary file.")); return; }
-            if (st.st_size > kMost) { cant(fbx::xkit::trf("Files up to {0} MB can be sent.", {std::to_string(kMost >> 20)})); return; }
-            std::string bytes(static_cast<size_t>(st.st_size), '\0');
-            for (size_t at = 0; at < bytes.size();) {
-                const ssize_t got = ::pread(p.fd.get(), bytes.data() + at, bytes.size() - at, static_cast<off_t>(at));
-                if (got < 0 && errno == EINTR) continue;
-                if (got < 0) { cant(std::strerror(errno)); return; }
-                if (got == 0) bytes.resize(at);                  // (cut short meanwhile)
-                at += static_cast<size_t>(got);
-            }
-            f.type = typeOfFile(f.name);
-            f.modified_ms = static_cast<int64_t>(st.st_mtim.tv_sec) * 1000 + st.st_mtim.tv_nsec / 1000000;
-            f.bytes = std::make_shared<const std::string>(std::move(bytes));
-            page->forms.setFiles(n, {std::move(f)});
-            if (page->script) {
-                page->script->input(const_cast<web::Node*>(n));
-                page->script->change(const_cast<web::Node*>(n));
-                (void)dirtied(page);
-            }
-            ++page->changes;
-            node_->invalidate();
-            XApplication::requestFrame();
+        if (!bus || !page || web::isDisabled(n) || std::chrono::steady_clock::now() - g_last_activation > std::chrono::seconds(5)) return;
+        g_last_activation = {};
+        XFileDialog::pickToOpen(*bus, fbx::xkit::tr("Choose File"), "", [this, n, mine = ++choosing_file_, weak = std::weak_ptr<Page>(page)](XFileDialog::Picked p) {
+            if (p.cancelled) return;
+            // (Read beside the window's own work: a large one from a slow disk takes a while.)
+            fbx::aside([this, n, mine, weak, p = std::make_shared<XFileDialog::Picked>(std::move(p))] {
+                auto f = std::make_shared<web::ChosenFile>();
+                const std::string why = readChosen(*p, *f);
+                XApplication::post([this, n, mine, weak, f, why] {
+                    if (mine != choosing_file_) return;              // (another asked for since)
+                    if (!why.empty()) Toast::show(why, 6000);
+                    else filesChosen(weak.lock(), n, std::move(*f));
+                });
+            });
         });
     }
-    bool choosing_file_ = false;
+    uint64_t choosing_file_ = 0;   // the latest time one was asked for
+    // The file picked, all of it: "" or why not. On any thread.
+    static std::string readChosen(const XFileDialog::Picked& p, web::ChosenFile& f) {
+        constexpr off_t kMost = 30 << 20;                            // (what may be sent at once is 32 MB)
+        f.name = p.path.substr(p.path.rfind('/') + 1);
+        struct stat st{};
+        const auto cant = [&](const std::string& why) { return fbx::xkit::trf("Couldn't open {0}: {1}", {f.name, why}); };
+        if (!p.fd) return cant(p.error);
+        if (::fstat(p.fd.get(), &st) != 0) return cant(std::strerror(errno));
+        if (!S_ISREG(st.st_mode)) return cant(std::strerror(EINVAL));
+        if (st.st_size > kMost) return fbx::xkit::trf("{0} is too large: files up to {1} MB can be sent.", {f.name, std::to_string(kMost >> 20)});
+        std::string bytes(static_cast<size_t>(st.st_size), '\0');
+        for (size_t at = 0; at < bytes.size();) {
+            const ssize_t got = ::pread(p.fd.get(), bytes.data() + at, bytes.size() - at, static_cast<off_t>(at));
+            if (got < 0 && errno == EINTR) continue;
+            if (got < 0) return cant(std::strerror(errno));
+            if (got == 0) bytes.resize(at);                          // (cut short meanwhile)
+            at += static_cast<size_t>(got);
+        }
+        f.type = typeOfFile(f.name);
+        f.modified_ms = static_cast<int64_t>(st.st_mtim.tv_sec) * 1000 + st.st_mtim.tv_nsec / 1000000;
+        f.bytes = std::make_shared<const std::string>(std::move(bytes));
+        return {};
+    }
+    void filesChosen(const std::shared_ptr<Page>& page, const web::Node* n, web::ChosenFile f) {
+        const auto frames = node_->framePages();
+        const bool here = page && (page == node_->sharedPage() || std::ranges::any_of(frames, [&](const auto& x) { return x.second == page; }));
+        if (!here || web::controlKind(n) != web::ControlKind::File) return;   // (gone on meanwhile)
+        page->forms.setFiles(n, {std::move(f)});
+        if (page->script) {
+            page->script->input(const_cast<web::Node*>(n));
+            page->script->change(const_cast<web::Node*>(n));
+            (void)dirtied(page);
+        }
+        ++page->changes;
+        node_->invalidate();
+        XApplication::requestFrame();
+    }
     // By its name, as browsers tell (nothing: not known).
     static std::string typeOfFile(const std::string& name) {
         static const std::unordered_map<std::string, std::string> kTypes{
