@@ -6724,3 +6724,122 @@ TEST(Script, TheLanguageThePersonReads) {
         EXPECT_EQ(p.console, said) << language;
     }
 }
+
+// Till a page has nothing left to do, a little while at most.
+static void settle(Page& p) {
+    for (int i = 0; i < 200; ++i) p.script->tick();
+}
+
+TEST(WebAudio, APagesSoundMadeInMemory) {
+    Page p(R"HTML(<!DOCTYPE html><body><script>
+        console.log(typeof AudioContext, 'AudioContext' in window, webkitAudioContext === AudioContext, Object.keys(window).includes('AudioContext'));
+        (async () => {
+          const c = new OfflineAudioContext(2, 4000, 8000);
+          const b = c.createBuffer(1, 100, 8000);
+          b.getChannelData(0).fill(1);
+          const s = c.createBufferSource(), g = new GainNode(c, { gain: 0.5 });
+          s.buffer = b;
+          console.log(s.connect(g).connect(c.destination) === c.destination, g.gain.value, g.gain.defaultValue, String(g), c.state);
+          s.onended = (e) => console.log('ended', e.target === s);
+          c.oncomplete = (e) => console.log('complete', e.renderedBuffer.length, c.state);
+          s.start(0.01);
+          const r = await c.startRendering();
+          const l = r.getChannelData(0);
+          console.log(r.numberOfChannels, r.duration, r.sampleRate, l[79], l[80], l[179], l[180], r.getChannelData(1)[100]);
+          const part = new Float32Array(2);
+          r.copyFromChannel(part, 0, 79);
+          console.log([...part].join(), c.currentTime);
+        })();
+        </script>)HTML");
+    settle(p);
+    EXPECT_EQ(p.console, "log:function true true false\nlog:true 0.5 1 [object GainNode] suspended\nlog:ended true\nlog:2 0.5 8000 0 0.5 0.5 0 0.5\nlog:0,0.5 0.512\nlog:complete 4000 closed\n");
+}
+
+TEST(WebAudio, HeardOnceThePageIsClicked) {
+    static std::function<void(int16_t*, size_t, int)> fill;
+    static bool may = false;
+    static std::string outs;
+    struct Out : PageScript::Host::AudioOut {
+        ~Out() override { outs += "gone "; }
+        void pause(bool on) override { outs += on ? "held " : "on "; }
+    };
+    Page::more = [](PageScript::Host& host) {
+        host.audio_out = [](std::function<void(int16_t*, size_t, int)> f) -> std::shared_ptr<PageScript::Host::AudioOut> {
+            if (!may) return nullptr;
+            fill = std::move(f);
+            outs += "opened ";
+            return std::make_shared<Out>();
+        };
+        host.decode_audio = [](std::string bytes, int rate, std::function<void(std::optional<std::vector<std::vector<float>>>)> done) {
+            if (bytes == "good") done(std::vector<std::vector<float>>{std::vector<float>(static_cast<size_t>(rate / 10), 0.25f)});
+            else done(std::nullopt);
+        };
+    };
+    {
+        Page p(R"HTML(<!DOCTYPE html><body><button id=b>x</button><button id=e onclick="over()">y</button><script>
+            const over = () => c.suspend().then(() => { console.log(c.state); return c.resume(); }).then(() => c.close()).then(() => console.log(c.state, c.currentTime > 0.1));
+            const c = new AudioContext();
+            c.onstatechange = () => console.log('state', c.state);
+            console.log(c.state, c.sampleRate, c.currentTime);
+            c.resume().then(() => console.log('resumed', c.state));
+            const bytes = (s) => new TextEncoder().encode(s).buffer;
+            const file = bytes('good');
+            c.decodeAudioData(file).then((b) => {
+              console.log(b.duration, b.numberOfChannels, file.byteLength);
+              const s = c.createBufferSource();
+              s.buffer = b; s.connect(c.destination); s.onended = () => console.log('ended'); s.start();
+            });
+            c.decodeAudioData(bytes('bad'), () => console.log('?'), (e) => console.log(e.name)).catch((e) => console.log('caught', e.name));
+            </script>)HTML");
+        settle(p);
+        EXPECT_EQ(p.console, "log:suspended 44100 0\nlog:0.1 1 0\nlog:caught EncodingError\nlog:EncodingError\n");
+        p.console.clear();
+        may = true;
+        p.script->click(p.byId("b"), 5, 5);
+        settle(p);
+        EXPECT_EQ(p.console, "log:resumed running\nlog:state running\n");
+        EXPECT_EQ(outs, "opened ");
+        std::vector<int16_t> pcm(2 * 8820);
+        std::thread sound([&] { fill(pcm.data(), 8820, 44100); });   // (its own thread's)
+        sound.join();
+        EXPECT_EQ(8192, pcm[2 * 100]);
+        EXPECT_EQ(8192, pcm[2 * 100 + 1]);
+        EXPECT_EQ(0, pcm[2 * 8000]);
+        p.console.clear();
+        settle(p);
+        EXPECT_EQ(p.console, "log:ended\n");
+        p.console.clear();
+        p.script->click(p.byId("e"), 5, 5);
+        settle(p);
+        EXPECT_EQ(p.console, "log:suspended\nlog:state suspended\nlog:closed true\nlog:state running\nlog:state closed\n") << outs;
+        EXPECT_EQ(outs, "opened held on gone ");
+    }
+    Page::more = nullptr;
+    fill = nullptr;
+}
+
+TEST(WebAudio, WhatAPageGetsWrong) {
+    Page p(R"HTML(<!DOCTYPE html><body><script>
+        const c = new OfflineAudioContext(1, 128, 44100), d = new OfflineAudioContext(1, 128, 44100);
+        const says = (f) => { try { console.log('no error', f()); } catch (e) { console.log(e.name); } };
+        says(() => new AudioNode());
+        says(() => c.createGain().connect(d.destination));
+        says(() => c.createGain().connect({}));
+        says(() => c.createOscillator().stop());
+        says(() => { const o = c.createOscillator(); o.start(); o.start(); });
+        says(() => { c.createOscillator().type = 'custom'; });
+        says(() => { const o = c.createOscillator(); o.type = 'nonsense'; return o.type; });
+        says(() => { c.createGain().gain.value = NaN; });
+        says(() => c.createGain().gain.exponentialRampToValueAtTime(0, 1));
+        says(() => c.createBuffer(0, 1, 44100));
+        says(() => { c.createAnalyser().fftSize = 100; });
+        says(() => c.createStereoPanner().channelCount = 3);
+        says(() => AudioContext());
+        says(() => c.createDelay(-1));
+        says(() => c.createBiquadFilter().frequency.maxValue);
+        says(() => c.createGain().gain.setValueAtTime(1, 0).linearRampToValueAtTime(2, 1) instanceof AudioParam);
+        window.AudioContext = 5; console.log(AudioContext, typeof webkitAudioContext);
+        </script>)HTML");
+    EXPECT_EQ(p.console, "log:TypeError\nlog:InvalidAccessError\nlog:TypeError\nlog:InvalidStateError\nlog:InvalidStateError\nlog:InvalidStateError\nlog:no error sine\nlog:TypeError\n"
+                         "log:RangeError\nlog:NotSupportedError\nlog:IndexSizeError\nlog:NotSupportedError\nlog:TypeError\nlog:NotSupportedError\nlog:no error 22050\nlog:no error true\nlog:5 function\n");
+}

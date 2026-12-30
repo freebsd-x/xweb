@@ -251,6 +251,18 @@ public:
         };
         std::function<void(const Node* media, const std::string& op, double value)> media_control;
         std::function<std::optional<MediaState>(const Node* media)> media_state;
+        // Web Audio (script_audio.h): what a page makes to be heard. `fill` gives the next
+        // `frames` at `rate` a second, left and right in turn, from any thread, until what's
+        // given back is let go of. Null: it mayn't be heard yet (nobody has clicked or typed
+        // in the page). Unset: never.
+        struct AudioOut {
+            virtual ~AudioOut() = default;
+            virtual void pause(bool on) = 0;   // held: silent, and `fill` isn't called
+        };
+        std::function<std::shared_ptr<AudioOut>(std::function<void(int16_t* stereo, size_t frames, int rate)> fill)> audio_out;
+        // A sound file's bytes as samples, each speaker's by itself, at `rate` a second: given
+        // on this thread, later. Nothing: it isn't one that can be read.
+        std::function<void(std::string bytes, int rate, std::function<void(std::optional<std::vector<std::vector<float>>>)> done)> decode_audio;
         // The page's camera (navigator.mediaDevices.getUserMedia): asked for, and answered by
         // PageScript::cameraSays() once the user has said and its pictures come; let go of
         // when nothing on the page has it. Without them the page is refused one. A <video>

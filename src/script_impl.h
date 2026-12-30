@@ -428,6 +428,7 @@ struct PageScript::Impl {
         for (Object* p : pending_fetches) roots.push_back(Value::object(p));
         for (auto& [id, s] : sockets) roots.push_back(s.on_event);
         roots.push_back(blob_lookup);
+        for (const Value* v : {&audio_listener, &audio_parts, &audio_kept}) roots.push_back(*v);
         roots.push_back(look_again);
         if (location_object) roots.push_back(Value::object(location_object));
         for (Object* p : {proto_target, proto_node, proto_element, proto_document, proto_nodelist, proto_text, proto_event, proto_rect, proto_style, proto_classlist, proto_attrmap, proto_attr,
@@ -2402,6 +2403,9 @@ struct PageScript::Impl {
     std::optional<std::string> blobText(const std::string& url);
     bool worker_closing = false;      // a worker's: it called close()
     void installWorkers();
+    // Web Audio (script_audio.cc): what's told of its news, and its parts till they're read in.
+    void installAudio();
+    Value audio_listener, audio_parts, audio_kept;
     void drainInbox();
     void callGlobal(const char16_t* name, std::vector<Value> args);
     static void runWorker(std::shared_ptr<Inbox> parent, std::shared_ptr<Inbox> own, int id, std::string url, std::string source, std::string name, bool module);

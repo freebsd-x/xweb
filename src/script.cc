@@ -2829,6 +2829,7 @@ void PageScript::Impl::install() {
     installCanvas();
     installWebGL();
     installWorkers();
+    installAudio();
     inbox->wake = host.wake;
     // What's written in JavaScript itself (URL, URLSearchParams).
     const Runtime::Result prelude = rt.evaluate(kScriptPrelude, "prelude");

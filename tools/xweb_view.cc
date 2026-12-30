@@ -18,6 +18,8 @@
 #include <unistd.h>
 
 #include <xkit/application.h>
+#include "xkit/audio_stream.h"
+#include "xkit/media_file.h"
 #include "xkit/overlay.h"
 #include <xkit/app_settings.h>
 #include <xkit/clipboard.h>
@@ -8885,6 +8887,31 @@ private:
             host.camera_open = [this, weak] { XApplication::post([this, weak] { if (auto p = weak.lock()) askCamera(p); }); };
             host.camera_close = [this, weak] { XApplication::post([this, weak] { if (auto p = weak.lock(); p && p == camera_page_.lock()) stopCamera(false); }); };
         }
+        // Web Audio: heard once somebody has clicked or typed in the page (as videos are).
+        host.audio_out = [raw](std::function<void(int16_t*, size_t, int)> fill) -> std::shared_ptr<web::PageScript::Host::AudioOut> {
+            struct Out : web::PageScript::Host::AudioOut {
+                fbx::xkit::AudioStream stream;
+                Out(fbx::xkit::XBusClient& bus, std::function<void(int16_t*, size_t, int)> f)
+                    : stream(bus, [f = std::move(f)](int16_t* out, size_t frames) { f(out, frames, fbx::xkit::AudioStream::kRate); return true; }) {}
+                void pause(bool on) override { stream.pause(on); }
+            };
+            fbx::xkit::XBusClient* bus = XApplication::getBus();
+            if (!bus || !(raw->activated || std::chrono::steady_clock::now() - g_last_activation < std::chrono::seconds(5))) return nullptr;
+            return std::make_shared<Out>(*bus, std::move(fill));
+        };
+        host.decode_audio = [this, weak](std::string bytes, int rate, std::function<void(std::optional<std::vector<std::vector<float>>>)> done) {
+            fbx::aside([this, weak, rate, bytes = std::move(bytes), done = std::move(done)] {
+                auto got = std::make_shared<std::optional<std::vector<std::vector<float>>>>(std::in_place);
+                std::string error;
+                if (!fbx::xkit::decodeSound(bytes, rate, **got, error)) got->reset();
+                XApplication::post([this, weak, done, got] {
+                    std::shared_ptr<Page> p = weak.lock();
+                    if (!p || !p->script) return;
+                    done(std::move(*got));
+                    if (dirtied(p)) node_->scriptChanged();
+                });
+            });
+        };
         // <video>: played here (see VideoPlayer). One with autoplay starts once laid out;
         // the rest when a script plays them. <audio> (in the page or made by a script:
         // new Audio(url)) the same way, with nothing to show.
