@@ -54,6 +54,7 @@
 #include <condition_variable>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -9988,20 +9989,53 @@ private:
         auto* bus = XApplication::getBus();
         if (!bus || !page || web::isDisabled(n) || std::chrono::steady_clock::now() - g_last_activation > std::chrono::seconds(5)) return;
         g_last_activation = {};
-        XFileDialog::pickToOpen(*bus, fbx::xkit::tr("Choose File"), "", [this, n, mine = ++choosing_file_, weak = std::weak_ptr<Page>(page)](XFileDialog::Picked p) {
-            if (p.cancelled) return;
+        const bool several = n->attr("multiple") != nullptr;
+        const auto got = [this, n, mine = ++choosing_file_, weak = std::weak_ptr<Page>(page)](std::vector<XFileDialog::Picked> p) {
+            if (p.empty() || p.front().cancelled) return;
             // (Read beside the window's own work: a large one from a slow disk takes a while.)
-            fbx::aside([this, n, mine, weak, p = std::make_shared<XFileDialog::Picked>(std::move(p))] {
-                auto f = std::make_shared<web::ChosenFile>();
-                const std::string why = readChosen(*p, *f);
-                XApplication::post([this, n, mine, weak, f, why] {
+            fbx::aside([this, n, mine, weak, p = std::make_shared<std::vector<XFileDialog::Picked>>(std::move(p))] {
+                auto files = std::make_shared<std::vector<web::ChosenFile>>();
+                std::string why;
+                size_t bytes = 0;
+                for (const XFileDialog::Picked& one : *p) {
+                    if (why = readChosen(one, files->emplace_back()); !why.empty()) break;
+                    if ((bytes += files->back().bytes->size()) > size_t{kMostSent}) {
+                        why = fbx::xkit::trf("Those files are too large together: up to {0} MB can be sent.", {std::to_string(kMostSent >> 20)});
+                        break;
+                    }
+                }
+                XApplication::post([this, n, mine, weak, files, why] {
                     if (mine != choosing_file_) return;              // (another asked for since)
                     if (!why.empty()) Toast::show(why, 6000);
-                    else filesChosen(weak.lock(), n, std::move(*f));
+                    else filesChosen(weak.lock(), n, std::move(*files));
                 });
             });
+        };
+        const std::string* accept = n->attr("accept");
+        const std::string kinds = accept ? kindsAsked(*accept) : std::string{};
+        if (several) XFileDialog::pickSeveral(*bus, fbx::xkit::tr("Choose Files"), "", kinds, got);
+        else XFileDialog::pickToOpen(*bus, fbx::xkit::tr("Choose File"), "", kinds, [got](XFileDialog::Picked p) {
+            std::vector<XFileDialog::Picked> one;
+            one.push_back(std::move(p));
+            got(std::move(one));
         });
     }
+    // An `accept` as the desktop's chooser takes it: a long one by its kinds' families
+    // ("image/*"); one that still doesn't fit asks for any file.
+    static std::string kindsAsked(const std::string& accept) {
+        constexpr size_t kFits = sizeof(fbx::shared::FileChooserRequest::filter_mime_) - 1;
+        std::string all, families;
+        std::istringstream in(lowerCase(accept));
+        for (std::string one; std::getline(in, one, ',');) {
+            std::erase_if(one, [](char c) { return static_cast<unsigned char>(c) <= ' '; });
+            if (one.empty()) continue;
+            all += (all.empty() ? "" : ",") + one;
+            if (const size_t slash = one.find('/'); slash != std::string::npos) one = one.substr(0, slash) + "/*";
+            if (("," + families + ",").find("," + one + ",") == std::string::npos) families += (families.empty() ? "" : ",") + one;
+        }
+        return all.size() <= kFits ? all : families.size() <= kFits ? families : std::string{};
+    }
+    static constexpr off_t kMostSent = 30 << 20;   // (what may be sent at once is 32 MB)
     uint64_t choosing_file_ = 0;   // the latest time one was asked for
 
     // An <input type=color> pressed: a window to choose in. The page sees each colour as it's
@@ -10163,7 +10197,7 @@ private:
     bool choosing_colour_ = false;
     // The file picked, all of it: "" or why not. On any thread.
     static std::string readChosen(const XFileDialog::Picked& p, web::ChosenFile& f) {
-        constexpr off_t kMost = 30 << 20;                            // (what may be sent at once is 32 MB)
+        constexpr off_t kMost = kMostSent;
         f.name = p.path.substr(p.path.rfind('/') + 1);
         struct stat st{};
         const auto cant = [&](const std::string& why) { return fbx::xkit::trf("Couldn't open {0}: {1}", {f.name, why}); };
@@ -10184,11 +10218,11 @@ private:
         f.bytes = std::make_shared<const std::string>(std::move(bytes));
         return {};
     }
-    void filesChosen(const std::shared_ptr<Page>& page, const web::Node* n, web::ChosenFile f) {
+    void filesChosen(const std::shared_ptr<Page>& page, const web::Node* n, std::vector<web::ChosenFile> files) {
         const auto frames = node_->framePages();
         const bool here = page && (page == node_->sharedPage() || std::ranges::any_of(frames, [&](const auto& x) { return x.second == page; }));
         if (!here || web::controlKind(n) != web::ControlKind::File) return;   // (gone on meanwhile)
-        page->forms.setFiles(n, {std::move(f)});
+        page->forms.setFiles(n, std::move(files));
         if (page->script) {
             page->script->input(const_cast<web::Node*>(n));
             page->script->change(const_cast<web::Node*>(n));
