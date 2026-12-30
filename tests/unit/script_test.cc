@@ -1871,6 +1871,42 @@ TEST(Script, DoubleClicksAndKeysThatType) {
     EXPECT_EQ(key("\xE3\x85\x88", 0), "");                    // ㅈ
 }
 
+TEST(Script, AFieldLeftTellsOfItsChange) {
+    Page p(R"(<body><input id=a value=1><input id=b><script>
+        for (const t of ['input', 'change', 'blur']) document.getElementById('a').addEventListener(t, (e) => console.log(t, e.target.value, e.inputType, e.data));
+        </script>)");
+    Node *a = const_cast<Node*>(p.byId("a")), *b = const_cast<Node*>(p.byId("b"));
+    const auto type = [&](const std::string& now) {
+        const std::string was = p.forms.value(a);
+        const Typed did = typedInto(was, was.size(), now);
+        p.forms.setValue(a, now);
+        p.script->typed(a, was, did.type, did.data);
+    };
+    const auto told = [&] { return std::exchange(p.console, {}); };
+    p.script->focusMoved(nullptr, a);
+    type("12");
+    type("1");
+    type("1\xEA\xB0\x80");                 // 가, then 각 in its place
+    type("1\xEA\xB0\x81");
+    EXPECT_EQ(told(), "log:input 12 insertText 2\nlog:input 1 deleteContentBackward null\nlog:input 1가 insertText 가\nlog:input 1각 insertText 각\n");
+    p.script->committed(a);                // Enter
+    EXPECT_EQ(told(), "log:change 1각 undefined undefined\n");
+    p.script->focusMoved(a, b);            // told already
+    EXPECT_EQ(told(), "log:blur 1각 undefined undefined\n");
+    p.script->focusMoved(b, a);
+    type("1");
+    p.script->focusMoved(a, b);
+    EXPECT_EQ(told(), "log:input 1 deleteContentBackward null\nlog:change 1 undefined undefined\nlog:blur 1 undefined undefined\n");
+    p.script->focusMoved(b, a);
+    type("12");
+    type("1");                             // as it was: no change
+    told();
+    p.script->focusMoved(a, b);
+    EXPECT_EQ(told(), "log:blur 1 undefined undefined\n");
+    EXPECT_STREQ(typedInto("ab", 0, "b").type, "deleteContentForward");
+    EXPECT_STREQ(typedInto("ab", 2, "ab\n").type, "insertLineBreak");
+}
+
 TEST(Script, AFormWithARequiredFieldEmptyIsntSent) {
     Page p(R"(<body><form id=f><input id=a required><input id=b type=email value=x><input id=s minlength=5 value=abc><button id=go></button><button id=any formnovalidate></button></form>
         <form id=g><input id=own required></form><script>

@@ -372,6 +372,21 @@ const Node* labelledControl(const Node* label) {
     return found;
 }
 
+Typed typedInto(const std::string& was, size_t caret, const std::string& now) {
+    const size_t less = std::min(was.size(), now.size());
+    size_t head = 0, tail = 0;
+    while (head < less && was[head] == now[head]) ++head;
+    while (tail < less - head && was[was.size() - 1 - tail] == now[now.size() - 1 - tail]) ++tail;
+    // (Whole characters: two may begin or end with the same bytes.)
+    const auto inside = [](const std::string& s, size_t at) { return at < s.size() && (static_cast<unsigned char>(s[at]) & 0xC0) == 0x80; };
+    while (head > 0 && (inside(was, head) || inside(now, head))) --head;
+    while (tail > 0 && (inside(was, was.size() - tail) || inside(now, now.size() - tail))) --tail;
+    std::string put = now.substr(head, now.size() - tail - head);
+    if (put.empty()) return {caret > head ? "deleteContentBackward" : "deleteContentForward", {}};
+    if (put == "\n") return {"insertLineBreak", {}};
+    return {"insertText", std::move(put)};
+}
+
 std::string optionValue(const Node* option) {
     if (const std::string* v = option->attr("value")) return *v;
     return collapse(option->textContent());

@@ -53,6 +53,14 @@ class FormState;
 [[nodiscard]] std::vector<const Node*> optionsOf(const Node* select);
 // What a <label> labels: its for="" target, or the first control inside it.
 [[nodiscard]] const Node* labelledControl(const Node* label);
+
+// What was done to a field's text, with the caret at `caret` before: event.inputType and, for
+// something put in, that.
+struct Typed {
+    const char* type;
+    std::string data;
+};
+[[nodiscard]] Typed typedInto(const std::string& was, size_t caret, const std::string& now);
 // An <option>'s value: its value="" or else its text, whitespace collapsed.
 [[nodiscard]] std::string optionValue(const Node* option);
 [[nodiscard]] std::string optionLabel(const Node* option);

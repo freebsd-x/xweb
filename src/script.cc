@@ -3202,6 +3202,7 @@ void PageScript::focusMoved(Node* from, Node* to) {
         s.fire(n, type, bubbles, false, [&](Object* e) { s.rt.put(e, u"relatedTarget", related ? s.wrap(related) : Value::null(), js::kEnumerable | js::kConfigurable); });
     };
     if (from) {
+        committed(from);
         tell(from, u"blur", false, to);
         tell(from, u"focusout", true, to);
     }
@@ -3320,6 +3321,22 @@ void PageScript::selectionMoved() {
     if (const FormState* f = impl_->host.forms; f && f->focused) impl_->selectionMoved(f->focused);
 }
 void PageScript::change(Node* control) { impl_->fire(control, u"change", true, false); }
+void PageScript::typed(Node* field, const std::string& was, const std::string& type, const std::string& data) {
+    Impl& s = *impl_;
+    if (s.typing.field != field) s.typing = {field, was};
+    const bool has_data = type == "insertText" || type == "insertFromPaste";
+    s.fire(field, u"input", true, false, [&](Object* e) {
+        s.rt.put(e, u"inputType", str(type), js::kEnumerable | js::kConfigurable);
+        s.rt.put(e, u"data", has_data ? str(data) : Value::null(), js::kEnumerable | js::kConfigurable);
+    });
+}
+void PageScript::committed(Node* field) {
+    Impl& s = *impl_;
+    if (!field || s.typing.field != field) return;
+    const std::string was = std::move(s.typing.was);
+    s.typing = {};
+    if (s.host.forms && s.connected(field) && s.host.forms->value(field) != was) s.fire(field, u"change", true, false);
+}
 
 namespace {
 

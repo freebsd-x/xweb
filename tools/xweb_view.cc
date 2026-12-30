@@ -10745,7 +10745,15 @@ public:
         const bool multiline = web::controlKind(field) == web::ControlKind::TextArea;
         if (kc == 28 || kc == 96) {
             if (multiline) edit([](TextEditState& e) { e.insert('\n'); });
-            else submitFrom(field);
+            else {
+                // (What's been typed is told of first, whether or not there's a form.)
+                if (page->script) {
+                    page->script->committed(const_cast<web::Node*>(field));
+                    if (dirtied(page)) changed();
+                    if (inputPage() != page || page->forms.focused != field) return true;
+                }
+                submitFrom(field);
+            }
             return true;
         }
         if (ctrl && kc == 30) { edit([](TextEditState& e) { e.selectAll(); }); return true; }
@@ -10756,7 +10764,7 @@ public:
             std::string selected;
             edit([&](TextEditState& e) { selected = e.selectedText(); });
             if (hidden || selected.empty()) return true;
-            if (browser_->copyFrom(inputPage(), field, kc == 45, selected) && kc == 45) edit([](TextEditState& e) { e.deleteSelection(); });
+            if (browser_->copyFrom(inputPage(), field, kc == 45, selected) && kc == 45) edit([](TextEditState& e) { e.deleteSelection(); }, EditKind::Boundary, "deleteByCut");
             return true;
         }
         if (ctrl && kc == 47) {
@@ -11127,7 +11135,7 @@ private:
             MenuItem cut{"Cut", [this, self, copy, selected] {
                 if (!self.lock()) return;
                 Page* in = inputPage();
-                if (in && browser_->copyFrom(in, in->forms.focused, true, selected)) edit([](TextEditState& e) { e.deleteSelection(); });
+                if (in && browser_->copyFrom(in, in->forms.focused, true, selected)) edit([](TextEditState& e) { e.deleteSelection(); }, EditKind::Boundary, "deleteByCut");
             }};
             cut.disabled = hidden || selected.empty();
             MenuItem copy_item{"Copy", [this, self, selected] {
@@ -11441,7 +11449,7 @@ private:
             changed();
             if (!go_on || page->forms.focused != field) return;
         }
-        edit([&](TextEditState& e) { e.insert(pasted); });
+        edit([&](TextEditState& e) { e.insert(pasted); }, EditKind::Boundary, "insertFromPaste");
     }
     void write(Page* page, const web::Node* host, const char* type, const std::string& data = {}, size_t back = 0, const std::string& html = {}) {
         if (!page->script || page->forms.focused != host) return;
@@ -11544,7 +11552,7 @@ private:
 
     // An edit to the focused field, through the toolkit's own editing rules.
     template <typename F>
-    void edit(F&& f, EditKind kind = EditKind::Boundary) {
+    void edit(F&& f, EditKind kind = EditKind::Boundary, const char* what = nullptr) {
         Page* page = inputPage();
         if (!page || !web::isTypedInto(web::controlKind(page->forms.focused))) return;
         const web::Node* field = page->forms.focused;
@@ -11567,7 +11575,10 @@ private:
         }
         page->forms.caret = std::min(e.cursor, page->forms.value(field).size());
         page->forms.anchor = std::min(e.anchor, page->forms.value(field).size());
-        if (really && page->script) page->script->input(const_cast<web::Node*>(field));
+        if (really && page->script) {
+            const web::Typed did = web::typedInto(was.text, was.cursor, e.text);
+            page->script->typed(const_cast<web::Node*>(field), was.text, what ? what : did.type, did.data);
+        }
         changed();
     }
 
@@ -11607,7 +11618,7 @@ private:
         undo_.last = EditKind::Boundary;
         page->forms.caret = std::min(out.cursor, undo_.left.size());
         page->forms.anchor = std::min(out.anchor, undo_.left.size());
-        if (page->script) page->script->input(const_cast<web::Node*>(field));
+        if (page->script) page->script->typed(const_cast<web::Node*>(field), now.text, back ? "historyUndo" : "historyRedo", {});
         changed();
     }
 

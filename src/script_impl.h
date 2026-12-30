@@ -1535,6 +1535,8 @@ struct PageScript::Impl {
     void resetForm(Node* form);
     std::vector<const Node*> resetting;
     bool firePointer(Node* target, const std::u16string& type, bool bubbles, float page_x, float page_y, int buttons, Node* related, bool cancelable);
+    // The field being typed in, and what was in it before.
+    struct Typing { Node* field = nullptr; std::string was; } typing;
     int pointer_button = 0;   // (event.button: 2 for a right click's contextmenu)
     // Presses of the left button near each other in place and time: which one this is
     // (event.detail), and whether it's been let go of and not clicked yet.

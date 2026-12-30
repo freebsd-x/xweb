@@ -328,6 +328,11 @@ public:
     // What's selected of the page's text may have changed: the document hears of it, soon.
     void pageSelectionMoved();
     void change(Node* control);
+    // Something typed in a text field, which had `was` in it: input is told, with what was done
+    // (event.inputType, event.data). Its change is told once it's left, or with Enter
+    // (`committed`), if by then it has something else in it.
+    void typed(Node* field, const std::string& was, const std::string& type, const std::string& data);
+    void committed(Node* field);
     // `evdev`: which key it is on the keyboard (0: not known), whatever it types.
     bool key(Node* target, bool down, const std::string& key, int key_code, uint32_t modifiers, int evdev = 0);
     void resized(float w, float h);
