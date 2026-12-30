@@ -793,7 +793,7 @@ void PageScript::Impl::installDom() {
             {u"options", {"HTMLSelectElement", "HTMLDataListElement"}},
             {u"type", {"HTMLInputElement", "HTMLButtonElement", "HTMLSelectElement", "HTMLTextAreaElement", "HTMLScriptElement",
                        "HTMLLinkElement", "HTMLStyleElement", "HTMLOListElement", "HTMLSourceElement", "HTMLEmbedElement",
-                       "HTMLObjectElement", "HTMLOutputElement", "HTMLAnchorElement"}},
+                       "HTMLObjectElement", "HTMLOutputElement", "HTMLAnchorElement", "HTMLFieldSetElement"}},
             {u"form", {"HTMLInputElement", "HTMLSelectElement", "HTMLTextAreaElement", "HTMLButtonElement", "HTMLFieldSetElement",
                        "HTMLOutputElement", "HTMLObjectElement", "HTMLLabelElement", "HTMLLegendElement", "HTMLOptionElement"}},
             {u"elements", {"HTMLFormElement", "HTMLFieldSetElement"}},

@@ -60,6 +60,9 @@ struct Typed {
     const char* type;
     std::string data;
 };
+// What a field of its type can have of `v`: a slider's is a number in its range, a colour's
+// is one, a day there isn't is nothing.
+[[nodiscard]] std::string fieldValue(const Node* control, std::string v);
 [[nodiscard]] Typed typedInto(const std::string& was, size_t caret, const std::string& now);
 // An <option>'s value: its value="" or else its text, whitespace collapsed.
 [[nodiscard]] std::string optionValue(const Node* option);
@@ -97,6 +100,8 @@ public:
     void setValue(const Node* control, std::string value);
     // A checkbox flips; a radio button turns on and its group's others off.
     void activate(const Node* control);
+    // A copy of a field has what's in the field.
+    void copy(const Node* from, const Node* to);
     // The radio button that's chosen of this one's group, if one is.
     [[nodiscard]] const Node* chosenOf(const Node* radio) const;
     // A script's `checked = x`: a radio turned on still turns its group off.

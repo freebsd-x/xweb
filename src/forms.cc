@@ -3,6 +3,8 @@
 
 #include "xweb/forms.h"
 
+#include <cstdio>
+#include <chrono>
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -427,7 +429,78 @@ std::string FormState::value(const Node* control) const {
         std::string t = control->textContent();
         return t.size() > kMaxFieldBytes ? t.substr(0, kMaxFieldBytes) : t;
     }
-    return attrOr(control, "value");
+    return fieldValue(control, attrOr(control, "value"));
+}
+
+std::string fieldValue(const Node* control, std::string v) {
+    if (!control->isHtml("input")) return v;
+    const std::string* given = control->attr("type");
+    if (!given) return v;
+    const std::string type = lower(*given);
+    if (type == "email" || type == "url") {
+        const auto space = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f'; };
+        while (!v.empty() && space(v.back())) v.pop_back();
+        v.erase(0, static_cast<size_t>(std::find_if_not(v.begin(), v.end(), space) - v.begin()));
+        return v;
+    }
+    if (type == "number") return v.empty() || isFormNumber(v) ? v : std::string{};
+    if (type == "range") {
+        const double lo = numberOf(control->attr("min")).value_or(0), hi = numberOf(control->attr("max")).value_or(100);
+        const std::optional<double> own = isFormNumber(v) ? numberOf(&v) : std::nullopt;
+        double at = std::max(lo, std::min(own.value_or(hi < lo ? lo : lo + (hi - lo) / 2), hi));
+        const std::string* step = control->attr("step");
+        if (!step || lower(*step) != "any") {
+            const double wide = numberOf(step).value_or(1), by = wide > 0 ? wide : 1;
+            at = lo + std::floor((at - lo) / by + 0.5) * by;
+            if (at > hi && hi >= lo) at -= by;
+        }
+        if (own && *own == at) return v;
+        char out[32];
+        std::snprintf(out, sizeof(out), "%.10g", at);
+        return out;
+    }
+    if (type == "color") {
+        v = lower(v);
+        const bool color = v.size() == 7 && v[0] == '#' && std::all_of(v.begin() + 1, v.end(), [](char c) { return std::isxdigit(static_cast<unsigned char>(c)); });
+        return color ? v : "#000000";
+    }
+    const bool date = type == "date", local = type == "datetime-local";
+    if (!v.empty() && (date || local || type == "month" || type == "week" || type == "time")) {
+        // Digits where there are to be some, and then whether there's such a day or hour.
+        const auto like = [](std::string_view s, std::string_view as) {
+            return s.size() == as.size() && std::equal(s.begin(), s.end(), as.begin(), [](char c, char a) { return a == '0' ? c >= '0' && c <= '9' : c == a; });
+        };
+        const auto number = [](std::string_view s) { int n = 0; for (char c : s) n = n * 10 + (c - '0'); return n; };
+        const auto time = [&](std::string_view s) {
+            if (s.size() > 8 && s.size() <= 12 && s[8] == '.' && std::all_of(s.begin() + 9, s.end(), [](char c) { return c >= '0' && c <= '9'; })) s = s.substr(0, 8);
+            return (like(s, "00:00") || like(s, "00:00:00")) && number(s.substr(0, 2)) < 24 && number(s.substr(3, 2)) < 60 && (s.size() == 5 || number(s.substr(6)) < 60);
+        };
+        const auto day = [&](std::string_view s) {
+            if (!like(s, "0000-00-00")) return false;
+            const std::chrono::year_month_day d{std::chrono::year(number(s.substr(0, 4))), std::chrono::month(static_cast<unsigned>(number(s.substr(5, 2)))), std::chrono::day(static_cast<unsigned>(number(s.substr(8))))};
+            return d.ok() && number(s.substr(0, 4)) > 0;
+        };
+        const std::string_view s = v;
+        const bool right = date              ? day(s)
+                           : local           ? s.size() > 11 && (s[10] == 'T' || s[10] == ' ') && day(s.substr(0, 10)) && time(s.substr(11))
+                           : type == "time"  ? time(s)
+                           : type == "month" ? s.size() == 7 && day(v + "-01")
+                                             : like(s, "0000-W00") && number(s.substr(6)) >= 1 && number(s.substr(6)) <= 53;
+        if (!right) return {};
+        if (local) v[10] = 'T';
+    }
+    return v;
+}
+
+void FormState::copy(const Node* from, const Node* to) {
+    const auto it = states_.find(from);
+    if (it == states_.end() || !(from->isHtml("input") || from->isHtml("textarea"))) return;
+    State made;
+    made.has_value = it->second.has_value;
+    made.value = it->second.value;
+    made.has_checked = it->second.has_checked;
+    made.checked = it->second.checked;
+    states_[to] = std::move(made);
 }
 
 bool FormState::checked(const Node* control) const {
@@ -480,6 +553,13 @@ void FormState::setValue(const Node* control, std::string value) {
     ++version;
     if (value.size() > kMaxFieldBytes) value.resize(kMaxFieldBytes);
     if (controlKind(control) != ControlKind::TextArea) value.erase(std::remove_if(value.begin(), value.end(), [](char c) { return c == '\n' || c == '\r'; }), value.end());
+    else if (value.contains('\r')) {   // (a line's end is one character there)
+        std::string lines;
+        for (size_t i = 0; i < value.size(); ++i)
+            if (value[i] != '\r') lines += value[i];
+            else if (i + 1 >= value.size() || value[i + 1] != '\n') lines += '\n';
+        value = std::move(lines);
+    }
     State& s = states_[control];
     s.has_value = true;
     s.value = std::move(value);
@@ -701,8 +781,13 @@ std::optional<FormSubmission> submitForm(const Node* form, const Node* submitter
     for (const Node* c : controlsOf(form)) {
         const ControlKind k = controlKind(c);
         if (isDisabled(c)) continue;
-        if ((k == ControlKind::Submit || k == ControlKind::Image || k == ControlKind::Reset || k == ControlKind::Button) && c != submitter) continue;
-        if (k == ControlKind::Reset || k == ControlKind::Button) continue;
+        if ((k == ControlKind::Submit || k == ControlKind::Image) && c != submitter) continue;
+        // (A slider and a colour are pressed like buttons, but have a value to send.)
+        if (k == ControlKind::Reset || k == ControlKind::Button) {
+            const std::string type = c->isHtml("input") ? lower(attrOr(c, "type")) : std::string{};
+            if (const std::string name = attrOr(c, "name"); !name.empty() && (type == "range" || type == "color")) add(name, state.value(c));
+            continue;
+        }
         if ((k == ControlKind::Checkbox || k == ControlKind::Radio) && !state.checked(c)) continue;
         const std::string name = attrOr(c, "name");
         if (k == ControlKind::Image) {

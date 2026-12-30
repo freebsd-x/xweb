@@ -1871,6 +1871,35 @@ TEST(Script, DoubleClicksAndKeysThatType) {
     EXPECT_EQ(key("\xE3\x85\x88", 0), "");                    // ㅈ
 }
 
+TEST(Script, FieldsHaveWhatTheirTypeCan) {
+    Page p(R"(<body><form id=f action=/go><input type=range name=r id=r><input type=range id=r2 min=10 max=20 step=3 value=16><input type=color name=c id=c>
+        <input type=date id=d value=2026-02-28><input type=number id=n value=x><select name=s id=s><option disabled selected value=0>pick<option value=1>1</select>
+        <fieldset id=fs><input name=in value=1></fieldset><output id=o>5</output><textarea id=ta></textarea></form><script>
+        const $ = (i) => document.getElementById(i), set = (i, v) => { $(i).value = v; return $(i).value; };
+        console.log($('r').value, $('r2').value, $('c').value, '[' + $('n').value + ']');
+        console.log(set('r', 200), set('r', 'x'), set('r2', 18), set('c', '#FFAA00'), set('c', 'red'));
+        console.log(['2026-02-29', '2028-02-29', 'x', '2026-13-01'].map((v) => '[' + set('d', v) + ']').join(''));
+        for (const [type, v] of [['time', '24:00'], ['time', '09:30'], ['month', '2026-12'], ['month', '2026-13'], ['week', '2026-W05'], ['datetime-local', '2026-12-30 09:30']]) {
+            $('d').type = type;
+            console.log(type, '[' + set('d', v) + ']');
+        }
+        set('r2', 13); $('f').reset(); console.log($('r').value, $('r2').value, $('c').value);
+        console.log(JSON.stringify(set('ta', 'a\r\nb\rc')), $('fs').type, $('fs').elements.length, $('o').type);
+        const i = document.createElement('input'), b = document.createElement('button');
+        i.type = 'bogus'; b.type = 'bogus'; i.value = 'kept';
+        console.log(i.type, i.getAttribute('type'), b.type, i.cloneNode().value);
+        i.type = 'email'; i.value = ' a@b.c '; console.log('[' + i.value + ']');
+        $('f').addEventListener('formdata', (e) => e.formData.append('more', '1'));
+        console.log([...new FormData($('f'))].map((x) => x.join('=')).join('&'));
+        </script>)");
+    EXPECT_EQ(p.console, "log:50 16 #000000 []\nlog:100 50 19 #ffaa00 #000000\nlog:[][2028-02-29][][]\n"
+                         "log:time []\nlog:time [09:30]\nlog:month [2026-12]\nlog:month []\nlog:week [2026-W05]\nlog:datetime-local [2026-12-30T09:30]\n"
+                         "log:50 16 #000000\nlog:\"a\\nb\\nc\" fieldset 1 output\nlog:text bogus submit kept\nlog:[a@b.c]\nlog:r=50&c=#000000&in=1&more=1\n");
+    const auto sent = submitForm(p.byId("f"), nullptr, p.forms, "https://example.org/", "utf-8");
+    ASSERT_TRUE(sent);
+    EXPECT_EQ(sent->url, "https://example.org/go?r=50&c=%23000000&in=1");
+}
+
 TEST(Script, AFieldLeftTellsOfItsChange) {
     Page p(R"(<body><input id=a value=1><input id=b><script>
         for (const t of ['input', 'change', 'blur']) document.getElementById('a').addEventListener(t, (e) => console.log(t, e.target.value, e.inputType, e.data));

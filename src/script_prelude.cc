@@ -594,8 +594,15 @@ const char* const kScriptPrelude = R"JS(
             continue;
           }
           if (['fieldset', 'output', 'object'].includes(el.localName)) continue;
+          if (type === 'select-one' && (el.selectedIndex < 0 || el.options[el.selectedIndex]?.disabled)) continue;
           if (type === 'select-multiple') { for (const o of el.selectedOptions) if (!o.disabled) this._entries.push([el.name, String(o.value)]); continue; }
           this._entries.push([el.name, String(el.value ?? '')]);
+        }
+        if (form.nodeType) {                                // (it may put in more, or take some out)
+          const e = new Event('formdata', { bubbles: true });
+          Object.setPrototypeOf(e, FormDataEvent.prototype);
+          Object.defineProperty(e, 'formData', { value: this, enumerable: true, configurable: true });
+          form.dispatchEvent(e);
         }
       }
     }
@@ -5144,7 +5151,7 @@ const char* const kScriptPrelude = R"JS(
       if (f.patternMismatch) return 'Please match the requested format.';
       if (f.tooLong || f.tooShort) return 'Please use the requested length.';
       if (f.rangeUnderflow || f.rangeOverflow) return 'Please enter a value in range.';
-      if (f.badInput) return 'Please enter a number.';
+      if (f.badInput) return el.type === 'number' || el.type === 'range' ? 'Please enter a number.' : 'Please enter a valid value.';
       if (f.stepMismatch) return 'Please enter a valid value.';
       return '';
     };

@@ -1112,11 +1112,11 @@ void PageScript::Impl::installElement() {
             self->host.forms->select(n, pick);
         } else if (isTypedInto(k) && self->host.forms) {
             const std::string was = self->host.forms->value(n);
-            // (A number's field takes nothing else: it's emptied.)
-            const bool wrong = !v.empty() && n->isHtml("input") && lower(self->attr(n, "type")) == "number" && !isFormNumber(v);
-            self->host.forms->setValue(n, wrong ? std::string{} : v);
+            self->host.forms->setValue(n, fieldValue(n, v));
             // (The caret goes to its end, but stays, and what's selected, when it's the same again.)
             if (const size_t end = self->host.forms->value(n).size(); self->host.forms->value(n) != was) self->host.forms->setSelection(n, {end, end}), self->selectionMoved(n);
+        } else if (k == ControlKind::Button && self->host.forms && n->isHtml("input") && lower(self->attr(n, "type")) != "button") {
+            self->host.forms->setValue(n, fieldValue(n, v));   // (a slider, a colour: the attribute is what a reset goes back to)
         } else if (k == ControlKind::File) {
             // (Emptied, so that the same file can be chosen again; a page can't choose one.)
             if (!v.empty()) domError(rt, "InvalidStateError", "a file input's value can only be set to nothing");
@@ -1155,8 +1155,16 @@ void PageScript::Impl::installElement() {
         if (n->isHtml("select")) return str(n->attr("multiple") ? "select-multiple" : "select-one");
         if (n->isHtml("textarea")) return str("textarea");
         const std::string v = lower(self->attr(n, "type"));
-        if (n->isHtml("button")) return str(v.empty() ? "submit" : v);
-        return str(v.empty() && n->isHtml("input") ? "text" : v);
+        if (n->isHtml("button")) return str(v == "reset" || v == "button" ? v : "submit");
+        if (n->isHtml("fieldset")) return str("fieldset");
+        if (n->isHtml("output")) return str("output");
+        if (n->isHtml("input")) {
+            static const std::unordered_set<std::string> kTypes = {
+                "hidden", "text", "search", "tel", "url", "email", "password", "date", "month", "week", "time", "datetime-local", "number",
+                "range", "color", "checkbox", "radio", "file", "submit", "image", "reset", "button"};
+            return str(kTypes.contains(v) ? v : "text");
+        }
+        return str(self->attr(n, "type"));
     }, [self](Runtime& rt, const Value& t, Args a) {
         self->setAttr(self->thisElement(t), "type", js::utf8(rt.toStringValue(arg(a, 0))));
         return Value::undefined();
@@ -1166,15 +1174,16 @@ void PageScript::Impl::installElement() {
         Node* f = self->thisElement(t);
         std::vector<Node*> out;
         // (One not in the page yet has its own, too: filled in first, put there after.)
+        const bool set = f->isHtml("fieldset");   // (its own are what's in it)
         Node* top = f;
-        while (top->parent) top = top->parent;
+        while (top->parent && !set) top = top->parent;
         std::vector<Node*> todo{top};
         while (!todo.empty()) {
             Node* n = todo.back();
             todo.pop_back();
             const bool listed = (controlKind(n) != ControlKind::None && !(controlKind(n) == ControlKind::Image && n->isHtml("input"))) ||
                                 n->isHtml("fieldset") || n->isHtml("output") || n->isHtml("object");
-            if (listed && n != f && formOwner(n) == f) out.push_back(n);
+            if (listed && n != f && (set || formOwner(n) == f)) out.push_back(n);
             todo.insert(todo.end(), n->children.rbegin(), n->children.rend());
         }
         return self->list(out);
