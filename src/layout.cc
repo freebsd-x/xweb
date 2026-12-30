@@ -632,6 +632,7 @@ private:
         s.line_height = parent.line_height;
         s.line_height_factor = parent.line_height_factor;
         s.text_align = parent.text_align;
+        s.justify = parent.justify;
         s.text_indent = parent.text_indent;   // (inherited: kbs.co.kr's text-indent: -1000em labels beside their dots)
         // (The rest of what's inherited that lines are made with, or hit-testing asks.)
         s.text_align_logical = parent.text_align_logical;
@@ -4457,7 +4458,7 @@ private:
             // A box sized to fit exactly must not wrap on a rounding error.
             if (wrap_allowed && (!line_.empty() || line_has_content_) && x_ + space_w + run_w > line_right_ + kFitSlack) {
                 has_line_space_ = false;
-                endLine(false);
+                endLine(false, b_.style->justify && !b_.style->rtl);
             }
             // Nothing on the line yet and floats leave too little: go below them.
             if (wrap_allowed && line_.empty() && flow_.bfc) {
@@ -4657,7 +4658,45 @@ private:
             prev_was_word_ = !word.empty();
         }
 
-        void endLine(bool forced) {
+        // text-align: justify: what's left of a line that wrapped, shared out between its words
+        // (each a piece of its own then). False if there's nowhere to put it.
+        bool justifyLine(float extra) {
+            const auto spaces = [](const Box::Fragment& f) {
+                return f.atomic || !f.style || !isCollapsible(f.style->white_space) ? 0 : std::ranges::count(f.text, ' ');
+            };
+            ptrdiff_t gaps = 0;
+            for (const auto& f : line_) gaps += spaces(f);
+            if (gaps == 0) return false;
+            const float each = extra / static_cast<float>(gaps);
+            float moved = 0;
+            std::vector<Box::Fragment> out;
+            out.reserve(line_.size() + static_cast<size_t>(gaps));
+            for (auto& f : line_) {
+                f.x += moved;
+                if (spaces(f) == 0) {
+                    out.push_back(std::move(f));
+                    continue;
+                }
+                const FontSpec font = fontOf(*f.style);
+                float at = 0;   // how far into it as it was
+                for (size_t from = 0; from < f.text.size();) {
+                    const size_t space = f.text.find(' ', from), to = space == std::string::npos ? f.text.size() : space + 1;
+                    const float end = to == f.text.size() ? f.w : l_.text_.width(std::string_view(f.text).substr(0, to), font);
+                    Box::Fragment piece = f;
+                    piece.text = f.text.substr(from, to - from);
+                    piece.x = f.x + at;
+                    piece.w = end - at + (space == std::string::npos ? 0 : each);   // (an underline goes on under the gap)
+                    if (space != std::string::npos) f.x += each, moved += each;
+                    out.push_back(std::move(piece));
+                    at = end;
+                    from = to;
+                }
+            }
+            line_ = std::move(out);
+            return true;
+        }
+
+        void endLine(bool forced, bool justified = false) {
             const ComputedStyle& container = *b_.style;
             const FontSpec strut_font = fontOf(container);
             const float strut_a = l_.text_.ascent(strut_font);
@@ -4766,6 +4805,8 @@ private:
             if (!line_.empty() && tail_spacer_ > line_w) line_w = tail_spacer_;
             tail_spacer_ = -1;
             if (!line_.empty()) b_.inline_extent = std::max(b_.inline_extent, line_w);
+
+            if (justified && b_.width < kUnbounded && line_right_ - line_w > 0.5f && justifyLine(line_right_ - line_w)) line_w = line_right_;
 
             const float shift = alignShift(line_w);
             movePlaced(shift);

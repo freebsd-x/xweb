@@ -353,6 +353,7 @@ struct ComputedStyle {
     float line_height = 0;             // px; 0 with a zero factor means "normal"
     float line_height_factor = 0;      // a unitless line-height inherits as the number
     TextAlign text_align = TextAlign::Left;
+    bool justify = false;        // text-align: justify: its full lines reach both edges
     uint8_t text_align_logical = 1;   // text-align: 1 start (the initial), 2 end, 0 one of its own: worked out by `rtl`
     bool rtl = false;                 // direction: rtl (dir="rtl")
     bool dark_scheme = false;         // color-scheme: dark (and not light): light-dark()'s second

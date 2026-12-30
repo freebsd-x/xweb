@@ -2686,7 +2686,7 @@ public:
         static const char* kWhiteSpace[] = {"normal", "pre", "nowrap", "pre-wrap", "pre-line"};
         if (want("white-space")) out["white-space"] = kWhiteSpace[static_cast<size_t>(s->white_space)];
         static const char* kTextAlign[] = {"start", "right", "center"};
-        if (want("text-align")) out["text-align"] = kTextAlign[static_cast<size_t>(s->text_align)];
+        if (want("text-align")) out["text-align"] = s->justify ? "justify" : kTextAlign[static_cast<size_t>(s->text_align)];
         static const char* kTransform[] = {"none", "uppercase", "lowercase", "capitalize"};
         if (want("text-transform")) out["text-transform"] = kTransform[static_cast<size_t>(s->text_transform)];
         static const char* kListStyle[] = {"none", "disc", "circle", "square", "decimal", "lower-alpha", "upper-alpha",

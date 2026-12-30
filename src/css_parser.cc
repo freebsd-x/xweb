@@ -745,6 +745,7 @@ bool propertyKnown(std::string_view name) {
         "animation-name", "animation-play-state", "animation-timing-function", "appearance", "aspect-ratio",
         "backdrop-filter", "backface-visibility", "background", "background-attachment", "background-blend-mode",
         "background-clip", "background-color", "background-image", "background-origin", "background-position",
+        "background-position-x", "background-position-y",
         "background-repeat", "background-size", "block-size", "border", "border-block", "border-bottom",
         "border-bottom-color", "border-bottom-left-radius", "border-bottom-right-radius", "border-bottom-style",
         "border-bottom-width", "border-collapse", "border-color", "border-image", "border-inline", "border-left",

@@ -3482,3 +3482,25 @@ TEST(Lists, MarkersInside) {
     EXPECT_GE(r.box("t").x, disc->x + disc->w);
     EXPECT_FLOAT_EQ(0, r.box("none").x);
 }
+
+// text-align: justify: full lines reach both edges, the last one doesn't, nor one before a <br>.
+TEST(Inline, JustifiedLines) {
+    // (5px a character here: "aa bb cc" is 40 of 50.)
+    const auto r = layout("<div style='width:50px;text-align:justify'>aa bb <u>cc</u> dddd eeee ff<br>g h</div>");
+    std::vector<const PaintOp*> text;
+    for (const PaintOp& op : r.page.ops)
+        if (op.kind == PaintKind::Text) text.push_back(&op);
+    const auto at = [&](const std::string& start) {
+        for (const PaintOp* op : text)
+            if (op->text.starts_with(start)) return op->x;
+        ADD_FAILURE() << "no " << start;
+        return -1.0f;
+    };
+    EXPECT_FLOAT_EQ(0, at("aa"));
+    EXPECT_FLOAT_EQ(20, at("bb"));
+    EXPECT_FLOAT_EQ(40, at("cc"));     // (its end at 50)
+    EXPECT_FLOAT_EQ(0, at("dddd"));
+    EXPECT_FLOAT_EQ(30, at("eeee"));
+    EXPECT_FLOAT_EQ(0, at("ff"));
+    EXPECT_FLOAT_EQ(0, at("g h"));     // (whole: not shared out)
+}

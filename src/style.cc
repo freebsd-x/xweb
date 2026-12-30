@@ -5473,6 +5473,7 @@ private:
             to.line_height_factor = from.line_height_factor;
         } else if (p == "text-align") {
             to.text_align = from.text_align;
+            to.justify = from.justify;
             to.text_align_logical = from.text_align_logical;
             to.block_align = from.block_align;
         } else if (p == "direction") {
@@ -6851,6 +6852,7 @@ private:
             if (kw == "left" || kw == "right" || kw == "center" || kw == "-webkit-center" || kw == "-webkit-right" || kw == "-webkit-left") s.text_align_logical = 0;
             else if (kw == "start" || kw == "justify" || kw == "-webkit-auto" || kw == "initial") s.text_align_logical = 1;
             else if (kw == "end") s.text_align_logical = 2;
+            s.justify = kw == "justify";
             s.block_align = kw == "-webkit-center" ? 1 : kw == "-webkit-right" ? 2 : 0;
             return;
         }
@@ -7033,6 +7035,7 @@ private:
         s.line_height = parent.line_height;
         s.line_height_factor = parent.line_height_factor;
         s.text_align = parent.text_align;
+        s.justify = parent.justify;
         s.text_align_logical = parent.text_align_logical;
         s.rtl = parent.rtl;
         s.dark_scheme = parent.dark_scheme;
