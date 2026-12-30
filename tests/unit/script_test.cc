@@ -20,6 +20,17 @@ using namespace fbx::xweb;
 
 namespace {
 
+// Under the memory checker (a build without optimising, too) a worker takes seconds to start.
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+constexpr int kSlower = 10;
+#else
+constexpr int kSlower = 1;
+#endif
+#else
+constexpr int kSlower = 1;
+#endif
+
 struct Page {
     std::unique_ptr<Document> doc;
     FormState forms;
@@ -1103,7 +1114,7 @@ TEST(IndexedDb, KeysInOrderAndTransactionsInTurn) {
 // a new version made by the worker is told to the page.
 TEST(IndexedDb, AWorkerSharesItsPages) {
     IdbPage p;
-    p.calm = 400;
+    p.calm = 400 * kSlower;
     const std::string both = R"(
         const done = (r) => new Promise((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
         const opened = (v) => { const r = indexedDB.open('w', v); r.onupgradeneeded = () => { if (r.result.objectStoreNames.length) r.result.createObjectStore('new'); else { r.result.createObjectStore('n'); r.result.createObjectStore('l', { autoIncrement: true }); } }; return done(r); };
@@ -4981,7 +4992,7 @@ TEST(Script, ImageLoadFiresOncePerSource) {
     // Whatever was asked for comes (from the cache), as often as it's asked; the page's own
     // <img> too, and its picture once more as for another of it.
     script.imageLoaded("https://example.org/dir/r.png", true);
-    for (int i = 0; i < 3000 && console.find("after ") == std::string::npos; ++i) {
+    for (int i = 0; i < 3000 * kSlower && console.find("after ") == std::string::npos; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         script.tick();
         for (int round = 0; round < 20 && !asked.empty(); ++round) {
@@ -5019,7 +5030,7 @@ TEST(Script, ImageLoadFindsImagesAddedSinceTheLast) {
     script.run([](const std::string&) { return std::nullopt; });
     script.imageLoaded("https://example.org/dir/a.png", true);
     // (Until c's own load has said so: a slow run takes several ticks to put c in.)
-    for (int i = 0; i < 2000 && console.find("got ") == std::string::npos; ++i) {
+    for (int i = 0; i < 2000 * kSlower && console.find("got ") == std::string::npos; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         script.tick();
         script.imageLoaded("https://example.org/dir/c.png", true);
@@ -5597,7 +5608,7 @@ TEST(Script, WebCryptoDerivesAndSigns) {
     host.console = [&console](std::string_view, const std::string& text) { console += text + "\n"; };
     PageScript script(*doc, host);
     script.run([](const std::string&) { return std::nullopt; });
-    for (int i = 0; i < 2000 && console.find("got") == std::string::npos; ++i) {
+    for (int i = 0; i < 2000 * kSlower && console.find("got") == std::string::npos; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         script.tick();
     }
@@ -5711,7 +5722,7 @@ TEST(Script, WebCryptoRsa) {
     host.console = [&console](std::string_view, const std::string& text) { console += text + "\n"; };
     PageScript script(*doc, host);
     script.run([](const std::string&) { return std::nullopt; });
-    for (int i = 0; i < 5000 && console.find("got") == std::string::npos; ++i) {
+    for (int i = 0; i < 5000 * kSlower && console.find("got") == std::string::npos; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         script.tick();
     }
@@ -5859,7 +5870,7 @@ TEST(Script, Workers) {
     };
     auto script = std::make_unique<PageScript>(*doc, host);
     script->run([](const std::string&) { return std::nullopt; });
-    for (int i = 0; i < 4000 && console.find("got") == std::string::npos; ++i) {
+    for (int i = 0; i < 4000 * kSlower && console.find("got") == std::string::npos; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         script->tick();
     }
@@ -5913,7 +5924,7 @@ TEST(Script, WorkersTakePorts) {
     };
     auto script = std::make_unique<PageScript>(*doc, host);
     script->run([](const std::string&) { return std::nullopt; });
-    for (int i = 0; i < 4000 && console.find("got") == std::string::npos; ++i) {
+    for (int i = 0; i < 4000 * kSlower && console.find("got") == std::string::npos; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         if (i == 60 && answer) answer();
         script->tick();
@@ -5959,7 +5970,7 @@ TEST(Script, WorkersCanBeModules) {
     };
     auto script = std::make_unique<PageScript>(*doc, host);
     script->run([](const std::string&) { return std::nullopt; });
-    for (int i = 0; i < 4000 && console.find("log:") == std::string::npos; ++i) {
+    for (int i = 0; i < 4000 * kSlower && console.find("log:") == std::string::npos; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         for (auto& f : std::exchange(later, {})) f();
         script->tick();
@@ -6020,7 +6031,7 @@ TEST(Script, OffscreenCanvasesDrawHereAndInWorkers) {
     host.console = [&console](std::string_view level, const std::string& text) { console += std::string(level) + ":" + text + "\n"; };
     auto script = std::make_unique<PageScript>(*doc, host);
     script->run([](const std::string&) { return std::nullopt; });
-    for (int i = 0; i < 4000 && console.find("shown") == std::string::npos; ++i) {
+    for (int i = 0; i < 4000 * kSlower && console.find("shown") == std::string::npos; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         script->tick();
     }
