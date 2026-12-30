@@ -2062,11 +2062,11 @@ private:
                 natural_w = natural_h = 13;
                 b.last_baseline = 13;   // its bottom edge sits on the baseline
             } else if (controlKind(n) == ControlKind::File) {
-                // Its button, and room for a name beside it, as Chromium has it.
+                // As wide as 34 digits, its button among them, as Chromium's; on the line by its words.
                 const FontSpec font = fontOf(s);
-                const float avg = text_.averageCharWidth(font);
-                natural_w = std::ceil(fileButtonWidth(font) + 34 * (avg > 0 ? avg : s.font_size * 0.5f));
+                natural_w = std::max(std::ceil(34 * text_.width("0", font)), fileButtonWidth(font));
                 natural_h = lineHeightOf(s) + 6;
+                b.last_baseline = 3 + (lineHeightOf(s) - text_.ascent(font) - text_.descent(font)) / 2 + text_.ascent(font);
             } else {
                 // A browser's size="20" default: 20 average characters.
                 float chars = 20;
@@ -5668,7 +5668,7 @@ private:
             return;
         }
         if (kind == ControlKind::File) {
-            const float bw = std::min(fileButtonWidth(font), b.width), bh = std::min(line_h + 6, b.height), by = cy + (b.height - bh) / 2;
+            const float bw = std::min(fileButtonWidth(font), b.width), bh = std::min(line_h + 6, b.height), by = cy;
             const auto& files = st.files(n);
             const FileWords& words = fileWords();
             std::string said = files.empty() ? words.none : files.size() == 1 ? files[0].name : words.many;

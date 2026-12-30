@@ -1663,6 +1663,16 @@ TEST(Paint, OpacityReachesPicturesSvgControlsAndInlines) {
     EXPECT_EQ(texts, 3);
 }
 
+TEST(Inline, AFileButtonsWordsAreOnTheLine) {
+    const auto r = layout("<div style='font:13.3333px sans-serif'>Photo <input type=file></div>");
+    std::map<std::string, float> y;
+    for (const PaintOp& op : r.page.ops)
+        if (op.kind == PaintKind::Text) y[op.text.substr(0, 5)] = op.y;
+    ASSERT_TRUE(y.contains("Photo") && y.contains("Choos") && y.contains("No fi"));
+    EXPECT_NEAR(y["Photo"], y["Choos"], 1.0f);
+    EXPECT_NEAR(y["Photo"], y["No fi"], 1.0f);
+}
+
 TEST(Inline, QuoteMarksRoundAQ) {
     // elm-lang.org's testimonials: a <q> made by script, its quote marks from the
     // user agent's sheet.
