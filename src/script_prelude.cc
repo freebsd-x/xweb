@@ -4363,8 +4363,8 @@ const char* const kScriptPrelude = R"JS(
           else target.togglePopover();
         } catch (x) {}
       }
-      for (const p of openAuto())
-        if (!p.contains(e.target) && p !== target && p !== commanded(e) && !(b && document.getElementById(b.getAttribute('popovertarget')) === p)) p.hidePopover();
+      for (const p of openAuto())   // (one the page opened at this very click stays)
+        if (menusWere.has(p) && !p.contains(e.target) && p !== target && p !== commanded(e) && !(b && document.getElementById(b.getAttribute('popovertarget')) === p)) p.hidePopover();
       // closedby=any: a press outside the topmost dialog asks it to go. (On what's behind a
       // modal one, the press is the dialog's own, beside its box.)
       const top = was && Array.from(document.querySelectorAll('dialog[open]')).pop();
@@ -4400,8 +4400,8 @@ const char* const kScriptPrelude = R"JS(
         set(v) { this.setAttribute('command', String(v)); },
         enumerable: true, configurable: true },
     });
-    let was = null;   // the topmost dialog as the press began: one it opened stays
-    document.addEventListener('click', () => { was = Array.from(document.querySelectorAll('dialog[open]')).pop() || null; }, true);
+    let was = null, menusWere = new Set();   // the topmost dialog, and the menus, as the press began: what it opened stays
+    document.addEventListener('click', () => { menusWere = new Set(openAuto()); was = Array.from(document.querySelectorAll('dialog[open]')).pop() || null; }, true);
     document.addEventListener('click', e => {
       const target = !e.defaultPrevented && commanded(e);
       if (!target) return;
