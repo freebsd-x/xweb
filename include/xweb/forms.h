@@ -44,6 +44,9 @@ class FormState;
 // :required, :optional, :valid, :invalid, :in-range, :out-of-range, :read-only, :read-write,
 // :disabled and :enabled, as the control is now; none for any other name. (A pattern="" isn't
 // asked here: that's valid.)
+// Whether anything has asked for :user-valid or :user-invalid yet: till then a field's being
+// answered changes nothing that's drawn.
+[[nodiscard]] bool answersMatter();
 [[nodiscard]] std::optional<bool> controlState(std::string_view pseudo, const Node* el, const FormState* forms);
 // Disabled itself, or inside a disabled <fieldset> (but not in its first <legend>).
 [[nodiscard]] bool isDisabled(const Node* control);

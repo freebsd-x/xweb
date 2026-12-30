@@ -1161,6 +1161,13 @@ struct PageScript::Impl {
         afterInsert(parent, child, prev, before);
     }
 
+    // A field whoever's at the page has changed, or whose form was sent: :user-invalid's.
+    void markAnswered(Node* control) {
+        if (std::exchange(control->answered, true) || !answersMatter()) return;
+        if (inDocument(control)) dirty = true;
+        else changedOutside(control);
+    }
+
     void detach(Node* child) {
         ++dom_version;
         Node* parent = child->parent;

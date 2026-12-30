@@ -3284,7 +3284,7 @@ bool PageScript::Impl::mayGo(Node* form, Node* submitter) {
         ~Asking() { now = was; }
     } asking{asking_submit, std::exchange(asking_submit, form)};
     for (const Node* c : controlsOf(form))
-        if (!c->answered) const_cast<Node*>(c)->answered = dirty = true;
+        markAnswered(const_cast<Node*>(c));
     if (!form->attr("novalidate") && !(submitter && submitter->attr("formnovalidate"))) {
         std::string why;
         if (Node* field = refusedField(form, why)) {
@@ -3435,7 +3435,7 @@ void PageScript::selectionMoved() {
     if (const FormState* f = impl_->host.forms; f && f->focused) impl_->selectionMoved(f->focused);
 }
 void PageScript::change(Node* control) {
-    if (!control->answered) control->answered = impl_->dirty = true;
+    impl_->markAnswered(control);
     impl_->fire(control, u"change", true, false);
 }
 void PageScript::typed(Node* field, const std::string& was, const std::string& type, const std::string& data) {

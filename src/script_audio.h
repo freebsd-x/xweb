@@ -590,9 +590,10 @@ inline constexpr const char* kAudioPrelude = R"JS(
     s.state = state;
     queueTask(() => s.me.dispatchEvent(new Event('statechange')));
   };
+  const later = () => new Promise(queueTask);   // (after a change of state has been told)
 
   // Something to tell from the sound: what has ended, and blocks a ScriptProcessor is to make.
-  audio('listen', (g) => {
+  const news = (g) => {
     const s = live.get(g);
     if (!s) return;
     for (const id of audio('ended', g)) {
@@ -608,7 +609,8 @@ inline constexpr const char* kAudioPrelude = R"JS(
       node.dispatchEvent(new AudioProcessingEvent('audioprocess', { playbackTime: at, inputBuffer, outputBuffer }));
       audio('answer', g, id, $(outputBuffer).data);
     }
-  });
+  };
+  audio('listen', news);
 
   // A page is heard once somebody has clicked or typed in it: what asked before that is
   // begun then.
@@ -621,7 +623,7 @@ inline constexpr const char* kAudioPrelude = R"JS(
       if (!audio('run', s.g, true)) return false;
       becomes(s, 'running');
     }
-    for (const ok of (s.asked || []).splice(0)) ok();
+    for (const ok of (s.asked || []).splice(0)) queueTask(ok);
     return true;
   };
   const wantSound = (s) => {
@@ -663,7 +665,7 @@ inline constexpr const char* kAudioPrelude = R"JS(
       if (s.state === 'closed') bad('InvalidStateError', 'Cannot suspend a closed AudioContext.');
       s.held = true;
       waiting.delete(s);
-      if (s.state === 'running') { audio('run', s.g, false); becomes(s, 'suspended'); }
+      if (s.state === 'running') { audio('run', s.g, false); becomes(s, 'suspended'); await later(); }
     }
     async close() {
       const s = $(this);
@@ -674,6 +676,7 @@ inline constexpr const char* kAudioPrelude = R"JS(
       live.delete(s.g);
       s.playing.clear(); s.scripts.clear(); s.kept = [];
       becomes(s, 'closed');
+      await later();
     }
     createMediaElementSource(mediaElement) { return new MediaElementAudioSourceNode(this, { mediaElement }); }
   }
@@ -698,8 +701,9 @@ inline constexpr const char* kAudioPrelude = R"JS(
       s.rendered = true;
       becomes(s, 'running');
       let left = s.length;
-      while ((left = audio('render', s.g, left)) > 0) await new Promise(queueTask);   // (a little at a time)
+      while ((left = audio('render', s.g, left)) > 0) await later();   // (a little at a time)
       const b = bufferOf(s.sampleRate, audio('rendered', s.g).map((d) => new Float32Array(d)));
+      news(s.g);   // (what ended in it)
       s.playing.clear();
       live.delete(s.g);
       rendered.push([s.g, new WeakRef(this)]);

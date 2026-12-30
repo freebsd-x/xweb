@@ -6797,7 +6797,7 @@ TEST(WebAudio, HeardOnceThePageIsClicked) {
         may = true;
         p.script->click(p.byId("b"), 5, 5);
         settle(p);
-        EXPECT_EQ(p.console, "log:resumed running\nlog:state running\n");
+        EXPECT_EQ(p.console, "log:state running\nlog:resumed running\n");
         EXPECT_EQ(outs, "opened ");
         std::vector<int16_t> pcm(2 * 8820);
         std::thread sound([&] { fill(pcm.data(), 8820, 44100); });   // (its own thread's)
@@ -6811,7 +6811,7 @@ TEST(WebAudio, HeardOnceThePageIsClicked) {
         p.console.clear();
         p.script->click(p.byId("e"), 5, 5);
         settle(p);
-        EXPECT_EQ(p.console, "log:suspended\nlog:state suspended\nlog:closed true\nlog:state running\nlog:state closed\n") << outs;
+        EXPECT_EQ(p.console, "log:state suspended\nlog:suspended\nlog:state running\nlog:state closed\nlog:closed true\n") << outs;
         EXPECT_EQ(outs, "opened held on gone ");
     }
     Page::more = nullptr;

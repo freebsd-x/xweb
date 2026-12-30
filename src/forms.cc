@@ -3,6 +3,7 @@
 
 #include "xweb/forms.h"
 
+#include <atomic>
 #include <cstdio>
 #include <chrono>
 #include <algorithm>
@@ -291,12 +292,17 @@ static bool controlInvalid(const Node* el, ControlKind k, const std::string& typ
     return false;
 }
 
+static std::atomic<bool> asked_answered{false};
+bool answersMatter() { return asked_answered.load(std::memory_order_relaxed); }
+
 std::optional<bool> controlState(std::string_view n, const Node* el, const FormState* forms) {
     static constexpr std::string_view kNames[] = {"required", "optional", "valid", "invalid", "in-range", "out-of-range", "read-only", "read-write", "disabled", "enabled", "indeterminate", "default", "user-valid", "user-invalid"};
     if (std::ranges::find(kNames, n) == std::end(kNames)) return std::nullopt;
     const ControlKind k = controlKind(el);
-    if (n.starts_with("user-"))   // (nothing said of a field not come to yet)
+    if (n.starts_with("user-")) {   // (nothing said of a field not come to yet)
+        if (!answersMatter()) asked_answered.store(true, std::memory_order_relaxed);
         return el->answered && k != ControlKind::None && controlState(n.substr(5), el, forms).value_or(false);
+    }
     if (n == "disabled" || n == "enabled") {
         const bool off = el->attr("disabled") || (k != ControlKind::None && isDisabled(el));
         return n == "disabled" ? off : !off && (k != ControlKind::None || el->isHtml("fieldset") || el->isHtml("option") || el->isHtml("optgroup"));
