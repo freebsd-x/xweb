@@ -10317,9 +10317,7 @@ const char* const kScriptPrelude = R"JS(
     define(A, 'defaultValue', function () { return this.textContent; }, function (v) { this.textContent = String(v); });
     define(A, 'textLength', function () { return this.value.length; });
     define(HTMLOutputElement.prototype, 'defaultValue', function () { return this.textContent; }, function (v) { this.textContent = String(v); });
-    const mixed = new WeakSet();
     if (global.HTMLMapElement) define(HTMLMapElement.prototype, 'areas', function () { return this.getElementsByTagName('area'); });
-    define(I, 'indeterminate', function () { return mixed.has(this); }, function (v) { if (v) mixed.add(this); else mixed.delete(this); });
     const fileLists = new WeakMap();                                     // each one's list, and which choosing it's of
     define(I, 'files', function () {
       if (this.type !== 'file' || typeof FileList !== 'function') return null;

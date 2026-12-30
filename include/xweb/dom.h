@@ -64,12 +64,14 @@ public:
     mutable uint32_t style_mark = 0, style_slot = 0;
     bool dialog_modal = false;   // a <dialog> opened by showModal(): in the top layer, with a ::backdrop
     uint8_t full_screen = 0;     // 1: shown by itself on the whole screen (requestFullscreen), 2: holds the one that is
+    bool mixed = false;          // a check box neither on nor off (its indeterminate, set by a script)
+    bool targeted = false;       // what the address's #name names (:target, setTarget())
     bool popover_open = false;   // a [popover] element shown (showPopover, a popovertarget button)
     uint32_t motions_serial = 0;                    // another for each change of those; 0: none
     // What selectors see of it that isn't in its attributes (:defined, :modal,
-    // :popover-open, :fullscreen): in the prints styles and layouts are kept by.
+    // :popover-open, :fullscreen, :indeterminate, :target): in the prints styles and layouts are kept by.
     [[nodiscard]] uint64_t state() const noexcept {
-        return custom_state | uint64_t{full_screen} << 8 | uint64_t{dialog_modal} << 16 | uint64_t{popover_open} << 17 | uint64_t{motions_serial} << 32;
+        return custom_state | uint64_t{full_screen} << 8 | uint64_t{dialog_modal} << 16 | uint64_t{popover_open} << 17 | uint64_t{mixed} << 18 | uint64_t{targeted} << 19 | uint64_t{motions_serial} << 32;
     }
 
     // Its rare parts: to look at (one for all that have none), or to change (made then).

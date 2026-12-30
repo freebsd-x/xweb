@@ -75,6 +75,7 @@
 #include "xweb/encoding.h"
 #include "xweb/focus.h"
 #include "xweb/forms.h"
+#include "xweb/query.h"
 #include "xweb/html_parser.h"
 #include "xweb/js.h"
 #include "xweb/layout.h"
@@ -1528,6 +1529,11 @@ public:
             it->second.url = url;
             if (in->script) (void)in->script->fragmentChanged(url);
             const std::string name = percentDecoded(to.fragment);
+            if (web::setTarget(in->doc->root(), name)) {   // (:target)
+                ++in->changes;
+                frameChanged();
+                invalidate();
+            }
             std::optional<float> top;
             float left = 0;
             if (name.empty() || name == "top") top = 0;
@@ -1679,6 +1685,13 @@ public:
         const bool only = !dirty_ || states_only_;
         invalidate();
         states_only_ = only;
+    }
+    // The address names this now: :target's styles, and the page laid out with them (what's
+    // named may be shown by nothing else: tabs and boxes made of links alone).
+    void target(const std::string& name) {
+        if (!page_ || !page_->doc || !web::setTarget(page_->doc->root(), name)) return;
+        invalidate();
+        refresh();
     }
     // Web fonts have come: styles measured in ch are measured again, not kept. With none
     // such, the styles are as they are (each font had all of bbc.com's 2400 elements looked
@@ -5288,7 +5301,7 @@ private:
     }
 
     static std::string boxKey(const web::BoxPaint& b) {
-        std::string k = keyNum(static_cast<int>(b.part)) + (b.checked ? "x" : "o");
+        std::string k = keyNum(static_cast<int>(b.part)) + (b.mixed ? "m" : b.checked ? "x" : "o");
         if (b.part == web::BoxPaint::Part::Slider) k += (b.off ? "-" : "+") + keyNum(b.at);
         for (const auto& g : b.gradients)
             if (g) k += "[" + gradientKey(*g) + "]";
@@ -8109,6 +8122,7 @@ private:
             if (keepable(to.url)) fbx::xkit::saveTabState(state(history_, index_, bounces_));
             const bool scroll_back = !page->script || page->script->traversed(to.at);
             pageChanged(page);
+            node_->target(percentDecoded(web::parseUrl(to.url).fragment));
             // (Once what it shows there is laid out.)
             if (scroll_back)
                 XApplication::post([this, to] {
@@ -8182,7 +8196,9 @@ private:
         // Layout has to have seen the page: next frame.
         pending_fragment_ = fragment;
         XApplication::post([this] {
-            if (const auto top = node_->anchorTop(percentDecoded(pending_fragment_))) node_->scrollTo(*top);
+            const std::string name = percentDecoded(pending_fragment_);
+            node_->target(name);
+            if (const auto top = node_->anchorTop(name)) node_->scrollTo(*top);
         });
     }
 
@@ -8378,6 +8394,7 @@ private:
         node_->scrollTo(scroll);
         const web::Url url = web::parseUrl(page->url);
         if (url.has_fragment && scroll == 0) scrollToFragment(url.fragment);
+        else if (url.has_fragment) XApplication::post([this, name = percentDecoded(url.fragment)] { node_->target(name); });
         XApplication::post([this, url = page->url] {
             // The title comes out of layout, which has just run.
             XApplication::setTitle(tabTitle());

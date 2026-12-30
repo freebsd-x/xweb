@@ -4252,7 +4252,7 @@ private:
             has_anchor_ = saved;
             return hit;
         }
-        if (n == "root") return el->parent && el->parent->type == NodeType::Document;
+        if (n == "root" || n == "scope") return el->parent && el->parent->type == NodeType::Document;
         if (n == "host" || n == "host-context") {
             if (el != host_context_) return false;
             if (s.args.empty()) return true;
@@ -4271,6 +4271,7 @@ private:
         }
         if (n == "popover-open") return el->popover_open;
         if (n == "modal") return el->dialog_modal;
+        if (n == "target") return el->targeted;
         if (n == "fullscreen" || n == "-webkit-full-screen") return el->full_screen == 1;
         if (n == "-webkit-full-screen-ancestor") return el->full_screen == 2;
         if (n == "defined") {
@@ -4342,6 +4343,11 @@ private:
             for (const Node* p = el; p; p = p->parent)
                 if (const std::string* v = p->attr("lang")) return css::langIs(*v, s.value);
             return false;
+        }
+        if (n == "dir") {
+            for (const Node* p = el; p; p = p->parent)
+                if (const std::string* v = p->attr("dir"); v && (lower(*v) == "rtl" || lower(*v) == "ltr")) return lower(*v) == lower(s.value);
+            return lower(s.value) == "ltr";
         }
         if (stateOf(s.name)) {
             const FormState* f = out_.forms_;

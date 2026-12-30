@@ -292,13 +292,20 @@ static bool controlInvalid(const Node* el, ControlKind k, const std::string& typ
 }
 
 std::optional<bool> controlState(std::string_view n, const Node* el, const FormState* forms) {
-    static constexpr std::string_view kNames[] = {"required", "optional", "valid", "invalid", "in-range", "out-of-range", "read-only", "read-write", "disabled", "enabled"};
+    static constexpr std::string_view kNames[] = {"required", "optional", "valid", "invalid", "in-range", "out-of-range", "read-only", "read-write", "disabled", "enabled", "indeterminate", "default"};
     if (std::ranges::find(kNames, n) == std::end(kNames)) return std::nullopt;
     const ControlKind k = controlKind(el);
     if (n == "disabled" || n == "enabled") {
         const bool off = el->attr("disabled") || (k != ControlKind::None && isDisabled(el));
         return n == "disabled" ? off : !off && (k != ControlKind::None || el->isHtml("fieldset") || el->isHtml("option") || el->isHtml("optgroup"));
     }
+    if (n == "indeterminate") {
+        if (k == ControlKind::Checkbox) return el->mixed;
+        if (k == ControlKind::Radio) return forms ? !forms->chosenOf(el) : !el->attr("checked");
+        return el->isHtml("progress") && !el->attr("value");
+    }
+    if (n == "default")   // (as the page has them, whatever's been chosen since)
+        return k == ControlKind::Checkbox || k == ControlKind::Radio ? el->attr("checked") != nullptr : el->isHtml("option") && el->attr("selected");
     std::string type;
     if (el->isHtml("input"))
         if (const std::string* t = el->attr("type")) type = lower(*t);

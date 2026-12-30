@@ -219,6 +219,7 @@ private:
         if (const auto state = controlState(n, el, queryForms())) return *state;
         if (n == "popover-open") return el->popover_open;
         if (n == "modal") return el->dialog_modal;
+        if (n == "target") return el->targeted;
         if (n == "fullscreen" || n == "-webkit-full-screen") return el->full_screen == 1;
         return false;
     }
@@ -293,6 +294,26 @@ bool matchesSelectors(const Node* el, const std::vector<css::ComplexSelector>& s
     for (const auto& s : selectors)
         if (m.complex(el, s)) return true;
     return false;
+}
+
+bool setTarget(Node* document, std::string_view name) {
+    Node *was = nullptr, *by_id = nullptr, *by_name = nullptr;
+    std::vector<Node*> todo{document};
+    while (!todo.empty()) {   // (in document order: the first with it)
+        Node* n = todo.back();
+        todo.pop_back();
+        if (n->targeted) was = n;
+        if (!name.empty() && n->isElement()) {
+            if (const std::string* id = n->attr("id"); !by_id && id && *id == name) by_id = n;
+            if (const std::string* a = n->isHtml("a") ? n->attr("name") : nullptr; !by_name && a && *a == name) by_name = n;
+        }
+        todo.insert(todo.end(), n->children.rbegin(), n->children.rend());
+    }
+    Node* const now = by_id ? by_id : by_name;
+    if (now == was) return false;
+    if (was) was->targeted = false;
+    if (now) now->targeted = true;
+    return true;
 }
 
 std::vector<Node*> querySelectorAll(Node* root, const std::vector<css::ComplexSelector>& selectors, bool first) {

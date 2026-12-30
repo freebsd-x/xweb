@@ -1152,6 +1152,17 @@ void PageScript::Impl::installElement() {
         else self->changedOutside(self->thisElement(t));
         return Value::undefined();
     });
+    accessor(p, u"indeterminate", [self](Runtime&, const Value& t, Args) {
+        return Value::boolean(self->thisElement(t)->mixed);
+    }, [self](Runtime& rt, const Value& t, Args a) {
+        Node* n = self->thisElement(t);
+        const bool on = rt.toBoolean(arg(a, 0));
+        if (n->mixed == on) return Value::undefined();
+        n->mixed = on;
+        if (self->inDocument(n)) self->dirty = true;   // (:indeterminate, and how the box is drawn)
+        else self->changedOutside(n);
+        return Value::undefined();
+    });
     accessor(p, u"selectedIndex", [self](Runtime&, const Value& t, Args) {
         return Value::number(self->host.forms ? self->host.forms->selected(self->thisElement(t)) : -1);
     }, [self](Runtime& rt, const Value& t, Args a) {

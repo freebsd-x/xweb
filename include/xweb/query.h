@@ -19,6 +19,8 @@ void setQueryForms(const FormState* forms);
 // Nullopt if the text isn't a valid selector list (the DOM then throws SyntaxError).
 [[nodiscard]] std::optional<std::vector<css::ComplexSelector>> parseSelectors(std::string_view text);
 [[nodiscard]] bool matchesSelectors(const Node* element, const std::vector<css::ComplexSelector>& selectors);
+// What the address's #name (decoded; "": nothing) names is :target from now on. Whether that's another.
+bool setTarget(Node* document, std::string_view name);
 // Elements under root (not root itself) that match, in document order; `first` stops at one.
 [[nodiscard]] std::vector<Node*> querySelectorAll(Node* root, const std::vector<css::ComplexSelector>& selectors, bool first = false);
 

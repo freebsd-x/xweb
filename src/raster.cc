@@ -956,7 +956,10 @@ Raster renderBoxPaint(const BoxPaint& box, float area_w, float area_h, uint32_t 
             }
             if (box.part == BoxPaint::Part::Checkbox) {
                 const float r[4][2] = {{2, 2}, {2, 2}, {2, 2}, {2, 2}};
-                if (box.checked) {
+                if (box.mixed) {
+                    fillShape(roundedRect(x0, y0, w, h, r), blue);
+                    strokeLine({{x0 + w * 0.25f, y0 + h * 0.5f}, {x0 + w * 0.75f, y0 + h * 0.5f}}, std::max(1.5f, w * 0.15f), white);
+                } else if (box.checked) {
                     fillShape(roundedRect(x0, y0, w, h, r), blue);
                     strokeLine({{x0 + w * 0.24f, y0 + h * 0.52f}, {x0 + w * 0.42f, y0 + h * 0.70f}, {x0 + w * 0.77f, y0 + h * 0.31f}},
                                std::max(1.5f, w * 0.15f), white);

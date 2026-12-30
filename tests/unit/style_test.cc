@@ -3106,3 +3106,39 @@ TEST(Style, ScopedRules) {
     EXPECT_NE(10, red("q3"));
     EXPECT_EQ(10, red("q4"));
 }
+
+// What the address names, a box half on, a group with none chosen, the text's direction.
+TEST(Selectors, StatesPagesAskFor) {
+    Styled s = style(R"HTML(<style>
+        i { color: rgb(1, 1, 1) }
+        :target i, :indeterminate + i, option:default, :dir(rtl) > i { color: rgb(2, 2, 2) }
+        :scope { background-color: rgb(3, 3, 3) }
+        .tab { display: none } .tab:target { display: block }
+        </style>
+        <div id=one class=tab><i id=i1>1</i></div><div id=two class=tab><i id=i2>2</i></div>
+        <input type=checkbox id=box><i id=i3></i>
+        <input type=radio name=g><i id=i4></i><input type=radio name=h checked><i id=i5></i>
+        <progress></progress><i id=i6></i><progress value=0.5></progress><i id=i7></i>
+        <p dir=rtl><i id=i8></i></p><p><i id=i9></i></p>)HTML");
+    const auto again = [&] { s.styles = std::make_unique<StyledDocument>(*s.doc, css::MediaContext{800, 600}); };
+    const auto red = [&](const char* id) { return int(s.of(id).color.r); };
+    EXPECT_EQ(Display::None, s.of("two").display);
+    EXPECT_TRUE(setTarget(s.doc->root(), "two"));
+    EXPECT_FALSE(setTarget(s.doc->root(), "two"));   // (it is already)
+    const_cast<Node*>(s.byId("box"))->mixed = true;
+    again();
+    EXPECT_EQ(Display::None, s.of("one").display);
+    EXPECT_EQ(Display::Block, s.of("two").display);
+    EXPECT_EQ(2, red("i2"));
+    EXPECT_EQ(2, red("i3"));
+    EXPECT_EQ(2, red("i4"));
+    EXPECT_EQ(1, red("i5"));
+    EXPECT_EQ(2, red("i6"));
+    EXPECT_EQ(1, red("i7"));
+    EXPECT_EQ(2, red("i8"));
+    EXPECT_EQ(1, red("i9"));
+    EXPECT_EQ(3, int(s.styles->styleOf(s.doc->documentElement())->background.r));
+    EXPECT_EQ(1u, querySelectorAll(s.doc->root(), *parseSelectors(":target")).size());
+    EXPECT_TRUE(setTarget(s.doc->root(), ""));
+    EXPECT_TRUE(querySelectorAll(s.doc->root(), *parseSelectors(":target")).empty());
+}

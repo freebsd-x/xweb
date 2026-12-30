@@ -4731,6 +4731,16 @@ TEST(Script, CheckedSelectorsGoByTheControls) {
     EXPECT_EQ(p.console, "log:1 2 1 true 1 2\n") << p.console;
 }
 
+TEST(Script, ABoxHalfOn) {
+    Page p(R"JS(<body><input type=checkbox id=c><script>
+        const c = document.getElementById('c'), o = [c.indeterminate, c.matches(':indeterminate')];
+        c.indeterminate = true; o.push(c.indeterminate, c.matches(':indeterminate'), c.checked);
+        c.click(); o.push(c.indeterminate, c.checked);
+        console.log(...o);
+        </script>)JS");
+    EXPECT_EQ(p.console, "log:false false true true false false true\n") << p.console;
+}
+
 TEST(Script, ElementsWithIdsAreGlobals) {
     Page p(R"JS(<body><div id=box>1</div><form name=login></form><div id=name>n</div><div id=Array></div><script>
         const o = [box.textContent, window.box === box, login.tagName, typeof nothing, 'box' in window, 'nothing' in window, typeof Array, typeof name];

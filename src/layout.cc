@@ -5527,6 +5527,7 @@ private:
             p->w = b.outerWidth();
             p->h = b.outerHeight();
             p->checked = st.checked(n);
+            p->mixed = kind == ControlKind::Checkbox && n->mixed;
             addBoxPaint(x, y, p->w, p->h, std::move(p));
             out_->ops.back().opacity = opacity;   // (its colours are its own)
             return;

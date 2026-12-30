@@ -76,6 +76,7 @@ struct BoxPaint {
     std::vector<std::shared_ptr<const Gradient>> masks;
     uint8_t mask_composite = 0;   // add, subtract, intersect, exclude
     bool checked = false;
+    bool mixed = false;     // a check box neither on nor off: a dash in it
     bool off = false;     // (a slider that's switched off)
     float at = 0;
     float w = 0, h = 0;      // the border box
