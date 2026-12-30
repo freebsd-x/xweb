@@ -418,21 +418,31 @@ int FormState::selected(const Node* select) const {
     return pick;
 }
 
+void keepToLimit(const Node* control, const std::string& was, std::string& now, size_t& caret) {
+    const std::string* ml = control->attr("maxlength");
+    if (!ml) return;
+    char* end = nullptr;
+    const long most = std::strtol(ml->c_str(), &end, 10);
+    if (end == ml->c_str() || most < 0) return;
+    // As scripts count: UTF-16 (4 bytes here are two of them).
+    const auto units = [](std::string_view t) {
+        size_t n = 0;
+        for (const char c : t) n += (static_cast<unsigned char>(c) & 0xC0) != 0x80 ? (static_cast<unsigned char>(c) >= 0xF0 ? 2 : 1) : 0;
+        return n;
+    };
+    const size_t had = units(was), has = units(now), limit = static_cast<size_t>(most);
+    if (has <= had || has <= limit) return;
+    size_t from = caret = std::min(caret, now.size());
+    for (size_t over = std::min(has - had, has - limit), out = 0; out < over && from > 0; out += static_cast<unsigned char>(now[from]) >= 0xF0 ? 2 : 1)
+        do --from; while (from > 0 && (static_cast<unsigned char>(now[from]) & 0xC0) == 0x80);
+    now.erase(from, caret - from);
+    caret = from;
+}
+
 void FormState::setValue(const Node* control, std::string value) {
     ++version;
     if (value.size() > kMaxFieldBytes) value.resize(kMaxFieldBytes);
     if (controlKind(control) != ControlKind::TextArea) value.erase(std::remove_if(value.begin(), value.end(), [](char c) { return c == '\n' || c == '\r'; }), value.end());
-    // An input's maxlength, in characters.
-    if (const std::string* ml = control->attr("maxlength")) {
-        char* end = nullptr;
-        const long n = std::strtol(ml->c_str(), &end, 10);
-        if (end != ml->c_str() && n >= 0) {
-            size_t chars = 0, i = 0;
-            for (; i < value.size(); ++i)
-                if ((static_cast<unsigned char>(value[i]) & 0xC0) != 0x80 && chars++ == static_cast<size_t>(n)) break;
-            value.resize(i);
-        }
-    }
     State& s = states_[control];
     s.has_value = true;
     s.value = std::move(value);

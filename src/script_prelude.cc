@@ -1938,7 +1938,7 @@ const char* const kScriptPrelude = R"JS(
         const r = rangeOf(p), first = blockIn(host, r.startContainer), last = blockIn(host, r.endContainer);
         let n = r.startContainer, o = r.startOffset;
         r.deleteContents();                        // (where it began is still there: only what's after that is gone)
-        if (p[0] === p[2] && n.nodeType === 3) spaces(n, o, o);
+        if (first === last && n.nodeType === 3) spaces(n, o, o);   // (up to another text too: a word partly bold)
         if (first !== last && last.isConnected) {
           if (!last.contains(first) && blank(last)) last.replaceChildren();
           const mark = document.createTextNode('');
@@ -1961,6 +1961,9 @@ const char* const kScriptPrelude = R"JS(
         const b = blockIn(host, n);
         // (An inline that's all gone goes too.)
         while (n !== b && (n.nodeType === 3 ? !n.data : !n.firstChild)) { const up = n.parentNode; o = index(n); n.remove(); n = up; }
+        // (And the text before it ends there now.)
+        const left = first === last && n.nodeType !== 3 ? n.childNodes[o - 1] : null;
+        if (left && left.nodeType === 3 && /[^ \t\r\n\f]/.test(left.data)) spaces(left, left.data.length, left.data.length);
         if (empty(b)) { fill(b); let br = b; while (br.firstChild) br = br.firstChild; return [br.parentNode, 0]; }
         if (n === b) {                             // (a line beside blocks, emptied: it's still a line)
           let prev = n.childNodes[o - 1], next = n.childNodes[o];
@@ -2471,7 +2474,7 @@ const char* const kScriptPrelude = R"JS(
           to = type === 'insertLineBreak' || plain ? lineBreak(host, to) : paragraph(host, to);
         } else if (/^delete/.test(type)) {
           if (!some) {
-            const back = type === 'deleteContentBackward', other = beside(host, [p[0], p[1]], back);
+            const back = /Backward$/.test(type), other = beside(host, [p[0], p[1]], back);
             if (!other) return false;
             p = back ? [...other, p[0], p[1]] : [p[0], p[1], ...other];
           }

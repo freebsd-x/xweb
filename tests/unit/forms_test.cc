@@ -118,7 +118,19 @@ TEST(Forms, ControlsAndLabels) {
     FormState st;
     EXPECT_EQ(st.selected(byId(*doc, "s")), 1);   // the first that isn't disabled
     st.setValue(byId(*doc, "m"), "한글입니다");
-    EXPECT_EQ(st.value(byId(*doc, "m")), "한글입");   // maxlength counts characters
+    EXPECT_EQ(st.value(byId(*doc, "m")), "한글입니다");   // (a script's: maxlength is for what's typed)
+    const auto typed = [&](const std::string& was, std::string now, size_t caret) {
+        keepToLimit(byId(*doc, "m"), was, now, caret);
+        return now + "@" + std::to_string(caret);
+    };
+    EXPECT_EQ(typed("", "한글입니다", 15), "한글입@9");
+    EXPECT_EQ(typed("abc", "aXbc", 2), "abc@1");         // full: what's typed isn't taken, and the end stays
+    EXPECT_EQ(typed("ac", "aXYZc", 4), "aXc@2");         // pasted: as much as fits
+    EXPECT_EQ(typed("aab", "aaab", 1), "aab@0");         // (the same letter again)
+    EXPECT_EQ(typed("a👍", "axyz", 4), "axy@3");
+    EXPECT_EQ(typed("a", "a👍👍", 9), "a👍@5");          // (an emoji is two)
+    EXPECT_EQ(typed("abcdef", "abcde", 5), "abcde@5");   // more than fits already: can be made less
+    EXPECT_EQ(typed("abcdef", "abcXdef", 4), "abcdef@3");
 }
 
 TEST(Forms, ImplicitSubmission) {

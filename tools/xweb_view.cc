@@ -3356,8 +3356,7 @@ public:
         size_t best = 0;
         float best_d = std::abs(dx);
         for (size_t i = 0; i < value.size();) {
-            size_t j = i + 1;
-            while (j < value.size() && (static_cast<unsigned char>(value[j]) & 0xC0) == 0x80) ++j;
+            const size_t j = fbx::xkit::detail::charAfter(value, i);
             if (value[i] == '\n') break;
             const float d = std::abs(dx - measurer_.width(value.substr(0, j), font));
             if (d < best_d) {
@@ -3723,7 +3722,8 @@ public:
         selectionChanged();
         tellSelection();
     }
-    // A key that moves it, in the box that has the keyboard; `extend` (Shift): selecting.
+    // A key that moves it, in the box that has the keyboard; `extend` (Shift): selecting; `all`
+    // (Ctrl): by words, or to the start or end of it all.
     void moveCaret(const Page* p, const web::Node* host, int key, bool extend, bool all) {
         constexpr int kHome = 102, kUp = 103, kLeft = 105, kRight = 106, kEnd = 107, kDown = 108;
         if (selectionAway()) freshFrames();
@@ -3734,8 +3734,8 @@ public:
         const TextSpot from = std::min(*sel_anchor_, *sel_focus_), upto = std::max(*sel_anchor_, *sel_focus_);
         const bool some = !(from == upto) && !extend;
         TextSpot to = *sel_focus_;
-        if (key == kLeft) to = some ? from : spotBefore(to);
-        else if (key == kRight) to = some ? upto : spotAfter(to);
+        if (key == kLeft) to = some && !all ? from : all ? spotByWord(to, false) : spotBefore(to);
+        else if (key == kRight) to = some && !all ? upto : all ? spotByWord(to, true) : spotAfter(to);
         else if (key == kHome) to = all ? *first : lineEnd(to, false);
         else if (key == kEnd) to = all ? *last : lineEnd(to, true);
         else if (key == kUp || key == kDown) {
@@ -4116,6 +4116,24 @@ private:
             e.text = layout_.ops[j].text;
             return {j, joined(j, s.op) ? e.prevIndex(e.text.size()) : e.text.size()};
         }
+        return s;
+    }
+    // Where the next word starts, or this one (the last, from its start). Another line is a space.
+    [[nodiscard]] TextSpot spotByWord(TextSpot s, bool on) const {
+        const auto step = [&](TextSpot& to) {                // what's passed: a kind of letter; 0: the end
+            to = on ? spotAfter(s) : spotBefore(s);
+            if (to == s) return 0;
+            const size_t op = to.op, byte = !on ? to.byte : to.op == s.op ? s.byte : 0;
+            TextEditState e;
+            e.text = layout_.ops[op].text;
+            if (byte >= e.text.size() || (on && to.op != s.op && to.byte == 0)) return 2;
+            return e.classAt(byte);
+        };
+        TextSpot to{};
+        int k = step(to);
+        if (!on) while (k == 2) s = to, k = step(to);
+        for (const int word = k; k != 0 && k != 2 && k == word;) s = to, k = step(to);
+        if (on) while (k == 2) s = to, k = step(to);
         return s;
     }
     // The end of its line (or the start), in its own block: a table's next column isn't its line's.
@@ -10539,7 +10557,8 @@ public:
                     const size_t from = extend ? page->forms.anchor : at;
                     if (!extend || page->forms.focused != control) focusField(control, at);
                     if (page && page->forms.focused == control && !middle) {
-                        if (clicks_ == 2) edit([&](TextEditState& e) { e.cursor = at; wordAt(e); });
+                        if (clicks_ == 2 && web::controlKind(inputPage()->forms.focused) == web::ControlKind::Password) edit([](TextEditState& e) { e.selectAll(); });
+                        else if (clicks_ == 2) edit([&](TextEditState& e) { e.cursor = at; wordAt(e); });
                         else if (clicks_ == 3) edit([](TextEditState& e) { e.selectAll(); });
                         else {
                             page->forms.anchor = from;
@@ -10662,10 +10681,23 @@ public:
             return true;
         }
         switch (kc) {
-            case 14: edit([](TextEditState& e) { e.backspace(); }, EditKind::Delete); return true;
-            case 111: edit([](TextEditState& e) { e.deleteForward(); }, EditKind::Delete); return true;
-            case 105: edit([&](TextEditState& e) { e.moveLeft(shift); }); return true;   // (Shift: selecting)
-            case 106: edit([&](TextEditState& e) { e.moveRight(shift); }); return true;
+            case 14: case 111: case 105: case 106: {   // Backspace, Delete, Left, Right (Shift: selecting)
+                const bool back = kc == 14 || kc == 105, takes = kc == 14 || kc == 111;
+                if (!ctrl) {
+                    edit([&](TextEditState& e) { takes ? (back ? e.backspace() : e.deleteForward()) : back ? e.moveLeft(shift) : e.moveRight(shift); },
+                         takes ? EditKind::Delete : EditKind::Boundary);
+                    return true;
+                }
+                const bool hidden = web::controlKind(field) == web::ControlKind::Password;   // (where its words are isn't told)
+                edit([&](TextEditState& e) {           // with Ctrl: a word
+                    const size_t to = hidden ? (back ? 0 : e.text.size()) : back ? e.wordBefore(e.cursor) : e.wordAfter(e.cursor);
+                    if (!takes) return e.setCursor(to, shift);
+                    if (!e.hasSelection()) e.anchor = to;
+                    e.deleteSelection();
+                });
+                return true;
+            }
+            case 104: case 109: return scrollKey(field, event);   // Page Up and Down
             case 103:                                                        // Up and Down, in a text area
             case 108: {
                 if (!multiline) return true;
@@ -11363,8 +11395,13 @@ private:
                 return true;
             case 104: case 109: return scrollKey(host, event);   // Page Up and Down
             case 28: case 96: write(page, host, shift ? "insertLineBreak" : "insertParagraph"); return true;
-            case 14: write(page, host, "deleteContentBackward"); return true;
-            case 111: write(page, host, "deleteContentForward"); return true;
+            case 14: case 111: {
+                const bool back = event.value_a_ == 14;
+                if (!ctrl) { write(page, host, back ? "deleteContentBackward" : "deleteContentForward"); return true; }
+                if (!node_->hasSelection()) node_->moveCaret(page, host, back ? 105 : 106, true, true);   // a word
+                write(page, host, back ? "deleteWordBackward" : "deleteWordForward");
+                return true;
+            }
             default: break;
         }
         if (ctrl) {
@@ -11429,6 +11466,9 @@ private:
         e.anchor = std::min(page->forms.anchor, e.text.size());
         const EditSnapshot was{e.text, e.cursor, e.anchor};
         f(e);
+        const size_t at = e.cursor;
+        web::keepToLimit(field, was.text, e.text, e.cursor);
+        if (e.cursor != at) e.anchor = e.cursor;
         const bool really = was.text != e.text;
         if (really) {
             const bool kept = remember(page, field, was, kind);

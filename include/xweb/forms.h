@@ -138,5 +138,8 @@ struct FormSubmission {
 // Limits a page can't push past.
 inline constexpr size_t kMaxFormEntries = 10'000;
 inline constexpr size_t kMaxFieldBytes = 1 << 20;
+// What the user has typed or pasted (it ends at `caret`), as much of it as the field's maxlength
+// has room for. (What was there stays, and a page's script may put in more.)
+void keepToLimit(const Node* control, const std::string& was, std::string& now, size_t& caret);
 
 }  // namespace fbx::xweb
