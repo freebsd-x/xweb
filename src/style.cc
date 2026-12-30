@@ -5490,6 +5490,11 @@ private:
         else if (p == "text-indent") to.text_indent = from.text_indent;
         else if (p == "text-wrap" || p == "text-wrap-style") to.balance = from.balance;
         else if (p == "letter-spacing") to.letter_spacing = from.letter_spacing;
+        else if (p == "tab-size" || p == "-moz-tab-size") to.tab_size = from.tab_size, to.tab_px = from.tab_px;
+        else if (p == "caption-side") to.caption_bottom = from.caption_bottom;
+        else if (p == "text-underline-offset") to.underline_offset = from.underline_offset;
+        else if (p == "text-decoration-thickness") to.line_thickness = from.line_thickness;
+        else if (p == "text-decoration-color") to.line_color_set = from.line_color_set, to.line_color = from.line_color;
         else if (p == "-webkit-text-fill-color") { to.has_text_fill = from.has_text_fill; to.text_fill = from.text_fill; }
         else if (p == "visibility") to.hidden = from.hidden;
         else if (p == "border-spacing") to.border_spacing = from.border_spacing;
@@ -5517,6 +5522,11 @@ private:
         if (p == "text-decoration" || p == "text-decoration-line") {
             to.underline = from.underline;
             to.line_through = from.line_through;
+            if (p == "text-decoration") {
+                to.line_color_set = from.line_color_set;
+                to.line_color = from.line_color;
+                to.line_thickness = from.line_thickness;
+            }
             return;
         }
         if (p == "grid-template-columns") { to.grid_columns = from.grid_columns; return; }
@@ -6924,6 +6934,51 @@ private:
             if (!l.is_auto) s.letter_spacing = std::clamp(l.resolve(s.font_size), -1000.0f, 1000.0f);
             return;
         }
+        if (p == "tab-size" || p == "-moz-tab-size") {
+            float px = 0;
+            if (v.empty() || v[0].number < 0) return;
+            if (v[0].type == TokenType::Number) s.tab_size = std::min(static_cast<float>(v[0].number), 1000.0f), s.tab_px = false;
+            else if (v[0].type == TokenType::Dimension && dimensionPx(v[0], lengthContext(s), px)) s.tab_size = std::clamp(px, 0.0f, 10000.0f), s.tab_px = true;
+            return;
+        }
+        if (p == "caption-side") {
+            if (kw == "top" || kw == "bottom") s.caption_bottom = kw == "bottom";
+            return;
+        }
+        if (p == "text-underline-offset" || p == "text-decoration-thickness") {
+            const bool thick = p == "text-decoration-thickness";
+            Length l;
+            l.is_auto = true;
+            if (kw != "auto" && kw != "from-font") oneLength(l, false);
+            const float px = l.is_auto ? ComputedStyle::kAutoLine : std::clamp(l.resolve(s.font_size), thick ? 0.0f : -1000.0f, 1000.0f);
+            (thick ? s.line_thickness : s.underline_offset) = px;
+            return;
+        }
+        if (p == "text-decoration-color") {
+            size_t i = 0;
+            while (i < v.size() && v[i].type == TokenType::Whitespace) ++i;
+            if (Color c; i < v.size() && colorFromTokens(v, i, s.color, c)) {
+                s.line_color = c;
+                s.line_color_set = kw != "currentcolor";
+            }
+            return;
+        }
+        if (p == "text-decoration") {   // (its line below; its colour and thickness here)
+            s.line_color_set = false;
+            s.line_thickness = ComputedStyle::kAutoLine;
+            for (size_t start : valueStarts(v)) {
+                const Token& t = v[start];
+                float px = 0;
+                size_t i = start;
+                Color c;
+                if (t.type == TokenType::Dimension) {
+                    if (dimensionPx(t, lengthContext(s), px)) s.line_thickness = std::clamp(px, 0.0f, 1000.0f);
+                } else if (colorFromTokens(v, i, s.color, c)) {
+                    s.line_color = c;
+                    s.line_color_set = !(t.type == TokenType::Ident && lower(t.text) == "currentcolor");
+                }
+            }
+        }
         if (p == "text-decoration" || p == "text-decoration-line") {
             for (size_t start : valueStarts(v)) {
                 if (v[start].type != TokenType::Ident) continue;
@@ -6982,6 +7037,10 @@ private:
         s.list_style = parent.list_style;
         s.text_indent = parent.text_indent;
         s.letter_spacing = parent.letter_spacing;
+        s.tab_size = parent.tab_size;
+        s.tab_px = parent.tab_px;
+        s.caption_bottom = parent.caption_bottom;
+        s.underline_offset = parent.underline_offset;
         s.balance = parent.balance;
         s.hidden = parent.hidden;
         s.pointer_events_none = parent.pointer_events_none;
@@ -7512,6 +7571,12 @@ private:
         const bool apart = s.display == Display::InlineBlock || s.display == Display::InlineFlex || s.display == Display::InlineGrid ||
                            s.display == Display::InlineTable || s.float_side != Float::None || s.position == Position::Absolute ||
                            s.position == Position::Fixed;
+        if ((parent.underline || parent.line_through) && !apart && !s.underline && !s.line_through) {   // (an ancestor's, as it has it)
+            s.line_color_set = parent.line_color_set;
+            s.line_color = parent.line_color;
+            s.line_thickness = parent.line_thickness;
+            s.underline_offset = parent.underline_offset;
+        }
         s.underline = s.underline || (parent.underline && !apart);
         s.line_through = s.line_through || (parent.line_through && !apart);
     }

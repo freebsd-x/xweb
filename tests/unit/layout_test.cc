@@ -3423,3 +3423,48 @@ TEST(Keep, AVideosFirstFrame) {
     auto [one, second] = pictures(&first);
     EXPECT_EQ(one, 1);
 }
+
+// A tab goes to the next stop, not so many spaces on: columns made with them line up.
+TEST(Inline, TabsGoToTheNextStop) {
+    const auto r = layout("<style>pre{margin:0}</style><pre>a\t<b id=a>x</b>\nabc\t<b id=b>x</b>\n12345678\t<b id=c>x</b></pre>"
+                          "<pre style='tab-size:4'>a\t<b id=d>x</b></pre><pre style='tab-size:30px'>a\t<b id=e>x</b></pre>"
+                          "<pre id=p>        <b id=space>x</b></pre>");
+    const float eight = r.box("space").x;
+    EXPECT_GT(eight, 0);
+    EXPECT_FLOAT_EQ(eight, r.box("a").x);
+    EXPECT_FLOAT_EQ(eight, r.box("b").x);
+    EXPECT_FLOAT_EQ(eight * 2, r.box("c").x);
+    EXPECT_FLOAT_EQ(eight / 2, r.box("d").x);
+    EXPECT_FLOAT_EQ(30, r.box("e").x);
+}
+
+// An underline has a colour, a thickness and a distance of its own: none is seen of a
+// transparent one (links underlined only while they're pointed at).
+TEST(Inline, UnderlinesHaveTheirOwnColour) {
+    const auto lines = [](const char* css) {
+        const auto r = layout(std::string("<div style='color:rgb(1,2,3);") + css + "'>x<b>y</b></div>");
+        std::vector<PaintOp> out;
+        for (const PaintOp& op : r.page.ops)
+            if (op.kind == PaintKind::Rect) out.push_back(op);
+        return out;
+    };
+    const auto plain = lines("text-decoration:underline");
+    ASSERT_FALSE(plain.empty());
+    EXPECT_EQ(1, int(plain[0].color.r));
+    EXPECT_TRUE(lines("text-decoration:underline transparent").empty());
+    EXPECT_TRUE(lines("text-decoration:underline;text-decoration-color:transparent").empty());
+    const auto red = lines("text-decoration:underline rgb(200,0,0) 3px;text-underline-offset:4px");
+    ASSERT_EQ(plain.size(), red.size());
+    for (const PaintOp& op : red) {
+        EXPECT_EQ(200, int(op.color.r));
+        EXPECT_FLOAT_EQ(3, op.h);
+        EXPECT_FLOAT_EQ(plain[0].y + 3, op.y);
+    }
+    EXPECT_EQ(1, int(lines("text-decoration-color:red;text-decoration:underline").at(0).color.r));   // (the shorthand sets it back)
+}
+
+TEST(Table, ACaptionBelow) {
+    const auto r = layout("<table id=t><caption id=c style='caption-side:bottom'>below</caption><tr><td id=d>x</td></tr></table><p id=after>y</p>");
+    EXPECT_GE(r.box("c").y, r.box("d").y + r.box("d").h);
+    EXPECT_GE(r.box("after").y, r.box("c").y + r.box("c").h);
+}

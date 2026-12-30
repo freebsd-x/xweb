@@ -640,6 +640,10 @@ private:
         s.balance = parent.balance;
         s.word_break = parent.word_break;
         s.letter_spacing = parent.letter_spacing;
+        s.tab_size = parent.tab_size;
+        s.tab_px = parent.tab_px;
+        s.caption_bottom = parent.caption_bottom;
+        s.underline_offset = parent.underline_offset;
         s.font_keyword = parent.font_keyword;
         s.pointer_events_none = parent.pointer_events_none;
         s.cursor = parent.cursor;
@@ -649,6 +653,9 @@ private:
         s.hidden = parent.hidden;
         s.underline = parent.underline;
         s.line_through = parent.line_through;
+        s.line_color_set = parent.line_color_set;
+        s.line_color = parent.line_color;
+        s.line_thickness = parent.line_thickness;
         s.border_spacing = parent.border_spacing;
         s.border_collapse = parent.border_collapse;
         s.display = display;
@@ -2510,10 +2517,11 @@ private:
             if (c.box->outerHeight() > have) row_h[c.row + c.rowspan - 1] += c.box->outerHeight() - have;
         }
 
-        // Caption, then rows.
+        // Caption, then rows (and one of caption-side: bottom).
         float y = 0;
+        const auto captions = [&](bool bottom, float& y) {
         for (auto& k : t.kids) {
-            if (k->display() != Display::TableCaption) continue;
+            if (k->display() != Display::TableCaption || k->style->caption_bottom != bottom) continue;
             resolveSpacing(*k, t.width);
             k->width = std::max(0.0f, t.width - k->frameWidth() - k->margin[Left] - k->margin[Right]);
             layoutContents(*k, std::nullopt, Flow{});
@@ -2521,6 +2529,8 @@ private:
             k->y = y + k->margin[Top];
             y += k->outerHeight() + k->margin[Top] + k->margin[Bottom];
         }
+        };
+        captions(false, y);
         float rows_total = spacing;
         for (const float h : row_h) rows_total += h + spacing;
         if (own_height && *own_height > y + rows_total && !row_h.empty()) {
@@ -2576,6 +2586,7 @@ private:
         t.height = clampCoord(std::max(cursor, y + rows_total));
         if (grid.rows.empty()) t.height = y;
         if (own_height) t.height = std::max(t.height, *own_height);
+        captions(true, t.height);
     }
 
     // ── Flexbox ───────────────────────────────────────────────────────────────
@@ -4588,7 +4599,15 @@ private:
                     Chunk sp;
                     sp.kind = Chunk::Word;
                     sp.text = c == '\t' ? std::string("    ") : std::string(" ");
-                    sp.width = l_.text_.width(sp.text, fontOf(*it.style));
+                    sp.width = l_.text_.width(" ", fontOf(*it.style));
+                    if (c == '\t') {
+                        // To the next stop, so many spaces (of the block's) or px apart, from
+                        // the block's edge; the one after if that's hardly any way.
+                        const float space = l_.text_.width(" ", fontOf(*b_.style)), stop = b_.style->tab_px ? b_.style->tab_size : b_.style->tab_size * space;
+                        const float gone = x_ + (has_line_space_ ? line_space_.width : 0);
+                        sp.width = stop > 0 ? stop - std::fmod(std::max(0.0f, gone), stop) : 0;
+                        if (stop > 0 && sp.width < space / 2) sp.width += stop;
+                    }
                     sp.style = it.style;
                     sp.space = it.source;
                     sp.background = it.background;
@@ -5955,12 +5974,13 @@ private:
                     addText(fx, fy, f.text, s, opacity, f.source ? f.source : f.space);
                 }
             }
-            const float thickness = std::max(1.0f, s.font_size / 14.0f);
-            if (s.underline) {
+            const float thickness = s.line_thickness >= 0 ? std::max(1.0f, s.line_thickness) : std::max(1.0f, s.font_size / 14.0f);
+            const Color line = faded(s.line_color_set ? s.line_color : s.color, opacity);   // (transparent: links till they're pointed at)
+            if (s.underline && line.visible()) {
                 const float baseline = fy + text_.ascent(fontOf(s));
-                addRect(fx, baseline + 1, f.w, thickness, faded(s.color, opacity));
+                addRect(fx, baseline + (s.underline_offset > ComputedStyle::kAutoLine ? s.underline_offset : 1), f.w, thickness, line);
             }
-            if (s.line_through) addRect(fx, fy + f.box_h * 0.55f, f.w, thickness, faded(s.color, opacity));
+            if (s.line_through && line.visible()) addRect(fx, fy + f.box_h * 0.55f, f.w, thickness, line);
         }
     }
 

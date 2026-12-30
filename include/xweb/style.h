@@ -292,6 +292,7 @@ inline constexpr const char* kCursorNames[] = {
 };
 
 struct ComputedStyle {
+    static constexpr float kAutoLine = -1e9f;   // (underline_offset, line_thickness: as the font has it)
     Display display = Display::Inline;
     Position position = Position::Static;
     // position: sticky, taken as relative that doesn't move: it holds what's positioned in
@@ -367,6 +368,10 @@ struct ComputedStyle {
     ListStyle list_style = ListStyle::Disc;
     Length text_indent;
     float letter_spacing = 0;
+    float tab_size = 8;          // of spaces (inherited), or px if tab_px
+    bool tab_px = false;
+    bool caption_bottom = false;   // caption-side (inherited)
+    float underline_offset = kAutoLine;   // text-underline-offset (inherited), px below the baseline
     bool balance = false;   // text-wrap: balance
     uint8_t container_type = 0;   // 1 of its inline size, 2 of both
     std::shared_ptr<const std::vector<std::string>> container_names;
@@ -497,6 +502,10 @@ struct ComputedStyle {
     std::string content;
     std::string content_image;   // content: url(...): the image a ::before or ::after shows
     bool underline = false, line_through = false;   // includes those of ancestors
+    // Those lines' own colour (else the text's) and how thick they are: an ancestor's, for its.
+    bool line_color_set = false;
+    Color line_color;
+    float line_thickness = kAutoLine;
     bool anonymous = false;   // made by layout for a box of its own, not the document's
     // Which rules it was made from (styling's, for the keys of what's in it): not a part of
     // the style, so not told apart by ==.
