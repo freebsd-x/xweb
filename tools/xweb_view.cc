@@ -3830,7 +3830,7 @@ public:
                 if (!same_line) {
                     while (!out.empty() && out.back() == ' ') out.pop_back();
                     out += '\n';
-                } else if (op.x - last_right > 2 && !out.empty() && out.back() != ' ') {
+                } else if (op.x - last_right > 2 && !out.empty() && out.back() != ' ' && op.text[b0] != ' ') {
                     out += ' ';
                 }
             }

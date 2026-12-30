@@ -2362,8 +2362,11 @@ const char* const kScriptPrelude = R"JS(
       const address = (v, base, picture) => { try { const u = new URL(v, base).href; return (picture ? /^(https?:|data:image\/)/i : /^(https?|mailto|tel):/i).test(u) ? u : ''; } catch (e) { return ''; } };
       const under = (n, are) => { for (; n; n = n.parentNode) if (are.test(n.nodeName)) return true; return false; };
       // `n` (what's in the range of it, if there's one: then it's on a page, and shown somehow) into `into`.
+      // (user-select: none: a listing's line numbers aren't copied with it.)
+      const unpicked = (el) => !!el && el.nodeType === 1 && getComputedStyle(el).userSelect === 'none' && !el.isContentEditable;
       const carry = (n, into, r) => {
         if (r && !r.intersectsNode(n)) return;
+        if (r && (n.nodeType === 3 ? unpicked(n.parentNode) : n.nodeName === 'IMG' && unpicked(n))) return;
         if (n.nodeType === 3) {
           const s = n.data.slice(r && n === r.startContainer ? r.startOffset : 0, r && n === r.endContainer ? r.endOffset : undefined);
           if (!s || between(n)) return;
