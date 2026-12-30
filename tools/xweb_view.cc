@@ -190,6 +190,15 @@ struct NetGate {
     }
 };
 
+// A file field's words in the desktop's language, on a page with scripts or without.
+void sayFileWords() {
+    static std::string in = "?";
+    const std::string& now = fbx::xkit::Translator::global().language();
+    if (in == now) return;
+    in = now;
+    web::fileWords() = {fbx::xkit::tr("Choose File"), fbx::xkit::tr("No file chosen"), fbx::xkit::tr("{0} files")};
+}
+
 std::string lowerCase(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(), [](char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c; });
     return s;
@@ -4850,6 +4859,7 @@ private:
             laid_out_moving_ = std::move(moving);
             layout_state_.changes = std::move(layout_changes_);
             layout_changes_.clear();
+            sayFileWords();
             layout_ = web::layoutPage(*page.doc, styles, measurer_, &images_, width, height, &page_->forms, &layout_state_, places_only, &previous);
         }
         styles_unbroken_ = true;
@@ -6309,6 +6319,7 @@ private:
             auto styles = std::make_shared<web::StyledDocument>(*child.doc, web::css::MediaContext{w, h}, loader,
                                                                 [this](const web::ComputedStyle& st) { return web::chWidth(measurer_, st); }, &child.forms,
                                                                 f.styles && f.laid_for.page == &child ? f.styles.get() : nullptr);
+            sayFileWords();
             inner = web::layoutPage(*child.doc, *styles, measurer_, &images_, w, h, &child.forms);
             inner.reach = web::reachAcross(inner, *child.doc, *styles);
             f.styles = styles;
@@ -9361,7 +9372,6 @@ private:
             };
         }
         web::PageScript::setLanguage(fbx::xkit::Translator::global().language());
-        web::fileWords() = {fbx::xkit::tr("Choose File"), fbx::xkit::tr("No file chosen"), fbx::xkit::tr("{0} files")};
         page->script = std::make_shared<web::PageScript>(*page->doc, std::move(host));
         page->script->begin([raw](const std::string& url) -> std::optional<std::string> {
             // One that has come since (not waited round the event loop for: Hani's ten in a
