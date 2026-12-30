@@ -24,7 +24,20 @@ struct Sounds {
     // Samples given before, by where they are in the page's memory: a sound played again and
     // again isn't copied each time.
     std::map<const uint8_t*, std::weak_ptr<const SoundSamples>> given;
+    // The files decoded for the page, as long as it keeps them.
+    std::vector<std::weak_ptr<js::BufferData>> decoded;
+    size_t decodedBytes() {
+        size_t all = 0;
+        std::erase_if(decoded, [&](const auto& d) {
+            const auto b = d.lock();
+            if (b) all += b->bytes.size();
+            return !b || b->bytes.empty();
+        });
+        return all;
+    }
 };
+// All of a page's decoded files together (they're twice that at most: once more as they play).
+constexpr size_t kMostDecoded = 512u << 20;
 
 constexpr size_t kMostGraphs = 64, kMostHeard = 12;
 
@@ -197,10 +210,28 @@ void PageScript::Impl::installAudio() {
             if (!rt.bufferBytes(arg(a, 2), bytes) || !self->host.decode_audio) return rt.resolvePromise(promise, Value::null()), Value::object(promise);
             rt.detachArrayBuffer(arg(a, 2));
             self->pending_fetches.push_back(promise);
-            self->host.decode_audio(std::move(bytes), static_cast<int>(g.rate()), [self, promise, arrays, alive = std::weak_ptr<bool>(self->alive)](std::optional<std::vector<std::vector<float>>> got) {
+            self->host.decode_audio(std::move(bytes), static_cast<int>(g.rate()), [self, promise, sounds, alive = std::weak_ptr<bool>(self->alive)](std::optional<std::vector<std::vector<float>>> got) {
                 if (alive.expired()) return;
+                if (got) {
+                    size_t more = 0;
+                    for (const auto& c : *got) more += c.size() * sizeof(float);
+                    if (sounds->decodedBytes() + more > kMostDecoded) self->rt.collectGarbage();   // (what it has let go of)
+                    if (sounds->decodedBytes() + more > kMostDecoded) {
+                        got.reset();
+                        if (self->host.console) self->host.console("warn", "A sound file wasn't decoded: this page keeps too many already.");
+                    }
+                }
+                const auto kept = [&](const std::vector<std::vector<float>>& from) {
+                    std::vector<Value> out;
+                    for (const auto& c : from) {
+                        Object* b = self->rt.newArrayBuffer({reinterpret_cast<const char*>(c.data()), c.size() * sizeof(float)});
+                        sounds->decoded.push_back(b->rare().buffer);
+                        out.push_back(Value::object(b));
+                    }
+                    return Value::object(self->rt.newArray(std::move(out)));
+                };
                 std::erase(self->pending_fetches, promise);
-                self->task([&] { self->rt.resolvePromise(promise, got && !got->empty() && !got->front().empty() ? arrays(*got) : Value::null()); });
+                self->task([&] { self->rt.resolvePromise(promise, got && !got->empty() && !got->front().empty() ? kept(*got) : Value::null()); });
                 self->drainMicrotasks();
             });
             return Value::object(promise);

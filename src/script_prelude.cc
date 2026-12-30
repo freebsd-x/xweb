@@ -3629,6 +3629,55 @@ const char* const kScriptPrelude = R"JS(
     }
     for (const [name, value] of [['permissions', new Permissions(ours)], ['storage', new StorageManager(ours)]])
       if (!(name in navigator)) Object.defineProperty(navigator, name, { get() { return value; }, configurable: true, enumerable: true });
+    // cookieStore: document.cookie, a cookie at a time.
+    if (global.isSecureContext && typeof document === 'object') {
+      const jar = () => document.cookie.split('; ').filter(Boolean).map((c) => { const at = c.indexOf('='); return { name: at < 0 ? '' : c.slice(0, at), value: c.slice(at + 1) }; });
+      const nameOf = (o, what) => {
+        if (o !== null && typeof o === 'object') { if (o.name === undefined && o.url === undefined) throw new TypeError(`Failed to execute '${what}' on 'CookieStore': CookieStoreGetOptions must not be empty`); return o.name === undefined ? undefined : String(o.name); }
+        return String(o);
+      };
+      class CookieChangeEvent extends Event {
+        constructor(type, o = {}) { super(type, o); Object.defineProperties(this, { changed: { value: Object.freeze([...(o.changed || [])]), enumerable: true }, deleted: { value: Object.freeze([...(o.deleted || [])]), enumerable: true } }); }
+      }
+      class CookieStore extends EventTarget {
+        #heard = null;
+        constructor(key) { if (key !== ours) throw new TypeError('Illegal constructor'); super(); }
+        async get(o) { if (!arguments.length) throw new TypeError("Failed to execute 'get' on 'CookieStore': 1 argument required, but only 0 present."); return (await this.getAll(o))[0] ?? null; }
+        async getAll(o) { const n = o === undefined ? undefined : nameOf(o, 'getAll'); return jar().filter((c) => n === undefined || c.name === n); }
+        async set(o, value) {
+          const c = o !== null && typeof o === 'object' ? o : { name: o, value };
+          if (c.name === undefined || c.value === undefined) throw new TypeError("Failed to execute 'set' on 'CookieStore': required member is undefined.");
+          const n = String(c.name), v = String(c.value), path = c.path === undefined ? '/' : String(c.path), bad = /[;\x00-\x08\x0a-\x1f\x7f]/;
+          if (bad.test(n + v + path + (c.domain ?? '')) || n.includes('=') || (!n && (!v || v.includes('=')))) throw new TypeError("Failed to execute 'set' on 'CookieStore': Cookie name or value contains invalid characters.");
+          const until = c.expires === undefined || c.expires === null ? null : Number(c.expires), site = c.sameSite === undefined ? 'strict' : String(c.sameSite);
+          document.cookie = (n ? n + '=' : '') + v + '; path=' + path + (c.domain ? '; domain=' + c.domain : '') + (until === null ? '' : '; expires=' + new Date(until).toUTCString()) +
+              '; samesite=' + site + (location.protocol === 'https:' ? '; secure' : '') + (c.partitioned ? '; partitioned' : '');
+          const gone = until !== null && until <= Date.now(), one = { name: n, value: gone ? undefined : v };
+          queueTask(() => this.dispatchEvent(new CookieChangeEvent('change', gone ? { deleted: [one] } : { changed: [one] })));
+        }
+        async delete(o) {
+          const c = o !== null && typeof o === 'object' ? o : { name: o };
+          await this.set({ name: c.name, value: 'x', path: c.path, domain: c.domain, expires: 0 });
+        }
+        get onchange() { return this.#heard; }
+        set onchange(f) {
+          if (this.#heard) this.removeEventListener('change', this.#heard);
+          this.#heard = typeof f === 'function' ? f : null;
+          if (this.#heard) this.addEventListener('change', this.#heard);
+        }
+      }
+      for (const [name, value] of [['cookieStore', new CookieStore(ours)], ['CookieStore', CookieStore], ['CookieChangeEvent', CookieChangeEvent]])
+        Object.defineProperty(global, name, { value, writable: true, configurable: true, enumerable: name === 'cookieStore' });
+    }
+    // Chromium's own: only what isn't seen is scrolled to, to the middle unless told not to.
+    if (typeof Element === 'function')
+      Object.defineProperty(Element.prototype, 'scrollIntoViewIfNeeded', { value: { scrollIntoViewIfNeeded(centre = true) {
+        const r = this.getBoundingClientRect(), out = (b) => r.top < b.top - 0.5 || r.bottom > b.bottom + 0.5 || r.left < b.left - 0.5 || r.right > b.right + 0.5;
+        let needed = out({ top: 0, left: 0, right: innerWidth, bottom: innerHeight });
+        for (let n = this.parentElement; n && !needed; n = n.parentElement)
+          if (n !== document.body && n !== document.documentElement && (n.scrollHeight > n.clientHeight || n.scrollWidth > n.clientWidth) && getComputedStyle(n).overflow !== 'visible') needed = out(n.getBoundingClientRect());
+        if (needed) this.scrollIntoView({ block: centre ? 'center' : 'nearest', inline: centre ? 'center' : 'nearest', behavior: 'instant' });
+      } }.scrollIntoViewIfNeeded, writable: true, configurable: true, enumerable: true });
     Object.defineProperty(global, 'scheduler', { value: new Scheduler(ours), writable: true, configurable: true, enumerable: true });
     Object.defineProperty(navigator, 'mediaSession', { get() { return session; }, configurable: true, enumerable: true });
     for (const [name, value] of [['MediaSession', MediaSession], ['MediaMetadata', MediaMetadata]])

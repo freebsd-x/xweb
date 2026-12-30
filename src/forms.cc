@@ -312,6 +312,10 @@ std::optional<bool> controlState(std::string_view n, const Node* el, const FormS
         if (k == ControlKind::Radio) return forms ? !forms->chosenOf(el) : !el->attr("checked");
         return el->isHtml("progress") && !el->attr("value");
     }
+    if (n == "default" && isSubmitButton(k)) {   // (what Enter in one of its fields presses)
+        const Node* form = formOwner(el);
+        return form && defaultButton(form) == el;
+    }
     if (n == "default")   // (as the page has them, whatever's been chosen since)
         return k == ControlKind::Checkbox || k == ControlKind::Radio ? el->attr("checked") != nullptr : el->isHtml("option") && el->attr("selected");
     std::string type;

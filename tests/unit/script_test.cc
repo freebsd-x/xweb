@@ -6725,6 +6725,23 @@ TEST(Script, TheLanguageThePersonReads) {
     }
 }
 
+TEST(Script, CookiesOneAtATime) {
+    Page p(R"HTML(<!DOCTYPE html><body><form><button id=a type=button></button><button id=b></button><button id=c></button></form><script>
+        (async () => {
+          cookieStore.onchange = (e) => console.log('change', e.changed.map((c) => c.name + '=' + c.value).join(), e.deleted.map((c) => c.name).join());
+          await cookieStore.set('one', '1');
+          await cookieStore.set({ name: 'two', value: '2' });
+          console.log((await cookieStore.get('one')).value, (await cookieStore.getAll()).length, await cookieStore.get('three'), document.cookie);
+          await cookieStore.delete('one');
+          console.log(document.cookie);
+          try { await cookieStore.set('a;b', '1'); } catch (e) { console.log(e.name); }
+        })();
+        console.log(['a', 'b', 'c'].map((i) => Number(document.getElementById(i).matches(':default'))).join(''), typeof document.body.scrollIntoViewIfNeeded);
+        </script>)HTML");
+    for (int i = 0; i < 50; ++i) p.script->tick();
+    EXPECT_EQ(p.console, "log:010 function\nlog:1 2 null one=1; two=2\nlog:two=2\nlog:TypeError\nlog:change one=1 \nlog:change two=2 \nlog:change  one\n");
+}
+
 // Till a page has nothing left to do, a little while at most.
 static void settle(Page& p) {
     for (int i = 0; i < 200; ++i) p.script->tick();
@@ -6816,6 +6833,29 @@ TEST(WebAudio, HeardOnceThePageIsClicked) {
     }
     Page::more = nullptr;
     fill = nullptr;
+}
+
+// What a page keeps of the files decoded for it is bounded, and what it lets go of isn't counted.
+TEST(WebAudio, DecodedFilesHaveABound) {
+    Page::more = [](PageScript::Host& host) {
+        host.decode_audio = [](std::string, int, std::function<void(std::optional<std::vector<std::vector<float>>>)> done) {
+            done(std::vector<std::vector<float>>{std::vector<float>(50u << 20)});   // (200 MB)
+        };
+    };
+    {
+        Page p(R"HTML(<!DOCTYPE html><body><button id=k>x</button><button id=l>y</button><script>
+            const c = new OfflineAudioContext(1, 128, 44100), kept = [];
+            const load = async (keep) => { try { const b = await c.decodeAudioData(new ArrayBuffer(4)); if (keep) kept.push(b); console.log('ok'); } catch (e) { console.log(e.name); } };
+            k.onclick = () => load(true); l.onclick = () => load(false);
+            try { new OfflineAudioContext(8, 1e9, 44100); } catch (e) { console.log(e.name); }
+            </script>)HTML");
+        for (int i = 0; i < 4; ++i) p.script->click(p.byId("l"), 5, 5), settle(p);
+        EXPECT_EQ(p.console, "log:NotSupportedError\nlog:ok\nlog:ok\nlog:ok\nlog:ok\n");
+        p.console.clear();
+        for (int i = 0; i < 3; ++i) p.script->click(p.byId("k"), 5, 5), settle(p);
+        EXPECT_EQ(p.console, "log:ok\nlog:ok\nwarn:A sound file wasn't decoded: this page keeps too many already.\nlog:EncodingError\n");
+    }
+    Page::more = nullptr;
 }
 
 TEST(WebAudio, WhatAPageGetsWrong) {

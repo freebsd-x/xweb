@@ -1926,11 +1926,18 @@ std::shared_ptr<const Gradient> gradientAt(const Tokens& v, size_t& i, const Len
         size_t k = starts[0];
         GradientStop stop;
         if (!colorFromTokens(part, k, current, stop.color)) {
-            // A lone position is a hint for where halfway falls: drawn as if it weren't there.
+            // A lone position between two colours: where halfway from one to the other falls.
             Length l;
+            float deg = 0;
             k = starts[0];
-            if (starts.size() == 1 && (lengthAt(part, k, c, l, false) || angleOf(part[starts[0]], l.px))) continue;
-            return nullptr;
+            if (starts.size() != 1 || g->stops.empty() || g->stops.back().hint || p + 1 == parts.size()) return nullptr;
+            if (g->kind == Gradient::Kind::Conic && angleOf(part[starts[0]], deg)) l.percent = deg / 3.6f;
+            else if (!lengthAt(part, k, c, l, false)) return nullptr;
+            stop.color = g->stops.back().color;
+            stop.has_position = stop.hint = true;
+            stop.position = l;
+            g->stops.push_back(stop);
+            continue;
         }
         std::vector<Length> at;
         for (size_t n = 1; n < starts.size(); ++n) {

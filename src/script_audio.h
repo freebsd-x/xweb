@@ -693,6 +693,7 @@ inline constexpr const char* kAudioPrelude = R"JS(
       if (channels < 1 || channels > 32) bad('NotSupportedError', `The number of channels provided (${channels}) is outside the range [1, 32].`);
       if (length < 1) bad('NotSupportedError', 'The number of frames provided (0) is less than the minimum bound (1).');
       if (rate < 3000 || rate > 768000) bad('NotSupportedError', `The sample rate provided (${rate}) is outside the range [3000, 768000].`);
+      if (length * Math.min(channels, 8) > 1e8) bad('NotSupportedError', `The number of frames provided (${length}) is more than there is room for.`);
       context(this, rate, Math.min(channels, 8), true).length = length;
     }
     async startRendering() {

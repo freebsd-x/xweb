@@ -147,6 +147,7 @@ struct GradientStop {
     Color color;
     bool has_position = false;
     Length position;   // along the gradient line; percentages of its length
+    bool hint = false; // no colour of its own: where halfway from the one before to the next falls
 };
 
 struct Gradient {

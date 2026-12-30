@@ -587,7 +587,30 @@ Raster renderGradient(const Gradient& g, float box_w, float box_h, uint32_t px_w
         for (size_t k = i; k < j; ++k) at[k] = at[i - 1] + (at[j] - at[i - 1]) * static_cast<float>(k - i + 1) / static_cast<float>(j - i + 1);
         i = j;
     }
-    for (size_t i = 0; i < g.stops.size(); ++i) p.stops.push_back({at[i], g.stops[i].color});
+    for (size_t i = 0; i < g.stops.size(); ++i) {
+        if (!g.stops[i].hint || i == 0 || i + 1 == g.stops.size()) {
+            p.stops.push_back({at[i], g.stops[i].color});
+            continue;
+        }
+        // A hint: a curve through halfway there, in short straight pieces.
+        const float from = at[i - 1], span = at[i + 1] - from, half = span > 0 ? (at[i] - from) / span : 0.5f;
+        if (std::abs(half - 0.5f) < 1e-3f) continue;
+        const Color a = g.stops[i - 1].color, b = g.stops[i + 1].color;
+        if (half < 1e-3f || half > 0.999f) {   // (the one colour or the other, all the way)
+            p.stops.push_back({at[i], half < 0.5f ? b : a});
+            if (half > 0.999f) p.stops.push_back({at[i], b});
+            else p.stops.insert(p.stops.end() - 1, {at[i], a});
+            continue;
+        }
+        const float power = std::log(0.5f) / std::log(half);
+        const Premul pa = premul(a, 1), pb = premul(b, 1);
+        constexpr int kPieces = 24;
+        for (int k = 1; k < kPieces; ++k) {
+            const float t = static_cast<float>(k) / kPieces, f = std::pow(t, power), alpha = pa.a + (pb.a - pa.a) * f;
+            const auto part = [&](float x, float y) { return alpha > 0 ? toByte((x + (y - x) * f) / alpha) : uint8_t{0}; };
+            p.stops.push_back({from + span * t, Color{part(pa.r, pb.r), part(pa.g, pb.g), part(pa.b, pb.b), toByte(alpha)}});
+        }
+    }
     if (g.repeating) {
         p.spread = GradientPaint::Spread::Repeat;
         p.period_start = at.front();

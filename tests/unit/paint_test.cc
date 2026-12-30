@@ -295,6 +295,23 @@ TEST(Gradient, HardStopsAndRepeating) {
     EXPECT_EQ(at(s, 55, 1).r, 255);
 }
 
+TEST(Gradient, HintsSayWhereHalfwayFalls) {
+    const auto at = [](const std::string& css, uint32_t x) {
+        const auto doc = parseHtml("<div id=a style='background:" + css + "'></div>");
+        const StyledDocument styles(*doc, {800, 600});
+        const ComputedStyle& a = *styleById(*doc, styles, "a");
+        if (!a.background_layers || a.background_layers->images.empty() || !a.background_layers->images[0].gradient) return -1;
+        return static_cast<int>(renderGradient(*a.background_layers->images[0].gradient, 100, 1, 100, 1).rgba[x * 4]);
+    };
+    EXPECT_NEAR(128, at("linear-gradient(to right, black, 20%, white)", 20), 4);
+    EXPECT_NEAR(64, at("linear-gradient(to right, black, 80%, white)", 64), 8);
+    EXPECT_NEAR(128, at("linear-gradient(to right, black, 50%, white)", 50), 3);
+    EXPECT_NEAR(255, at("linear-gradient(to right, black, 0%, white)", 5), 1);
+    EXPECT_NEAR(0, at("linear-gradient(to right, black, 100%, white)", 95), 1);
+    EXPECT_EQ(-1, at("linear-gradient(to right, 20%, black, white)", 0));
+    EXPECT_EQ(-1, at("linear-gradient(to right, black, 20%, 30%, white)", 0));
+}
+
 TEST(Gradient, TransparentFadesInPremultiplied) {
     // Red to transparent mustn't go through grey.
     Gradient g;

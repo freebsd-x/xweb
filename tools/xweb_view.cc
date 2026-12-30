@@ -520,6 +520,37 @@ inline void retireVideo(std::shared_ptr<fbx::xkit::VideoDecoder> decoder) {
     if (decoder) fbx::aside([d = std::move(decoder)]() mutable { d.reset(); });
 }
 
+// A page's sound files are decoded two at a time: a game gives dozens at once.
+void decodeAside(std::function<void()> work) {
+    struct Queue {
+        std::mutex mutex;
+        std::deque<std::function<void()>> waiting;
+        int running = 0;
+    };
+    static Queue& q = *new Queue;   // (its threads may outlast main())
+    {
+        const std::lock_guard lock(q.mutex);
+        q.waiting.push_back(std::move(work));
+        if (q.running >= 2) return;
+        ++q.running;
+    }
+    fbx::aside([] {
+        for (;;) {
+            std::function<void()> next;
+            {
+                const std::lock_guard lock(q.mutex);
+                if (q.waiting.empty()) {
+                    --q.running;
+                    return;
+                }
+                next = std::move(q.waiting.front());
+                q.waiting.pop_front();
+            }
+            next();
+        }
+    });
+}
+
 // The user's last click or key (UI thread): what lets a video play with sound.
 std::chrono::steady_clock::time_point g_last_activation{};
 
@@ -2549,7 +2580,8 @@ public:
                         std::string g = i.gradient->repeating ? "repeating-" : "";
                         g += i.gradient->kind == web::Gradient::Kind::Radial ? "radial" : i.gradient->kind == web::Gradient::Kind::Conic ? "conic" : "linear";
                         g += "-gradient(";
-                        for (size_t k = 0; k < i.gradient->stops.size(); ++k) g += (k ? ", " : "") + rgb(i.gradient->stops[k].color);
+                        for (size_t k = 0; k < i.gradient->stops.size(); ++k)
+                            if (!i.gradient->stops[k].hint) g += (k ? ", " : "") + rgb(i.gradient->stops[k].color);
                         v += g + ")";
                     } else if (!i.url.empty()) {
                         v += "url(\"" + i.url + "\")";
@@ -5280,7 +5312,7 @@ private:
                         keyNum(g.radius_x.px) + "," + keyNum(g.radius_x.percent) + "," + keyNum(g.radius_y.px) + "," +
                         keyNum(g.radius_y.percent) + "|" + keyNum(g.from);
         for (const web::GradientStop& st : g.stops)
-            k += "|" + colorKey(st.color) + (st.has_position ? "@" + keyNum(st.position.px) + "," + keyNum(st.position.percent) : "");
+            k += (st.hint ? "|h" : "|") + colorKey(st.color) + (st.has_position ? "@" + keyNum(st.position.px) + "," + keyNum(st.position.percent) : "");
         return k;
     }
 
@@ -8909,7 +8941,8 @@ private:
             return std::make_shared<Out>(*bus, std::move(fill));
         };
         host.decode_audio = [this, weak](std::string bytes, int rate, std::function<void(std::optional<std::vector<std::vector<float>>>)> done) {
-            fbx::aside([this, weak, rate, bytes = std::move(bytes), done = std::move(done)] {
+            decodeAside([this, weak, rate, bytes = std::move(bytes), done = std::move(done)] {
+                if (weak.expired()) return;   // (the page has gone)
                 auto got = std::make_shared<std::optional<std::vector<std::vector<float>>>>(std::in_place);
                 std::string error;
                 if (!fbx::xkit::decodeSound(bytes, rate, **got, error)) got->reset();
