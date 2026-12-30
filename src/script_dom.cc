@@ -85,7 +85,7 @@ bool validCustomName(const std::string& n) {
 
 // A <style> with another text has a new sheet: what a script did to the old one's rules is gone.
 void newSheet(Node* style) {
-    style->adopted_css.clear();
+    if (!style->rare().adopted_css.empty()) style->makeRare().adopted_css.clear();
     style->own_rules = false;
 }
 
@@ -134,6 +134,7 @@ void PageScript::Impl::listTrees() {
     for (const Node* n : slot_roots_dirty) keep(n);
     for (const Node* n : full) keep(n);
     for (const Node* n : scrolled_boxes) keep(n);
+    for (auto& [n, when] : scrolling) keep(n);
     for (const Node* n : selection_news) keep(n);
     for (auto& [n, was] : toggled) keep(n);
     for (auto& [n, ok] : sheet_events) keep(n);
@@ -562,8 +563,8 @@ void PageScript::Impl::installDom() {
     proto_doctype = rt.newObject(proto_node);
     illegal(u"DocumentType", proto_doctype, nullptr);
     accessor(proto_doctype, u"name", [self](Runtime&, const Value& t, Args) { return str(self->thisNode(t)->name); });
-    accessor(proto_doctype, u"publicId", [self](Runtime&, const Value& t, Args) { return str(self->thisNode(t)->public_id); });
-    accessor(proto_doctype, u"systemId", [self](Runtime&, const Value& t, Args) { return str(self->thisNode(t)->system_id); });
+    accessor(proto_doctype, u"publicId", [self](Runtime&, const Value& t, Args) { return str(self->thisNode(t)->rare().public_id); });
+    accessor(proto_doctype, u"systemId", [self](Runtime&, const Value& t, Args) { return str(self->thisNode(t)->rare().system_id); });
     proto_fragment = rt.newObject(proto_node);
     {
         Object* c = rt.newFunction(u"DocumentFragment", 0, [self](Runtime&, const Value&, Args) {
@@ -1492,7 +1493,7 @@ void PageScript::Impl::installDom() {
     // __xwebFontRules(css): the @font-face rules of what's in document.fonts, in the place of the last.
     method(g, u"__xwebFontRules", 1, [self](Runtime& rt, const Value&, Args a) {
         const std::string css = js::utf8(rt.toStringValue(arg(a, 0)));
-        std::vector<SheetText>& sheets = self->doc.root()->adopted_css;
+        std::vector<SheetText>& sheets = self->doc.root()->makeRare().adopted_css;
         std::erase(sheets, self->font_rules);
         self->font_rules = css.empty() ? nullptr : std::make_shared<const std::string>(css);
         if (self->font_rules) sheets.push_back(self->font_rules);
@@ -1647,23 +1648,23 @@ void PageScript::Impl::installDom() {
         if (Node* n = owner(t)) {
             // Rules a script put in; else the <style>'s own text, or the <link>'s sheet's
             // (no rules at all was each page's sheets to a script reading them).
-            if (n->own_rules || !n->adopted_css.empty()) {
+            if (n->own_rules || !n->rare().adopted_css.empty()) {
                 // Those that were there before, as they were: from where they differ, made.
                 size_t same = 0;
                 if (kept && !made_of.from_text && kept->elements.size() == made_of.adopted.size())
-                    while (same < made_of.adopted.size() && same < n->adopted_css.size() && made_of.adopted[same] == n->adopted_css[same]) ++same;
+                    while (same < made_of.adopted.size() && same < n->rare().adopted_css.size() && made_of.adopted[same] == n->rare().adopted_css[same]) ++same;
                 const bool more_only = kept && same > 0 && same == made_of.adopted.size();
                 if (!more_only && same > 0) rules.assign(kept->elements.begin(), kept->elements.begin() + static_cast<ptrdiff_t>(same));
                 // (And those after a rule put in or taken out.)
                 size_t after = 0;
                 if (kept && !more_only && !made_of.from_text && kept->elements.size() == made_of.adopted.size())
-                    while (after < made_of.adopted.size() - same && after < n->adopted_css.size() - same &&
-                           made_of.adopted[made_of.adopted.size() - 1 - after] == n->adopted_css[n->adopted_css.size() - 1 - after]) ++after;
-                for (size_t i = same; i < n->adopted_css.size() - after; ++i) add(js::utf16(*n->adopted_css[i]));
+                    while (after < made_of.adopted.size() - same && after < n->rare().adopted_css.size() - same &&
+                           made_of.adopted[made_of.adopted.size() - 1 - after] == n->rare().adopted_css[n->rare().adopted_css.size() - 1 - after]) ++after;
+                for (size_t i = same; i < n->rare().adopted_css.size() - after; ++i) add(js::utf16(*n->rare().adopted_css[i]));
                 if (after) rules.insert(rules.end(), kept->elements.end() - static_cast<ptrdiff_t>(after), kept->elements.end());
                 made_of.from_text = false;
                 made_of.adopted.resize(same);
-                made_of.adopted.insert(made_of.adopted.end(), n->adopted_css.begin() + static_cast<ptrdiff_t>(same), n->adopted_css.end());
+                made_of.adopted.insert(made_of.adopted.end(), n->rare().adopted_css.begin() + static_cast<ptrdiff_t>(same), n->rare().adopted_css.end());
                 if (!more_only) return keep();
                 kept->elements.insert(kept->elements.end(), rules.begin(), rules.end());
                 return Value::object(kept);
@@ -1692,13 +1693,13 @@ void PageScript::Impl::installDom() {
             const std::string* href = n->isHtml("link") ? n->attr("href") : nullptr;
             // (A <link>'s file not here yet: what's put in goes with it when it is.)
             const bool here = !href || (self->host.sheet_text && self->host.sheet_text(resolveUrl(self->host.base, *href)));
-            if (!n->own_rules && here && n->adopted_css.empty()) {
-                for (const Value& r : list.asObject()->elements) n->adopted_css.push_back(textOf(r));
+            if (!n->own_rules && here && n->rare().adopted_css.empty()) {
+                for (const Value& r : list.asObject()->elements) n->makeRare().adopted_css.push_back(textOf(r));
                 made_of.from_text = false;
-                made_of.adopted = n->adopted_css;
+                made_of.adopted = n->rare().adopted_css;
                 n->own_rules = true;
             }
-            change(n->adopted_css);
+            change(n->makeRare().adopted_css);
             self->dirty = true;
             (void)rulesOf(rt, t);   // (a list a script holds has the change)
             return;
@@ -1751,7 +1752,7 @@ void PageScript::Impl::installDom() {
         list.asObject()->elements = as_was;
         Impl::SheetRules& made_of = self->sheet_rules[t.asObject()];
         if (Node* n = owner(t)) {
-            made_of.adopted = n->adopted_css;
+            made_of.adopted = n->rare().adopted_css;
         } else {
             const std::u16string whole(t.asObject()->primitive.asString());
             made_of = {whole.size(), std::hash<std::u16string>{}(whole), true, {}};

@@ -51,6 +51,7 @@ class FormState;
 [[nodiscard]] bool isFormNumber(std::string_view text);
 // The form it belongs to: its form="" attribute's, or the nearest <form> around it.
 [[nodiscard]] const Node* formOwner(const Node* control);
+[[nodiscard]] bool isSubmitButton(ControlKind k);
 // A <select>'s options, optgroups looked into, in order.
 [[nodiscard]] std::vector<const Node*> optionsOf(const Node* select);
 // What a <label> labels: its for="" target, or the first control inside it.
@@ -142,6 +143,14 @@ public:
     std::unordered_set<const Node*> slid;
     // Those a script called wrong by setCustomValidity: :invalid, whatever they hold.
     std::unordered_set<const Node*> refused;
+    // What a form is sent with instead of what's in its fields, its page having had a say in
+    // it (`formdata`, a custom element's own value). Of the form that's being sent, till the next.
+    struct Entry {
+        std::string name, value;
+        std::optional<ChosenFile> file;
+    };
+    const Node* told_form = nullptr;   // (only compared)
+    std::vector<Entry> told;
 
 private:
     struct State {

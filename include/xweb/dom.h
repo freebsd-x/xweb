@@ -29,14 +29,21 @@ struct Attribute {
 
 struct ScriptMotions;   // (animation.h)
 
+// What few nodes have: kept apart, so that the many don't pay for it.
+struct NodeRare {
+    std::string public_id, system_id;     // doctype only
+    std::vector<SheetText> adopted_css;   // a shadow root's adoptedStyleSheets, as text; a <style>'s or
+                                          // <link>'s rules added through its sheet (insertRule)
+    std::shared_ptr<const XmlName> xml;   // an element of an XML document
+    std::shared_ptr<const ScriptMotions> motions;   // what a script animates of it (Element.animate); null: nothing
+};
+
 class Node {
 public:
     NodeType type = NodeType::Element;
     Namespace ns = Namespace::Html;
     std::string name;        // tag name (lower case in HTML), or the doctype's name
     std::string data;        // text or comment contents
-    std::string public_id;   // doctype only
-    std::string system_id;   // doctype only
     std::vector<Attribute> attrs;
     Node* parent = nullptr;
     std::vector<Node*> children;
@@ -47,8 +54,6 @@ public:
     Node* shadow_host = nullptr;
     Node* template_host = nullptr;   // the <template> this fragment is the content of
     bool shadow_open = true;            // a shadow root's mode
-    std::vector<SheetText> adopted_css;   // a shadow root's adoptedStyleSheets, as text; a <style>'s or
-                                            // <link>'s rules added through its sheet (insertRule)
     bool own_rules = false;             // a <style> or <link>: those are all its rules, a script having changed
                                         // them; what's in its text or file no longer counts
     // A custom element's state: 0 none (or not yet looked at), 1 undefined (a custom
@@ -60,14 +65,24 @@ public:
     bool dialog_modal = false;   // a <dialog> opened by showModal(): in the top layer, with a ::backdrop
     uint8_t full_screen = 0;     // 1: shown by itself on the whole screen (requestFullscreen), 2: holds the one that is
     bool popover_open = false;   // a [popover] element shown (showPopover, a popovertarget button)
-    std::shared_ptr<const XmlName> xml;   // an element of an XML document
-    std::shared_ptr<const ScriptMotions> motions;   // what a script animates of it (Element.animate); null: nothing
     uint32_t motions_serial = 0;                    // another for each change of those; 0: none
     // What selectors see of it that isn't in its attributes (:defined, :modal,
     // :popover-open, :fullscreen): in the prints styles and layouts are kept by.
     [[nodiscard]] uint64_t state() const noexcept {
         return custom_state | uint64_t{full_screen} << 8 | uint64_t{dialog_modal} << 16 | uint64_t{popover_open} << 17 | uint64_t{motions_serial} << 32;
     }
+
+    // Its rare parts: to look at (one for all that have none), or to change (made then).
+    [[nodiscard]] const NodeRare& rare() const noexcept {
+        static const NodeRare none;
+        return rare_ ? *rare_ : none;
+    }
+    [[nodiscard]] NodeRare& makeRare() {
+        if (!rare_) rare_ = std::make_unique<NodeRare>();
+        return *rare_;
+    }
+    [[nodiscard]] const XmlName* xml() const noexcept { return rare_ ? rare_->xml.get() : nullptr; }
+    [[nodiscard]] const ScriptMotions* motions() const noexcept { return rare_ ? rare_->motions.get() : nullptr; }
 
     [[nodiscard]] bool isElement() const noexcept { return type == NodeType::Element; }
     [[nodiscard]] bool isHtml(std::string_view tag) const noexcept {
@@ -84,6 +99,9 @@ public:
 
     // The shadow root this node's tree hangs from, or null if it's in the document's tree.
     [[nodiscard]] const Node* containingShadowRoot() const noexcept;
+
+private:
+    std::unique_ptr<NodeRare> rare_;
 };
 
 // The children a node has in the composed tree, the one that's rendered: a shadow host's

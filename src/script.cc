@@ -145,7 +145,7 @@ void PageScript::Impl::installNode() {
     accessor(p, u"nodeName", [self](Runtime&, const Value& t, Args) {
         const Node* n = self->thisNode(t);
         switch (n->type) {
-            case NodeType::Element: return str(n->ns == Namespace::Html && !n->xml ? upper(n->name) : n->name);
+            case NodeType::Element: return str(n->ns == Namespace::Html && !n->xml() ? upper(n->name) : n->name);
             case NodeType::Text: return str("#text");
             case NodeType::Comment: return str("#comment");
             case NodeType::Document: return str("#document");
@@ -419,13 +419,13 @@ void PageScript::Impl::installNode() {
                 return self->list(out);
             };
         };
-        method(o, u"getElementsByTagName", 1, byWalk([](const Node* n, const std::string& w) { return w == "*" || n->name == (n->xml ? w : lower(w)); }));
+        method(o, u"getElementsByTagName", 1, byWalk([](const Node* n, const std::string& w) { return w == "*" || n->name == (n->xml() ? w : lower(w)); }));
         method(o, u"getElementsByTagNameNS", 2, [self](Runtime& rt, const Value& t, Args a) {
             const Value nsv = arg(a, 0);
             const std::string ns = nsv.isNullish() ? std::string() : js::utf8(rt.toStringValue(nsv));
             const std::string local = js::utf8(rt.toStringValue(arg(a, 1)));
             const auto uriOf = [](const Node* n) -> std::string {
-                if (n->xml) return n->xml->uri;
+                if (n->xml()) return n->xml()->uri;
                 return n->ns == Namespace::Svg ? "http://www.w3.org/2000/svg" : n->ns == Namespace::MathMl ? "http://www.w3.org/1998/Math/MathML" : "http://www.w3.org/1999/xhtml";
             };
             std::vector<Node*> out;
@@ -433,7 +433,7 @@ void PageScript::Impl::installNode() {
             while (!todo.empty()) {
                 Node* n = todo.back();
                 todo.pop_back();
-                if (n->isElement() && (ns == "*" || uriOf(n) == ns) && (local == "*" || (n->xml ? n->xml->local : n->name) == local)) out.push_back(n);
+                if (n->isElement() && (ns == "*" || uriOf(n) == ns) && (local == "*" || (n->xml() ? n->xml()->local : n->name) == local)) out.push_back(n);
                 todo.insert(todo.end(), n->children.rbegin(), n->children.rend());
             }
             return self->list(out);
@@ -464,15 +464,15 @@ void PageScript::Impl::installElement() {
     Object* p = proto_element;
     accessor(p, u"tagName", [self](Runtime&, const Value& t, Args) {
         const Node* n = self->thisElement(t);
-        return str(n->ns == Namespace::Html && !n->xml ? upper(n->name) : n->name);
+        return str(n->ns == Namespace::Html && !n->xml() ? upper(n->name) : n->name);
     });
     accessor(p, u"localName", [self](Runtime&, const Value& t, Args) {
         const Node* n = self->thisElement(t);
-        return str(n->xml ? n->xml->local : n->name);
+        return str(n->xml() ? n->xml()->local : n->name);
     });
     accessor(p, u"namespaceURI", [self](Runtime&, const Value& t, Args) {
         const Node* n = self->thisElement(t);
-        if (n->xml) return n->xml->uri.empty() ? Value::null() : str(n->xml->uri);
+        if (n->xml()) return n->xml()->uri.empty() ? Value::null() : str(n->xml()->uri);
         switch (n->ns) {
             case Namespace::Svg: return str("http://www.w3.org/2000/svg");
             case Namespace::MathMl: return str("http://www.w3.org/1998/Math/MathML");
@@ -481,7 +481,7 @@ void PageScript::Impl::installElement() {
     });
     accessor(p, u"prefix", [self](Runtime&, const Value& t, Args) {
         const Node* n = self->thisElement(t);
-        return n->xml && !n->xml->prefix.empty() ? str(n->xml->prefix) : Value::null();
+        return n->xml() && !n->xml()->prefix.empty() ? str(n->xml()->prefix) : Value::null();
     });
     // Attributes reflected as properties.
     for (const char16_t* name : {u"id", u"title", u"lang", u"name", u"placeholder", u"alt", u"rel", u"target", u"role", u"slot"}) {
@@ -569,7 +569,7 @@ void PageScript::Impl::installElement() {
     }
     // An attribute name as the element has it: lower-cased on HTML elements only (an SVG's
     // viewBox stays viewBox: YouTube's icons were given a second, lower-case one).
-    const auto attrName = [](const Node* el, std::string name) { return el->ns == Namespace::Html && !el->xml ? lower(name) : name; };
+    const auto attrName = [](const Node* el, std::string name) { return el->ns == Namespace::Html && !el->xml() ? lower(name) : name; };
     // The *NS forms: by the local part of the name (the namespace a prefix stands for isn't
     // kept on attributes; xlink:href and plain href are told apart by name).
     const auto byLocal = [](const Node* el, const std::string& local) -> const Attribute* {
@@ -1241,12 +1241,19 @@ void PageScript::Impl::installElement() {
         return Value::object(rt.newArray(std::move(out)));
     });
     method(p, u"submit", 0, [self](Runtime&, const Value& t, Args) {
-        if (self->host.submit) self->host.submit(self->thisElement(t));
+        Node* f = self->thisElement(t);
+        if (self->asking_entries == f) return Value::undefined();
+        self->tellEntries(f, nullptr);
+        if (self->host.submit) self->host.submit(f, nullptr);
         return Value::undefined();
     });
-    method(p, u"requestSubmit", 0, [self](Runtime&, const Value& t, Args a) {
+    method(p, u"requestSubmit", 0, [self](Runtime& rt, const Value& t, Args a) {
         Node* f = self->thisElement(t);
-        if (self->mayGo(f, self->node(arg(a, 0))) && self->host.submit) self->host.submit(f);
+        Node* by = arg(a, 0).isObject() ? self->node(arg(a, 0)) : nullptr;
+        if (by && !isSubmitButton(controlKind(by))) rt.throwError("TypeError", "Failed to execute 'requestSubmit' on 'HTMLFormElement': The specified element is not a submit button.");
+        if (by && formOwner(by) != f)
+            domError(rt, "NotFoundError", "Failed to execute 'requestSubmit' on 'HTMLFormElement': The specified element is not owned by this form element.");
+        if (self->mayGo(f, by) && self->host.submit) self->host.submit(f, by);
         return Value::undefined();
     });
     method(p, u"reset", 0, [self](Runtime&, const Value& t, Args) {
@@ -1559,7 +1566,7 @@ void PageScript::Impl::installDocument() {
                     auto x = std::make_shared<XmlName>();
                     x->uri = "http://www.mozilla.org/newlayout/xml/parsererror.xml";
                     x->local = "parsererror";
-                    e->xml = std::move(x);
+                    e->makeRare().xml = std::move(x);
                     Node* msg = xml->make(NodeType::Text);
                     msg->data = "XML Parsing Error: not well-formed";
                     e->append(msg);
@@ -2563,7 +2570,7 @@ void PageScript::Impl::installWindow() {
     method(g, u"__xwebMotion", 11, [self](Runtime& rt, const Value&, Args a) -> Value {
         Node* el = self->thisElement(arg(a, 0));
         const std::string id = "\x01motion-" + std::to_string(static_cast<int64_t>(rt.toNumber(arg(a, 1))));
-        auto now = el->motions ? std::make_shared<ScriptMotions>(*el->motions) : std::make_shared<ScriptMotions>();
+        auto now = el->motions() ? std::make_shared<ScriptMotions>(*el->motions()) : std::make_shared<ScriptMotions>();
         const auto had = std::find_if(now->list.begin(), now->list.end(), [&](const ScriptMotions::One& o) { return o.spec.name == id; });
         if (a.size() < 3) {
             if (had == now->list.end()) return Value::undefined();
@@ -2597,9 +2604,9 @@ void PageScript::Impl::installWindow() {
             if (now->list.size() > 32) now->list.erase(now->list.begin());
         }
         static std::atomic<uint32_t> serial{0};
-        if (now->list.empty()) el->motions.reset(), el->motions_serial = 0;
+        if (now->list.empty()) el->makeRare().motions.reset(), el->motions_serial = 0;
         else {
-            el->motions = std::move(now);
+            el->makeRare().motions = std::move(now);
             if (!(el->motions_serial = ++serial)) el->motions_serial = ++serial;
         }
         self->attributeChanged(el, "");
@@ -3256,6 +3263,12 @@ Node* PageScript::Impl::refusedField(Node* form, std::string& why) {
 }
 
 bool PageScript::Impl::mayGo(Node* form, Node* submitter) {
+    if (asking_submit == form || asking_entries == form) return false;
+    struct Asking {
+        const Node*& now;
+        const Node* was;
+        ~Asking() { now = was; }
+    } asking{asking_submit, std::exchange(asking_submit, form)};
     if (!form->attr("novalidate") && !(submitter && submitter->attr("formnovalidate"))) {
         std::string why;
         if (Node* field = refusedField(form, why)) {
@@ -3264,7 +3277,47 @@ bool PageScript::Impl::mayGo(Node* form, Node* submitter) {
         }
         if (refused_) return false;
     }
-    return fire(form, u"submit", true, true, [&](Object* e) { rt.put(e, u"submitter", wrap(submitter), js::kEnumerable | js::kConfigurable); });
+    if (!fire(form, u"submit", true, true, [&](Object* e) { rt.put(e, u"submitter", wrap(submitter), js::kEnumerable | js::kConfigurable); })) return false;
+    tellEntries(form, submitter);
+    return true;
+}
+
+// What it's to be sent with, if its page has a say in that: listeners of `formdata`, custom
+// elements with a value of their own. Else what's in its fields, as when no script runs.
+void PageScript::Impl::tellEntries(Node* form, Node* submitter) {
+    FormState* const forms = host.forms;
+    if (!forms) return;
+    forms->told_form = nullptr;
+    forms->told.clear();
+    struct Asking {
+        const Node*& now;
+        const Node* was;
+        ~Asking() { now = was; }
+    } asking{asking_entries, std::exchange(asking_entries, form)};
+    try {
+        const Value w = wrap(form), ask = rt.get(w, u"[[told entries]]");
+        if (!ask.isObject()) return;
+        const Value arg[1] = {submitter ? wrap(submitter) : Value::null()};
+        const Value got = rt.call(ask, w, std::span<const Value>(arg, 1));
+        if (!got.isObject()) return;
+        const auto at = [&](const Value& v, uint32_t i) { return rt.get(v, PropertyKey(Runtime::numberToString(i))); };
+        const auto text = [&](const Value& v) { return js::utf8(rt.toStringValue(v)); };
+        const auto count = [&](const Value& v) { return static_cast<uint32_t>(std::clamp(rt.toNumber(rt.get(v, u"length")), 0.0, 10000.0)); };
+        std::vector<FormState::Entry> told;
+        for (uint32_t i = 0; i < count(got); ++i) {
+            const Value e = at(got, i);
+            FormState::Entry entry{text(at(e, 0)), text(at(e, 1)), std::nullopt};
+            if (count(e) == 5) {
+                std::string bytes;
+                (void)rt.bufferBytes(at(e, 4), bytes);
+                entry.file = ChosenFile{entry.value, text(at(e, 2)), static_cast<int64_t>(rt.toIntegerOrInfinity(at(e, 3))), std::make_shared<const std::string>(std::move(bytes))};
+            }
+            told.push_back(std::move(entry));
+        }
+        forms->told = std::move(told);
+        forms->told_form = form;
+    } catch (const js::Thrown&) {   // (sent as its fields are)
+    }
 }
 bool PageScript::submit(Node* form, Node* submitter) { return impl_->mayGo(form, submitter); }
 
@@ -3520,6 +3573,7 @@ void PageScript::boxScrolled(const Node* box) {
                 // (A page's root, scrolled in its frame: its document hears of it, and the window.)
                 const bool page = n->parent && n->parent->type == NodeType::Document;
                 s.fire(const_cast<Node*>(page ? n->parent : n), u"scroll", page, false);
+                s.scrolls(page ? n->parent : n);
             }
     });
 }
@@ -3752,6 +3806,36 @@ void PageScript::cameraSays(const std::string& what, uint32_t width, uint32_t he
 void PageScript::scrolled() {
     Impl& s = *impl_;
     s.fire(s.doc.root(), u"scroll", true, false);   // (at the document, and up to the window)
+    s.scrolls(s.doc.root());
+}
+
+// It has scrolled: once it hasn't for a tenth of a second, it has come to rest.
+constexpr double kScrollRest = 100;
+void PageScript::Impl::scrolls(const Node* n) {
+    const auto it = std::ranges::find(scrolling, n, &std::pair<const Node*, double>::first);
+    if (it != scrolling.end()) it->second = now();
+    else scrolling.emplace_back(n, now());
+    scrollRest();
+}
+void PageScript::Impl::scrollRest() {
+    if (scrolling.empty() || timers.size() >= kMaxTimers) return;
+    // (Still there? A page may clear every timer there is.)
+    if (scroll_rest && std::ranges::any_of(timers, [&](const Timer& t) { return t.id == scroll_rest; })) return;
+    scroll_rest = next_timer;
+    const double first = std::ranges::min_element(scrolling, {}, &std::pair<const Node*, double>::second)->second;
+    timers.push_back({next_timer++, first + kScrollRest, kScrollRest, false, Value::object(rt.newFunction(u"", 0, [this](Runtime&, const Value&, Args) {
+                          scroll_rest = 0;
+                          std::vector<const Node*> rests;
+                          std::erase_if(scrolling, [&](const auto& e) {
+                              if (now() < e.second + kScrollRest) return false;
+                              rests.push_back(e.first);
+                              return true;
+                          });
+                          for (const Node* n : rests)
+                              if (connected(n)) fire(const_cast<Node*>(n), u"scrollend", n->type == NodeType::Document, false);
+                          scrollRest();
+                          return Value::undefined();
+                      })), {}, 0});
 }
 
 bool PageScript::laidOut() {

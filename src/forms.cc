@@ -105,9 +105,9 @@ std::vector<const Node*> controlsOf(const Node* form) {
     return out;
 }
 
-bool isSubmitButton(ControlKind k) { return k == ControlKind::Submit || k == ControlKind::Image; }
-
 }  // namespace
+
+bool isSubmitButton(ControlKind k) { return k == ControlKind::Submit || k == ControlKind::Image; }
 
 bool placeholderShown(const Node* control, const FormState* forms) {
     if (!control || !isTypedInto(controlKind(control))) return false;
@@ -819,7 +819,14 @@ std::optional<FormSubmission> submitForm(const Node* form, const Node* submitter
         bytes += name.size() + value.size();
         entries.emplace_back(crlf(name), crlf(value));
     };
-    for (const Node* c : controlsOf(form)) {
+    const bool told = state.told_form == form;
+    if (told)
+        for (const FormState::Entry& e : state.told) {
+            const size_t at = entries.size();
+            add(e.name, e.file ? e.file->name : e.value.empty() && lower(e.name) == "_charset_" ? (euc_kr ? "EUC-KR" : "UTF-8") : e.value);
+            if (e.file && entries.size() > at) file_at[at] = &*e.file;
+        }
+    for (const Node* c : told ? std::vector<const Node*>{} : controlsOf(form)) {
         const ControlKind k = controlKind(c);
         if (isDisabled(c)) continue;
         if ((k == ControlKind::Submit || k == ControlKind::Image) && c != submitter) continue;

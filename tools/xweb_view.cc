@@ -4648,7 +4648,7 @@ private:
                     mix(f, std::hash<std::string>{}(a.name));
                     mix(f, std::hash<std::string>{}(a.value));
                 }
-                for (const web::SheetText& css : n->adopted_css) mix(f, std::hash<web::SheetText>{}(css));
+                for (const web::SheetText& css : n->rare().adopted_css) mix(f, std::hash<web::SheetText>{}(css));
                 if (n->own_rules) mix(f, 0x5EE7);
                 mix(f, n->state());
             }
@@ -7471,6 +7471,62 @@ public:
     }
     std::map<const web::Node*, web::FormSubmission> frame_posts_;   // frames' forms posted, for their loaders
 
+    // An <iframe sandbox>'s words, for as long as its page runs; none: not sandboxed.
+    static std::optional<std::string> sandboxOf(const web::Node* iframe) {
+        const std::string* v = iframe ? iframe->attr("sandbox") : nullptr;
+        return v ? std::optional<std::string>(" " + lowerCase(*v) + " ") : std::nullopt;
+    }
+    // A frame's script sends it elsewhere, or a form or link of it does: `others` are the
+    // frames of the name `where`.
+    void frameGoes(const Page& from, const web::Node* iframe, const std::vector<const web::Node*>& others, const web::FormSubmission& sub, const std::string& where, bool form,
+                   bool again, const std::optional<std::string>& sandbox) {
+        const auto may = [&](std::string_view word) { return !sandbox || sandbox->find(" " + std::string(word) + " ") != std::string::npos; };
+        const std::string scheme = web::parseUrl(sub.url).scheme;
+        const bool local = scheme == "file" && web::parseUrl(from.url).scheme == "file";
+        if (scheme != "http" && scheme != "https" && !local && !(again && sub.url == kSrcdoc)) return;   // (what a frame's loader opens)
+        if (form && !may("allow-forms")) return;
+        const bool asked = std::chrono::steady_clock::now() - g_last_activation < std::chrono::seconds(5);
+        const std::string to = lowerCase(where);
+        if (to == "_top" || to == "_parent") {
+            // The window: only when the person has just clicked (else an advert could take it).
+            if (!asked || !(may("allow-top-navigation") || may("allow-top-navigation-by-user-activation"))) return;
+            if (scheme == "http" || scheme == "https" || local) submit(sub);
+            return;
+        }
+        if (to == "_blank") {
+            if (asked && !sub.post && may("allow-popups") && (scheme == "http" || scheme == "https" || local)) {
+                g_last_activation = {};   // (one a click)
+                openInTab(sub.url);
+            }
+            return;
+        }
+        if (!to.empty() && to != "_self") {
+            const std::string* own = iframe->attr("name");
+            if (!(own && *own == where)) {
+                if (others.empty()) return;   // (a window by that name: none here)
+                iframe = others.front();
+            }
+        }
+        // (Two pages sending each other on for ever would never leave the computer alone.)
+        const auto now = std::chrono::steady_clock::now();
+        FrameMoves& moves = frame_moves_[iframe];
+        if (now - moves.since > std::chrono::seconds(10)) moves = {now, 0};
+        if (++moves.count > 20) {
+            if (moves.count == 21) std::fprintf(stderr, "[frame] goes on and on, stopped%s\n", told(sub.url).c_str());
+            return;
+        }
+        if (again) {   // (the same page once more: what it was posted, posted again)
+            node_->navigateFrame(iframe, sub.url);
+            return;
+        }
+        submitFrame(iframe, sub);
+    }
+    struct FrameMoves {
+        std::chrono::steady_clock::time_point since{};
+        int count = 0;
+    };
+    std::map<const web::Node*, FrameMoves> frame_moves_;   // (only compared)
+
     // (After what the page has said of its own places, still to be heard.)
     void back() { XApplication::post([this] { travel(-1); }); }
     void forward() { XApplication::post([this] { travel(1); }); }
@@ -8642,8 +8698,8 @@ private:
             if (std::getenv("XWEB_DEBUG_IMAGES")) std::fprintf(stderr, "[image] asked of %s: %s\n", url.c_str(), st.done ? (st.ok ? "here" : "failed") : "coming");
             return st;
         };
-        host.submit = [this, raw](const web::Node* form) {
-            if (auto sub = web::submitForm(form, nullptr, raw->forms, raw->base, raw->charset)) submitAt(*raw, form, nullptr, std::move(*sub), false);
+        host.submit = [this, raw](const web::Node* form, const web::Node* by) {
+            if (auto sub = web::submitForm(form, by, raw->forms, raw->base, raw->charset)) submitAt(*raw, form, by, std::move(*sub), false);
         };
         host.focus = [this, raw](const web::Node* n) {
             if (!web::isFocusable(n) || raw->forms.focused == n) return;
@@ -9175,10 +9231,23 @@ private:
             // Not the page's: where things are on it, its scrolling, its links. (Its media
             // are its own: played as the page's are.)
             host.console = consoleTo("frame");
-            host.navigate = nullptr;
+            // Going elsewhere by its script: the frame does (or by a target of its, another frame,
+            // or the window just after a click in it), not from inside the event.
+            const auto sent = [this, framesNamed, weak = std::weak_ptr<Page>(page), sandbox = sandboxOf(frame)](
+                                  const web::FormSubmission& sub, const std::string& where, bool form, bool again) {
+                XApplication::post([this, framesNamed, weak, sandbox, sub, where, form, again] {
+                    const std::shared_ptr<Page> from = weak.lock();
+                    const web::Node* iframe = from ? node_->frameOf(from.get()) : nullptr;
+                    if (iframe) frameGoes(*from, iframe, framesNamed(weak, &where), sub, where, form, again, sandbox);
+                });
+            };
+            const auto went = [sent](const std::string& url) { sent({url, false, {}, {}}, {}, false, false); };
+            host.navigate = went;
             host.address_changed = nullptr;
-            host.navigate_instead = nullptr;
-            host.travel = nullptr;
+            host.navigate_instead = [went](const std::string& url, bool) { went(url); };
+            host.travel = [sent, raw = page.get()](int by) {
+                if (by == 0 && raw->script) sent({web::parseUrl(raw->url).withoutFragment(), false, {}, {}}, {}, false, true);   // (reload; it has no Back of its own yet)
+            };
             host.to_fragment = nullptr;
             // Where things are and their styles: as the frame was last laid out (what its
             // script has changed since is laid out with the page's next layout).
@@ -9206,11 +9275,31 @@ private:
             };
             host.computed_style = [this, whose](const web::Node* n) { return node_->frameComputedStyle(whose(n).get(), n); };
             host.computed_value = [this, whose](const web::Node* n, const std::string& name) { return node_->frameComputedValue(whose(n).get(), n, name); };
-            host.activate = [this, weak = std::weak_ptr<Page>(page)](const web::Node* n) {   // (a frame's "Attach" button)
+            const auto targetOf = [](const web::Node* n, const web::Node* by) {
+                const std::string* t = by ? by->attr("formtarget") : nullptr;
+                if (!t) t = n->attr("target");
+                return t ? *t : std::string{};
+            };
+            host.activate = [this, sent, targetOf, weak = std::weak_ptr<Page>(page)](const web::Node* n) {   // (a frame's "Attach" button, a link its script clicks)
                 if (web::controlKind(n) == web::ControlKind::File) chooseFile(weak.lock(), n);
                 else if (web::controlKind(n) == web::ControlKind::Color) chooseColour(weak.lock(), n);
+                const std::shared_ptr<Page> in = weak.lock();
+                if (!in) return;
+                if (web::isSubmitButton(web::controlKind(n))) {
+                    const web::Node* form = web::formOwner(n);
+                    if (!form || web::isDisabled(n) || (in->script && !in->script->submit(const_cast<web::Node*>(form), const_cast<web::Node*>(n)))) return;
+                    if (auto sub = web::submitForm(form, n, in->forms, in->base, in->charset)) sent(*sub, targetOf(form, n), true, false);
+                    return;
+                }
+                for (const web::Node* a = n; a; a = a->parent)
+                    if (a->isHtml("a") && a->attr("href")) {
+                        sent({web::resolveUrl(in->base, *a->attr("href")), false, {}, {}}, targetOf(a, nullptr), false, false);
+                        return;
+                    }
             };
-            host.submit = nullptr;
+            host.submit = [sent, targetOf, raw = page.get()](const web::Node* form, const web::Node* by) {
+                if (auto sub = web::submitForm(form, by, raw->forms, raw->base, raw->charset)) sent(*sub, targetOf(form, by), true, false);
+            };
             host.focus = nullptr;
             host.blur = nullptr;
             host.refused = [](const web::Node*, const std::string& why) { if (!why.empty()) Toast::show(why, 4000); };

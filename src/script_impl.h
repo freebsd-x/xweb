@@ -258,6 +258,34 @@ inline std::string givenValue(std::string_view name, const std::string& value) {
                     continue;
                 }
             }
+        } else if (coloured && begins && (c == 'h' || c == 'H') && (lower(v.substr(i, 4)) == "hsl(" || lower(v.substr(i, 5)) == "hsla(")) {
+            const size_t open = v.find('(', i), end = v.find(')', i);
+            if (end != std::string::npos && v.find_first_not_of("0123456789.,% /-", open + 1) == end) {
+                double p[4] = {0, 0, 0, 1};
+                size_t n = 0;
+                bool right = true;
+                for (const char* at = v.c_str() + open + 1; n < 5;) {
+                    while (*at == ' ' || *at == ',' || *at == '/') ++at;
+                    char* to = nullptr;
+                    const double x = std::strtod(at, &to);
+                    if (to == at) break;
+                    const bool percent = *to == '%';
+                    if ((n == 1 || n == 2) && !percent) right = false;
+                    if (n < 4) p[n] = n == 3 && percent ? x / 100 : x;
+                    ++n;
+                    at = to + (percent ? 1 : 0);
+                }
+                if (right && (n == 3 || n == 4)) {
+                    const double s = std::clamp(p[1] / 100, 0.0, 1.0), l = std::clamp(p[2] / 100, 0.0, 1.0);
+                    const auto of = [&](double k) {
+                        k = std::fmod(k + std::fmod(p[0], 360.0) / 30 + 12, 12);
+                        return 255 * (l - s * std::min(l, 1 - l) * std::max(-1.0, std::min({k - 3, 9 - k, 1.0})));
+                    };
+                    rgb(of(0), of(8), of(4), p[3]);
+                    i = end;
+                    continue;
+                }
+            }
         } else if (c == '(') {
             ++deep;
         } else if (c == ')') {
@@ -1164,7 +1192,7 @@ struct PageScript::Impl {
         n->name = src->name;
         n->data = src->data;
         n->attrs = src->attrs;
-        n->xml = src->xml;
+        if (src->xml()) n->makeRare().xml = src->rare().xml;
         if (host.forms && src->type == NodeType::Element) host.forms->copy(src, n);
         if (deep && depth < kMaxCloneDepth) {
             for (const Node* c : src->children) n->append(clone(c, true, depth + 1));
@@ -1520,7 +1548,7 @@ struct PageScript::Impl {
     // The events whose handler attributes on a <body> are its window's handlers.
     static bool bodysForWindow(const std::u16string& type) {
         static constexpr std::u16string_view kTypes[] = {
-            u"load", u"resize", u"scroll", u"focus", u"blur", u"error", u"unload", u"beforeunload", u"hashchange", u"popstate", u"message",
+            u"load", u"resize", u"scroll", u"scrollend", u"focus", u"blur", u"error", u"unload", u"beforeunload", u"hashchange", u"popstate", u"message",
             u"messageerror", u"storage", u"online", u"offline", u"pageshow", u"pagehide", u"beforeprint", u"afterprint", u"languagechange",
             u"rejectionhandled", u"unhandledrejection"};
         return std::ranges::find(kTypes, std::u16string_view(type)) != std::end(kTypes);
@@ -1716,6 +1744,10 @@ struct PageScript::Impl {
     // The first field a form's own rules don't let be sent (a "required" one that's empty), and
     // what to say of it. None if all's well, or if its page says that itself.
     bool mayGo(Node* form, Node* submitter);   // (its fields right, and its page not against it)
+    void tellEntries(Node* form, Node* submitter);
+    // Being asked about just now: one that's sent again from there isn't (it would go on for ever).
+    const Node* asking_submit = nullptr;
+    const Node* asking_entries = nullptr;
     Node* refusedField(Node* form, std::string& why);
     bool refused_ = false;   // (one was, whether or not there's anything to say)
     // The pointer, as it was last told: the keys and buttons held, where, and who has it.
@@ -1752,6 +1784,11 @@ struct PageScript::Impl {
     std::optional<Host::PageSelection> told_page_selection;
     const Node* told_page_root = nullptr;
     std::vector<const Node*> scrolled_boxes;   // to be told
+    // Scrolled lately, and when last: told once they rest (scrollend).
+    std::vector<std::pair<const Node*, double>> scrolling;
+    int scroll_rest = 0;   // the timer for it (0: none)
+    void scrolls(const Node* n);
+    void scrollRest();
     bool page_selection_news = false;
     void firePopState();
     void fireHashChange(const std::string& from, const std::string& to);
@@ -2120,14 +2157,14 @@ struct PageScript::Impl {
     };
     std::unordered_map<Object*, SheetRules> sheet_rules;
     void syncAdopted(Node* node, Object* arr) {
-        node->adopted_css.clear();
+        node->makeRare().adopted_css.clear();
         for (const Value& v : arr->elements) {
             if (!v.isObject() || !v.asObject()->primitive.isString()) continue;
             SheetText& text = sheet_texts[v.asObject()];
             if (!text) text = std::make_shared<const std::string>(js::utf8(v.asObject()->primitive.asString()));
-            node->adopted_css.push_back(text);
+            node->makeRare().adopted_css.push_back(text);
         }
-        if (node == doc.root() && font_rules) node->adopted_css.push_back(font_rules);
+        if (node == doc.root() && font_rules) node->makeRare().adopted_css.push_back(font_rules);
     }
     SheetText font_rules;   // the faces scripts put in document.fonts, as a sheet; null: none
     void domRoots(std::vector<Value>& roots);

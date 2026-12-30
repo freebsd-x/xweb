@@ -2828,7 +2828,7 @@ public:
         addSheet("::backdrop { display: block; position: fixed; inset: 0; z-index: 2147483647 } dialog::backdrop { background: rgba(0, 0, 0, 0.1) } :fullscreen::backdrop { background: black }", Origin::UserAgent, 0);
         to_ua_ = false;
         collectSheets(doc_.root());
-        for (const auto& css : doc_.root()->adopted_css) addSheet(css, Origin::Author);   // document.adoptedStyleSheets
+        for (const auto& css : doc_.root()->rare().adopted_css) addSheet(css, Origin::Author);   // document.adoptedStyleSheets
         recording_ = false;
         useIndex(previous ? static_cast<const Cached*>(previous->index_kept_.get()) : nullptr, previous);
         collectShadowScopes();
@@ -3925,7 +3925,7 @@ private:
                     else if (n->children.size() == 1 && n->children[0]->type == NodeType::Text) addSheet(n->children[0]->data, Origin::Author, 0, {}, n);
                     else addSheet(n->textContent(), Origin::Author, 0, {}, n);
                     // Rules a script put in its sheet (CSS-in-JS libraries do it this way).
-                    for (const auto& css : n->adopted_css) addSheet(css, Origin::Author);
+                    for (const auto& css : n->rare().adopted_css) addSheet(css, Origin::Author);
                 }
             } else if (n->isHtml("link") && loader_) {
                 const std::string* rel = n->attr("rel");
@@ -3934,7 +3934,7 @@ private:
                     const std::string* media = n->attr("media");
                     if (!media || css::mediaMatches(*mediaTokens(*media), out_.media_)) {
                         if (!n->own_rules) addSheet(loader_(*href), Origin::Author, 0, *href);
-                        for (const auto& css : n->adopted_css) addSheet(css, Origin::Author, *href);
+                        for (const auto& css : n->rare().adopted_css) addSheet(css, Origin::Author, *href);
                     }
                 } else if (rel && href && hasWord(lower(*rel), "preload")) {
                     // A style preloaded, not yet applied: fetched all the same, for its
@@ -3960,7 +3960,7 @@ private:
             recording_ = true;
             uses_.clear();
             collectSheets(n->shadow_root);
-            for (const auto& css : n->shadow_root->adopted_css) addSheet(css, Origin::Author);
+            for (const auto& css : n->shadow_root->rare().adopted_css) addSheet(css, Origin::Author);
             recording_ = false;
             for (const SheetUse& use : uses_) scope->ident = (scope->ident ^ reinterpret_cast<uintptr_t>(use.sheet.get())) * 0x100000001B3ull + 0x9E37;
             const ShadowRules* made = shadowRules(n);
@@ -7071,7 +7071,7 @@ private:
         // XWEB_NO_STYLE_SHARING=1: each element's style worked out on its own (for telling
         // whether a wrong style came from sharing one).
         static const bool no_sharing = std::getenv("XWEB_NO_STYLE_SHARING") != nullptr;
-        bool shareable = !no_sharing && !resolving_pseudo_ && !el->motions && el->parent && el->parent->type != NodeType::Document;
+        bool shareable = !no_sharing && !resolving_pseudo_ && !el->motions() && el->parent && el->parent->type != NodeType::Document;
         for (size_t i = 0; i < matched.size(); ++i) {
             const MatchedDecl& m = matched[i];
             if (i < from_rules) {
@@ -7437,10 +7437,10 @@ private:
         }
         finishMotion(s, parent);
         // What a script animates of it, over its rules' animations.
-        if (el->motions && !resolving_pseudo_) {
+        if (el->motions() && !resolving_pseudo_) {
             auto list = s.animations ? std::make_shared<AnimationList>(*s.animations) : std::make_shared<AnimationList>();
             const ComputedStyle plain = s;
-            for (const ScriptMotions::One& o : el->motions->list) {
+            for (const ScriptMotions::One& o : el->motions()->list) {
                 AnimationSpec a = o.spec;
                 a.frames = framesOf(o.frames.frames, plain, parent);
                 list->push_back(std::move(a));

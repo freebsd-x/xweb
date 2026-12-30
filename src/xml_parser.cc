@@ -104,7 +104,7 @@ public:
                         : x->uri == "http://www.w3.org/2000/svg" ? Namespace::Svg
                         : x->uri == "http://www.w3.org/1998/Math/MathML" ? Namespace::MathMl
                                                                           : Namespace::Other;
-                e->xml = std::move(x);
+                e->makeRare().xml = std::move(x);
                 open.back()->append(e);
                 if (open.size() == 1) root_seen = true;
                 if (self_closing) scopes_.pop_back();

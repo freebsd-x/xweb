@@ -36,8 +36,8 @@ void dump(const Node& n, int depth, std::string& out) {
     switch (n.type) {
         case NodeType::Doctype:
             out += pad + "<!DOCTYPE " + n.name;
-            if (!n.public_id.empty() || !n.system_id.empty())
-                out += " \"" + n.public_id + "\" \"" + n.system_id + "\"";
+            if (!n.rare().public_id.empty() || !n.rare().system_id.empty())
+                out += " \"" + n.rare().public_id + "\" \"" + n.rare().system_id + "\"";
             out += ">\n";
             break;
         case NodeType::Comment:

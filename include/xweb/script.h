@@ -142,7 +142,7 @@ public:
         // or two: making all of them each time was most of what getComputedStyle cost.
         std::function<std::optional<std::string>(const Node*, const std::string& name)> computed_value;
         std::function<void(const Node*)> activate;     // a click's default action (a link, a checkbox, a submit button)
-        std::function<void(const Node*)> submit;       // form.submit(): no event, straight off
+        std::function<void(const Node* form, const Node* by)> submit;   // form.submit(): no event, straight off; or requestSubmit(), by a button
         std::function<void(const Node*)> focus;
         std::function<void(const Node*)> blur;
         // A form wasn't sent, for what's in this field (or isn't): the person is told, and led to it.

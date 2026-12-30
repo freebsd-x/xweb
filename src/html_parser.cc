@@ -700,8 +700,8 @@ private:
         if (t.type == TokenType::Doctype) {
             Node* d = doc_->make(NodeType::Doctype);
             d->name = t.name;
-            d->public_id = t.public_id;
-            d->system_id = t.system_id;
+            d->makeRare().public_id = t.public_id;
+            d->makeRare().system_id = t.system_id;
             doc_->root()->append(d);
             std::string sys = t.system_id;
             std::transform(sys.begin(), sys.end(), sys.begin(),

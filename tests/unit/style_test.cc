@@ -677,7 +677,7 @@ TEST(Sheets, RulesInsertedIntoAStyleElementApply) {
         for (Node* c : n->children) todo.push_back(c);
     }
     ASSERT_TRUE(st);
-    st->adopted_css = {std::make_shared<const std::string>("#b{color:blue}"), std::make_shared<const std::string>("#a{color:blue}")};
+    st->makeRare().adopted_css = {std::make_shared<const std::string>("#b{color:blue}"), std::make_shared<const std::string>("#a{color:blue}")};
     const StyledDocument styled(*doc, css::MediaContext{800, 600});
     const auto colorOf = [&](const char* id) {
         std::vector<const Node*> t{doc->root()};
@@ -1582,7 +1582,7 @@ TEST(Motion, WhatAScriptAnimates) {
         o.spec.paused = paused;
         o.spec.held = 0.5;
         m->list.push_back(std::move(o));
-        a->motions = std::move(m);
+        a->makeRare().motions = std::move(m);
         a->motions_serial = serial;
     };
     put(1, false);
@@ -1603,7 +1603,7 @@ TEST(Motion, WhatAScriptAnimates) {
     EXPECT_FLOAT_EQ(of(second, "a")->opacity, 0.25f);          // held half a second in
     an.tick(second, 205);
     EXPECT_FLOAT_EQ(of(second, "a")->opacity, 0.25f);
-    a->motions.reset(), a->motions_serial = 0;
+    a->makeRare().motions.reset(), a->motions_serial = 0;
     StyledDocument third(*doc, css::MediaContext{800, 600});
     an.styled(third, &second, 206);
     EXPECT_FLOAT_EQ(of(third, "a")->opacity, 0.2f);
@@ -1974,7 +1974,7 @@ TEST(Restyle, KeyframesWithShadowTreesKeepTheRest) {
     auto styles = std::make_unique<StyledDocument>(*doc, css::MediaContext{800, 600});
     EXPECT_FALSE(styles->styleOf(inner)->animations);
     const ComputedStyle* q = styles->styleOf(elementById(*doc, "q"));
-    sheet->adopted_css.push_back(std::make_shared<const std::string>("@keyframes spin{to{opacity:0}}"));
+    sheet->makeRare().adopted_css.push_back(std::make_shared<const std::string>("@keyframes spin{to{opacity:0}}"));
     styles = std::make_unique<StyledDocument>(*doc, css::MediaContext{800, 600}, StyledDocument::SheetLoader{}, StyledDocument::ChMeasure{}, nullptr, styles.get());
     expectSameAsFresh(*doc, *styles, "keyframes with shadow trees");
     const StyledDocument fresh(*doc, css::MediaContext{800, 600});
@@ -1982,7 +1982,7 @@ TEST(Restyle, KeyframesWithShadowTreesKeepTheRest) {
     ASSERT_TRUE(styles->styleOf(inner)->animations);
     EXPECT_TRUE(styles->styleOf(elementById(*doc, "lu"))->animations);
     EXPECT_EQ(styles->styleOf(elementById(*doc, "q")), q);   // kept, the very one
-    sheet->adopted_css.pop_back();
+    sheet->makeRare().adopted_css.pop_back();
     styles = std::make_unique<StyledDocument>(*doc, css::MediaContext{800, 600}, StyledDocument::SheetLoader{}, StyledDocument::ChMeasure{}, nullptr, styles.get());
     EXPECT_FALSE(styles->styleOf(inner)->animations);
     EXPECT_FALSE(styles->styleOf(elementById(*doc, "lu"))->animations);
@@ -2019,34 +2019,34 @@ TEST(Restyle, RulesPutInAndTakenOut) {
         styles = std::make_unique<StyledDocument>(*doc, css::MediaContext{800, 600}, StyledDocument::SheetLoader{}, StyledDocument::ChMeasure{}, nullptr, styles.get());
         expectSameAsFresh(*doc, *styles, step);
     };
-    sheet->adopted_css.push_back(rule(".nothing{color:blue}"));
+    sheet->makeRare().adopted_css.push_back(rule(".nothing{color:blue}"));
     again("of nothing there");
     EXPECT_TRUE(styles->allKept());
-    sheet->adopted_css.push_back(rule(".a{font-size:40px}"));
+    sheet->makeRare().adopted_css.push_back(rule(".a{font-size:40px}"));
     again("of the first div");
     EXPECT_FALSE(styles->allKept());
     EXPECT_EQ(styles->styleOf(elementById(*doc, "p"))->font_size, 40);
     EXPECT_EQ(styles->styleOf(elementById(*doc, "q")), q);   // kept, the very one
-    sheet->adopted_css.pop_back();
+    sheet->makeRare().adopted_css.pop_back();
     again("taken out");
     EXPECT_EQ(styles->styleOf(elementById(*doc, "q")), q);
     // A spinner's rules: its keyframes, and one with nothing to tell its element itself by.
-    sheet->adopted_css.push_back(rule("@keyframes turn{to{rotate:1turn}} .wait{animation:turn 1s} .wait>:first-child{color:blue} .a>:first-child{color:blue}"));
+    sheet->makeRare().adopted_css.push_back(rule("@keyframes turn{to{rotate:1turn}} .wait{animation:turn 1s} .wait>:first-child{color:blue} .a>:first-child{color:blue}"));
     again("a spinner's");
     EXPECT_EQ(styles->styleOf(elementById(*doc, "q")), q);
     EXPECT_EQ(styles->styleOf(elementById(*doc, "p"))->color.b, 0xFF);
     // Keyframes a rule there already names.
-    sheet->adopted_css.push_back(rule(".a{animation:later 1s}"));
+    sheet->makeRare().adopted_css.push_back(rule(".a{animation:later 1s}"));
     again("an animation of keyframes not there");
     EXPECT_FALSE(styles->styleOf(elementById(*doc, "d"))->animations);
-    sheet->adopted_css.push_back(rule("@keyframes later{to{opacity:0}}"));
+    sheet->makeRare().adopted_css.push_back(rule("@keyframes later{to{opacity:0}}"));
     again("the keyframes");
     EXPECT_TRUE(styles->styleOf(elementById(*doc, "d"))->animations);
     EXPECT_EQ(styles->styleOf(elementById(*doc, "q")), q);
-    sheet->adopted_css.pop_back();
+    sheet->makeRare().adopted_css.pop_back();
     again("and not");
     EXPECT_FALSE(styles->styleOf(elementById(*doc, "d"))->animations);
-    sheet->adopted_css.push_back(rule("*{color:blue}"));
+    sheet->makeRare().adopted_css.push_back(rule("*{color:blue}"));
     again("of everything");
     EXPECT_NE(styles->styleOf(elementById(*doc, "q")), q);
 
@@ -2087,7 +2087,7 @@ TEST(Restyle, RulesPutInAndTakenOut) {
         doc = parseHtml(html);
         styles = std::make_unique<StyledDocument>(*doc, css::MediaContext{800, 600});
         for (int k = 0; k < 40; ++k) {
-            auto& css = elementById(*doc, rnd(2) ? "s" : "t")->adopted_css;
+            auto& css = elementById(*doc, rnd(2) ? "s" : "t")->makeRare().adopted_css;
             Node* const n = elementById(*doc, "n" + std::to_string(rnd(40)));
             switch (rnd(6)) {
                 case 0: case 1: css.insert(css.begin() + rnd(static_cast<uint32_t>(css.size()) + 1), made()); break;
@@ -2107,11 +2107,11 @@ TEST(Restyle, RulesPutInAndTakenOut) {
 TEST(Restyle, SheetsInPartWithHas) {
     auto doc = parseHtml("<!doctype html><style id=s></style><body><span id=a><li id=b><span id=c class=a><p></p></span></li><p id=e class=b></p></span><span id=z class=d></span>");
     Node* const sheet = elementById(*doc, "s");
-    sheet->adopted_css.push_back(std::make_shared<const std::string>("@media (min-width:100px){span:has(.d)>li{color:rgb(116,0,0)}}"));
+    sheet->makeRare().adopted_css.push_back(std::make_shared<const std::string>("@media (min-width:100px){span:has(.d)>li{color:rgb(116,0,0)}}"));
     auto styles = std::make_unique<StyledDocument>(*doc, css::MediaContext{800, 600});
     EXPECT_EQ(styles->styleOf(elementById(*doc, "b"))->color.r, 0);
     setAttribute(elementById(*doc, "c"), "class", "a d");
-    sheet->adopted_css.push_back(std::make_shared<const std::string>("li .d #z{color:rgb(137,0,0)}"));
+    sheet->makeRare().adopted_css.push_back(std::make_shared<const std::string>("li .d #z{color:rgb(137,0,0)}"));
     auto part = StyledDocument::withSheets({}, {elementById(*doc, "c")}, *doc, css::MediaContext{800, 600}, StyledDocument::SheetLoader{},
                                            StyledDocument::ChMeasure{}, nullptr, *styles);
     if (part) styles = std::move(part);
@@ -2182,7 +2182,7 @@ TEST(Restyle, SheetsInPart) {
             }
             switch (rnd(5)) {
                 case 0: case 1: {
-                    auto& css = elementById(*doc, rnd(2) ? "s" : "t")->adopted_css;
+                    auto& css = elementById(*doc, rnd(2) ? "s" : "t")->makeRare().adopted_css;
                     const auto at = css.begin() + rnd(static_cast<uint32_t>(css.size()) + 1);
                     const std::string text = made();
                     if (std::getenv("FUZZ_TRACE")) std::fprintf(stderr, "step %d adopt %s\n", k, text.c_str());
@@ -2190,7 +2190,7 @@ TEST(Restyle, SheetsInPart) {
                     break;
                 }
                 case 2: {
-                    auto& css = elementById(*doc, rnd(2) ? "s" : "t")->adopted_css;
+                    auto& css = elementById(*doc, rnd(2) ? "s" : "t")->makeRare().adopted_css;
                     if (!css.empty()) {
                         const auto at = css.begin() + rnd(static_cast<uint32_t>(css.size()));
                         if (std::getenv("FUZZ_TRACE")) std::fprintf(stderr, "step %d unadopt %s\n", k, (*at)->c_str());

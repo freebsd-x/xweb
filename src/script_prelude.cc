@@ -578,11 +578,33 @@ const char* const kScriptPrelude = R"JS(
     return url;
   };
   URL.revokeObjectURL = function revokeObjectURL(url) { blobUrls.delete(String(url)); };
+  const controlValues = new WeakMap();   // a custom element's own value, for its form (ElementInternals.setFormValue)
+  let anyControlValue = false;
   class FormData {
-    constructor(form, submitter) {
+    constructor(form, submitter, before) {
       this._entries = [];
       if (form && form.elements) {
-        for (const el of Array.from(form.elements)) {
+        let els = Array.from(form.elements);
+        if (anyControlValue) {
+          const own = Array.from(form.getRootNode().querySelectorAll('*')).filter(e => controlValues.has(e) && controlValues.get(e).form === form);
+          els = els.concat(own.filter(e => !els.includes(e)));
+        }
+        if (submitter && !els.includes(submitter)) els.push(submitter);   // (a picture isn't among a form's elements)
+        if (els.length > form.elements.length) els.sort((a, b) => a === b ? 0 : a.compareDocumentPosition(b) & 4 ? -1 : 1);
+        for (const el of els) {
+          const own = controlValues.get(el);
+          if (own) {
+            const v = own.value;
+            if (v === null || v === undefined || el.hasAttribute('disabled')) continue;
+            if (v instanceof FormData) this._entries.push(...v._entries.map(e => e.slice()));
+            else if (el.getAttribute('name')) this._entries.push([el.getAttribute('name'), FormData.#value(v)]);
+            continue;
+          }
+          if (el === submitter && (el.type || '').toLowerCase() === 'image' && !el.matches(':disabled')) {
+            const at = el.name ? el.name + '.' : '';
+            this._entries.push([at + 'x', '0'], [at + 'y', '0']);
+            continue;
+          }
           if (!el.name || el.matches(':disabled')) continue;
           const type = (el.type || '').toLowerCase();
           if (el === submitter) { this._entries.push([el.name, String(el.value ?? '')]); continue; }
@@ -598,6 +620,7 @@ const char* const kScriptPrelude = R"JS(
           if (type === 'select-multiple') { for (const o of el.selectedOptions) if (!o.disabled) this._entries.push([el.name, String(o.value)]); continue; }
           this._entries.push([el.name, String(el.value ?? '')]);
         }
+        if (before === asWas) this[asWas] = this._entries.slice();
         if (form.nodeType) {                                // (it may put in more, or take some out)
           const e = new Event('formdata', { bubbles: true });
           Object.setPrototypeOf(e, FormDataEvent.prototype);
@@ -633,6 +656,15 @@ const char* const kScriptPrelude = R"JS(
     [Symbol.iterator]() { return this.entries(); }
     get [Symbol.toStringTag]() { return 'FormData'; }
   }
+  // Asked when a form is sent: what with, if that isn't just what's in its fields.
+  const asWas = Symbol('as was');
+  if (typeof HTMLFormElement === 'function')
+    Object.defineProperty(HTMLFormElement.prototype, '[[told entries]]', { value(submitter) {
+      const data = new FormData(this, submitter, asWas), was = data[asWas], now = data._entries;
+      const own = anyControlValue && Array.from(this.getRootNode().querySelectorAll('*')).some(e => controlValues.has(e) && controlValues.get(e).form === this);
+      if (!own && was.length === now.length && was.every((e, i) => e === now[i])) return null;
+      return now.map(([k, v]) => v instanceof File ? [k, v.name, v.type, v.lastModified, v[bytes]] : [k, String(v)]);
+    } });
   class Headers {
     constructor(init) {
       this._list = [];
@@ -1364,7 +1396,7 @@ const char* const kScriptPrelude = R"JS(
   for (const t of ['abort', 'blur', 'cancel', 'change', 'click', 'close', 'contextmenu', 'dblclick', 'drag', 'dragend', 'dragenter', 'dragleave',
                    'dragover', 'dragstart', 'drop', 'error', 'focus', 'input', 'invalid', 'keydown', 'keypress', 'keyup', 'load', 'mousedown',
                    'mouseenter', 'mouseleave', 'mousemove', 'mouseout', 'mouseover', 'mouseup', 'pointerdown', 'pointermove', 'pointerup',
-                   'reset', 'resize', 'scroll', 'select', 'selectionchange', 'submit', 'toggle', 'wheel', 'beforeunload', 'hashchange', 'message', 'offline',
+                   'reset', 'resize', 'scroll', 'scrollend', 'select', 'selectionchange', 'submit', 'toggle', 'wheel', 'beforeunload', 'hashchange', 'message', 'offline',
                    'online', 'pagehide', 'pageshow', 'popstate', 'storage', 'unload', 'unhandledrejection', 'animationend', 'transitionend'])
     if (!(('on' + t) in global)) global['on' + t] = null;
   // And an element's and the document's: which events there are is asked by them (Google Maps
@@ -1377,7 +1409,7 @@ const char* const kScriptPrelude = R"JS(
                        'keypress', 'keyup', 'load', 'loadeddata', 'loadedmetadata', 'loadstart', 'lostpointercapture', 'mousedown', 'mouseenter',
                        'mouseleave', 'mousemove', 'mouseout', 'mouseover', 'mouseup', 'pause', 'play', 'playing', 'pointercancel', 'pointerdown',
                        'pointerenter', 'pointerleave', 'pointermove', 'pointerout', 'pointerover', 'pointerup', 'progress', 'ratechange', 'reset',
-                       'resize', 'scroll', 'seeked', 'seeking', 'select', 'selectionchange', 'submit', 'timeupdate', 'toggle', 'transitioncancel', 'transitionend',
+                       'resize', 'scroll', 'scrollend', 'seeked', 'seeking', 'select', 'selectionchange', 'submit', 'timeupdate', 'toggle', 'transitioncancel', 'transitionend',
                        'transitionrun', 'transitionstart', 'volumechange', 'waiting', 'wheel'])
         if (!(('on' + t) in C.prototype)) Object.defineProperty(C.prototype, 'on' + t, { value: null, writable: true, configurable: true, enumerable: true });
 
@@ -5221,15 +5253,24 @@ const char* const kScriptPrelude = R"JS(
     }
     // ElementInternals: what a form-associated custom element tells its form.
     class ElementInternals {
-      #el; #flags = {}; #message = ''; #value = null;
+      #el; #flags = {}; #message = '';
       constructor(el) { this.#el = el; this.states = new Set(); }
       get shadowRoot() { return this.#el.shadowRoot; }
-      get form() { return this.#el.closest('form'); }
+      get form() {
+        const id = this.#el.getAttribute('form'), named = id !== null ? this.#el.getRootNode().getElementById?.(id) : null;
+        return id !== null ? (named && named.localName === 'form' ? named : null) : this.#el.closest('form');
+      }
       get labels() { return this.#el.id ? Array.from(document.querySelectorAll('label[for="' + CSS.escape(this.#el.id) + '"]')) : []; }
       get willValidate() { return true; }
       get validity() { return new ValidityState(this.#flags); }
       get validationMessage() { return this.#message; }
-      setFormValue(value) { this.#value = value; }
+      setFormValue(value) {
+        // (As it is now: what a FormData gets later isn't of it.)
+        if (value instanceof FormData) { const f = new FormData(); f._entries = value._entries.map(e => e.slice()); value = f; }
+        const el = this.#el, own = this;
+        controlValues.set(el, { value: value === null || value === undefined || value instanceof FormData || value instanceof Blob ? value : String(value), get form() { return own.form; } });
+        anyControlValue = true;
+      }
       setValidity(flags, message) {
         this.#flags = Object.assign({}, flags || {});
         this.#message = message === undefined ? '' : String(message);
@@ -5800,7 +5841,7 @@ const char* const kScriptPrelude = R"JS(
       const t = String(type).toLowerCase().trim();
       if (/mpegurl|dash\+xml/.test(t)) return '';   // streams: not yet
       if (!/^(video\/(mp4|webm|ogg|quicktime|x-m4v|mpeg)|audio\/(mp4|mpeg|mp3|webm|ogg|wav|x-wav|aac|flac|x-m4a))\b/.test(t)) return '';
-      return /codecs=/.test(t) ? 'probably' : 'maybe';
+      return /codecs=/.test(t) || /^audio\/(mpeg|mp3|aac|flac)\b/.test(t) ? 'probably' : 'maybe';   // (those hold one thing only)
     };
     P.addTextTrack = function (kind, label = '', language = '') {
       kind = String(kind);

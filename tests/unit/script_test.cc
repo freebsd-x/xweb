@@ -27,6 +27,7 @@ struct Page {
     std::string navigated, refused;
     std::vector<std::string> opened;   // window.open's, as the browser was asked
     std::vector<const Node*> activated, submitted;
+    const Node* submitted_by = nullptr;
     std::vector<std::string> fetched;
     std::vector<std::function<void()>> pending;   // network answers, delivered by deliver()
     std::map<const Node*, PageScript::Host::MediaState> media;   // a pretend player's, by element
@@ -104,7 +105,7 @@ struct Page {
             return std::optional<PageScript::Host::CanvasText>(t);
         };
         host.refused = [this](const Node* n, const std::string& why) { refused = *n->attr("id") + ": " + why; };
-        host.submit = [this](const Node* n) { submitted.push_back(n); };
+        host.submit = [this](const Node* n, const Node* by) { submitted.push_back(n), submitted_by = by; };
         // A network that answers at once, from a table; what was asked is kept.
         host.fetch = [this](const PageScript::Host::Request& r, std::function<void(PageScript::Host::Response)> done) {
             std::string hs;
@@ -183,6 +184,79 @@ struct Page {
     std::string body() { return serializeChildren(*doc->body()); }
 };
 
+TEST(Script, AFormSentFromItsOwnEventsIsSentOnce) {
+    Page p(R"(<!DOCTYPE html><body><form id=f action=/go><input name=a value=1></form><script>
+        const f = document.getElementById('f'); let asked = 0, told = 0;
+        f.addEventListener('submit', () => { asked++; f.requestSubmit(); });
+        f.addEventListener('formdata', () => { told++; f.submit(); f.requestSubmit(); });
+        f.requestSubmit(); console.log(asked, told); f.submit(); console.log(asked, told);
+        </script>)");
+    EXPECT_EQ(p.console, "log:1 1\nlog:1 2\n");
+    EXPECT_EQ(p.submitted.size(), 2u);
+}
+
+TEST(Script, AScrolledBoxTellsOnceItRests) {
+    Page p(R"HTML(<!DOCTYPE html><body onscrollend="console.log('body', 'onscrollend' in window)"><div id=scrolls style="overflow:auto"></div><script>
+        const b = document.getElementById('scrolls'); let n = 0, m = 0;
+        b.addEventListener('scroll', () => n++);
+        b.addEventListener('scrollend', (e) => console.log('rests', ++m, n > 0, e.bubbles));
+        document.addEventListener('scrollend', (e) => console.log('page rests', e.bubbles));
+        b.scrollTo(0, 10);</script>)HTML");
+    for (int i = 0; i < 3; ++i) {   // (still going)
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        p.box_at.second += 10;
+        p.script->boxScrolled(p.byId("scrolls"));
+        p.script->tick();
+    }
+    EXPECT_EQ(p.console, "");
+    p.script->scrolled();
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    p.script->tick();
+    EXPECT_EQ(p.console, "log:rests 1 true false\nlog:page rests true\nlog:body true\n");
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    p.script->tick();
+    EXPECT_EQ(p.console.find("rests 2"), std::string::npos);
+}
+
+TEST(Script, AFormIsSentWithWhatItsPageAdds) {
+    Page p(R"HTML(<!DOCTYPE html><body><form id=f action=/go><input name=a value=1><x-stars id=x name=stars></x-stars><input name=b value=2>
+        <button id=k name=k value=save formaction=/save>s</button><input type=image id=i name=i></form><form id=g action=/other><input name=q value=1></form>
+        <button id=o>o</button>
+        <b id=t1 onclick="f.requestSubmit(by('k'))">1</b>
+        <b id=t2 onclick="by('x').i.setFormValue('5'); f.addEventListener('formdata', (e) => { e.formData.append('token', 't 1'); e.formData.delete('b'); })">2</b>
+        <b id=t3 onclick="f.method = 'post'; f.enctype = 'multipart/form-data'; f.addEventListener('formdata', (e) => e.formData.append('file', new File([new Uint8Array([65, 0, 66])], 'x.bin', {type: 'a/b'}))); f.submit()">3</b>
+        <script>
+        customElements.define('x-stars', class extends HTMLElement { static formAssociated = true; constructor() { super(); this.i = this.attachInternals(); } });
+        const f = document.getElementById('f'), by = (id) => document.getElementById(id);
+        f.addEventListener('submit', (e) => console.log('submit', e.submitter && e.submitter.id));
+        try { f.requestSubmit(by('o')) } catch (e) { console.log(e.name) }
+        try { f.requestSubmit(by('x')) } catch (e) { console.log(e.name) }
+        </script>)HTML");
+    EXPECT_EQ(p.console, "log:NotFoundError\nlog:TypeError\n");
+    const auto url = [&](const char* form, const char* by) {
+        const auto sent = submitForm(p.byId(form), by ? p.byId(by) : nullptr, p.forms, "https://example.org/", "utf-8");
+        return sent ? sent->url : std::string("nothing");
+    };
+    // Nothing of its page's own: what's in the fields.
+    p.script->click(p.byId("t1"), 1, 1);
+    EXPECT_EQ(p.submitted_by, p.byId("k"));
+    EXPECT_EQ(p.forms.told_form, nullptr);
+    EXPECT_EQ(url("f", "k"), "https://example.org/save?a=1&b=2&k=save");
+    // A custom element's value, in its place; the page's own additions; the picture that was pressed.
+    p.script->click(p.byId("t2"), 1, 1);
+    EXPECT_TRUE(p.script->submit(p.byId("f"), p.byId("i")));
+    EXPECT_EQ(url("f", "i"), "https://example.org/go?a=1&stars=5&i.x=0&i.y=0&token=t+1");
+    EXPECT_EQ(url("g", nullptr), "https://example.org/other?q=1");   // (another form's own)
+    // A file it adds, all of it.
+    p.script->click(p.byId("t3"), 1, 1);
+    const auto sent = submitForm(p.byId("f"), nullptr, p.forms, "https://example.org/", "utf-8");
+    ASSERT_TRUE(sent);
+    EXPECT_NE(sent->body.find(std::string("name=\"file\"; filename=\"x.bin\"\r\nContent-Type: a/b\r\n\r\nA\0B\r\n", 57)), std::string::npos) << sent->body;
+    // Without a say in it any more, the fields again.
+    EXPECT_TRUE(p.script->submit(p.byId("g"), nullptr));
+    EXPECT_EQ(p.forms.told_form, nullptr);
+}
+
 }  // namespace
 
 // Interfaces: their members are on the prototypes, where consent scripts look (pytorch.org).
@@ -238,7 +312,8 @@ L('NaNpx',()=>{s.width=NaN+'px';return s.width},'10px');
         L('semi',()=>{s.height='5px;';return s.height},'');
         L('pct',()=>{s.height='50%';return s.height},'50%');
         L('minus',()=>{s.left='-5px';return s.left},'-5px');
-L('zork',()=>{s.color='zork';return s.color},'red');for(const c of ['blue','rgb(170, 187, 204)','rgb(1, 2, 3)','hsl(1 2% 3%)','oklch(0.5 0.1 20)','currentColor','transparent','inherit','color-mix(in srgb, red, blue)','var(--q)','rebeccapurple','Canvas','ButtonText','light-dark(red, blue)','rgba(18, 52, 86, 0.47)'])L('color '+c,()=>{s.color='red';s.color=c;return s.color},c);
+L('zork',()=>{s.color='zork';return s.color},'red');for(const c of ['blue','rgb(170, 187, 204)','rgb(1, 2, 3)','rgb(0, 128, 0)','oklch(0.5 0.1 20)','currentColor','transparent','inherit','color-mix(in srgb, red, blue)','var(--q)','rebeccapurple','Canvas','ButtonText','light-dark(red, blue)','rgba(18, 52, 86, 0.47)'])L('color '+c,()=>{s.color='red';s.color=c;return s.color},c);
+L('hsl',()=>{s.color='hsl(120 100% 25%)';const a=s.color;s.color='hsla(-120, 100%, 50%, .5)';return a+s.color},'rgb(0, 128, 0)rgba(0, 0, 255, 0.5)');
 L('hash bad',()=>{s.color='red';s.color='#12';return s.color},'red');
 L('important',()=>{s.setProperty('display','none','important');return s.display+s.getPropertyPriority('display')+s.getPropertyValue('display')},'noneimportantnone');
         L('attr',()=>/display: none !important;/.test(d.getAttribute('style')),true);
@@ -2302,7 +2377,7 @@ TEST(Script, StyleSheetsOfElements) {
         try { sheet.insertRule('.c{}', 5); } catch (e) { log(e.name); }
         </script>)");
     EXPECT_EQ(p.console, "log:true 1 true true\nlog:0 1 2 .b{color:blue}\nlog:1 .b{color:blue}\nlog:IndexSizeError\n");
-    ASSERT_EQ(p.byId("s")->adopted_css.size(), 1u);
+    ASSERT_EQ(p.byId("s")->makeRare().adopted_css.size(), 1u);
 }
 
 TEST(Script, CssRulesFollowTheirSheet) {
@@ -2572,8 +2647,8 @@ TEST(Script, FontsFromScriptsAreThePages) {
     for (int i = 0; i < 5; ++i) p.script->tick();
     for (const char* want : {"log:unloaded loaded 0\n", "log:sizes 2 true 0\n", "log:TypeError\n", "log:asked true\n", "log:system 1\n"})
         EXPECT_NE(p.console.find(want), std::string::npos) << want << p.console;
-    ASSERT_EQ(p.doc->root()->adopted_css.size(), 1u);
-    const std::string& css = *p.doc->root()->adopted_css[0];
+    ASSERT_EQ(p.doc->root()->makeRare().adopted_css.size(), 1u);
+    const std::string& css = *p.doc->root()->makeRare().adopted_css[0];
     EXPECT_NE(css.find(R"(@font-face{font-family:"My \22 Font";src:url(")"), std::string::npos) << css;
     EXPECT_NE(css.find(R"(/f/a.woff2") format("woff2");font-style:normal;font-weight:700;)"), std::string::npos) << css;
     EXPECT_NE(css.find(R"(font-family:"Bytes";src:url("data:font/otf;base64,AQID");)"), std::string::npos) << css;
