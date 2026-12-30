@@ -587,19 +587,38 @@ const char* const kScriptPrelude = R"JS(
           const type = (el.type || '').toLowerCase();
           if (el === submitter) { this._entries.push([el.name, String(el.value ?? '')]); continue; }
           if ((type === 'checkbox' || type === 'radio') && !el.checked) continue;
-          if (type === 'submit' || type === 'button' || type === 'reset' || type === 'file' || type === 'image') continue;
+          if (type === 'submit' || type === 'button' || type === 'reset' || type === 'image') continue;
+          if (type === 'file') {                            // (none chosen: one with no name)
+            const chosen = Array.from(el.files || []);
+            for (const f of chosen.length ? chosen : [new File([], '', { type: 'application/octet-stream' })]) this._entries.push([el.name, f]);
+            continue;
+          }
           if (['fieldset', 'output', 'object'].includes(el.localName)) continue;
           if (type === 'select-multiple') { for (const o of el.selectedOptions) if (!o.disabled) this._entries.push([el.name, String(o.value)]); continue; }
           this._entries.push([el.name, String(el.value ?? '')]);
         }
       }
     }
-    append(k, v) { this._entries.push([String(k), v instanceof Blob ? v : String(v)]); }
+    append(k, v, name) { this._entries.push([String(k), FormData.#value(v, name)]); }
+    // What's kept: text, or a file under the name given (a Blob has none of its own).
+    static #value(v, name) {
+      if (!(v instanceof Blob)) return String(v);
+      if (v instanceof File && name === undefined) return v;
+      const f = new File([], name === undefined ? 'blob' : name, { type: v.type, lastModified: v instanceof File ? v.lastModified : undefined });
+      f[bytes] = v[bytes];
+      return f;
+    }
     delete(k) { k = String(k); this._entries = this._entries.filter(e => e[0] !== k); }
     get(k) { k = String(k); const e = this._entries.find(e => e[0] === k); return e ? e[1] : null; }
     getAll(k) { k = String(k); return this._entries.filter(e => e[0] === k).map(e => e[1]); }
     has(k) { k = String(k); return this._entries.some(e => e[0] === k); }
-    set(k, v) { this.delete(k); this.append(k, v); }
+    set(k, v, name) {
+      k = String(k);
+      const at = this._entries.findIndex(e => e[0] === k), entry = [k, FormData.#value(v, name)];
+      if (at < 0) { this._entries.push(entry); return; }
+      this._entries = this._entries.filter((e, i) => e[0] !== k || i === at);
+      this._entries[at] = entry;
+    }
     forEach(fn, thisArg) { for (const [k, v] of this._entries) fn.call(thisArg, v, k, this); }
     keys() { return this._entries.map(e => e[0])[Symbol.iterator](); }
     values() { return this._entries.map(e => e[1])[Symbol.iterator](); }
@@ -640,19 +659,46 @@ const char* const kScriptPrelude = R"JS(
     if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) return [body, null];
     if (body instanceof FormData) {
       const boundary = '----xweb' + Math.random().toString(16).slice(2) + Date.now().toString(16);
-      let out = '';
+      // In parts, not as one text: a picture's bytes aren't characters.
+      const parts = [], lines = v => String(v).replace(/\r\n|\r|\n/g, '\r\n');
+      const quoted = v => v.replace(/\n/g, '%0A').replace(/\r/g, '%0D').replace(/"/g, '%22');
       for (const [k, v] of body._entries) {
-        const name = k.replace(/"/g, '%22');
-        if (v instanceof Blob) {
-          out += '--' + boundary + '\r\nContent-Disposition: form-data; name="' + name + '"; filename="' + (v.name || 'blob').replace(/"/g, '%22') + '"\r\nContent-Type: ' + (v.type || 'application/octet-stream') + '\r\n\r\n' + new TextDecoder('latin1').decode(v[bytes]) + '\r\n';
-        } else {
-          out += '--' + boundary + '\r\nContent-Disposition: form-data; name="' + name + '"\r\n\r\n' + v + '\r\n';
-        }
+        const head = '--' + boundary + '\r\nContent-Disposition: form-data; name="' + quoted(lines(k)) + '"';
+        if (v instanceof Blob) parts.push(head + '; filename="' + quoted(v.name) + '"\r\nContent-Type: ' + (v.type || 'application/octet-stream') + '\r\n\r\n', v, '\r\n');
+        else parts.push(head + '\r\n\r\n' + lines(v) + '\r\n');
       }
-      out += '--' + boundary + '--\r\n';
-      return [out, 'multipart/form-data; boundary=' + boundary];
+      parts.push('--' + boundary + '--\r\n');
+      return [new Blob(parts)[bytes].buffer, 'multipart/form-data; boundary=' + boundary];
     }
     return [String(body), 'text/plain;charset=UTF-8'];
+  }
+  // The other way: a multipart/form-data body's bytes to a FormData.
+  function partsOf(b, type) {
+    const m = /;\s*boundary\s*=\s*(?:"([^"]*)"|([^;\s]*))/i.exec(type), bad = () => new TypeError('the body is no form');
+    if (!m || !(m[1] || m[2])) throw bad();
+    const mark = '--' + (m[1] || m[2]), f = new FormData(), text = new TextDecoder();
+    const all = new TextDecoder('latin1').decode(b);      // (a character for each byte: only to find places in)
+    let at = all.startsWith(mark) ? 0 : all.indexOf('\r\n' + mark) + 2;
+    if (at === 1) throw bad();
+    for (;;) {
+      at += mark.length;
+      if (all.startsWith('--', at)) return f;
+      if (!all.startsWith('\r\n', at)) throw bad();
+      const body = all.indexOf('\r\n\r\n', at), end = body < 0 ? -1 : all.indexOf('\r\n' + mark, body + 2);
+      if (end < 0) throw bad();
+      let name = null, file = null, kind = 'text/plain';
+      for (const line of text.decode(b.subarray(at + 2, body)).split('\r\n')) {
+        const colon = line.indexOf(':'), what = line.slice(0, colon).trim().toLowerCase(), value = line.slice(colon + 1).trim();
+        if (what === 'content-type') kind = value;
+        if (what !== 'content-disposition') continue;
+        const said = k => { const q = new RegExp(';\\s*' + k + '="([^"]*)"', 'i').exec(value); return q && q[1].replace(/%0A/gi, '\n').replace(/%0D/gi, '\r').replace(/%22/g, '"'); };
+        name = said('name'); file = said('filename');
+      }
+      if (name === null) throw bad();
+      const is = b.slice(Math.min(body + 4, end), end);
+      f.append(name, file === null ? text.decode(is) : new File([is], file, { type: kind }));
+      at = end + 2;
+    }
   }
   const bodyData = Symbol('body');
   class Body {
@@ -701,7 +747,16 @@ const char* const kScriptPrelude = R"JS(
     text() { return this._take().then(b => new TextDecoder().decode(b)); }
     json() { return this.text().then(t => JSON.parse(t)); }
     blob() { return this._take().then(b => { const x = new Blob([], { type: this.headers.get('content-type') || '' }); x[bytes] = b.slice(); return x; }); }
-    formData() { return this.text().then(t => { const f = new FormData(); for (const [k, v] of new URLSearchParams(t)) f.append(k, v); return f; }); }
+    formData() {
+      const type = this.headers.get('content-type') || '';
+      return this._take().then(b => {
+        if (/^\s*multipart\/form-data\s*(;|$)/i.test(type)) return partsOf(b, type);
+        if (!/^\s*application\/x-www-form-urlencoded\s*(;|$)/i.test(type)) throw new TypeError('the body is no form');
+        const f = new FormData();
+        for (const [k, v] of new URLSearchParams(new TextDecoder().decode(b))) f.append(k, v);
+        return f;
+      });
+    }
   }
   class Request extends Body {
     constructor(input, init = {}) {

@@ -3834,6 +3834,40 @@ TEST(Script, ResponseBodiesAreStreamsAndSelectionIsThere) {
     EXPECT_EQ(p.console, "log:hey true true null 0  true\n") << p.console;
 }
 
+TEST(Script, FormsWithFilesKeepTheirBytes) {
+    // A photo sent with a form went through text: each byte over 127 came out as two or more.
+    Page p(R"(<body><form id=f><input name=t value=1><input type=file name=none><input type=file name=pics></form><script>
+        (async () => {
+          const all = Uint8Array.from({ length: 256 }, (_, i) => i);
+          const f = new FormData();
+          f.append('say "it"', 'one\ntwo');
+          f.append('photo', new Blob([all], { type: 'image/png' }), '사진.png');
+          f.append('plain', new Blob(['x']));
+          f.append('empty', '');
+          const r = new Response(f), type = r.headers.get('content-type'), raw = await r.clone().bytes();
+          const back = await r.formData(), photo = back.get('photo'), got = await photo.bytes();
+          console.log(back.get('say "it"') === 'one\r\ntwo', photo.name, photo.type, got.length, got.every((b, i) => b === i),
+                      back.get('plain').name, back.get('plain').type, back.get('empty') === '', [...back.keys()].length);
+          const mark = type.split('boundary=')[1], find = raw.length - (await new Response(new TextDecoder().decode(raw.slice(-mark.length - 6))).text()).length;
+          console.log(new TextDecoder().decode(raw.slice(find)) === '--' + mark + '--\r\n');
+          const req = new Request('https://example.org/', { method: 'POST', body: f });
+          console.log((await (await req.formData()).get('photo').bytes()).length);
+          const dt = new DataTransfer(); dt.items.add(new File(['abc'], 'a.txt', { type: 'text/plain' }));
+          const el = document.getElementById('f'); el.pics.files = dt.files;
+          console.log([...new FormData(el)].map(([k, v]) => k + ':' + (typeof v === 'string' ? v : v.name + '/' + v.size)).join(' '));
+          console.log([...await new Response(new URLSearchParams('a=1&b=2')).formData()].join(' '));
+          const no = async (b, t) => { try { await new Response(b, { headers: { 'content-type': t } }).formData(); return 'read'; } catch (e) { return e.name; } };
+          console.log(await no('a=1', 'text/plain'), await no('--x\r\nhalf', 'multipart/form-data; boundary=x'), await no('', 'multipart/form-data'), await no('--x--', 'multipart/form-data; boundary=x'));
+          f.set('photo', new File(['z'], 'kept.txt')); f.set('new', new Blob(['q']), 'n.bin');
+          console.log([...f.keys()].indexOf('photo'), f.get('photo').name, f.get('new').name, f.get('new') instanceof File);
+        })().catch((e) => console.log('failed', e));
+        </script>)");
+    for (int i = 0; i < 5; ++i) p.script->tick();
+    EXPECT_EQ(p.console,
+              "log:true 사진.png image/png 256 true blob application/octet-stream true 4\n"
+              "log:true\nlog:256\nlog:t:1 none:/0 pics:a.txt/3\nlog:a,1 b,2\nlog:TypeError TypeError TypeError read\nlog:1 kept.txt n.bin true\n") << p.console;
+}
+
 TEST(Script, DatasetIsADOMStringMap) {
     Page p(R"(<body data-x-y=1><script>
         console.log(document.body.dataset instanceof DOMStringMap, document.body.dataset.xY);
