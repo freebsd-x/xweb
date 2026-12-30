@@ -35,6 +35,7 @@ iframe:fullscreen { border: none !important; padding: 0 !important; }
 [popover]:not(:popover-open) { display: none; }
 [popover] { position: fixed; inset: 0; width: fit-content; height: fit-content; margin: auto; border: solid; padding: 0.25em;
             overflow: auto; color: black; background-color: white; }
+q { -fbx-quoted: 1; }
 q::before { content: open-quote; }
 q::after { content: close-quote; }
 li { display: list-item; }

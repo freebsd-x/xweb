@@ -91,6 +91,8 @@ struct BoxPaint {
 };
 // Drawn into an area this big (CSS pixels) at this many pixels.
 [[nodiscard]] Raster renderBoxPaint(const BoxPaint& box, float area_w, float area_h, uint32_t px_w, uint32_t px_h);
+// A picture made bigger with each of its pixels a square (image-rendering: pixelated).
+[[nodiscard]] Raster enlargedSquares(const Raster& from, uint32_t w, uint32_t h);
 // A rounded rectangle with each corner its own: radii as in BoxPaint.
 [[nodiscard]] Contours roundedRect(float x, float y, float w, float h, const float radii[4][2]);
 // Corner radii scaled down together until adjacent ones fit along each side.

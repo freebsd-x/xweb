@@ -3547,6 +3547,30 @@ TEST(Inline, HyphensNone) {
     EXPECT_EQ((Lines{{"hy-", LineJoin::None}, {"phen", LineJoin::Hyphen}}), linesOf("<div style='width:30px;hyphens:none'><p style='hyphens:manual'>hy&shy;phen</div>"));
 }
 
+// quotes: a <q> in a <q> has the inner marks; a page may give its own, or none.
+TEST(Inline, QuoteMarks) {
+    const auto text = [](const char* html) {
+        std::string out;
+        for (const auto& [line, join] : linesOf(html)) out += line;
+        return out;
+    };
+    EXPECT_EQ("“a ‘b’ c”", text("<q>a <q>b</q> c</q>"));
+    EXPECT_EQ("«a <b <c> > d»", text("<div style=\"quotes:'«' '»' '<' '>'\"><q>a <q>b <q>c</q> </q> d</q></div>"));
+    EXPECT_EQ("a", text("<q style='quotes:none'>a</q>"));
+    EXPECT_EQ("“a ‘b", text("<style>i::before{content:open-quote}</style><q style='content:none'>a <i>b</i></q>").substr(0, std::string("“a ‘b").size()));
+}
+
+TEST(Paint, PixelatedPictures) {
+    const auto r = layout("<div style='image-rendering:pixelated'><canvas></canvas><canvas style='image-rendering:auto'></canvas></div>");
+    std::vector<bool> got;
+    for (const PaintOp& op : r.page.ops)
+        if (op.kind == PaintKind::Image) got.push_back(op.pixelated);
+    EXPECT_EQ((std::vector<bool>{true, false}), got);
+    const Raster two{.width = 2, .height = 1, .rgba = {1, 1, 1, 255, 9, 9, 9, 255}}, big = enlargedSquares(two, 6, 2);
+    ASSERT_EQ(48u, big.rgba.size());
+    for (size_t i = 0; i < 12; ++i) EXPECT_EQ(i % 6 < 3 ? 1 : 9, big.rgba[i * 4]) << i;
+}
+
 // text-align-last: where a block's last line goes, and one before a <br>.
 TEST(Inline, TheLastLinesOwnAlignment) {
     const auto xs = [](const std::string& style) {

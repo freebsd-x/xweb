@@ -372,6 +372,10 @@ struct ComputedStyle {
     bool unselectable = false;   // user-select: none (it, and what's in it that doesn't say otherwise)
     // text-align-last: a block's last line, and one before a <br>. Auto: as text-align has it.
     enum class LastLine : uint8_t { Auto, Start, End, Left, Right, Center, Justify } last_line = LastLine::Auto;
+    bool pixelated = false;      // image-rendering: pixelated or crisp-edges
+    // quotes: pairs of them, outermost first; null: the usual ones. `quoted`: how many <q>s it's in.
+    std::shared_ptr<const std::vector<std::pair<std::string, std::string>>> quotes;
+    uint8_t quoted = 0;
     bool hyphens_none = false;   // hyphens: none: no line ends at a soft hyphen
     bool hides_empty_cells = false;   // empty-cells: hide
     bool accent_set = false;     // accent-color: what a control that's on is drawn in

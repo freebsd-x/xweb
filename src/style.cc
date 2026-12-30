@@ -5493,8 +5493,16 @@ private:
                     if (v[i].type == TokenType::String && s.content_image.empty()) s.content_image = v[i].text;
             } else if (t.type == TokenType::Ident) {
                 const std::string k = lower(t.text);
-                if (k == "open-quote") s.content += "\xE2\x80\x9C";
-                else if (k == "close-quote") s.content += "\xE2\x80\x9D";
+                if (k == "open-quote" || k == "close-quote") {
+                    // As deep as the <q>s it's in (a <q>'s own marks are around it).
+                    const size_t in = s.quoted > 0 && current_element_ && current_element_->isHtml("q") ? s.quoted - 1u : s.quoted;
+                    static const std::vector<std::pair<std::string, std::string>> kUsual{{"\xE2\x80\x9C", "\xE2\x80\x9D"}, {"\xE2\x80\x98", "\xE2\x80\x99"}};
+                    const auto& pairs = s.quotes ? *s.quotes : kUsual;
+                    if (!pairs.empty()) {
+                        const auto& pair = pairs[std::min(in, pairs.size() - 1)];
+                        s.content += k == "open-quote" ? pair.first : pair.second;
+                    }
+                }
             } else if (t.type == TokenType::Function) {
                 const std::string fn = lower(t.text);
                 if (fn == "attr" && i + 1 < v.size() && current_element_) {
@@ -5597,6 +5605,8 @@ private:
         else if (p == "user-select" || p == "-webkit-user-select") to.unselectable = from.unselectable;
         else if (p == "text-align-last") to.last_line = from.last_line;
         else if (p == "hyphens" || p == "-webkit-hyphens") to.hyphens_none = from.hyphens_none;
+        else if (p == "image-rendering") to.pixelated = from.pixelated;
+        else if (p == "quotes") to.quotes = from.quotes;
         else if (p == "empty-cells") to.hides_empty_cells = from.hides_empty_cells;
         else if (p == "accent-color") to.accent_set = from.accent_set, to.accent = from.accent;
         else if (p == "text-underline-offset") to.underline_offset = from.underline_offset;
@@ -7071,6 +7081,31 @@ private:
             else if (kw == "manual" || kw == "auto" || kw == "initial") s.hyphens_none = false;
             return;
         }
+        if (p == "image-rendering") {
+            s.pixelated = kw == "pixelated" || kw == "crisp-edges" || kw == "-moz-crisp-edges";
+            return;
+        }
+        if (p == "-fbx-quoted") {   // (ua_stylesheet.h's, of a <q>)
+            s.quoted = static_cast<uint8_t>(std::min(parent.quoted + 1, 255));
+            return;
+        }
+        if (p == "quotes") {
+            if (kw == "auto" || kw == "initial" || kw == "none") {
+                s.quotes = kw == "none" ? std::make_shared<const std::vector<std::pair<std::string, std::string>>>() : nullptr;
+                return;
+            }
+            std::vector<std::string> marks;
+            for (const Token& t : v) {
+                if (t.type == TokenType::Whitespace) continue;
+                if (t.type != TokenType::String) return;
+                marks.push_back(t.text);
+            }
+            if (marks.empty() || marks.size() % 2) return;
+            std::vector<std::pair<std::string, std::string>> pairs;
+            for (size_t k = 0; k < marks.size(); k += 2) pairs.emplace_back(marks[k], marks[k + 1]);
+            s.quotes = std::make_shared<const std::vector<std::pair<std::string, std::string>>>(std::move(pairs));
+            return;
+        }
         if (p == "empty-cells") {
             if (kw == "show" || kw == "hide" || kw == "initial") s.hides_empty_cells = kw == "hide";
             return;
@@ -7200,6 +7235,9 @@ private:
         s.unselectable = parent.unselectable;
         s.last_line = parent.last_line;
         s.hyphens_none = parent.hyphens_none;
+        s.pixelated = parent.pixelated;
+        s.quotes = parent.quotes;
+        s.quoted = parent.quoted;
         s.hides_empty_cells = parent.hides_empty_cells;
         s.accent_set = parent.accent_set;
         s.accent = parent.accent;

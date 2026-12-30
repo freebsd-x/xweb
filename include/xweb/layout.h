@@ -155,6 +155,7 @@ struct PaintOp {
     FontSpec font;
     bool unselectable = false;   // Text: user-select: none
     LineJoin join = LineJoin::None;   // Text: how its line, begun by it, goes on from the one before
+    bool pixelated = false;      // Image: image-rendering: pixelated: enlarged, its pixels stay squares
     bool tint = false;     // Image: only its alpha, in `color` (a mask over a background colour)
     std::shared_ptr<const Gradient> gradient;   // Gradient. Text: what fills it (background-clip: text)
     float gx = 0, gy = 0, gw = 0, gh = 0;       // Text with a gradient: the box the gradient's laid over

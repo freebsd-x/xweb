@@ -636,6 +636,29 @@ Raster renderGradient(const Gradient& g, float box_w, float box_h, uint32_t px_w
 
 namespace fbx::xweb {
 
+Raster enlargedSquares(const Raster& from, uint32_t w, uint32_t h) {
+    Raster out;
+    if (from.width == 0 || from.height == 0 || from.rgba.size() < size_t{from.width} * from.height * 4) return out;
+    out.width = w;
+    out.height = h;
+    out.rgba.resize(size_t{w} * h * 4);
+    std::vector<size_t> across(w);
+    for (uint32_t x = 0; x < w; ++x) across[x] = static_cast<size_t>((x + 0.5) * from.width / w) * 4;
+    size_t made = SIZE_MAX;
+    for (uint32_t y = 0; y < h; ++y) {
+        const auto row = static_cast<size_t>((y + 0.5) * from.height / h);
+        uint8_t* to = out.rgba.data() + size_t{y} * w * 4;
+        if (row == made) {   // (the same as the line above)
+            std::memcpy(to, to - size_t{w} * 4, size_t{w} * 4);
+            continue;
+        }
+        made = row;
+        const uint8_t* line = from.rgba.data() + row * from.width * 4;
+        for (uint32_t x = 0; x < w; ++x) std::memcpy(to + size_t{x} * 4, line + across[x], 4);
+    }
+    return out;
+}
+
 Contours roundedRect(float x, float y, float w, float h, const float radii[4][2]) {
     if (w <= 0 || h <= 0) return {};
     std::vector<Point> c;

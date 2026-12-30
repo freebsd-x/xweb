@@ -658,6 +658,9 @@ private:
         s.unselectable = parent.unselectable;
         s.last_line = parent.last_line;
         s.hyphens_none = parent.hyphens_none;
+        s.pixelated = parent.pixelated;
+        s.quotes = parent.quotes;
+        s.quoted = parent.quoted;
         s.hides_empty_cells = parent.hides_empty_cells;
         s.accent_set = parent.accent_set;
         s.accent = parent.accent;
@@ -5197,7 +5200,7 @@ private:
                     } else {
                         op.kind = PaintKind::Image;
                         op.text = image.url;
-                        if (b.style) op.filter = pictureFilters(*b.style);
+                        if (b.style) op.filter = pictureFilters(*b.style), op.pixelated = b.style->pixelated;
                         op.tint = tint != nullptr;
                         op.color = tint ? *tint : fadedRaw(Color{255, 255, 255, 255}, opacity);
                     }
@@ -5641,6 +5644,7 @@ private:
             PaintOp op;
             op.kind = PaintKind::Image;
             op.text = kCanvasSource;
+            op.pixelated = s.pixelated;
             op.node = n;
             op.x = cx;
             op.y = cy;
@@ -5663,6 +5667,7 @@ private:
                 PaintOp op;
                 op.kind = PaintKind::Image;
                 op.text = *src;
+                op.pixelated = s.pixelated;
                 op.node = n;   // (the page's own picture: printed, where a background isn't)
                 op.color = fadedRaw(Color{255, 255, 255, 255}, opacity);
                 op.filter = pictureFilters(s);

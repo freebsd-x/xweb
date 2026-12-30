@@ -2691,6 +2691,7 @@ public:
         static const char* kLastLine[] = {"auto", "start", "end", "left", "right", "center", "justify"};
         if (want("text-align-last")) out["text-align-last"] = kLastLine[static_cast<size_t>(s->last_line)];
         if (want("hyphens")) out["hyphens"] = s->hyphens_none ? "none" : "manual";
+        if (want("image-rendering")) out["image-rendering"] = s->pixelated ? "pixelated" : "auto";
         if (want("empty-cells")) out["empty-cells"] = s->hides_empty_cells ? "hide" : "show";
         if (want("user-select")) out["user-select"] = s->unselectable ? "none" : "auto";
         if (want("text-align")) out["text-align"] = s->justify ? "justify" : kTextAlign[static_cast<size_t>(s->text_align)];
@@ -5553,16 +5554,18 @@ private:
         if (opacity <= 0) return;
         const bool cropped = op.u0 > 0 || op.v0 > 0 || op.u1 < 1 || op.v1 < 1;
         const bool filtered = op.filter && !op.filter->empty();
-        if (loaded->svg || op.tint || op.radius > 0 || filtered || (cropped && group_)) {
+        // Pixel art enlarged: each of its pixels a square, made here at the size shown.
+        const bool squares = op.pixelated && !loaded->svg && op.w > static_cast<float>(loaded->width) * (op.u1 - op.u0) * 1.01f;
+        if (loaded->svg || op.tint || op.radius > 0 || filtered || squares || (cropped && group_)) {
             // Drawn for this size (an SVG), or only its alpha in a colour (a mask).
             // An SVG, or rounded corners, at the size shown; a mask at the image's own.
             // Rounded corners alone, on a picture no smaller than it's shown or a video's
             // frame (a new one each time: resampled, it cost ~20 ms a frame), at its own
             // size too: its corners are cut there and the GPU scales it.
-            const bool own_size = !loaded->svg && !filtered && op.radius > 0 &&
+            const bool own_size = !loaded->svg && !filtered && !squares && op.radius > 0 &&
                                   ((op.node && op.node->isHtml("video")) ||
                                    (static_cast<float>(loaded->width) * (op.u1 - op.u0) >= op.w && static_cast<float>(loaded->height) * (op.v1 - op.v0) >= op.h));
-            const auto [pw, ph] = !own_size && (loaded->svg || op.radius > 0 || filtered) ? rasterSize(op.w, op.h)
+            const auto [pw, ph] = !own_size && (loaded->svg || op.radius > 0 || filtered || squares) ? rasterSize(op.w, op.h)
                                                                                          : std::pair<uint32_t, uint32_t>{loaded->width, loaded->height};
             char ptr[32];
             std::snprintf(ptr, sizeof ptr, "%p#%u", static_cast<const void*>(loaded), loaded->id);
@@ -5571,7 +5574,7 @@ private:
                 for (const web::Filter& f : *op.filter) filter_key += ":f" + keyNum(static_cast<int>(f.kind)) + "=" + keyNum(f.amount);
             const std::string crop_key = filter_key + (cropped ? ":c" + keyNum(op.u0) + "," + keyNum(op.v0) + "," + keyNum(op.u1) + "," + keyNum(op.v1) : std::string());
             const std::string key = std::string("i:") + ptr + ":" + keyNum(pw) + "x" + keyNum(ph) + crop_key + (op.tint ? ":" + colorKey(op.color) : "") +
-                                    (op.radius > 0 ? ":r" + keyNum(op.radius) + "," + keyNum(op.radius_y) + "@" + keyNum(op.w) + "x" + keyNum(op.h) : "");
+                                    (op.radius > 0 ? ":r" + keyNum(op.radius) + "," + keyNum(op.radius_y) + "@" + keyNum(op.w) + "x" + keyNum(op.h) : "") + (squares ? ":sq" : "");
             const bool tint = op.tint;
             const float rx = op.radius, ry = op.radius_y, shown_w = op.w, shown_h = op.h;
             const web::Color color = op.color;
@@ -5592,7 +5595,7 @@ private:
                     out.height = loaded->height;
                     out.rgba = loaded->shownPixels();
                     out = croppedTo(std::move(out), op);
-                    if (!own_size && (out.width != pw || out.height != ph)) out = web::resampled(out, pw, ph);
+                    if (!own_size && (out.width != pw || out.height != ph)) out = squares ? web::enlargedSquares(out, pw, ph) : web::resampled(out, pw, ph);
                 }
                 if (filtered && shown_w > 0) web::applyFilters(out, *op.filter, static_cast<float>(out.width) / shown_w);
                 if (rx > 0 && shown_w > 0 && shown_h > 0)
@@ -5714,6 +5717,7 @@ private:
                     str(op.text);
                     const bool here = images_.find(op.text) != nullptr;
                     mix(&here, sizeof here);
+                    mix(&op.pixelated, sizeof op.pixelated);
                     // A <canvas>: what its scripts have drawn so far (a map's tiles drawn into
                     // a scaled canvas stayed the empty first picture of it).
                     if (web::PageScript* script = op.text == web::kCanvasSource && op.node ? scriptOwning(op.node) : nullptr) {
