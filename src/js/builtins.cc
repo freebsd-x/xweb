@@ -2,6 +2,7 @@
 // Symbol, Math, JSON, the Error types, Map, Set, iterators, the global functions and
 // console. Written from the ECMAScript specification, the common paths first.
 
+#include <ctype.h>   // (first: xlocale.h after wctype.h alone leaves out isdigit_l and its like)
 #include <wctype.h>
 #include <xlocale.h>
 
