@@ -7533,6 +7533,7 @@ public:
     [[nodiscard]] bool canGoBack() const { return index_ > 0 && index_ < history_.size(); }
     [[nodiscard]] bool canGoForward() const { return index_ + 1 < history_.size(); }
     std::function<void()> on_find;   // (the find box opened: main() has it)
+    std::function<void(const std::shared_ptr<Page>&)> on_keys_to;   // (the keyboard to a frame: the page's element has it)
     // The Home button (and Alt+Home, as in Edge): the home page picked in Settings, or the
     // page a new tab starts with, with the favourites; where it is already, nothing.
     void home() {
@@ -9300,8 +9301,32 @@ private:
             host.submit = [sent, targetOf, raw = page.get()](const web::Node* form, const web::Node* by) {
                 if (auto sub = web::submitForm(form, by, raw->forms, raw->base, raw->charset)) sent(*sub, targetOf(form, by), true, false);
             };
-            host.focus = nullptr;
-            host.blur = nullptr;
+            // The keyboard to a field of its own (a code's next box): while it has it, or
+            // nothing on the page has; never out of a field being typed in.
+            host.focus = [this, weak = std::weak_ptr<Page>(page)](const web::Node* n) {
+                const std::shared_ptr<Page> in = weak.lock();
+                if (!in || !web::isFocusable(n) || in->forms.focused == n || !node_->frameOf(in.get())) return;
+                if (node_->keysPage() != in.get()) {
+                    const Page* has = node_->keysPage();
+                    if (!on_keys_to || (has && has->forms.focused)) return;   // (a press in the frame has let go of the page's field)
+                    on_keys_to(in);
+                    if (node_->keysPage() != in.get()) return;
+                }
+                auto* from = const_cast<web::Node*>(in->forms.focused);
+                in->forms.moveTo(n);
+                node_->setRing(nullptr, nullptr);
+                node_->frameChanged();
+                node_->invalidate();
+                tellFocus(*in, from, const_cast<web::Node*>(n));
+            };
+            host.blur = [this, raw = page.get()](const web::Node* n) {
+                if (!n || raw->forms.focused != n) return;
+                raw->forms.moveTo(nullptr);
+                node_->setRing(nullptr, nullptr);
+                node_->frameChanged();
+                node_->invalidate();
+                tellFocus(*raw, const_cast<web::Node*>(n), nullptr);
+            };
             host.refused = [](const web::Node*, const std::string& why) { if (!why.empty()) Toast::show(why, 4000); };
             // Its page scrolls in the frame, if it's longer.
             host.scroll_to = [this, raw = page.get()](float left, float top) {
@@ -10701,6 +10726,9 @@ public:
         node_->onDrawn([weak = weak_from_this()] {
             if (const auto self = weak.lock()) static_cast<WebPageElement*>(self.get())->drawn();
         });
+        if (browser_) browser_->on_keys_to = [weak = weak_from_this()](const std::shared_ptr<Page>& frame) {
+            if (const auto self = weak.lock()) static_cast<WebPageElement*>(self.get())->keysTo(frame);
+        };
     }
     void update(std::shared_ptr<Widget> w) noexcept override { widget_ = std::move(w); }
     void unmount() noexcept override {}
