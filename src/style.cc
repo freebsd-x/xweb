@@ -5495,6 +5495,7 @@ private:
         else if (p == "letter-spacing") to.letter_spacing = from.letter_spacing;
         else if (p == "tab-size" || p == "-moz-tab-size") to.tab_size = from.tab_size, to.tab_px = from.tab_px;
         else if (p == "caption-side") to.caption_bottom = from.caption_bottom;
+        else if (p == "user-select" || p == "-webkit-user-select") to.unselectable = from.unselectable;
         else if (p == "text-underline-offset") to.underline_offset = from.underline_offset;
         else if (p == "text-decoration-thickness") to.line_thickness = from.line_thickness;
         else if (p == "text-decoration-color") to.line_color_set = from.line_color_set, to.line_color = from.line_color;
@@ -6945,6 +6946,12 @@ private:
             else if (v[0].type == TokenType::Dimension && dimensionPx(v[0], lengthContext(s), px)) s.tab_size = std::clamp(px, 0.0f, 10000.0f), s.tab_px = true;
             return;
         }
+        if (p == "user-select" || p == "-webkit-user-select") {
+            if (kw == "none") s.unselectable = true;
+            else if (kw == "text" || kw == "all" || kw == "contain") s.unselectable = false;
+            else if (kw == "auto" || kw == "initial") s.unselectable = kw == "auto" && parent.unselectable;
+            return;
+        }
         if (p == "caption-side") {
             if (kw == "top" || kw == "bottom") s.caption_bottom = kw == "bottom";
             return;
@@ -7046,6 +7053,7 @@ private:
         s.white_space = parent.white_space;
         s.list_style = parent.list_style;
         s.list_inside = parent.list_inside;
+        s.unselectable = parent.unselectable;
         s.text_indent = parent.text_indent;
         s.letter_spacing = parent.letter_spacing;
         s.tab_size = parent.tab_size;

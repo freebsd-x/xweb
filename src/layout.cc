@@ -653,6 +653,7 @@ private:
         s.white_space = parent.white_space;
         s.list_style = parent.list_style;
         s.list_inside = parent.list_inside;
+        s.unselectable = parent.unselectable;
         s.hidden = parent.hidden;
         s.underline = parent.underline;
         s.line_through = parent.line_through;
@@ -5398,6 +5399,7 @@ private:
         op.y = y;
         op.text = text;
         op.font = fontOf(s);
+        op.unselectable = s.unselectable;
         const Color fill = s.has_text_fill ? s.text_fill : s.color;
         op.color = faded(fill, opacity);
         // background-clip: text (on it or a box it's in), the text not filled over it: the

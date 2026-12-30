@@ -3505,3 +3505,19 @@ TEST(Inline, JustifiedLines) {
     EXPECT_FLOAT_EQ(0, at("ff"));
     EXPECT_FLOAT_EQ(0, at("g h"));     // (whole: not shared out)
 }
+
+// user-select: none: its text says so, and what's in it, but for what says text.
+TEST(Inline, UnselectableText) {
+    const auto r = layout("<p><span style='user-select:none'>one <b>two</b> <i style='user-select:text'>three</i></span> four</p>"
+                          "<p style='-webkit-user-select:none'>five</p>");
+    int seen = 0;
+    for (const PaintOp& op : r.page.ops) {
+        if (op.kind != PaintKind::Text) continue;
+        for (const auto& [word, off] : {std::pair{"one", true}, {"two", true}, {"three", false}, {"four", false}, {"five", true}})
+            if (op.text.find(word) != std::string::npos) {
+                EXPECT_EQ(off, op.unselectable) << word;
+                ++seen;
+            }
+    }
+    EXPECT_EQ(5, seen);
+}

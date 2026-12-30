@@ -2686,6 +2686,7 @@ public:
         static const char* kWhiteSpace[] = {"normal", "pre", "nowrap", "pre-wrap", "pre-line"};
         if (want("white-space")) out["white-space"] = kWhiteSpace[static_cast<size_t>(s->white_space)];
         static const char* kTextAlign[] = {"start", "right", "center"};
+        if (want("user-select")) out["user-select"] = s->unselectable ? "none" : "auto";
         if (want("text-align")) out["text-align"] = s->justify ? "justify" : kTextAlign[static_cast<size_t>(s->text_align)];
         static const char* kTransform[] = {"none", "uppercase", "lowercase", "capitalize"};
         if (want("text-transform")) out["text-transform"] = kTransform[static_cast<size_t>(s->text_transform)];
@@ -4240,7 +4241,10 @@ private:
     }
     // (A run without text is a blank line of an editable box.)
     [[nodiscard]] static bool blankLine(const web::PaintOp& op) { return op.text.empty() && op.node && op.node->isHtml("br"); }
-    [[nodiscard]] static bool selectable(const web::PaintOp& op) { return op.kind == web::PaintKind::Text && (!op.text.empty() || blankLine(op)) && !fieldText(op); }
+    // (user-select: none: a code listing's line numbers aren't copied with it. What's edited always is.)
+    [[nodiscard]] static bool selectable(const web::PaintOp& op) {
+        return op.kind == web::PaintKind::Text && (!op.text.empty() || blankLine(op)) && !fieldText(op) && (!op.unselectable || web::editingHost(op.node));
+    }
     static bool wordByte(unsigned char c) { return c >= 0x80 || std::isalnum(c) || c == '_' || c == '\''; }
     // A double-click: the word there (or the spaces, or the one mark).
     void wordAround(const TextSpot& at) {
