@@ -4,6 +4,7 @@
 // stylesheets, DocumentFragment and <template>'s content.
 
 #include "script_impl.h"
+#include "xweb/focus.h"
 #include "style_check.h"
 #include "xweb/picture.h"
 #include "xweb/web_crypto.h"
@@ -134,6 +135,7 @@ void PageScript::Impl::listTrees() {
     for (const Node* n : slot_roots_dirty) keep(n);
     for (const Node* n : full) keep(n);
     for (const Node* n : scrolled_boxes) keep(n);
+    for (auto& [dialog, from] : dialogs_from) keep(dialog), keep(from);
     for (auto& [n, when] : scrolling) keep(n);
     for (const Node* n : selection_news) keep(n);
     for (auto& [n, was] : toggled) keep(n);
@@ -211,6 +213,37 @@ Object* PageScript::Impl::protoFor(const Node* n) {
     for (const char* tag : kPlainHtml)
         if (n->name == tag) return proto_html_element;
     return proto_unknown;
+}
+
+// ── The keyboard, as asked for ──
+
+// The first in `in` (not itself) that can have it and is shown: one that asks for it (autofocus), or any.
+Node* PageScript::Impl::firstToFocus(Node* in, bool asked_only) {
+    std::vector<Node*> els;
+    shadowIncluding(in, els);
+    size_t looked = 0;
+    for (Node* n : els) {
+        if (n == in || (asked_only && !n->attr("autofocus")) || !isFocusable(n)) continue;
+        if (!asked_only)
+            if (const std::string* index = n->attr("tabindex"); index && index->starts_with('-')) continue;
+        if (++looked > 50) break;
+        if (!host.rect) return n;
+        if (const auto r = host.rect(n); r && r->w > 0 && r->h > 0) return n;
+    }
+    return nullptr;
+}
+
+// As the page opens: unless it has gone somewhere already, or is a frame's (whose page may be
+// about something else), or was asked for a place of its own (#there).
+void PageScript::Impl::focusAsAsked() {
+    if (!host.focus || !host.forms || host.post_to_parent || parseUrl(host.url).has_fragment) return;
+    std::vector<Node*> els;
+    shadowIncluding(doc.root(), els);
+    if (std::ranges::none_of(els, [](const Node* n) { return n->attr("autofocus") != nullptr; })) return;
+    laterTask([this] {
+        if (host.forms->focused) return;
+        if (Node* n = firstToFocus(doc.root(), true)) host.focus(n);
+    });
 }
 
 // ── Custom elements ──
@@ -761,6 +794,14 @@ void PageScript::Impl::installDom() {
             el->dialog_modal = true;
             self->setAttr(el, "open", "");
             self->dirty = true;
+            if (self->host.focus && self->host.forms) {
+                std::erase_if(self->dialogs_from, [&](const auto& e) { return e.first == el; });
+                if (self->dialogs_from.size() < 100) self->dialogs_from.emplace_back(el, self->host.forms->focused);
+                Node* to = self->firstToFocus(el, true);
+                if (!to) to = self->firstToFocus(el, false);
+                if (to) self->host.focus(to);
+                else if (self->host.blur && self->host.forms->focused) self->host.blur(self->host.forms->focused);   // (not typed into behind it)
+            }
             return Value::undefined();
         });
         method(d, u"close", 1, [self](Runtime& rt, const Value& t, Args a) {
@@ -769,6 +810,17 @@ void PageScript::Impl::installDom() {
             if (!arg(a, 0).isUndefined()) rt.put(t.asObject(), u"returnValue", Value::string(rt.toString(arg(a, 0))), js::kWritable | js::kConfigurable | js::kEnumerable);
             el->dialog_modal = false;
             self->removeAttr(el, "open");
+            // The keyboard back to what had it before, if it's in there still.
+            for (auto it = self->dialogs_from.begin(); it != self->dialogs_from.end(); ++it)
+                if (it->first == el) {
+                    const Node* from = it->second;
+                    self->dialogs_from.erase(it);
+                    const Node* now = self->host.forms ? self->host.forms->focused : nullptr;
+                    if (now && !isOrHolds(el, now)) break;
+                    if (from && self->host.focus && self->connected(from)) self->host.focus(from);
+                    else if (now && self->host.blur) self->host.blur(now);
+                    break;
+                }
             self->fire(el, u"close", false, false);
             return Value::undefined();
         });

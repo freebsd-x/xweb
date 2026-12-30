@@ -195,6 +195,34 @@ TEST(Script, AFormSentFromItsOwnEventsIsSentOnce) {
     EXPECT_EQ(p.submitted.size(), 2u);
 }
 
+TEST(Script, TheKeyboardGoesWhereAPageAsks) {
+    Page::more = [](PageScript::Host& host) {
+        FormState* forms = host.forms;
+        host.focus = [forms](const Node* n) { forms->moveTo(n); };
+        host.blur = [forms](const Node*) { forms->moveTo(nullptr); };
+    };
+    {
+        Page p(R"HTML(<!DOCTYPE html><body><input id=h type=hidden autofocus><input id=x autofocus disabled><input id=a><input id=b autofocus>
+            <dialog id=d><p>?</p><button id=no tabindex=-1>n</button><button id=ok>ok</button><input id=q></dialog>
+            <dialog id=e><button id=c>c</button><input id=r autofocus></dialog>
+            <b id=t1 onclick="d.showModal()">1</b><b id=t2 onclick="d.close()">2</b><b id=t3 onclick="e.showModal()">3</b><script></script>)HTML");
+        for (int i = 0; i < 3; ++i) p.script->tick();
+        EXPECT_EQ(p.forms.focused, p.byId("b"));
+        p.script->click(p.byId("t1"), 1, 1);
+        EXPECT_EQ(p.forms.focused, p.byId("ok"));
+        p.script->click(p.byId("t2"), 1, 1);
+        EXPECT_EQ(p.forms.focused, p.byId("b"));
+        p.script->click(p.byId("t3"), 1, 1);
+        EXPECT_EQ(p.forms.focused, p.byId("r"));
+    }
+    {   // (A script has been there first.)
+        Page p(R"HTML(<!DOCTYPE html><body><input id=a><input id=b autofocus><script>a.focus()</script>)HTML");
+        for (int i = 0; i < 3; ++i) p.script->tick();
+        EXPECT_EQ(p.forms.focused, p.byId("a"));
+    }
+    Page::more = nullptr;
+}
+
 TEST(Script, AScrolledBoxTellsOnceItRests) {
     Page p(R"HTML(<!DOCTYPE html><body onscrollend="console.log('body', 'onscrollend' in window)"><div id=scrolls style="overflow:auto"></div><script>
         const b = document.getElementById('scrolls'); let n = 0, m = 0;

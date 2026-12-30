@@ -2947,6 +2947,7 @@ bool PageScript::runSome(double ms) {
     s.ready_state = "interactive";
     s.fire(s.doc.root(), u"readystatechange", false, false);
     s.fire(s.doc.root(), u"DOMContentLoaded", true, false);
+    s.focusAsAsked();
     if (s.host.image_pending || !s.load_scripts.empty()) {
         // When its pictures and async scripts are here (tick()), however they turn out; not
         // for ever, though.

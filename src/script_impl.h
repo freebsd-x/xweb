@@ -612,6 +612,10 @@ struct PageScript::Impl {
     std::unordered_set<std::string> load_images;
     std::unordered_set<const Node*> load_scripts;   // the page's async scripts, on their way (as the pictures)
     std::unordered_set<const Node*> in_order;       // scripts that aren't async unless they say so (see `async`)
+    // The keyboard to where the page asks for it as it opens (autofocus), or a dialog does.
+    void focusAsAsked();
+    Node* firstToFocus(Node* in, bool asked_only);
+    std::vector<std::pair<const Node*, const Node*>> dialogs_from;   // a modal dialog, and what had the keyboard before
     void sayLoaded() {
         load_waits = false;
         load_said = true;
