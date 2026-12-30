@@ -71,6 +71,29 @@ TEST(Forms, StateChangesWhatIsSent) {
     EXPECT_EQ(sub->url, "http://h/x?q=a&r=1&s=a");
 }
 
+TEST(Forms, FilesAreSentWithTheForm) {
+    const auto doc = parseHtml(R"H(<form id=m method=post enctype=multipart/form-data action=up><input name=a value=v><input type=file name=pic id=pic><input type=file name=no>
+        <input type=file value=evil></form><form id=g action=/s><input type=file name=pic id=g1></form>)H");
+    FormState st;
+    const std::string bytes("\x89\0\r\n\xff", 5);
+    st.setFiles(byId(*doc, "pic"), {{"a \"b\".png", "image/png", 0, std::make_shared<const std::string>(bytes)}, {"c.bin", "", 0, nullptr}});
+    auto sub = submitForm(byId(*doc, "m"), nullptr, st, "http://h/");
+    ASSERT_TRUE(sub);
+    const std::string mark = "--" + sub->content_type.substr(sub->content_type.find("boundary=") + 9);
+    EXPECT_EQ(sub->body, mark + "\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nv\r\n" +
+                         mark + "\r\nContent-Disposition: form-data; name=\"pic\"; filename=\"a %22b%22.png\"\r\nContent-Type: image/png\r\n\r\n" + bytes + "\r\n" +
+                         mark + "\r\nContent-Disposition: form-data; name=\"pic\"; filename=\"c.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n\r\n" +
+                         mark + "\r\nContent-Disposition: form-data; name=\"no\"; filename=\"\"\r\nContent-Type: application/octet-stream\r\n\r\n\r\n" + mark + "--\r\n");
+    st.setFiles(byId(*doc, "g1"), {{"n.txt", "", 0, nullptr}});
+    sub = submitForm(byId(*doc, "g"), nullptr, st, "http://h/");
+    EXPECT_EQ(sub->url, "http://h/s?pic=n.txt");              // (by its name only, as a browser does)
+    const uint64_t was = st.filesVersion(byId(*doc, "pic"));
+    st.reset(byId(*doc, "m"));
+    EXPECT_TRUE(st.files(byId(*doc, "pic")).empty());
+    EXPECT_NE(st.filesVersion(byId(*doc, "pic")), was);
+    EXPECT_EQ(st.value(byId(*doc, "pic")), "");
+}
+
 TEST(Forms, PostEncodings) {
     const auto doc = parseHtml(R"H(<form id=f method=post action=submit><input name=a value="1 2"><input name='b"c' value=x></form>
         <form id=m method=POST enctype=multipart/form-data action=up><input name=a value=v></form>

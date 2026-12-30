@@ -3868,6 +3868,29 @@ TEST(Script, FormsWithFilesKeepTheirBytes) {
               "log:true\nlog:256\nlog:t:1 none:/0 pics:a.txt/3\nlog:a,1 b,2\nlog:TypeError TypeError TypeError read\nlog:1 kept.txt n.bin true\n") << p.console;
 }
 
+TEST(Script, FilesChosenAreTheInputs) {
+    // What the browser puts in with setFiles() is there for the page, as the person chose it.
+    Page p(R"(<body><form id=f><input type=file name=pic id=pic required></form><script>
+        const pic = document.getElementById('pic');
+        console.log(pic.files.length, pic.value === '', pic.files === pic.files, pic.checkValidity());
+        try { pic.value = 'x'; } catch (e) { console.log(e.name); }
+        pic.onchange = async () => {
+          const f = pic.files[0];
+          console.log(pic.files.length, f instanceof File, f.name, f.type, f.lastModified, (await f.bytes()).join(), pic.value, pic.files === pic.files, pic.checkValidity());
+          console.log(new FormData(document.getElementById('f')).get('pic') === f);
+          pic.value = '';
+          console.log(pic.files.length, pic.value === '');
+        };
+        </script>)");
+    const Node* pic = p.byId("pic");
+    p.forms.setFiles(pic, {{"고양이.png", "image/png", 1234, std::make_shared<const std::string>(std::string("\x89P\0\xff", 4))}});
+    p.script->change(const_cast<Node*>(pic));
+    for (int i = 0; i < 5; ++i) p.script->tick();
+    EXPECT_EQ(p.console, "log:0 true true false\nlog:InvalidStateError\n"
+                         "log:1 true 고양이.png image/png 1234 137,80,0,255 C:\\fakepath\\고양이.png true true\nlog:true\nlog:0 true\n") << p.console;
+    EXPECT_TRUE(p.forms.files(pic).empty());
+}
+
 TEST(Script, DatasetIsADOMStringMap) {
     Page p(R"(<body data-x-y=1><script>
         console.log(document.body.dataset instanceof DOMStringMap, document.body.dataset.xY);

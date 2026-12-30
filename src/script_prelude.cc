@@ -9848,6 +9848,8 @@ const char* const kScriptPrelude = R"JS(
                                             originalPolicy: '', disposition: 'enforce', sourceFile: '', sample: '', statusCode: 0, lineNumber: 0, columnNumber: 0 });
   }
 
+  const filesOf = global.__xwebFiles;
+  delete global.__xwebFiles;
   const caretOf = global.__xwebCaret, rectProto = global.__xwebRectProto;
   delete global.__xwebCaret;
   delete global.__xwebRectProto;
@@ -10179,8 +10181,19 @@ const char* const kScriptPrelude = R"JS(
     const mixed = new WeakSet();
     if (global.HTMLMapElement) define(HTMLMapElement.prototype, 'areas', function () { return this.getElementsByTagName('area'); });
     define(I, 'indeterminate', function () { return mixed.has(this); }, function (v) { if (v) mixed.add(this); else mixed.delete(this); });
-    define(I, 'files', function () { return this.type === 'file' && typeof FileList === 'function' ? this._files || (this._files = new FileList()) : null; },
-      function (v) { if (this.type === 'file' && v instanceof FileList) this._files = v; });   // (a page's own drop zone gives it those dropped)
+    const fileLists = new WeakMap();                                     // each one's list, and which choosing it's of
+    define(I, 'files', function () {
+      if (this.type !== 'file' || typeof FileList !== 'function') return null;
+      const had = fileLists.get(this), now = filesOf(this, had ? had.at : -1);
+      if (!now) return had ? had.list : new FileList();
+      const list = new FileList(now.slice(1).map(([name, type, lastModified, b]) => new File([b], name, { type, lastModified })));
+      fileLists.set(this, { at: now[0], list });
+      return list;
+    }, function (v) {                                                    // (a page's own drop zone gives it those dropped)
+      if (this.type !== 'file' || !(v instanceof FileList)) return;
+      const at = filesOf(this, 0, Array.from(v, (f) => [f.name, f.type, f.lastModified, f[bytes].slice().buffer]));
+      fileLists.set(this, { at, list: v });
+    });
     const DAY = 86400000;
     const toNumber = { number: Number, range: Number, date: (v) => Date.parse(v + 'T00:00Z'), 'datetime-local': (v) => Date.parse(v + 'Z'),
                        time: (v) => Date.parse('1970-01-01T' + v + 'Z'), week: (v) => {

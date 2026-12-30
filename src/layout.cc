@@ -663,6 +663,9 @@ private:
                t == "input" || t == "textarea" || t == "select" || t == "progress" || t == "meter";
     }
 
+    // An <input type=file>'s button: its words, 6px and a border at each side.
+    float fileButtonWidth(const FontSpec& font) { return std::ceil(text_.width(fileWords().choose, font)) + 14; }
+
     std::string controlText(const Node* n) {
         if (n->isHtml("input")) {
             if (const std::string* v = n->attr("value"); v && !v->empty()) return *v;
@@ -2058,6 +2061,12 @@ private:
             if (ty && (*ty == "checkbox" || *ty == "radio")) {
                 natural_w = natural_h = 13;
                 b.last_baseline = 13;   // its bottom edge sits on the baseline
+            } else if (controlKind(n) == ControlKind::File) {
+                // Its button, and room for a name beside it, as Chromium has it.
+                const FontSpec font = fontOf(s);
+                const float avg = text_.averageCharWidth(font);
+                natural_w = std::ceil(fileButtonWidth(font) + 34 * (avg > 0 ? avg : s.font_size * 0.5f));
+                natural_h = lineHeightOf(s) + 6;
             } else {
                 // A browser's size="20" default: 20 average characters.
                 float chars = 20;
@@ -5656,6 +5665,32 @@ private:
             // button hides its "Submit" (nate.com's search).
             const float indent = s.text_indent.resolve(b.width);
             clipped([&] { text(cx + indent + std::max(0.0f, (b.width - indent - tw) / 2), cy + (b.height - line_h) / 2, label, s.color); });
+            return;
+        }
+        if (kind == ControlKind::File) {
+            const float bw = std::min(fileButtonWidth(font), b.width), bh = std::min(line_h + 6, b.height), by = cy + (b.height - bh) / 2;
+            const auto& files = st.files(n);
+            const FileWords& words = fileWords();
+            std::string said = files.empty() ? words.none : files.size() == 1 ? files[0].name : words.many;
+            if (files.size() > 1)
+                if (const size_t at = said.find("{0}"); at != std::string::npos) said.replace(at, 3, std::to_string(files.size()));
+            const bool off = isDisabled(n);
+            clipped([&] {
+                auto p = std::make_shared<BoxPaint>();
+                p->part = BoxPaint::Part::Border;
+                p->w = bw;
+                p->h = bh;
+                for (int i = 0; i < 4; ++i) {
+                    p->border[i] = 1;
+                    p->styles[i] = BorderStyle::Solid;
+                    p->colors[i] = faded(off ? Color{198, 198, 198, 255} : Color{118, 118, 118, 255}, opacity);
+                    p->radii[i][0] = p->radii[i][1] = 3;
+                }
+                addRect(cx + 1, by + 1, bw - 2, bh - 2, faded(Color{239, 239, 239, 255}, opacity));
+                addBoxPaint(cx, by, bw, bh, std::move(p));
+                text(cx + 7, by + 3, words.choose, off ? Color{160, 160, 160, 255} : Color{0, 0, 0, 255});
+                text(cx + bw + 4, by + 3, said, s.color);
+            });
             return;
         }
         const std::string shown = controlText(n);

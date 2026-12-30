@@ -4,6 +4,8 @@
 // sends, as the HTML spec has it (constructing the entry list, then encoding it).
 
 #include <cstddef>
+#include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -27,7 +29,7 @@ enum class ControlKind {
     Reset,      // <input type=reset>, <button type=reset>
     Button,     // <input type=button>, <button type=button>: does nothing without scripts
     Hidden,
-    File,       // not supported: never submitted with a file
+    File,       // <input type=file>: the browser asks which, and gives them with setFiles()
     TextArea,
     Select,
 };
@@ -55,6 +57,18 @@ class FormState;
 [[nodiscard]] std::string optionValue(const Node* option);
 [[nodiscard]] std::string optionLabel(const Node* option);
 
+// A file chosen for an <input type=file>, all of it.
+struct ChosenFile {
+    std::string name, type;      // "photo.jpg", "image/jpeg" (empty: not known)
+    int64_t modified_ms = 0;
+    std::shared_ptr<const std::string> bytes;
+};
+// What such a control says, in the browser's language.
+struct FileWords {
+    std::string choose = "Choose File", none = "No file chosen", many = "{0} files";
+};
+FileWords& fileWords();
+
 class FormState {
 public:
     // What's in it now: what was typed, or else what the page said.
@@ -66,6 +80,11 @@ public:
     // and choosing it, or not.
     [[nodiscard]] bool chosen(const Node* select, const Node* option) const;
     void choose(const Node* select, const Node* option, bool on);
+
+    // The files chosen, and which choosing it was (0: none has been).
+    [[nodiscard]] const std::vector<ChosenFile>& files(const Node* control) const;
+    [[nodiscard]] uint64_t filesVersion(const Node* control) const;
+    void setFiles(const Node* control, std::vector<ChosenFile> files);
 
     void setValue(const Node* control, std::string value);
     // A checkbox flips; a radio button turns on and its group's others off.
@@ -108,6 +127,8 @@ private:
         bool has_checked = false;
         bool checked = false;
         int selected = -2;   // -2: as the page said
+        std::vector<ChosenFile> files;
+        uint64_t files_version = 0;
         std::optional<std::unordered_set<const Node*>> several;   // a list that takes several: those chosen, once that's changed
     };
     std::unordered_map<const Node*, State> states_;

@@ -384,7 +384,29 @@ std::string optionLabel(const Node* option) {
 
 // ── State ─────────────────────────────────────────────────────────────────────
 
+FileWords& fileWords() {
+    static FileWords words;
+    return words;
+}
+
+const std::vector<ChosenFile>& FormState::files(const Node* control) const {
+    static const std::vector<ChosenFile> none;
+    const auto it = states_.find(control);
+    return it == states_.end() ? none : it->second.files;
+}
+uint64_t FormState::filesVersion(const Node* control) const {
+    const auto it = states_.find(control);
+    return it == states_.end() ? 0 : it->second.files_version;
+}
+void FormState::setFiles(const Node* control, std::vector<ChosenFile> files) {
+    State& s = states_[control];
+    s.files = std::move(files);
+    s.files_version = ++version;
+}
+
 std::string FormState::value(const Node* control) const {
+    // (Never where it is on the disk: what every browser says instead.)
+    if (controlKind(control) == ControlKind::File) return files(control).empty() ? std::string{} : "C:\\fakepath\\" + files(control)[0].name;
     if (const auto it = states_.find(control); it != states_.end() && it->second.has_value) return it->second.value;
     if (controlKind(control) == ControlKind::TextArea) {
         std::string t = control->textContent();
@@ -641,6 +663,7 @@ std::optional<FormSubmission> submitForm(const Node* form, const Node* submitter
     }
     // The entry list.
     std::vector<std::pair<std::string, std::string>> entries;
+    std::unordered_map<size_t, const ChosenFile*> file_at;   // those of them that are files
     size_t bytes = 0;
     const auto add = [&](std::string name, std::string value) {
         if (entries.size() >= kMaxFormEntries || bytes > 16 * kMaxFieldBytes) return;
@@ -651,7 +674,7 @@ std::optional<FormSubmission> submitForm(const Node* form, const Node* submitter
         const ControlKind k = controlKind(c);
         if (isDisabled(c)) continue;
         if ((k == ControlKind::Submit || k == ControlKind::Image || k == ControlKind::Reset || k == ControlKind::Button) && c != submitter) continue;
-        if (k == ControlKind::Reset || k == ControlKind::Button || k == ControlKind::File) continue;
+        if (k == ControlKind::Reset || k == ControlKind::Button) continue;
         if ((k == ControlKind::Checkbox || k == ControlKind::Radio) && !state.checked(c)) continue;
         const std::string name = attrOr(c, "name");
         if (k == ControlKind::Image) {
@@ -670,6 +693,17 @@ std::optional<FormSubmission> submitForm(const Node* form, const Node* submitter
             } else if (const int i = state.selected(c); i >= 0 && !options[static_cast<size_t>(i)]->attr("disabled")) {
                 add(name, optionValue(options[static_cast<size_t>(i)]));
             }
+            continue;
+        }
+        if (k == ControlKind::File) {
+            static const ChosenFile kNone;                      // (none chosen: one with no name)
+            const auto one = [&](const ChosenFile& f) {
+                const size_t at = entries.size();
+                add(name, f.name);
+                if (entries.size() > at) file_at[at] = &f;
+            };
+            if (state.files(c).empty()) one(kNone);
+            else for (const ChosenFile& f : state.files(c)) one(f);
             continue;
         }
         if (k == ControlKind::Checkbox || k == ControlKind::Radio) {
@@ -721,8 +755,18 @@ std::optional<FormSubmission> submitForm(const Node* form, const Node* submitter
             }
             return q;
         };
-        for (const auto& [n, v] : entries)
-            out.body += "--" + boundary + "\r\nContent-Disposition: form-data; name=\"" + quoted(n) + "\"\r\n\r\n" + v + "\r\n";
+        for (size_t i = 0; i < entries.size(); ++i) {
+            const auto& [n, v] = entries[i];
+            out.body += "--" + boundary + "\r\nContent-Disposition: form-data; name=\"" + quoted(n) + "\"";
+            if (const auto it = file_at.find(i); it != file_at.end()) {
+                const ChosenFile& f = *it->second;
+                out.body += "; filename=\"" + quoted(v) + "\"\r\nContent-Type: " + (f.type.empty() ? "application/octet-stream" : f.type) + "\r\n\r\n";
+                if (f.bytes) out.body += *f.bytes;
+            } else {
+                out.body += "\r\n\r\n" + v;
+            }
+            out.body += "\r\n";
+        }
         out.body += "--" + boundary + "--\r\n";
     }
     return out;

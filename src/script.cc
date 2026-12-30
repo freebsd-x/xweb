@@ -1117,6 +1117,10 @@ void PageScript::Impl::installElement() {
             self->host.forms->setValue(n, wrong ? std::string{} : v);
             // (The caret goes to its end, but stays, and what's selected, when it's the same again.)
             if (const size_t end = self->host.forms->value(n).size(); self->host.forms->value(n) != was) self->host.forms->setSelection(n, {end, end}), self->selectionMoved(n);
+        } else if (k == ControlKind::File) {
+            // (Emptied, so that the same file can be chosen again; a page can't choose one.)
+            if (!v.empty()) domError(rt, "InvalidStateError", "a file input's value can only be set to nothing");
+            if (self->host.forms) self->host.forms->setFiles(n, {});
         } else {
             self->setAttr(n, "value", v);
         }
@@ -2590,6 +2594,35 @@ void PageScript::Impl::installWindow() {
         self->selectionMoved(n);
         if (forms->focused == n && self->inDocument(n)) self->dirty.attribute(n);
         return Value::undefined();
+    });
+    // A file input's files: (el, the version had) gives [version, [name, type, modified, bytes]...],
+    // or nothing if those are had; and (el, 0, [[...]...]) gives it these, and says the version.
+    method(g, u"__xwebFiles", 3, [self](Runtime& rt, const Value&, Args a) -> Value {
+        FormState* forms = self->host.forms;
+        Node* n = self->node(arg(a, 0));
+        if (!forms || !n) return Value::undefined();
+        if (arg(a, 2).isObject()) {
+            std::vector<ChosenFile> files;
+            const auto count = static_cast<uint32_t>(std::clamp(rt.toNumber(rt.get(arg(a, 2), u"length")), 0.0, 10000.0));
+            const auto at = [&](const Value& v, uint32_t i) { return rt.get(v, PropertyKey(Runtime::numberToString(i))); };
+            for (uint32_t i = 0; i < count; ++i) {
+                const Value f = at(arg(a, 2), i);
+                std::string bytes;
+                (void)rt.bufferBytes(at(f, 3), bytes);
+                files.push_back({js::utf8(rt.toStringValue(at(f, 0))), js::utf8(rt.toStringValue(at(f, 1))), static_cast<int64_t>(rt.toIntegerOrInfinity(at(f, 2))),
+                                 std::make_shared<const std::string>(std::move(bytes))});
+            }
+            forms->setFiles(n, std::move(files));
+            if (self->inDocument(n)) self->dirty.attribute(n);
+            return Value::number(static_cast<double>(forms->filesVersion(n)));
+        }
+        const auto version = static_cast<double>(forms->filesVersion(n));
+        if (arg(a, 1).isNumber() && rt.toNumber(arg(a, 1)) == version) return Value::undefined();
+        std::vector<Value> out{Value::number(version)};
+        const auto str = [](const std::string& s) { return Value::string(js::utf16(s)); };
+        for (const ChosenFile& f : forms->files(n))
+            out.push_back(Value::object(rt.newArray({str(f.name), str(f.type), Value::number(static_cast<double>(f.modified_ms)), Value::object(rt.newArrayBuffer(f.bytes ? *f.bytes : std::string{}))})));
+        return Value::object(rt.newArray(std::move(out)));
     });
     // Constructors for instanceof checks; they can't be called.
     const auto iface = [&](const char16_t* name, Object* proto) {
