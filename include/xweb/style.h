@@ -370,6 +370,12 @@ struct ComputedStyle {
     bool list_inside = false;    // list-style-position
     std::shared_ptr<const std::string> list_image;   // list-style-image: its picture, instead of the symbol once it's here
     bool unselectable = false;   // user-select: none (it, and what's in it that doesn't say otherwise)
+    // text-align-last: a block's last line, and one before a <br>. Auto: as text-align has it.
+    enum class LastLine : uint8_t { Auto, Start, End, Left, Right, Center, Justify } last_line = LastLine::Auto;
+    bool hyphens_none = false;   // hyphens: none: no line ends at a soft hyphen
+    bool hides_empty_cells = false;   // empty-cells: hide
+    bool accent_set = false;     // accent-color: what a control that's on is drawn in
+    Color accent{0x00, 0x75, 0xff, 255};
     Length text_indent;
     float letter_spacing = 0;
     float tab_size = 8;          // of spaces (inherited), or px if tab_px

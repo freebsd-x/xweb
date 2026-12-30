@@ -656,6 +656,11 @@ private:
         s.list_inside = parent.list_inside;
         s.list_image = parent.list_image;
         s.unselectable = parent.unselectable;
+        s.last_line = parent.last_line;
+        s.hyphens_none = parent.hyphens_none;
+        s.hides_empty_cells = parent.hides_empty_cells;
+        s.accent_set = parent.accent_set;
+        s.accent = parent.accent;
         s.hidden = parent.hidden;
         s.underline = parent.underline;
         s.line_through = parent.line_through;
@@ -4353,9 +4358,18 @@ private:
 
         // The free span for a line starting at y_, floats taken out.
         // How far text-align moves a line whose content ends at `end`.
-        [[nodiscard]] float alignShift(float end) const {
+        [[nodiscard]] float alignShift(float end, ComputedStyle::LastLine own = ComputedStyle::LastLine::Auto) const {
             if (b_.width >= kUnbounded) return 0;
-            const TextAlign align = b_.style->text_align;
+            TextAlign align = b_.style->text_align;
+            const TextAlign start = b_.style->rtl ? TextAlign::Right : TextAlign::Left, stop = b_.style->rtl ? TextAlign::Left : TextAlign::Right;
+            switch (own) {   // (text-align-last)
+                case ComputedStyle::LastLine::Auto: break;
+                case ComputedStyle::LastLine::Start: case ComputedStyle::LastLine::Justify: align = start; break;
+                case ComputedStyle::LastLine::End: align = stop; break;
+                case ComputedStyle::LastLine::Left: align = TextAlign::Left; break;
+                case ComputedStyle::LastLine::Right: align = TextAlign::Right; break;
+                case ComputedStyle::LastLine::Center: align = TextAlign::Center; break;
+            }
             const float room = std::max(line_right_ - end, 0.0f);
             return align == TextAlign::Center ? room / 2 : align == TextAlign::Right ? room : 0.0f;
         }
@@ -4463,7 +4477,7 @@ private:
         // On to a next line of the same text.
         void wrapLine(LineJoin join) {
             has_line_space_ = false;
-            endLine(false, b_.style->justify && !b_.style->rtl);
+            endLine(false, false);
             next_join_ = join;
         }
 
@@ -4566,6 +4580,7 @@ private:
         // much of the word as fits stays on it, up to one of them, with a "-".
         void addHyphenable(std::string_view word, const InlineItem& it) {
             if (word.find(kSoftHyphen) == std::string_view::npos) return addWord(word, it);
+            if (it.style->hyphens_none) return addWord(withoutSoftHyphens(word), it);
             std::string rest;             // of the word, without them
             std::vector<size_t> places;   // where in that they were
             for (size_t from = 0;;) {
@@ -4781,7 +4796,8 @@ private:
             return true;
         }
 
-        void endLine(bool forced, bool justified = false) {
+        // `last`: the block's last, or one before a <br>: text-align-last's.
+        void endLine(bool forced, bool last = true) {
             const ComputedStyle& container = *b_.style;
             const FontSpec strut_font = fontOf(container);
             const float strut_a = l_.text_.ascent(strut_font);
@@ -4891,9 +4907,12 @@ private:
             tail_spacer_ = -1;
             if (!line_.empty()) b_.inline_extent = std::max(b_.inline_extent, line_w);
 
+            using Last = ComputedStyle::LastLine;
+            const Last own = last ? container.last_line : Last::Auto;
+            const bool justified = !container.rtl && (own == Last::Justify || (own == Last::Auto && !last && container.justify));
             if (justified && b_.width < kUnbounded && line_right_ - line_w > 0.5f && justifyLine(line_right_ - line_w)) line_w = line_right_;
 
-            const float shift = alignShift(line_w);
+            const float shift = alignShift(line_w, own);
             movePlaced(shift);
 
             const float baseline = y_ + above;
@@ -5321,6 +5340,13 @@ private:
         b.decorated = color_filters_.empty() && &b != skip_background_ && !nativeControl(b);
         for (size_t i = from; i < out_->ops.size(); ++i) out_->ops[i].decoration_of = &b;
     }
+    // A cell with nothing in it (what's floated is something; what's positioned isn't).
+    static bool emptyCell(const Box& b) {
+        return b.fragments.empty() && std::ranges::all_of(b.kids, [](const auto& k) {
+            return k->kind == BoxKind::Text ? k->text.find_first_not_of(" \t\r\n\f") == std::string::npos
+                                            : k->style && (k->style->position == Position::Absolute || k->style->position == Position::Fixed);
+        });
+    }
     void paintFrameOps(const Box& b, float x, float y, float opacity) {
         // The picture (or control) inside a block-level replaced element: its block has the
         // frame, outline and shadows; drawn again here they were a second box around the
@@ -5330,6 +5356,7 @@ private:
         const ComputedStyle& s = *b.style;
         const float w = b.outerWidth(), h = b.outerHeight();
         if (s.hidden) return;
+        if (s.hides_empty_cells && !s.border_collapse && s.display == Display::TableCell && emptyCell(b)) return;
         if (nativeControl(b)) {
             // Chromium's light theme: a 1px #767676 outline with corners of 2, darker when
             // it has the keyboard; the fill is the control's own.
@@ -5708,6 +5735,7 @@ private:
             p->h = b.outerHeight();
             p->checked = st.checked(n);
             p->mixed = kind == ControlKind::Checkbox && n->mixed;
+            if (s.accent_set) p->accent = s.accent;
             addBoxPaint(x, y, p->w, p->h, std::move(p));
             out_->ops.back().opacity = opacity;   // (its colours are its own)
             return;
@@ -5722,6 +5750,7 @@ private:
             p->at = sliderAt(n, st.value(n));
             p->checked = s.appearance_none;
             p->off = isDisabled(n);
+            if (s.accent_set) p->accent = s.accent;
             if (p->w >= 1) {
                 const float w = p->w, h = p->h;
                 addBoxPaint(cx, cy + (b.height - h) / 2, w, h, std::move(p));

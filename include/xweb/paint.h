@@ -78,6 +78,7 @@ struct BoxPaint {
     bool checked = false;
     bool mixed = false;     // a check box neither on nor off: a dash in it
     bool off = false;     // (a slider that's switched off)
+    Color accent{0x00, 0x75, 0xff, 255};   // what a control that's on is drawn in
     float at = 0;
     float w = 0, h = 0;      // the border box
     float ox = 0, oy = 0;    // where its top left is in the area drawn

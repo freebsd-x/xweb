@@ -272,6 +272,28 @@ TEST(Colors, Forms) {
     EXPECT_FALSE(parseColor(css::tokenize("red blue"), {}, out));
 }
 
+TEST(Values, MathsFunctions) {
+    const auto px = [](const std::string& v) {
+        const auto s = style(("<style>#a{width:7777px;width:" + v + "}</style><div id=a></div>").c_str());
+        return s.of("a").width.px;
+    };
+    EXPECT_FLOAT_EQ(20, px("calc(max(1, 2) * 10px)"));       // (was dropped)
+    EXPECT_FLOAT_EQ(100, px("round(101px, 10px)"));
+    EXPECT_FLOAT_EQ(110, px("round(up, 101px, 10px)"));
+    EXPECT_FLOAT_EQ(-100, px("calc(1px * round(to-zero, -109, 10))"));
+    EXPECT_FLOAT_EQ(5, px("mod(-13px, 6px)"));
+    EXPECT_FLOAT_EQ(-1, px("rem(-13px, 6px)"));
+    EXPECT_FLOAT_EQ(50, px("calc(sin(30deg) * 100px)"));
+    EXPECT_NEAR(50, px("calc(cos(calc(1rad * pi / 3)) * 100px)"), 1e-3);
+    EXPECT_FLOAT_EQ(5, px("hypot(3px, 4px)"));
+    EXPECT_FLOAT_EQ(80, px("calc(pow(2, 3) * 10px)"));
+    EXPECT_FLOAT_EQ(30, px("calc(sqrt(9) * 10px)"));
+    EXPECT_FLOAT_EQ(30, px("calc(log(8, 2) * exp(0) * 10px)"));
+    EXPECT_FLOAT_EQ(13, px("abs(-13px)"));
+    EXPECT_FLOAT_EQ(-10, px("calc(sign(-13px) * 10px)"));
+    for (const char* wrong : {"round(10px, 5)", "sin(5px)", "mod(5px)", "pow(2px, 2)", "round(sideways, 5px, 1px)", "abs()"}) EXPECT_FLOAT_EQ(7777, px(wrong)) << wrong;
+}
+
 TEST(Values, LengthsAndCalc) {
     const auto s = style("<style>html{font-size:10px}#a{font-size:20px;margin:1em 2rem 10% 1vw;width:calc(100% - 2em);height:calc((1px + 2px)*3)}"
                          "#b{width:min(100px,50px);height:max(1px,2px);margin:clamp(1px,5px,3px)}</style><div id=a></div><div id=b></div>");

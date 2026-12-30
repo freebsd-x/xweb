@@ -3542,6 +3542,50 @@ TEST(Inline, SoftHyphens) {
     EXPECT_EQ((Lines{{"aaabbb", LineJoin::None}}), linesOf("<div style='width:50px'>aaa&#8203;bbb</div>"));
 }
 
+TEST(Inline, HyphensNone) {
+    EXPECT_EQ((Lines{{"hyphenation", LineJoin::None}}), linesOf("<div style='width:30px;hyphens:none'>hy&shy;phen&shy;<b>a</b>tion</div>"));
+    EXPECT_EQ((Lines{{"hy-", LineJoin::None}, {"phen", LineJoin::Hyphen}}), linesOf("<div style='width:30px;hyphens:none'><p style='hyphens:manual'>hy&shy;phen</div>"));
+}
+
+// text-align-last: where a block's last line goes, and one before a <br>.
+TEST(Inline, TheLastLinesOwnAlignment) {
+    const auto xs = [](const std::string& style) {
+        std::vector<float> out;
+        const auto r = layout(("<div style='width:50px;" + style + "'>aaaa bbbb cc<br>d e</div>").c_str());
+        for (const PaintOp& op : r.page.ops)
+            if (op.kind == PaintKind::Text && op.text != " ") out.push_back(op.x);
+        return out;
+    };
+    using X = std::vector<float>;
+    EXPECT_EQ((X{0, 0, 0}), xs(""));
+    EXPECT_EQ((X{0, 20, 17.5f}), xs("text-align-last:center"));
+    EXPECT_EQ((X{0, 40, 35}), xs("text-align-last:end"));
+    EXPECT_EQ((X{2.5f, 0, 0}), xs("text-align:center;text-align-last:left"));
+    EXPECT_EQ((X{0, 0, 0, 45}), xs("text-align-last:justify"));
+    EXPECT_EQ((X{0, 30, 20, 17.5f}), xs("text-align:justify;text-align-last:center").size() == 4 ? xs("text-align:justify;text-align-last:center") : X{});
+}
+
+// empty-cells: hide: no box is drawn for a cell with nothing in it, but with collapsed borders.
+TEST(Tables, EmptyCellsHidden) {
+    const auto reds = [](const std::string& style) {
+        int n = 0;
+        const auto r = layout(("<style>td{background:red}</style><table style='" + style + "'><tr><td>a<td><td> <td><i></i>b<td><img width=5 height=5></table>").c_str());
+        for (const PaintOp& op : r.page.ops) n += op.kind == PaintKind::Rect && op.color.r == 255 && op.color.g == 0;
+        return n;
+    };
+    EXPECT_EQ(5, reds(""));
+    EXPECT_EQ(3, reds("empty-cells:hide"));
+    EXPECT_EQ(5, reds("empty-cells:hide;border-collapse:collapse"));
+}
+
+TEST(Forms, AccentColour) {
+    const auto r = layout("<div style='accent-color:rgb(1,2,3)'><input type=checkbox checked><input type=radio style='accent-color:auto'><input type=range></div>");
+    std::vector<Color> got;
+    for (const PaintOp& op : r.page.ops)
+        if (op.box && (op.box->part == BoxPaint::Part::Radio || op.box->part == BoxPaint::Part::Checkbox || op.box->part == BoxPaint::Part::Slider)) got.push_back(op.box->accent);
+    EXPECT_EQ((std::vector<Color>{{1, 2, 3, 255}, {0x00, 0x75, 0xff, 255}, {1, 2, 3, 255}}), got);
+}
+
 // user-select: none: its text says so, and what's in it, but for what says text.
 TEST(Inline, UnselectableText) {
     const auto r = layout("<p><span style='user-select:none'>one <b>two</b> <i style='user-select:text'>three</i></span> four</p>"

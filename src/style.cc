@@ -12,6 +12,7 @@
 #include <memory>
 #include <memory_resource>
 #include <mutex>
+#include <numbers>
 #include <set>
 #include <unordered_map>
 #include <unordered_set>
@@ -396,6 +397,7 @@ std::optional<ColorSpace> spaceNamed(const std::string& n) {
     return std::nullopt;
 }
 
+bool isMath(std::string_view fn);
 bool colorFromTokens(const Tokens& v, size_t& i, const Color& current, Color& out, int depth = 0);
 // A colour function's arguments from `from`, each calc() (min(), max(), clamp()) worked out
 // to the number or percentage it comes to; `close` its closing bracket. False if one can't be.
@@ -487,7 +489,7 @@ bool colorMix(const Tokens& v, size_t i, size_t close, const Color& current, Col
         const auto weighed = [&](size_t from, size_t to) -> std::optional<double> {   // [from, to]: a function
             if (t[from].type != TokenType::Function) return std::nullopt;
             const std::string fn = lower(t[from].text);
-            if (fn != "calc" && fn != "min" && fn != "max" && fn != "clamp") return std::nullopt;
+            if (!isMath(fn)) return std::nullopt;
             return calcPercentage(Tokens(t.begin() + static_cast<ptrdiff_t>(from), t.begin() + static_cast<ptrdiff_t>(to) + 1));
         };
         const auto closing = [&](size_t from) {   // the token closing the function at `from`
@@ -752,7 +754,14 @@ bool dimensionPx(const Token& t, const LengthContext& c, float& out) {
     return true;
 }
 
-// calc(), min(), max(), clamp(): a small recursive descent over tokens.
+// The functions that work a number or a length out.
+bool isMath(std::string_view fn) {
+    static const std::unordered_set<std::string_view> kAll{"calc", "min", "max", "clamp", "round", "mod", "rem", "abs", "sign", "sin", "cos", "tan",
+                                                           "asin", "acos", "atan", "atan2", "pow", "sqrt", "hypot", "log", "exp"};
+    return kAll.contains(fn);
+}
+
+// calc(), min(), max(), clamp() and the rest: a small recursive descent over tokens.
 class CalcParser {
 public:
     CalcParser(const Tokens& v, size_t pos, const LengthContext& c) : v_(v), i_(pos), c_(c) {}
@@ -857,6 +866,16 @@ private:
             return true;
         }
         if (t.type == TokenType::Dimension) {
+            if (angles_ > 0) {   // (in sin() and the like: as radians)
+                const std::string u = lower(t.text);
+                const double turn = 2 * std::numbers::pi, one = u == "deg" ? turn / 360 : u == "rad" ? 1 : u == "grad" ? turn / 400 : u == "turn" ? turn : 0;
+                if (one != 0) {
+                    is_number = true;
+                    number = t.number * one;
+                    ++i_;
+                    return true;
+                }
+            }
             if (!dimensionPx(t, c_, out.px)) return false;
             ++i_;
             return true;
@@ -888,9 +907,12 @@ private:
             const std::string fn = t.text;
             ++i_;
             std::vector<Length> args;
+            bool numbers = true;   // (max(1, 2) is a number, which may multiply a length)
             while (true) {
                 Length a;
-                if (!sum(a, depth + 1)) return false;
+                bool plain = false;
+                if (!sum(a, depth + 1, &plain)) return false;
+                numbers = numbers && plain;
                 args.push_back(a);
                 skipWs();
                 if (i_ < v_.size() && v_[i_].type == TokenType::Comma) {
@@ -916,15 +938,91 @@ private:
             if (fn == "min") for (const auto& a : args) r = std::min(r, a.px);
             else if (fn == "max") for (const auto& a : args) r = std::max(r, a.px);
             else if (args.size() == 3) r = std::max(args[0].px, std::min(args[1].px, args[2].px));
-            out.px = r;
+            if (numbers) is_number = true, number = r;
+            else out.px = r;
             return true;
         }
+        if (t.type == TokenType::Function && isMath(t.text)) return worked(out, is_number, number, depth);
         return false;
+    }
+
+    // round(), mod(), sin() and the rest. (Not of percentages: what they're of isn't known here.)
+    bool worked(Length& out, bool& is_number, double& number, int depth) {
+        const std::string fn = v_[i_++].text;
+        std::string way = "nearest";
+        if (fn == "round") {
+            skipWs();
+            if (i_ < v_.size() && v_[i_].type == TokenType::Ident) {
+                const std::string k = lower(v_[i_].text);
+                if (k == "nearest" || k == "up" || k == "down" || k == "to-zero") {
+                    way = k;
+                    ++i_;
+                    skipWs();
+                    if (i_ >= v_.size() || v_[i_].type != TokenType::Comma) return false;
+                    ++i_;
+                }
+            }
+        }
+        const bool of_angle = fn == "sin" || fn == "cos" || fn == "tan";
+        std::vector<double> a;
+        size_t plain = 0;
+        angles_ += of_angle;
+        bool good = true;
+        while (good) {
+            Length l;
+            bool unitless = false;
+            good = sum(l, depth + 1, &unitless) && !l.hasPercent() && l.expr == 0;
+            if (!good) break;
+            a.push_back(l.px);
+            plain += unitless;
+            skipWs();
+            if (i_ >= v_.size() || v_[i_].type != TokenType::Comma) break;
+            ++i_;
+        }
+        angles_ -= of_angle;
+        if (!good || !closeParen()) return false;
+        const bool numbers = plain == a.size();
+        if (!numbers && plain != 0) return false;   // (a length and a number together)
+        const auto give = [&](double r, bool as_number) {
+            if (!std::isfinite(r)) r = std::isnan(r) ? 0 : r > 0 ? 33554432 : -33554432;
+            if (as_number) is_number = true, number = r;
+            else out.px = static_cast<float>(std::clamp(r, -33554432.0, 33554432.0));
+            return true;
+        };
+        const size_t n = a.size();
+        if (fn == "abs" && n == 1) return give(std::abs(a[0]), numbers);
+        if (fn == "sign" && n == 1) return give(a[0] > 0 ? 1 : a[0] < 0 ? -1 : 0, true);
+        if (fn == "hypot") {
+            double all = 0;
+            for (const double x : a) all = std::hypot(all, x);
+            return give(all, numbers);
+        }
+        if ((fn == "mod" || fn == "rem") && n == 2) {
+            if (a[1] == 0) return give(0, numbers);
+            const double left = std::fmod(a[0], a[1]);
+            return give(fn == "mod" && left != 0 && (left < 0) != (a[1] < 0) ? left + a[1] : left, numbers);
+        }
+        if (fn == "round" && (n == 2 || (n == 1 && numbers))) {
+            const double step = n == 2 ? std::abs(a[1]) : 1;
+            if (step == 0) return give(0, numbers);
+            const double times = a[0] / step;
+            return give(step * (way == "up" ? std::ceil(times) : way == "down" ? std::floor(times) : way == "to-zero" ? std::trunc(times) : std::floor(times + 0.5)), numbers);
+        }
+        if (!numbers) return false;
+        if (fn == "sin" && n == 1) return give(std::sin(a[0]), true);
+        if (fn == "cos" && n == 1) return give(std::cos(a[0]), true);
+        if (fn == "tan" && n == 1) return give(std::tan(a[0]), true);
+        if (fn == "pow" && n == 2) return give(std::pow(a[0], a[1]), true);
+        if (fn == "sqrt" && n == 1) return give(std::sqrt(a[0]), true);
+        if (fn == "exp" && n == 1) return give(std::exp(a[0]), true);
+        if (fn == "log" && (n == 1 || n == 2)) return give(n == 2 ? std::log(a[0]) / std::log(a[1]) : std::log(a[0]), true);
+        return false;   // (asin() and the others come to angles, which nothing here takes)
     }
 
     const Tokens& v_;
     size_t i_;
     const LengthContext& c_;
+    int angles_ = 0;   // how many sin()s and the like it's in
 };
 
 // One length at v[i], which moves past it.
@@ -953,7 +1051,7 @@ bool lengthAt(const Tokens& v, size_t& i, const LengthContext& c, Length& out, b
         ++i;
         return true;
     }
-    if (t.type == TokenType::Function && (t.text == "calc" || t.text == "min" || t.text == "max" || t.text == "clamp")) {
+    if (t.type == TokenType::Function && isMath(t.text)) {
         CalcParser calc(v, i, c);
         Length l;
         if (!calc.sum(l, 0)) return false;
@@ -1081,7 +1179,7 @@ bool colorArgsWorkedOut(const Tokens& v, size_t from, size_t& close, Tokens& out
         const Token& t = v[k];
         if (t.type == TokenType::Function) {
             const std::string fn = lower(t.text);
-            if (fn != "calc" && fn != "min" && fn != "max" && fn != "clamp") return false;   // (a relative colour, ...)
+            if (!isMath(fn)) return false;   // (a relative colour, ...)
             // The function alone: a channel's calc() before the alpha's "/" was otherwise
             // taken on as dividing by it.
             size_t end = k + 1;
@@ -1973,7 +2071,7 @@ bool layersFromShorthand(const Tokens& v, const LengthContext& c, const Color& c
                              kw == "intersect" || kw == "exclude" || kw == "no-clip")) continue;
             }
             const bool positional = t.type == TokenType::Dimension || t.type == TokenType::Percentage || t.type == TokenType::Number ||
-                                    (t.type == TokenType::Function && (t.text == "calc" || t.text == "min" || t.text == "max" || t.text == "clamp")) ||
+                                    (t.type == TokenType::Function && isMath(t.text)) ||
                                     (t.type == TokenType::Ident && (lower(t.text) == "auto" || lower(t.text) == "cover" || lower(t.text) == "contain"));
             float probe_pct = 0;
             int probe_axis = 0;
@@ -4963,7 +5061,7 @@ private:
         // A calc() that comes to a number is one: so many times the font size, inherited as
         // the number (Tailwind 4's `--text-base--line-height: calc(1.5)` was taken as 1.5px,
         // and nodejs.org's lines were drawn over each other).
-        if (t.type == TokenType::Function && lower(t.text) == "calc") {
+        if (t.type == TokenType::Function && isMath(lower(t.text))) {
             CalcParser calc(v, i, c);
             Length l;
             bool unitless = false;
@@ -5497,6 +5595,10 @@ private:
         else if (p == "tab-size" || p == "-moz-tab-size") to.tab_size = from.tab_size, to.tab_px = from.tab_px;
         else if (p == "caption-side") to.caption_bottom = from.caption_bottom;
         else if (p == "user-select" || p == "-webkit-user-select") to.unselectable = from.unselectable;
+        else if (p == "text-align-last") to.last_line = from.last_line;
+        else if (p == "hyphens" || p == "-webkit-hyphens") to.hyphens_none = from.hyphens_none;
+        else if (p == "empty-cells") to.hides_empty_cells = from.hides_empty_cells;
+        else if (p == "accent-color") to.accent_set = from.accent_set, to.accent = from.accent;
         else if (p == "text-underline-offset") to.underline_offset = from.underline_offset;
         else if (p == "text-decoration-thickness") to.line_thickness = from.line_thickness;
         else if (p == "text-decoration-color") to.line_color_set = from.line_color_set, to.line_color = from.line_color;
@@ -6570,7 +6672,7 @@ private:
         if (p == "z-index") {
             if (i < v.size() && v[i].type == TokenType::Number)
                 s.z_index = static_cast<int>(std::clamp(v[i].number, -1e6, 1e6)), s.z_set = true;
-            else if (i < v.size() && v[i].type == TokenType::Function && lower(v[i].text) == "calc") {
+            else if (i < v.size() && v[i].type == TokenType::Function && isMath(lower(v[i].text))) {
                 // A calc() of numbers, rounded (nodejs.org's glow, at calc(-10), came up over
                 // the code tabs at auto).
                 CalcParser calc(v, i, lengthContext(s));
@@ -6953,6 +7055,35 @@ private:
             else if (kw == "auto" || kw == "initial") s.unselectable = kw == "auto" && parent.unselectable;
             return;
         }
+        if (p == "text-align-last") {
+            using L = ComputedStyle::LastLine;
+            if (kw == "auto" || kw == "initial") s.last_line = L::Auto;
+            else if (kw == "start") s.last_line = L::Start;
+            else if (kw == "end") s.last_line = L::End;
+            else if (kw == "left") s.last_line = L::Left;
+            else if (kw == "right") s.last_line = L::Right;
+            else if (kw == "center") s.last_line = L::Center;
+            else if (kw == "justify") s.last_line = L::Justify;
+            return;
+        }
+        if (p == "hyphens" || p == "-webkit-hyphens") {
+            if (kw == "none") s.hyphens_none = true;
+            else if (kw == "manual" || kw == "auto" || kw == "initial") s.hyphens_none = false;
+            return;
+        }
+        if (p == "empty-cells") {
+            if (kw == "show" || kw == "hide" || kw == "initial") s.hides_empty_cells = kw == "hide";
+            return;
+        }
+        if (p == "accent-color") {
+            if (kw == "auto" || kw == "initial") {
+                s.accent_set = false;
+                return;
+            }
+            Color c2;
+            if (parseColor(v, s.color, c2)) s.accent_set = true, s.accent = c2;
+            return;
+        }
         if (p == "caption-side") {
             if (kw == "top" || kw == "bottom") s.caption_bottom = kw == "bottom";
             return;
@@ -7067,6 +7198,11 @@ private:
         s.list_inside = parent.list_inside;
         s.list_image = parent.list_image;
         s.unselectable = parent.unselectable;
+        s.last_line = parent.last_line;
+        s.hyphens_none = parent.hyphens_none;
+        s.hides_empty_cells = parent.hides_empty_cells;
+        s.accent_set = parent.accent_set;
+        s.accent = parent.accent;
         s.text_indent = parent.text_indent;
         s.letter_spacing = parent.letter_spacing;
         s.tab_size = parent.tab_size;

@@ -919,7 +919,10 @@ Raster renderBoxPaint(const BoxPaint& box, float area_w, float area_h, uint32_t 
         case BoxPaint::Part::SelectArrow:
         case BoxPaint::Part::Slider: {
             // Chromium's light theme: #767676 outlines, #0075ff when on.
-            const Color grey{0x76, 0x76, 0x76, 255}, blue{0x00, 0x75, 0xff, 255}, white{255, 255, 255, 255};
+            const Color grey{0x76, 0x76, 0x76, 255}, white{255, 255, 255, 255}, blue = box.accent;   // (or the page's accent-color)
+            // The tick on it: dark if white couldn't be made out (as Chromium has it).
+            const auto light = [](uint8_t c) { const double v = c / 255.0; return v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4); };
+            const Color tick = 1.05 / (0.2126 * light(blue.r) + 0.7152 * light(blue.g) + 0.0722 * light(blue.b) + 0.05) < 3 ? Color{0, 0, 0, 255} : white;
             const float x0 = box.ox, y0 = box.oy, w = box.w, h = box.h;
             const auto fillShape = [&](const Contours& c, Color col, bool even_odd = false) {
                 Paint p;
@@ -958,11 +961,11 @@ Raster renderBoxPaint(const BoxPaint& box, float area_w, float area_h, uint32_t 
                 const float r[4][2] = {{2, 2}, {2, 2}, {2, 2}, {2, 2}};
                 if (box.mixed) {
                     fillShape(roundedRect(x0, y0, w, h, r), blue);
-                    strokeLine({{x0 + w * 0.25f, y0 + h * 0.5f}, {x0 + w * 0.75f, y0 + h * 0.5f}}, std::max(1.5f, w * 0.15f), white);
+                    strokeLine({{x0 + w * 0.25f, y0 + h * 0.5f}, {x0 + w * 0.75f, y0 + h * 0.5f}}, std::max(1.5f, w * 0.15f), tick);
                 } else if (box.checked) {
                     fillShape(roundedRect(x0, y0, w, h, r), blue);
                     strokeLine({{x0 + w * 0.24f, y0 + h * 0.52f}, {x0 + w * 0.42f, y0 + h * 0.70f}, {x0 + w * 0.77f, y0 + h * 0.31f}},
-                               std::max(1.5f, w * 0.15f), white);
+                               std::max(1.5f, w * 0.15f), tick);
                 } else {
                     Contours ring = roundedRect(x0, y0, w, h, r);
                     const float ri[4][2] = {{1, 1}, {1, 1}, {1, 1}, {1, 1}};

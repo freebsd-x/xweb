@@ -2688,6 +2688,10 @@ public:
         static const char* kWhiteSpace[] = {"normal", "pre", "nowrap", "pre-wrap", "pre-line"};
         if (want("white-space")) out["white-space"] = kWhiteSpace[static_cast<size_t>(s->white_space)];
         static const char* kTextAlign[] = {"start", "right", "center"};
+        static const char* kLastLine[] = {"auto", "start", "end", "left", "right", "center", "justify"};
+        if (want("text-align-last")) out["text-align-last"] = kLastLine[static_cast<size_t>(s->last_line)];
+        if (want("hyphens")) out["hyphens"] = s->hyphens_none ? "none" : "manual";
+        if (want("empty-cells")) out["empty-cells"] = s->hides_empty_cells ? "hide" : "show";
         if (want("user-select")) out["user-select"] = s->unselectable ? "none" : "auto";
         if (want("text-align")) out["text-align"] = s->justify ? "justify" : kTextAlign[static_cast<size_t>(s->text_align)];
         static const char* kTransform[] = {"none", "uppercase", "lowercase", "capitalize"};
@@ -5321,6 +5325,7 @@ private:
     static std::string boxKey(const web::BoxPaint& b) {
         std::string k = keyNum(static_cast<int>(b.part)) + (b.mixed ? "m" : b.checked ? "x" : "o");
         if (b.part == web::BoxPaint::Part::Slider) k += (b.off ? "-" : "+") + keyNum(b.at);
+        if (b.part >= web::BoxPaint::Part::Checkbox && b.part <= web::BoxPaint::Part::Slider) k += colorKey(b.accent);
         for (const auto& g : b.gradients)
             if (g) k += "[" + gradientKey(*g) + "]";
         for (const auto& g : b.masks) k += "m[" + (g ? gradientKey(*g) : std::string()) + "]";
