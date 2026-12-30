@@ -4741,6 +4741,27 @@ TEST(Script, ABoxHalfOn) {
     EXPECT_EQ(p.console, "log:false false true true false false true\n") << p.console;
 }
 
+// :user-invalid: nothing said of a field till it's been changed, or its form sent; nor after a reset.
+TEST(Script, FieldsWrongOnlyOnceTheyreCome) {
+    Page p(R"HTML(<body><form id=f><input id=a required><input id=b value=x required><button id=go></button></form><script>
+        const say = () => console.log(['a', 'b'].map((i) => { const e = document.getElementById(i); return [e.matches(':invalid'), e.matches(':user-invalid'), e.matches(':user-valid')].map(Number).join(''); }).join(' '));
+        say();
+        document.getElementById('b').addEventListener('change', say);
+        </script>)HTML");
+    EXPECT_EQ(p.console, "log:100 000\n");
+    p.console.clear();
+    p.script->change(const_cast<Node*>(p.byId("b")));
+    EXPECT_EQ(p.console, "log:100 001\n");
+    p.console.clear();
+    EXPECT_FALSE(p.script->submit(const_cast<Node*>(p.byId("f")), const_cast<Node*>(p.byId("go"))));
+    const auto is = [&](const char* id, const char* what) { return controlState(what, p.byId(id), nullptr).value_or(false); };
+    EXPECT_TRUE(is("a", "user-invalid"));
+    EXPECT_TRUE(is("b", "user-valid"));
+    p.script->reset(const_cast<Node*>(p.byId("f")));
+    EXPECT_FALSE(is("a", "user-invalid"));
+    EXPECT_TRUE(is("a", "invalid"));
+}
+
 TEST(Script, ElementsWithIdsAreGlobals) {
     Page p(R"JS(<body><div id=box>1</div><form name=login></form><div id=name>n</div><div id=Array></div><script>
         const o = [box.textContent, window.box === box, login.tagName, typeof nothing, 'box' in window, 'nothing' in window, typeof Array, typeof name];

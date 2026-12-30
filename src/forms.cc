@@ -96,6 +96,8 @@ bool isListed(const Node* n) {
     return n->isHtml("input") || n->isHtml("select") || n->isHtml("textarea") || n->isHtml("button");
 }
 
+}  // namespace
+
 std::vector<const Node*> controlsOf(const Node* form) {
     std::vector<const Node*> out;
     eachElement(topOf(form), [&](const Node* n) {
@@ -104,8 +106,6 @@ std::vector<const Node*> controlsOf(const Node* form) {
     });
     return out;
 }
-
-}  // namespace
 
 bool isSubmitButton(ControlKind k) { return k == ControlKind::Submit || k == ControlKind::Image; }
 
@@ -292,9 +292,11 @@ static bool controlInvalid(const Node* el, ControlKind k, const std::string& typ
 }
 
 std::optional<bool> controlState(std::string_view n, const Node* el, const FormState* forms) {
-    static constexpr std::string_view kNames[] = {"required", "optional", "valid", "invalid", "in-range", "out-of-range", "read-only", "read-write", "disabled", "enabled", "indeterminate", "default"};
+    static constexpr std::string_view kNames[] = {"required", "optional", "valid", "invalid", "in-range", "out-of-range", "read-only", "read-write", "disabled", "enabled", "indeterminate", "default", "user-valid", "user-invalid"};
     if (std::ranges::find(kNames, n) == std::end(kNames)) return std::nullopt;
     const ControlKind k = controlKind(el);
+    if (n.starts_with("user-"))   // (nothing said of a field not come to yet)
+        return el->answered && k != ControlKind::None && controlState(n.substr(5), el, forms).value_or(false);
     if (n == "disabled" || n == "enabled") {
         const bool off = el->attr("disabled") || (k != ControlKind::None && isDisabled(el));
         return n == "disabled" ? off : !off && (k != ControlKind::None || el->isHtml("fieldset") || el->isHtml("option") || el->isHtml("optgroup"));
@@ -708,6 +710,7 @@ void FormState::reset(const Node* form) {
     for (const Node* c : controlsOf(form)) {
         states_.erase(c);
         selections_.erase(c);
+        const_cast<Node*>(c)->answered = false;
     }
     if (focused && formOwner(focused) == form) anchor = caret = value(focused).size();
 }

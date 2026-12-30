@@ -3282,6 +3282,8 @@ bool PageScript::Impl::mayGo(Node* form, Node* submitter) {
         const Node* was;
         ~Asking() { now = was; }
     } asking{asking_submit, std::exchange(asking_submit, form)};
+    for (const Node* c : controlsOf(form))
+        if (!c->answered) const_cast<Node*>(c)->answered = dirty = true;
     if (!form->attr("novalidate") && !(submitter && submitter->attr("formnovalidate"))) {
         std::string why;
         if (Node* field = refusedField(form, why)) {
@@ -3431,7 +3433,10 @@ void PageScript::input(Node* control) { impl_->fire(control, u"input", true, fal
 void PageScript::selectionMoved() {
     if (const FormState* f = impl_->host.forms; f && f->focused) impl_->selectionMoved(f->focused);
 }
-void PageScript::change(Node* control) { impl_->fire(control, u"change", true, false); }
+void PageScript::change(Node* control) {
+    if (!control->answered) control->answered = impl_->dirty = true;
+    impl_->fire(control, u"change", true, false);
+}
 void PageScript::typed(Node* field, const std::string& was, const std::string& type, const std::string& data) {
     Impl& s = *impl_;
     if (s.typing.field != field) s.typing = {field, was};
@@ -3446,7 +3451,7 @@ void PageScript::committed(Node* field) {
     if (!field || s.typing.field != field) return;
     const std::string was = std::move(s.typing.was);
     s.typing = {};
-    if (s.host.forms && s.connected(field) && s.host.forms->value(field) != was) s.fire(field, u"change", true, false);
+    if (s.host.forms && s.connected(field) && s.host.forms->value(field) != was) change(field);
 }
 
 namespace {

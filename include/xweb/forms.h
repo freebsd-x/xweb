@@ -51,6 +51,8 @@ class FormState;
 [[nodiscard]] bool isFormNumber(std::string_view text);
 // The form it belongs to: its form="" attribute's, or the nearest <form> around it.
 [[nodiscard]] const Node* formOwner(const Node* control);
+// A form's fields and buttons, as the page has them in order.
+[[nodiscard]] std::vector<const Node*> controlsOf(const Node* form);
 [[nodiscard]] bool isSubmitButton(ControlKind k);
 // A <select>'s options, optgroups looked into, in order.
 [[nodiscard]] std::vector<const Node*> optionsOf(const Node* select);
