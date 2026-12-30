@@ -223,6 +223,39 @@ TEST(Script, TheKeyboardGoesWhereAPageAsks) {
     Page::more = nullptr;
 }
 
+TEST(Script, ADialogsOwnButtonsCloseIt) {
+    static int sent;
+    sent = 0;
+    Page::more = [](PageScript::Host& host) { host.submit = [](const Node*, const Node*) { ++sent; }; };
+    Page p(R"HTML(<!DOCTYPE html><body><dialog id=d><form id=f method=dialog><button id=ok value=yes>ok</button><button id=no>no</button>
+        <button id=on formmethod=get>on</button></form></dialog><form id=g method=dialog></form>
+        <b id=t onclick="d.showModal()">1</b><b id=u onclick="f.requestSubmit(ok)">2</b><b id=w onclick="f.submit()">3</b><script>
+        d.addEventListener('close', () => console.log('closed', d.open, d.returnValue));
+        let stop = true;
+        f.addEventListener('submit', (e) => { if (stop) e.preventDefault(); stop = false; });</script>)HTML");
+    const auto open = [&] { return p.byId("d")->attr("open") != nullptr; };
+    p.script->click(p.byId("t"), 1, 1);
+    EXPECT_FALSE(p.script->submit(p.byId("f"), p.byId("ok")));   // (its page is against it)
+    EXPECT_TRUE(open());
+    EXPECT_FALSE(p.script->submit(p.byId("f"), p.byId("ok")));
+    EXPECT_FALSE(open());
+    p.script->click(p.byId("t"), 1, 1);
+    EXPECT_FALSE(p.script->submit(p.byId("f"), p.byId("no")));   // (no value of its own: the answer stays)
+    EXPECT_FALSE(open());
+    p.script->click(p.byId("t"), 1, 1);
+    p.script->click(p.byId("u"), 1, 1);
+    EXPECT_FALSE(open());
+    p.script->click(p.byId("t"), 1, 1);
+    p.script->click(p.byId("w"), 1, 1);
+    EXPECT_FALSE(open());
+    EXPECT_EQ(sent, 0);
+    EXPECT_FALSE(p.script->submit(p.byId("g"), nullptr));        // (in no dialog: nothing)
+    EXPECT_TRUE(p.script->submit(p.byId("f"), p.byId("on")));    // (this button really sends it)
+    for (int i = 0; i < 3; ++i) p.script->tick();
+    EXPECT_EQ(p.console, "log:closed false yes\nlog:closed false yes\nlog:closed false yes\nlog:closed false yes\n");
+    Page::more = nullptr;
+}
+
 TEST(Script, AScrolledBoxTellsOnceItRests) {
     Page p(R"HTML(<!DOCTYPE html><body onscrollend="console.log('body', 'onscrollend' in window)"><div id=scrolls style="overflow:auto"></div><script>
         const b = document.getElementById('scrolls'); let n = 0, m = 0;

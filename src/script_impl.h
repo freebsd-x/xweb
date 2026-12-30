@@ -1747,6 +1747,7 @@ struct PageScript::Impl {
     } presses;
     // The first field a form's own rules don't let be sent (a "required" one that's empty), and
     // what to say of it. None if all's well, or if its page says that itself.
+    bool closesDialog(Node* form, Node* submitter);   // (method=dialog: it goes nowhere, its dialog closes)
     bool mayGo(Node* form, Node* submitter);   // (its fields right, and its page not against it)
     void tellEntries(Node* form, Node* submitter);
     // Being asked about just now: one that's sent again from there isn't (it would go on for ever).

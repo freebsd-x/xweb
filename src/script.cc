@@ -1243,6 +1243,7 @@ void PageScript::Impl::installElement() {
     method(p, u"submit", 0, [self](Runtime&, const Value& t, Args) {
         Node* f = self->thisElement(t);
         if (self->asking_entries == f) return Value::undefined();
+        if (self->closesDialog(f, nullptr)) return Value::undefined();
         self->tellEntries(f, nullptr);
         if (self->host.submit) self->host.submit(f, nullptr);
         return Value::undefined();
@@ -3279,7 +3280,25 @@ bool PageScript::Impl::mayGo(Node* form, Node* submitter) {
         if (refused_) return false;
     }
     if (!fire(form, u"submit", true, true, [&](Object* e) { rt.put(e, u"submitter", wrap(submitter), js::kEnumerable | js::kConfigurable); })) return false;
+    if (closesDialog(form, submitter)) return false;
     tellEntries(form, submitter);
+    return true;
+}
+
+// A dialog's own OK and Cancel: the dialog closes, with the button's value as its answer.
+bool PageScript::Impl::closesDialog(Node* form, Node* submitter) {
+    const std::string* how = submitter ? submitter->attr("formmethod") : nullptr;
+    if (!how) how = form->attr("method");
+    if (!how || lower(*how) != "dialog") return false;
+    Node* dialog = form->parent;
+    while (dialog && !dialog->isHtml("dialog")) dialog = dialog->parent;
+    if (!dialog || !dialog->attr("open")) return true;
+    try {
+        const std::string* answer = submitter ? submitter->attr("value") : nullptr;
+        const Value arg[1] = {answer ? str(*answer) : Value::undefined()};
+        rt.call(rt.get(Value::object(interface_protos["HTMLDialogElement"]), u"close"), wrap(dialog), std::span<const Value>(arg, 1));
+    } catch (const js::Thrown&) {
+    }
     return true;
 }
 
