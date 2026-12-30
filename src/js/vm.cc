@@ -35,6 +35,12 @@
 #include "jit.h"
 #include "vm_ops.h"
 
+#if __has_feature(address_sanitizer)
+// Machine code takes a vector's next place by itself (directLayout), and AddressSanitizer
+// doesn't hear of it: what's there isn't past the end. (All its other checks stay on.)
+extern "C" const char* __asan_default_options() { return "detect_container_overflow=0"; }
+#endif
+
 namespace fbx::xweb::js {
 
 namespace {

@@ -1164,7 +1164,7 @@ TEST(Paint, GradientPixels) {
         g.from = from;
         g.center_x.percent = cx;
         g.center_y.percent = 50;
-        g.stops[2].color.a = static_cast<uint8_t>(from + 100);
+        g.stops[2].color.a = static_cast<uint8_t>(static_cast<int>(from) + 100);
         const Raster r = renderGradient(g, static_cast<float>(w), static_cast<float>(h), w, h);
         GradientPaint p;
         p.kind = GradientPaint::Kind::Conic;
