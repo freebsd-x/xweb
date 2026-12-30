@@ -3547,6 +3547,22 @@ TEST(Inline, HyphensNone) {
     EXPECT_EQ((Lines{{"hy-", LineJoin::None}, {"phen", LineJoin::Hyphen}}), linesOf("<div style='width:25px;hyphens:none'><p style='hyphens:manual'>hy&shy;phen</div>"));
 }
 
+// word-spacing: so much more at each space, inherited, and counted as a line fills.
+TEST(Inline, WordSpacing) {
+    const auto xs = [](const char* html) {
+        std::vector<float> out;
+        const auto r = layout(html);
+        for (const PaintOp& op : r.page.ops)
+            if (op.kind == PaintKind::Text && op.text != " ") out.push_back(op.x);
+        return out;
+    };
+    using X = std::vector<float>;
+    EXPECT_EQ((X{0, 20, 40}), xs("<div style='word-spacing:10px'>a b  c</div>"));
+    EXPECT_EQ((X{0, 20, 0}), xs("<div style='width:30px;word-spacing:10px'>a b c</div>"));
+    EXPECT_EQ((X{0, 20}), xs("<pre style='word-spacing:10px'>a b</pre>"));
+    EXPECT_EQ((X{0, 7}), xs("<div style='word-spacing:-3px'>a b</div>"));
+}
+
 // overflow-wrap: a word too long for a line of its own is broken anywhere, if it says so.
 TEST(Inline, WordsTooLongForALine) {
     const Lines whole{{"aa", LineJoin::None}, {"bbbbbbbbbbbbbb", LineJoin::Space}, {"c", LineJoin::Space}};

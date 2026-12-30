@@ -2723,6 +2723,7 @@ public:
         static const char* kLastLine[] = {"auto", "start", "end", "left", "right", "center", "justify"};
         if (want("text-align-last")) out["text-align-last"] = kLastLine[static_cast<size_t>(s->last_line)];
         if (want("hyphens")) out["hyphens"] = s->hyphens_none ? "none" : "manual";
+        if (want("word-spacing")) out["word-spacing"] = px(s->word_spacing);
         static const char* kOverflowWrap[] = {"normal", "break-word", "anywhere"};
         for (const char* name : {"overflow-wrap", "word-wrap"})
             if (want(name)) out[name] = kOverflowWrap[static_cast<size_t>(s->overflow_wrap)];

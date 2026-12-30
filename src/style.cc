@@ -5608,6 +5608,7 @@ private:
         else if (p == "text-indent") to.text_indent = from.text_indent;
         else if (p == "text-wrap" || p == "text-wrap-style") to.balance = from.balance;
         else if (p == "letter-spacing") to.letter_spacing = from.letter_spacing;
+        else if (p == "word-spacing") to.word_spacing = from.word_spacing;
         else if (p == "tab-size" || p == "-moz-tab-size") to.tab_size = from.tab_size, to.tab_px = from.tab_px;
         else if (p == "caption-side") to.caption_bottom = from.caption_bottom;
         else if (p == "user-select" || p == "-webkit-user-select") to.unselectable = from.unselectable;
@@ -7058,6 +7059,13 @@ private:
             s.balance = balance;
             return;
         }
+        if (p == "word-spacing") {
+            if (kw == "normal" || kw == "initial") { s.word_spacing = 0; return; }
+            Length l;
+            size_t k = i;
+            if (lengthAt(v, k, lengthContext(s), l, false)) s.word_spacing = std::clamp(l.resolve(s.font_size / 4), -1000.0f, 1000.0f);
+            return;
+        }
         if (p == "letter-spacing") {
             if (kw == "normal") { s.letter_spacing = 0; return; }
             Length l;
@@ -7260,6 +7268,7 @@ private:
         s.accent = parent.accent;
         s.text_indent = parent.text_indent;
         s.letter_spacing = parent.letter_spacing;
+        s.word_spacing = parent.word_spacing;
         s.tab_size = parent.tab_size;
         s.tab_px = parent.tab_px;
         s.caption_bottom = parent.caption_bottom;

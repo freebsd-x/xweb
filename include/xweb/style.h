@@ -387,6 +387,7 @@ struct ComputedStyle {
     Color accent{0x00, 0x75, 0xff, 255};
     Length text_indent;
     float letter_spacing = 0;
+    float word_spacing = 0;      // px more for each space
     float tab_size = 8;          // of spaces (inherited), or px if tab_px
     bool tab_px = false;
     bool caption_bottom = false;   // caption-side (inherited)

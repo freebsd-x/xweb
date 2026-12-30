@@ -646,6 +646,7 @@ private:
         s.overflow_wrap = parent.overflow_wrap;
         s.break_word = parent.break_word;
         s.letter_spacing = parent.letter_spacing;
+        s.word_spacing = parent.word_spacing;
         s.tab_size = parent.tab_size;
         s.tab_px = parent.tab_px;
         s.caption_bottom = parent.caption_bottom;
@@ -4476,7 +4477,7 @@ private:
             c.background = space_background_;
             c.link = space_link_;
             c.deco = space_deco_;
-            c.width = l_.text_.width(" ", fontOf(*space_style_));
+            c.width = l_.text_.width(" ", fontOf(*space_style_)) + space_style_->word_spacing;
             line_space_ = c;
             has_line_space_ = true;
         }
@@ -4591,7 +4592,7 @@ private:
             } else if (!c.text.empty()) {
                 // Next to text in the same style: extend it, so it's drawn as one run.
                 // (Of one text node, a space being no one's: a text range's boxes are its node's.)
-                if (!line_.empty() && !line_.back().atomic && line_.back().style == c.style &&
+                if (!line_.empty() && !line_.back().atomic && line_.back().style == c.style && c.style->word_spacing == 0 &&
                     line_.back().background == c.background && line_.back().link == c.link && line_.back().deco == c.deco &&
                     (!c.source || !line_.back().source || c.source == line_.back().source) &&
                     std::abs(line_.back().x + line_.back().w - x_) < 0.01f) {
@@ -4789,7 +4790,7 @@ private:
                     Chunk sp;
                     sp.kind = Chunk::Word;
                     sp.text = c == '\t' ? std::string("    ") : std::string(" ");
-                    sp.width = l_.text_.width(" ", fontOf(*it.style));
+                    sp.width = l_.text_.width(" ", fontOf(*it.style)) + (c == '\t' ? 0 : it.style->word_spacing);
                     if (c == '\t') {
                         // To the next stop, so many spaces or px apart (its own: a <pre>'s
                         // <code> may say), from the block's edge; the one after if that's
