@@ -216,6 +216,64 @@ struct Unsupported {
     const char* why;
 };
 
+// The numbers of a function's nodes while it's compiled, in one flat table, its room kept for
+// the next function. (A page's start compiles thousands, each once: a block of memory for each
+// of their nodes, made and let go, was a good part of compiling them.)
+class NodeNumbers {
+public:
+    NodeNumbers() {
+        slots_.swap(spare());
+        if (slots_.size() < kLeast) slots_.resize(kLeast);
+        std::fill_n(slots_.begin(), kLeast, Slot{});
+    }
+    ~NodeNumbers() {
+        if (slots_.size() <= kKept) slots_.swap(spare());
+    }
+    NodeNumbers(const NodeNumbers&) = delete;
+    NodeNumbers& operator=(const NodeNumbers&) = delete;
+    // n's number: the one it has, or `number` from now on.
+    uint32_t of(const Node* n, uint32_t number) {
+        if (count_ * 2 >= room_) grow();
+        Slot& s = slots_[at(n)];
+        if (!s.node) {
+            s = {n, number};
+            ++count_;
+        }
+        return s.number;
+    }
+
+private:
+    struct Slot {
+        const Node* node = nullptr;
+        uint32_t number = 0;
+    };
+    static constexpr size_t kLeast = 64, kKept = 16384;   // (powers of two)
+    static std::vector<Slot>& spare() {
+        static thread_local std::vector<Slot> room;
+        return room;
+    }
+    // Where it is, or is to go.
+    size_t at(const Node* n) const {
+        const uint64_t h = (reinterpret_cast<uintptr_t>(n) >> 3) * 0x9E3779B97F4A7C15ull;
+        size_t i = static_cast<size_t>(h >> 32) & (room_ - 1);
+        while (slots_[i].node && slots_[i].node != n) i = (i + 1) & (room_ - 1);
+        return i;
+    }
+    void grow() {
+        std::vector<Slot> had;
+        had.reserve(count_);
+        for (size_t i = 0; i < room_; ++i)
+            if (slots_[i].node) had.push_back(slots_[i]);
+        const size_t room = room_ * 2;
+        if (slots_.size() < room) slots_.resize(room);
+        room_ = room;
+        std::fill_n(slots_.begin(), room_, Slot{});
+        for (const Slot& s : had) slots_[at(s.node)] = s;
+    }
+    std::vector<Slot> slots_;
+    size_t room_ = kLeast, count_ = 0;   // (only the first room_ are in use)
+};
+
 class Compiler {
 public:
     explicit Compiler(FunctionInfo* info) : info_(info), code_(std::make_shared<VmCode>()) {}
@@ -614,7 +672,7 @@ private:
     uint32_t here() const { return static_cast<uint32_t>(code_->ops.size()); }
     NodeRef node(Node* n) {
         const auto i = static_cast<uint32_t>(code_->nodes.size());
-        if (const auto [it, fresh] = node_index_.try_emplace(n, i); !fresh) return {it->second};
+        if (const uint32_t has = node_index_.of(n, i); has != i) return {has};
         code_->nodes.push_back(n);
         node_uses_.push_back(0);
         return {i};
@@ -2342,7 +2400,7 @@ private:
     std::vector<Scope> scopes_;
     uint32_t next_ = 0, max_ = 0, floor_ = 0;
     int depth_ = 0;
-    std::unordered_map<Node*, uint32_t> node_index_;
+    NodeNumbers node_index_;
     std::unordered_map<Node*, bool> assigns_;
     std::vector<Label*> labels_owned_;
     std::vector<std::unique_ptr<Label>> owned_;
