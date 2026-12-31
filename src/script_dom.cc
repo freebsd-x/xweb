@@ -142,6 +142,11 @@ void PageScript::Impl::listTrees() {
     for (auto& [n, ok] : sheet_events) keep(n);
     for (auto& [n, text] : made_writes) keep(n);
     for (auto& [ctor, n] : upgrade_candidates) keep(n);
+    // Those something may be said of yet: the pointer, the keyboard, what's selected.
+    for (const Node* n : {pointer.locked, pointer.wanted, pointer.captured, pointer.left, typing.field, write_tail, current_script}) keep(n);
+    keep(write_tail_for);
+    if (host.forms) keep(host.forms->focused), keep(host.forms->hovered), keep(host.forms->pressed);
+    if (told_page_selection) keep(told_page_selection->anchor), keep(told_page_selection->focus);
     t.objects.reserve(wrappers.size() + style_wrappers.size() + classlist_wrappers.size() + attrmaps.size());
     for (auto& [n, w] : wrappers) {
         const Node* const top = treeTop(n);
@@ -176,6 +181,9 @@ void PageScript::Impl::treeTies(std::vector<Value>& more) {
 
 void PageScript::Impl::treeSweep() {
     if (!trees) return;
+    for (auto& [n, w] : wrappers)
+        if (!w->marked)
+            if (Node* top = const_cast<Node*>(treeTop(n)); top != doc.root() && !taken_out.contains(top)) left_over.try_emplace(top, false);
     for (auto* map : {&wrappers, &style_wrappers, &classlist_wrappers})
         std::erase_if(*map, [](const auto& e) { return !e.second->marked; });
     std::erase_if(attrmaps, [](const auto& e) { return e.second.map && !e.second.map->marked; });
@@ -187,7 +195,62 @@ void PageScript::Impl::treeSweep() {
         return e.second.empty();
     });
     std::erase_if(observers, [](const auto& o) { return !o->object->marked; });
+    letGoTrees();
     trees.reset();
+}
+
+// What's in the trees out of the page that nothing refers to: text, attributes, the lists of
+// what's in what. A page that goes on for hours putting new messages in the old ones' place kept
+// every one there ever was.
+void PageScript::Impl::letGoTrees() {
+    // (While it loads, the parser and document.write may still be in one. And with more style
+    // objects than are listed, one may name an element unseen.)
+    if (ready_state != "complete" || style_wrappers.size() >= 200000 || classlist_wrappers.size() >= 200000) return;
+    // What has a life of its own, or is known by more than its element.
+    static const std::unordered_set<std::string_view> kStay{"script", "style", "link", "canvas", "audio", "video", "iframe", "frame", "object", "embed", "base"};
+    std::unordered_set<const Node*> gone;
+    std::vector<Node*> tree;
+    for (auto it = left_over.begin(); it != left_over.end();) {
+        Node* const top = it->first;
+        if (treeTop(top) != top || top == doc.root()) {   // (put somewhere again)
+            it = left_over.erase(it);
+            continue;
+        }
+        if (trees->kept.contains(top)) {
+            it->second = false;
+            ++it;
+            continue;
+        }
+        if (!std::exchange(it->second, true)) {
+            ++it;
+            continue;
+        }
+        it = left_over.erase(it);
+        tree.assign(1, top);
+        bool stays = false;
+        for (size_t i = 0; i < tree.size() && !stays; ++i) {
+            Node* const n = tree[i];
+            stays = n->isElement() && kStay.contains(n->name);
+            tree.insert(tree.end(), n->children.begin(), n->children.end());
+            if (n->shadow_root) tree.push_back(n->shadow_root);
+            if (n->template_content) tree.push_back(n->template_content);
+        }
+        if (stays) continue;
+        for (Node* n : tree) {
+            registrations.erase(n);
+            slot_last.erase(n);
+            told_selections.erase(n);
+            image_fired.erase(n);
+            if (host.forms) host.forms->forget(n);
+            n->letGo();
+            gone.insert(n);
+        }
+    }
+    if (gone.empty()) return;
+    std::erase_if(adopters, [&](const auto& a) { return gone.contains(a.first); });
+    ids_found.clear();
+    imgs_by_source.clear();
+    imgs_by_source_changes = ~uint64_t{0};
 }
 
 Object* PageScript::Impl::protoFor(const Node* n) {
@@ -378,6 +441,7 @@ void PageScript::Impl::afterInsert(Node* parent, Node* child, Node* prev, Node* 
 
 void PageScript::Impl::afterRemove(Node* parent, Node* child, Node* prev, Node* next, bool was_connected) {
     if (parent->isHtml("style")) newSheet(parent);
+    taken_out.insert(child);
     queueMutation(u"childList", parent, {}, {child}, prev, next, nullptr, nullptr);
     if (parent->shadow_root) noteSlots(parent->shadow_root);
     if (Node* r = parent->shadow_host ? parent : const_cast<Node*>(parent->containingShadowRoot())) noteSlots(r);

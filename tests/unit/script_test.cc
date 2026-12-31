@@ -1596,6 +1596,44 @@ TEST(Script, RemovedElementsLetGo) {
         EXPECT_NE(p.console.find(want), std::string::npos) << want << p.console;
 }
 
+// ... and what the elements themselves hold, once the page has been styled without them.
+TEST(Script, RemovedElementsAreEmptied) {
+    Page p(R"HTML(<body><div id=a class=x title=t>text <b id=ab>bold</b></div><div id=b><i id=bi>kept by a script</i></div><div id=c>moved</div>
+        <div id=d><style>.z{}</style>d</div><div id=e><input id=ei value=v></div><div id=f>unstyled yet</div><div id=stays>s</div>
+        <button id=go>1</button><button id=more>2</button><script>
+        let held, list;
+        go.onclick = () => {
+            held = document.getElementById('bi');
+            for (const id of ['a', 'b', 'd', 'e']) document.getElementById(id).remove();
+            const c = document.getElementById('c'); c.remove(); document.body.append(c);
+            stays.innerHTML = '<p>new</p>';
+        };
+        more.onclick = () => { f.remove(); for (let i = 0; i < 150000; i++) list = {i}; };
+        </script>)HTML");
+    std::map<std::string, Node*> n;
+    for (const char* id : {"a", "ab", "b", "bi", "c", "d", "e", "ei", "f", "stays"}) n[id] = p.byId(id);
+    Node* const text = n["a"]->children[0];
+    Node* const old = n["stays"]->children[0];
+    (void)p.script->click(p.byId("go"), 1, 1);
+    std::vector<const Node*> styles, others;
+    (void)p.script->takeChanges(styles, others);
+    for (int twice = 0; twice < 2; ++twice) {
+        EXPECT_EQ(2u, n["a"]->children.size());
+        (void)p.script->click(p.byId("more"), 1, 1);
+        for (int i = 0; i < 40 && p.script->busy(); ++i) p.script->tick();
+        ASSERT_TRUE(p.script->rest(60'000));
+        while (const auto wait = p.script->rest(60'000)) std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int>(*wait) + 10));
+    }
+    EXPECT_TRUE(n["a"]->children.empty() && n["a"]->attrs.empty() && n["ab"]->attrs.empty() && !n["ab"]->parent && text->data.empty());
+    EXPECT_TRUE(n["ei"]->attrs.empty() && old->data.empty());
+    EXPECT_EQ(1u, n["b"]->children.size());               // (a script has something in it)
+    EXPECT_EQ("kept by a script", n["bi"]->textContent());
+    EXPECT_EQ("moved", n["c"]->textContent());
+    EXPECT_FALSE(n["d"]->children.empty());               // (a sheet's)
+    EXPECT_EQ("unstyled yet", n["f"]->textContent());    // (taken out since)
+    EXPECT_EQ("new", n["stays"]->textContent());
+}
+
 // A canvas is a few objects and a lot of pixels: those count for when to look what's left over.
 TEST(Script, RemovedCanvasesPixelsLetGo) {
     Page p(R"(<body><button id=go>go</button><script>

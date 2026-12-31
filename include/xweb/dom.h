@@ -98,6 +98,11 @@ public:
     void insertBefore(Node* child, Node* before);   // before == nullptr appends
     void remove(Node* child);
 
+    // One taken out of the page that nothing can come to again: all it held let go of. (It stays
+    // itself, bare: what may still name it, a layout or a style not made again yet, finds an
+    // element with nothing in it, as if a script had emptied it.)
+    void letGo() noexcept;
+
     // All descendant text, in order. Doesn't recurse, so depth can't overflow it.
     [[nodiscard]] std::string textContent() const;
 

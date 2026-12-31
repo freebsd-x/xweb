@@ -451,13 +451,20 @@ struct PageScript::Impl {
     // What scripts have of elements out of the page (their objects, with the listeners and
     // whatever else was put on them) goes once nothing refers to any of their tree: it was
     // all kept till the page went, and a page that puts new elements in the old ones' place
-    // over and over grew for as long as it was open. The elements themselves stay.
+    // over and over grew for as long as it was open. So does what the elements hold: letGoTrees.
     struct Trees {
         bool listed = false;
         std::vector<std::pair<const Node*, Object*>> objects;    // by their tree's top; those of kept ones are taken out
         std::unordered_set<const Node*> kept;
     };
     std::optional<Trees> trees;    // for the collection going on
+    // The tops of trees taken out of the page: `taken_out` till the page has been styled without
+    // them (takeChanges: it looks at what they were), then `left_over`, with whether a collection
+    // has seen them there. (Those never in it come with their objects' going.) One that's there
+    // at a second collection, nothing referring to it at either, is emptied.
+    std::unordered_set<Node*> taken_out;
+    std::unordered_map<Node*, bool> left_over;
+    void letGoTrees();
     // The top of the tree it's in: a shadow root's goes on to its host's, a template's contents' to the template's.
     static const Node* treeTop(const Node* n) {
         while (const Node* up = n->parent ? n->parent : n->shadow_host ? n->shadow_host : n->template_host) n = up;

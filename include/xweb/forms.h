@@ -128,6 +128,8 @@ public:
     // page's being opened again (formSnapshot).
     void touch(const Node* control) { states_[control].touched = true; }
     [[nodiscard]] bool touched(const Node* control) const;
+    // Nothing of it's needed again (its element has gone).
+    void forget(const Node* control) { states_.erase(control), selections_.erase(control), slid.erase(control), refused.erase(control); }
     // The page has scripts, which may change fields too. Without, whoever's at it did.
     bool scripted = false;
 

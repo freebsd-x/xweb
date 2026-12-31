@@ -26,6 +26,14 @@ void Node::remove(Node* child) {
     child->parent = nullptr;
 }
 
+void Node::letGo() noexcept {
+    std::vector<Attribute>().swap(attrs);
+    std::vector<Node*>().swap(children);
+    std::string().swap(data);
+    rare_.reset();
+    parent = template_content = shadow_root = shadow_host = template_host = nullptr;
+}
+
 std::string Node::textContent() const {
     std::string out;
     std::vector<const Node*> todo(children.rbegin(), children.rend());

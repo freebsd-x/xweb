@@ -4110,6 +4110,7 @@ const std::vector<const Node*>* PageScript::onlyChangedIn() const {
 
 bool PageScript::takeChanges(std::vector<const Node*>& style_attributes, std::vector<const Node*>& attributes, bool* sheets) {
     Impl& s = *impl_;
+    for (Node* n : std::exchange(s.taken_out, {})) s.left_over.try_emplace(n, false);
     const bool other = std::exchange(s.dirty.other, false);
     const bool sheets_changed = std::exchange(s.dirty.sheets, false);
     if (sheets) *sheets = sheets_changed;
