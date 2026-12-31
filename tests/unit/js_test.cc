@@ -49,6 +49,12 @@ TEST(Js, AnOptionalMemberInParenthesesIsCalledOnItsObject) {
     EXPECT_EQ(run(("(function () { " + std::string(page).insert(std::string(page).rfind("[(o?.f)"), "return ") + " })()").c_str()), "1,2,2,1,,TypeError,TypeError,1,,");
 }
 
+TEST(Js, ASuperMethodAsATag) {
+    const char* page = "class A { t(s) { return s[0] + this.x } } class B extends A { x = 3; t() { return super.t`q` } }; const n = null;"
+                       "[new B().t(), (() => { try { return (n?.f)`a` } catch (e) { return e.name } })()].join()";
+    EXPECT_EQ(run(page), "q3,TypeError");
+}
+
 TEST(Js, AStringsOwnKeysOnce) {
     EXPECT_EQ(run("[Object.keys('ab'), Object.values('ab'), Object.entries('ab').length, Reflect.ownKeys(Object.assign(new String('ab'), {x: 1, 5: 2}))].join(' ')"),
               "0,1 a,b 2 0,1,5,length,x");

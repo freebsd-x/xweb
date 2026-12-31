@@ -3564,11 +3564,21 @@ Value Interpreter::evalTagged(Node* n, Env* env, bool strict) {
     Value fn;
     std::vector<Value> args;
     TempRoots roots(rt_, args);
-    if (n->a->kind == N::Member) {
-        this_value = eval(n->a->a, env, strict);
-        fn = rt_.get(this_value, memberKey(n->a, env, strict));
+    // (As evalCall's: (o?.f)`x` and super.f`x` on their object too.)
+    Node* const callee = n->a->kind == N::OptionalChain && n->a->a->kind == N::Member ? n->a->a : n->a;
+    if (callee->kind == N::Member && callee->a->kind == N::Super) {
+        this_value = thisValue(env);
+        fn = rt_.get(superObject(env), memberKey(callee, env, strict), this_value);
+    } else if (callee->kind == N::Member) {
+        this_value = eval(callee->a, env, strict);
+        if (callee != n->a && (cut_ || ((callee->flags & kOptional) && this_value.isNullish()))) {
+            cut_ = false;
+            this_value = Value::undefined();
+        } else {
+            fn = rt_.get(this_value, memberKey(callee, env, strict));
+        }
     } else {
-        fn = eval(n->a, env, strict);
+        fn = eval(callee, env, strict);
     }
     Node* t = n->b;
     args.push_back(Value::object(tagStrings(t)));
