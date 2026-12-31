@@ -721,6 +721,7 @@ struct Page {
     // The user has clicked or typed in it (a browser's "sticky activation"): its videos may
     // be heard from then on, played or unmuted by its own controls a while later.
     bool activated = false;
+    float told_across = 0;
     float told_scroll = 0;   // where its scripts last heard it was scrolled to
     std::chrono::steady_clock::time_point shown_at{};
     uint64_t shown_as = 0;   // the browser's generation_ it was shown at
@@ -1451,6 +1452,7 @@ public:
         const float view = std::max(100.0f / g_zoom, pageWindowSize().second - viewportTop());
         const float top = scrollY();
         const web::ElementRect& r = at->first;
+        showAcross(r.x, r.w);
         if (r.y >= top + 8 && r.y + r.h <= top + view - 8) return;
         if (r.h >= view && r.y < top + view && r.y + r.h > top) return;   // (taller than the window, and in it)
         scrollTo(std::max(0.0f, !nearly ? r.y - view / 3 : r.y < top + 8 ? r.y - 8 : r.y + r.h + 8 - view));
@@ -1702,10 +1704,10 @@ public:
         if (!seen) {
             const auto [win_w, win_h] = pageWindowSize();
             const auto shown = animator_.moving();
-            const float top = viewportTop(), at = pageOffset().y_;
+            const float top = viewportTop(), at = pageOffset().y_, left = -pageOffset().x_;
             const std::set<const web::Node*> nodes(shown.begin(), shown.end());
             for (const web::ElementBox& b : layout_.boxes)
-                if (nodes.count(b.node) && b.y + at + b.h > top && b.y + at < win_h && b.x < win_w && b.x + b.w > 0) {
+                if (nodes.count(b.node) && b.y + at + b.h > top && b.y + at < win_h && b.x - left < win_w && b.x - left + b.w > 0) {
                     seen = true;
                     break;
                 }
@@ -1791,9 +1793,11 @@ public:
         if (zoom_scroll_ >= 0) {   // (a new zoom: the same part of the page shown)
             const float y = zoom_scroll_;
             zoom_scroll_ = -1;
-            if (auto* scroll = dynamic_cast<RenderScrollView*>(parentNode())) scroll->setScrollY(y * g_zoom);
+            if (auto* scroll = dynamic_cast<RenderScrollView*>(parentNode())) scroll->setScrollY(y * g_zoom), scroll->setScrollX(zoom_across_ * g_zoom);
         }
-        return c.clamp({width * g_zoom, layout_.height * g_zoom});
+        // (As wide as what's on it goes: the view shows its own width of that.)
+        const Size size = c.clamp({width * g_zoom, layout_.height * g_zoom});
+        return {std::max(size.width_, reach() * g_zoom), size.height_};
     }
 
     // XWEB_DEBUG_PERF=1: every five seconds, how many paints and layouts there were and
@@ -1957,7 +1961,7 @@ public:
             std::string url = web::resolveUrl(page_->base, i.src);
             // On the screen now, not just near: before the rest (yanolja.com's carousel, a
             // dozen lazy slides in a row, showed the one in view last).
-            if (y + std::max(1.0f, i.h) > top && y < bottom && i.x + std::max(1.0f, i.w) > 0 && i.x < laid_out_width_) shown.push_back(url);
+            if (y + std::max(1.0f, i.h) > top && y < bottom && i.x + at.x_ + std::max(1.0f, i.w) > 0 && i.x + at.x_ < laid_out_width_) shown.push_back(url);
             if (!page_->requested.count(url)) wanted.push_back(std::move(url));
             return true;
         });
@@ -1998,7 +2002,7 @@ public:
     // A new zoom: laid out and drawn at it, the part of the page that was at the top
     // still there.
     void zoomTo(float zoom) {
-        if (zoom_scroll_ < 0) zoom_scroll_ = scrollY();
+        if (zoom_scroll_ < 0) zoom_scroll_ = scrollY(), zoom_across_ = scrollX();
         g_zoom = zoom;
         computed_cache_.clear();
         computed_values_.clear();
@@ -2029,7 +2033,7 @@ public:
         std::vector<web::PaintOp> clips;
         const Offset view_at = at;   // (`at` moves with a fixed or sticky box; the screen doesn't)
         const auto applyClip = [&] {
-            float l = -view_at.x_, t = -view_at.y_, r = l + pageWidth(), b = t + kMaxWindowHeight;
+            float l = -view_at.x_, t = -view_at.y_, r = l + laid_out_width_, b = t + kMaxWindowHeight;
             for (const auto& c : clips) {
                 l = std::max(l, c.x);
                 t = std::max(t, c.y);
@@ -2126,6 +2130,7 @@ public:
         if (caret && sel_empty_) paintEmptyCaret(dl, at);
         if (const auto in = ring_page_.lock(); ring_ && in)
             if (const auto r = seenOf(in.get(), ring_)) paintRing(dl, *r, at);
+        if (goesAcross()) drawScrollBars(dl, kPagePin, page_at);
         if (popup_) paintPopup(dl, at);
     }
     // The page the selection's in, and whether there's a caret to draw in it.
@@ -2254,7 +2259,7 @@ public:
             if (const web::Node* a = linkIn(hit, linkAreaAt(page_x, page_y))) return const_cast<web::Node*>(a);
         // Where there's nothing (under a short page's end), the root element: a page that
         // listens for clicks anywhere hears them there too.
-        if (!hit && page_ && page_->doc && page_x >= 0 && page_y >= 0 && page_x < laid_out_width_) return page_->doc->documentElement();
+        if (!hit && page_ && page_->doc && page_x >= 0 && page_y >= 0 && page_x < std::max(laid_out_width_, reach())) return page_->doc->documentElement();
         return const_cast<web::Node*>(hit);
     }
 
@@ -2856,7 +2861,7 @@ public:
             return it == scrolled_.end() ? web::Shift{} : it->second;
         };
         if (frame_pins_.empty()) {
-            pin_shift_ = web::pinShifts(layout_.pins, page_top, scrolled);
+            pin_shift_ = web::pinShifts(layout_.pins, page_top, scrolled, -pageOffset().x_);
             frame_pin_shift_.clear();
             return;
         }
@@ -2865,7 +2870,7 @@ public:
         all.insert(all.end(), frame_pins_.begin(), frame_pins_.end());
         for (size_t i = own; i < all.size(); ++i)
             if (all[i].parent >= kFramePins) all[i].parent = all[i].parent - kFramePins + static_cast<int>(own);
-        pin_shift_ = web::pinShifts(all, page_top, scrolled);
+        pin_shift_ = web::pinShifts(all, page_top, scrolled, -pageOffset().x_);
         frame_pin_shift_.assign(pin_shift_.begin() + static_cast<std::ptrdiff_t>(own), pin_shift_.end());
         pin_shift_.resize(own);
     }
@@ -3010,7 +3015,7 @@ public:
         const auto* view = dynamic_cast<const RenderScrollView*>(const_cast<RenderWebPage*>(this)->parentNode());
         if (!view) return std::nullopt;
         const float w = laid_out_width_, h = view->getSize().height_ / g_zoom;
-        return Scrolled{{0, view->getScrollY() / g_zoom}, w, h + std::max(0.0f, view->maxScroll()) / g_zoom, w, h};
+        return Scrolled{{view->getScrollX() / g_zoom, view->getScrollY() / g_zoom}, std::max(w, reach()), h + std::max(0.0f, view->maxScroll()) / g_zoom, w, h};
     }
     void moveTo(const web::Node* n, web::Shift to) {
         if (!isPages(n)) {
@@ -3018,27 +3023,29 @@ public:
             return;
         }
         scrollTo(to.y);
+        scrollAcross(to.x);
         XApplication::requestFrame();
     }
     // By a script: where that ends, if the page stops at its sections.
-    void scrollPageByScript(float y) {
+    void scrollPageByScript(float x, float y) {
         const web::Node* root = page_ && page_->doc ? page_->doc->documentElement() : nullptr;
         std::erase_if(slides_, [root](const Slide& s) { return s.box == root; });
         std::erase_if(settling_, [root](const Settle& s) { return s.box == root; });
         if (const auto now = root ? placeNow(root) : std::nullopt) {
-            const web::Shift to{0, std::clamp(y, 0.0f, std::max(0.0f, now->content_h - now->h))}, end = snapped(root, to);
-            if (!(end == to)) y = end.y;
+            const web::Shift to{std::clamp(x, 0.0f, std::max(0.0f, now->content_w - now->w)), std::clamp(y, 0.0f, std::max(0.0f, now->content_h - now->h))}, end = snapped(root, to);
+            if (!(end == to)) x = end.x, y = end.y;
         }
         scrollTo(y);
+        scrollAcross(x);
     }
     // Once a frame: the page scrolled since by the user (the wheel, its bar: the window's own).
     void followPageScroll() {
-        const float y = scrollY(), was = std::exchange(seen_scroll_, y);
+        const float y = scrollY(), was = std::exchange(seen_scroll_, y), x = scrollX(), was_x = std::exchange(seen_across_, x);
         const auto* view = dynamic_cast<const RenderScrollView*>(parentNode());
         const bool held = view && view->barHeld(), let_go = std::exchange(bar_held_, held) && !held;
         const web::Node* root = page_ && page_->doc ? page_->doc->documentElement() : nullptr;
         if (!root) return;
-        if (y != was) settleSoon(root, {0, was});
+        if (y != was || x != was_x) settleSoon(root, {was_x, was});
         // (While its bar's held it's where that puts it, however long; let go of, it settles.)
         if (held) std::erase_if(slides_, [root](const Slide& s) { return s.box == root; });
         if (held || let_go)
@@ -3046,6 +3053,7 @@ public:
                 if (s.box == root) s.due = held ? seconds() + 1e6 : 0;
     }
     bool bar_held_ = false;
+    float seen_across_ = 0;
     float seen_scroll_ = 0;   // where the page was then, or was put
     // Scrolled by the user, from `from`: once that's stopped for a moment (or its bar is let
     // go of), it slides on to where it's to rest.
@@ -3132,8 +3140,7 @@ public:
     // Turned `dx`, `dy` over what's at `n`: the innermost box around it that can still go that
     // way goes. False: none can, and the page itself does.
     bool wheelBoxes(const web::Node* n, float dx, float dy) {
-        if (layout_.pins.empty() && frame_pins_.empty()) return false;
-        for (; n; n = around(n)) {
+        for (; n && !(layout_.pins.empty() && frame_pins_.empty()); n = around(n)) {
             const int i = scrollerPin(n);
             if (i < 0) continue;
             const web::Pin& p = *pinAt(i);
@@ -3143,7 +3150,11 @@ public:
                 return true;
             }
         }
-        return false;
+        // (The page across; at its edge too: it isn't then to go down instead. Down is the window's.)
+        if (dx == 0 || !goesAcross()) return false;
+        scrollAcross(scrollX() + dx);
+        XApplication::requestFrame();
+        return true;
     }
     // What `n` is in, itself the first, out through its frames: what the keys may scroll.
     [[nodiscard]] std::vector<const web::Node*> outFrom(const web::Node* n) const {
@@ -3195,7 +3206,8 @@ public:
             if (scrollBox(n, want.x, want.y)) return true;
         }
         auto* view = dynamic_cast<RenderScrollView*>(parentNode());
-        if (!view || key == kLeft || key == kRight) return false;
+        const bool sideways = key == kLeft || key == kRight;
+        if (!view || (sideways && !goesAcross())) return false;
         // The page, from section to section.
         if (const web::Node* root = page_ && page_->doc ? page_->doc->documentElement() : nullptr)
             if (const auto now = placeNow(root)) {
@@ -3203,13 +3215,18 @@ public:
                 const web::Shift was = sliding != slides_.end() ? sliding->to : now->at;
                 const float page = std::max(now->h * 0.8f, now->h - kLine), most = now->content_h - now->h;
                 const float y = key == kUp ? was.y - kLine : key == kDown ? was.y + kLine : key == kPageUp ? was.y - page : key == kPageDown ? was.y + page : key == kHome ? 0 : most;
-                const web::Shift want{0, std::clamp(y, 0.0f, std::max(0.0f, most))}, to = snapped(root, want, &was);
+                const float x = !sideways ? was.x : std::clamp(was.x + (key == kLeft ? -kLine : kLine), 0.0f, std::max(0.0f, now->content_w - now->w));
+                const web::Shift want{x, std::clamp(sideways ? was.y : y, 0.0f, std::max(0.0f, most))}, to = snapped(root, want, &was);
                 if (!(to == want) || (sliding != slides_.end() && !(want == was))) {
                     slideTo(root, to);
                     return !(to == was);
                 }
             }
-        if (key == kUp || key == kDown) {
+        if (sideways) {
+            const float was = scrollX();
+            scrollAcross(was + (key == kLeft ? -kLine : kLine));
+            if (scrollX() == was) return false;
+        } else if (key == kUp || key == kDown) {
             const float was = view->getScrollY();
             view->setScrollY(std::clamp(was + (key == kUp ? -kLine : kLine) * g_zoom, 0.0f, std::max(0.0f, view->maxScroll())));
             view->applyScroll();
@@ -3271,7 +3288,20 @@ public:
     }
     std::vector<BoxBar> box_bars_;                               // those that aren't thin
     static constexpr float kBar = 8, kBarMargin = 2;
+    // The page's own, along the window's bottom (that down its side is the scroll view's). In the
+    // page's pixels, as the others: it goes with the window as the page is scrolled.
+    static constexpr int kPagePin = -2;
+    [[nodiscard]] std::optional<web::ElementRect> pageThumb(float across = kBar) const {
+        const auto* view = dynamic_cast<const RenderScrollView*>(parentNode());
+        if (!view || !goesAcross()) return std::nullopt;
+        const float most = reach() - laid_out_width_, h = view->getSize().height_ / g_zoom;
+        const float length = laid_out_width_ - (view->maxScroll() > 0 ? kBarGrab / g_zoom : 0);
+        if (length < 24 || h < 2 * kBar) return std::nullopt;
+        const float thumb = std::clamp(length * laid_out_width_ / reach(), 20.0f, length), at = view->getScrollX() / g_zoom;
+        return web::ElementRect{at + (length - thumb) * std::min(1.0f, at / most), view->getScrollY() / g_zoom + h - across, thumb, across};
+    }
     [[nodiscard]] std::optional<web::ElementRect> thumbOf(int pin, bool down, float across = kBar) const {
+        if (pin == kPagePin) return down ? std::nullopt : pageThumb(across);
         const web::Pin& p = *pinAt(pin);
         const auto now = p.scroller ? scrolledBox(p.scroller) : std::nullopt;
         if (!now || !(down ? p.down && p.bar_down && p.maxTop() > 0 : p.across && p.bar_across && p.maxLeft() > 0)) return std::nullopt;
@@ -3307,7 +3337,7 @@ public:
     void drawScrollBars(fbx::xrender::DisplayList& dl, int pin, Offset page_at) {
         for (const bool down : {true, false})
         {
-            const GrowingBar* const it = look(pinAt(pin)->scroller, down);
+            const GrowingBar* const it = look(pin == kPagePin ? page_->doc->documentElement() : pinAt(pin)->scroller, down);
             const GrowingBar bar = it ? *it : GrowingBar{};
             const float thick = bar.width();
             if (const auto t = thumbOf(pin, down, thick + kBarMargin)) {
@@ -3319,6 +3349,9 @@ public:
     }
     // The bar pressed at a point, and moved with the pointer from there.
     [[nodiscard]] std::optional<BarDrag> barAt(float x, float y) const {
+        // (The page's: from where in the window it was pressed.)
+        if (const auto t = pageThumb(kBarGrab / g_zoom); t && x >= t->x && x < t->x + t->w && y >= t->y && y < t->y + t->h)
+            return BarDrag{page_->doc->documentElement(), false, x - scrollX(), scrollX()};
         for (const int id : scrollers())
             for (const bool down : {true, false})
                 if (const auto t = thumbOf(id, down, kBarGrab); t && x >= t->x && x < t->x + t->w && y >= t->y && y < t->y + t->h) {
@@ -3333,6 +3366,17 @@ public:
         return std::nullopt;
     }
     void dragBar(const BarDrag& d, float x, float y) {
+        if (isPages(d.box)) {
+            const auto t = pageThumb();
+            const auto* view = dynamic_cast<const RenderScrollView*>(parentNode());
+            const float room = t ? laid_out_width_ - (view->maxScroll() > 0 ? kBarGrab / g_zoom : 0) - t->w : 0;
+            if (room <= 0) return;
+            const web::Shift was{scrollX(), scrollY()};
+            scrollAcross(d.was + (x - scrollX() - d.from) * (reach() - laid_out_width_) / room);
+            settleSoon(d.box, was, 1e6);   // (not till it's let go of)
+            XApplication::requestFrame();
+            return;
+        }
         const int i = scrollerPin(d.box);
         if (i < 0) return;
         const web::Pin& p = *pinAt(i);
@@ -3582,10 +3626,42 @@ public:
     void scrollBy(float dy) {
         if (auto* scroll = dynamic_cast<RenderScrollView*>(parentNode())) scroll->setScrollY(scroll->getScrollY() + dy * g_zoom);
     }
-    [[nodiscard]] float scrollY() {
-        auto* scroll = dynamic_cast<RenderScrollView*>(parentNode());
+    [[nodiscard]] float scrollY() const {
+        const auto* scroll = dynamic_cast<const RenderScrollView*>(parentNode());
         return scroll ? scroll->getScrollY() / g_zoom : 0;
     }
+    // Across: how wide what's on the page is (worked out when it's asked for, once for a layout),
+    // whether the user may go there (not where the page hides it), and where it is.
+    [[nodiscard]] float reach() const {
+        if (reach_ < 0) reach_ = page_ && page_->doc && styles_ && laid_out_width_ > 0 ? web::reachAcross(layout_, *page_->doc, *styles_) : 0;
+        return reach_;
+    }
+    [[nodiscard]] bool goesAcross() const {
+        if (!page_ || !page_->doc || !styles_ || laid_out_width_ <= 0 || reach() <= laid_out_width_ + 1) return false;
+        for (const web::Node* n : {static_cast<const web::Node*>(page_->doc->documentElement()), static_cast<const web::Node*>(page_->doc->body())})
+            if (const web::ComputedStyle* s = n ? styles_->styleOf(n) : nullptr; s && s->hides_x) return false;
+        return true;
+    }
+    [[nodiscard]] float scrollX() const {
+        const auto* scroll = dynamic_cast<const RenderScrollView*>(parentNode());
+        return scroll ? scroll->getScrollX() / g_zoom : 0;
+    }
+    void scrollAcross(float x) {
+        if (auto* scroll = dynamic_cast<RenderScrollView*>(parentNode())) scroll->setScrollX(std::clamp(x, 0.0f, std::max(0.0f, reach() - laid_out_width_)) * g_zoom), scroll->applyScroll();
+        seen_across_ = scrollX();
+    }
+    // (Before it's laid out: as far as it then goes.)
+    void putAcross(float x) {
+        if (auto* scroll = dynamic_cast<RenderScrollView*>(parentNode())) scroll->setScrollX(x * g_zoom);
+        seen_across_ = x;
+    }
+    // As little as shows what's from `x` on (its start, if it's wider than the window).
+    void showAcross(float x, float w) {
+        const float left = scrollX();
+        if (x < left) scrollAcross(x);
+        else if (x + w > left + laid_out_width_) scrollAcross(std::min(x, x + w - laid_out_width_));
+    }
+    mutable float reach_ = -1;   // (-1: laid out or drawn anew since)
 
     // ── Find on the page (Ctrl+F) ──
     // `query` looked for in the text as drawn, case and runs of spaces aside; every match
@@ -4576,6 +4652,7 @@ private:
             }
             const float view = std::max(100.0f / g_zoom, pageWindowSize().second - viewportTop());
             const float top = scrollY();
+            showAcross(p.x, p.w);
             if (op.y >= top + 8 && op.y + op.h <= top + view - 8) return;
             scrollTo(std::max(0.0f, op.y - view / 3));
             return;
@@ -4851,6 +4928,7 @@ private:
 
     void relayout(float width, float height, bool for_script = false) {
         asked_gen_ = change_gen_;
+        reach_ = -1;
         ++perf_.layouts;
         Timed timed{perf_.on, perf_.layout_ms};
         if (!page_ || !page_->doc) {
@@ -5103,6 +5181,7 @@ private:
     // What's drawn has been worked out (layout_.ops): its frames' put in, its pictures
     // asked for.
     void painted() {
+        reach_ = -1;   // (its lines are there now)
         painted_at_ = std::chrono::steady_clock::now();
         const Page& page = *page_;
         spliceFrames();
@@ -5112,15 +5191,15 @@ private:
         {
             const float win_h = pageWindowSize().second;
             // (On the screen: the page's y plus where it is, scrolled.)
-            const float at = pageOffset().y_;
-            const float top = viewportTop() - at, bottom = (win_h > 0 ? win_h : 1000.0f) - at, right = laid_out_width_;
+            const float at = pageOffset().y_, left = -pageOffset().x_;
+            const float top = viewportTop() - at, bottom = (win_h > 0 ? win_h : 1000.0f) - at, right = left + laid_out_width_;
             std::unordered_set<std::string> shown;
             for (size_t i = 0; i < layout_.images_wanted.size(); ++i) {
                 std::string url = web::resolveUrl(page.base, layout_.images_wanted[i]);
                 float far = 1e9f;
                 if (i < layout_.images_wanted_at.size()) {
                     const auto [x, y] = layout_.images_wanted_at[i];
-                    const float dx = x < -400 ? -400 - x : x > right ? x - right : 0;   // (its left edge: a little before the left is shown)
+                    const float dx = x < left - 400 ? left - 400 - x : x > right ? x - right : 0;   // (its left edge: a little before the left is shown)
                     const float dy = y < top - 400 ? top - 400 - y : y > bottom ? y - bottom : 0;
                     far = dx + dy;
                 }
@@ -5363,6 +5442,7 @@ private:
         std::string key;
     };
     float view_bottom_ = kMaxWindowHeight;   // where the window ends, as of this paint
+    float zoom_across_ = 0;
     float zoom_scroll_ = -1;   // after a new zoom: where the page was scrolled to, in its pixels
     std::vector<OpMemo> op_memo_;
     uint64_t op_memo_gen_ = ~0ull;
@@ -7938,8 +8018,9 @@ public:
             }
         // Scrolled since the last frame: told once, before its frame's work.
         if (Page* page = node_->page(); page && page->script)
-            if (const float y = node_->scrollY(); y != page->told_scroll) {
+            if (const float x = node_->scrollX(), y = node_->scrollY(); y != page->told_scroll || x != page->told_across) {
                 page->told_scroll = y;
+                page->told_across = x;
                 page->script->scrolled();
                 if (dirtied(page)) node_->scriptChanged();
             }
@@ -8026,6 +8107,7 @@ private:
     struct Entry {
         std::string url;
         float scroll = 0;
+        float across = 0;
         // The page loaded it's a place of (generation_ then; 0: none now), and which of its
         // own it is: gone to without loading, while that page is still here.
         uint64_t page = 0;
@@ -8130,6 +8212,9 @@ private:
         if (replaced) out += " " + std::to_string(static_cast<long>(replaced->scroll)) + " " + replaced->url;
         out += "\n" + std::to_string(index) + "\n";
         for (const Entry& e : history) out += std::to_string(static_cast<long>(e.scroll)) + " " + e.url + "\n";
+        // Those scrolled across: "#across <which> <how far>".
+        for (size_t i = 0; i < history.size(); ++i)
+            if (history[i].across >= 1) out += "#across " + std::to_string(i) + " " + std::to_string(static_cast<long>(history[i].across)) + "\n";
         // What was typed into those pages' fields: "#form <which> <hex>", this one's first and then
         // the nearest, as long as there's room (an entry's own line begins with a number).
         std::vector<size_t> near;
@@ -8185,6 +8270,7 @@ private:
     std::chrono::steady_clock::time_point form_changed_at_{};
     std::optional<std::chrono::steady_clock::time_point> form_again_at_;
     std::string form_to_restore_;
+    float across_to_restore_ = 0;   // (how far across it was, as its scroll)
 
     bool restore(const std::string& text) {
         std::vector<std::string> lines;
@@ -8196,8 +8282,15 @@ private:
         }
         if (lines.size() < 4 || lines[0] != kHandoffMagic) return false;
         std::vector<std::pair<size_t, std::string>> forms;
+        std::vector<std::pair<size_t, float>> across;
         std::erase_if(lines, [&](const std::string& l) {
             if (!l.starts_with("#")) return false;
+            if (l.starts_with("#across ")) {
+                char* next = nullptr;
+                const size_t which = std::strtoul(l.c_str() + 8, &next, 10);
+                across.emplace_back(which, static_cast<float>(std::clamp(std::strtol(next, nullptr, 10), 0L, 1000000L)));
+                return true;
+            }
             const size_t space = l.find(' ', 6);
             if (!l.starts_with("#form ") || space == std::string::npos || (l.size() - space - 1) % 2 != 0) return true;   // (not known: left out)
             const auto digit = [](char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1; };
@@ -8220,6 +8313,7 @@ private:
         const size_t index = static_cast<size_t>(std::strtoul(lines[2].c_str(), nullptr, 10));
         if (index >= history.size()) return false;
         for (auto& [which, form] : forms) if (which < history.size()) history[which].form = std::move(form);
+        for (const auto& [which, far] : across) if (which < history.size()) history[which].across = far;
         const web::Url u = web::parseUrl(sourceOf(history[index].url));
         if (u.scheme != "http" && u.scheme != "https" && history[index].url != kNewTab) return false;   // (a web page, or a new tab's blank one)
         bounces_ = std::atoi(lines[1].c_str());
@@ -8240,7 +8334,7 @@ private:
         std::vector<Entry> history = history_;
         size_t index = index_;
         if (mode == Mode::New) {
-            if (index < history.size()) history[index].scroll = node_->scrollY();
+            if (index < history.size()) history[index].scroll = node_->scrollY(), history[index].across = node_->scrollX();
             if (index < history.size()) history.resize(index + 1), ++index;
             else index = 0, history.clear();
             history.push_back({url, 0});
@@ -8272,6 +8366,7 @@ private:
         (void)keepForm();
         if (index_ < history_.size()) {
             history_[index_].scroll = scroll;
+            history_[index_].across = node_->scrollX();
             history_.resize(index_ + 1);
             ++index_;
         } else {
@@ -8288,6 +8383,7 @@ private:
         // (To another place of the page that's here, it isn't left.)
         if (const Entry& to = history_[static_cast<size_t>(target)]; (to.page == 0 || to.page != generation_.load()) && asksToStay([this, delta] { travel(delta); })) return;
         history_[index_].scroll = node_->scrollY();
+        history_[index_].across = node_->scrollX();
         (void)keepForm();
         replaced_.reset();
         index_ = static_cast<size_t>(target);
@@ -8303,7 +8399,7 @@ private:
             // (Once what it shows there is laid out.)
             if (scroll_back)
                 XApplication::post([this, to] {
-                    if (generation_.load() == to.page && index_ < history_.size() && history_[index_].at == to.at) node_->scrollTo(to.scroll);
+                    if (generation_.load() == to.page && index_ < history_.size() && history_[index_].at == to.at) node_->scrollTo(to.scroll), node_->scrollAcross(to.across);
                 });
             XApplication::requestFrame();
             return;
@@ -8430,6 +8526,7 @@ private:
         web::js::forgetParsed();   // the last page's, never run
         load_started_ = std::chrono::steady_clock::now();
         const float restore = mode == Mode::History ? history_[index_].scroll : (mode == Mode::Reload ? node_->scrollY() : 0);
+        across_to_restore_ = mode == Mode::History ? history_[index_].across : mode == Mode::Reload ? node_->scrollX() : 0;
         form_for_ = mine;
         form_to_restore_ = mode == Mode::History && index_ < history_.size() ? history_[index_].form : std::string();
         form_again_at_.reset();
@@ -8611,6 +8708,7 @@ private:
         cameraFollowsPage();
         showAddress(page->url);
         node_->scrollTo(scroll);
+        node_->putAcross(across_to_restore_);
         const web::Url url = web::parseUrl(page->url);
         if (url.has_fragment && scroll == 0) scrollToFragment(url.fragment);
         else if (url.has_fragment) XApplication::post([this, name = percentDecoded(url.fragment)] { node_->target(name); });
@@ -8989,7 +9087,9 @@ private:
             node_->invalidate();
             tellFocus(*raw, const_cast<web::Node*>(n), nullptr);
         };
-        host.scroll_to = [this](float, float y) { node_->scrollPageByScript(y); };
+        host.scroll_to = [this](float x, float y) { node_->scrollPageByScript(x, y); };
+        host.scroll_x = [this] { return node_->scrollX(); };
+        host.reach = [this] { return node_->reach(); };
         host.scroll_y = [this] { return node_->scrollY(); };
         host.scrolled_box = [this, raw = page.get()](const web::Node* n) -> std::optional<web::PageScript::Host::ScrolledBox> {
             if (node_->page() != raw || !raw->script) return std::nullopt;

@@ -154,6 +154,7 @@ public:
         std::function<void(float x, float y)> scroll_to;
         std::function<float()> scroll_y;
         std::function<float()> scroll_x;   // (none: it isn't scrolled across)
+        std::function<float()> reach;      // how wide what's on the page is, its width or more (none: its width)
         // A box that scrolls by itself (overflow: auto): how far it is, and how large what's in
         // it is. None if it's not one.
         struct ScrolledBox { float left = 0, top = 0, content_w = 0, content_h = 0; };

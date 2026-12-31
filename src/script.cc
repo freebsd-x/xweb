@@ -960,7 +960,7 @@ void PageScript::Impl::installElement() {
         // The page's own: its boxes already reach as far as the page does (and scripts ask
         // for document.body.scrollHeight as it scrolls).
         if (!el || !self->host.rect || !el->parent || el->parent->type == NodeType::Document || el == self->doc.body())
-            return std::pair<float, float>{r.w, r.h};
+            return std::pair<float, float>{self->host.reach && el && (el == self->doc.documentElement() || el == self->doc.body()) ? std::max(r.w, self->host.reach()) : r.w, r.h};
         const auto clips = [self](const Node* n) {
             if (!self->host.computed_style) return false;
             const auto style = self->host.computed_style(n);

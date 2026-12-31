@@ -99,15 +99,15 @@ struct Shift {
     bool operator==(const Shift&) const = default;
 };
 
-// Each pin's shift, the page scrolled to `scroll` and each scrolling box to what `scrolled`
+// Each pin's shift, the page scrolled to `scroll` (and `across`) and each scrolling box to what `scrolled`
 // says (left, top; none: its start). Pins come after the ones they're in, whose shift theirs has in it.
-inline std::vector<Shift> pinShifts(const std::vector<Pin>& pins, float scroll, const std::function<Shift(const Node*)>& scrolled = {}) {
+inline std::vector<Shift> pinShifts(const std::vector<Pin>& pins, float scroll, const std::function<Shift(const Node*)>& scrolled = {}, float across = 0) {
     std::vector<Shift> out(pins.size());
     const auto in = [&](int parent, size_t i) { return parent >= 0 && static_cast<size_t>(parent) < i ? out[static_cast<size_t>(parent)] : Shift{}; };
     for (size_t i = 0; i < pins.size(); ++i) {
         const Pin& p = pins[i];
         const Shift base = in(p.parent, i);
-        if (p.fixed) out[i] = {0, scroll};
+        if (p.fixed) out[i] = {across, scroll};
         else if (p.scroller) {
             const Shift by = scrolled ? scrolled(p.scroller) : Shift{};
             out[i] = {base.x - std::clamp(by.x, 0.0f, p.maxLeft()), base.y - std::clamp(by.y, 0.0f, p.maxTop())};
