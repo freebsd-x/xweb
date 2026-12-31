@@ -209,6 +209,7 @@ void PageScript::Impl::letGoTrees() {
     // What has a life of its own, or is known by more than its element.
     static const std::unordered_set<std::string_view> kStay{"script", "style", "link", "canvas", "audio", "video", "iframe", "frame", "object", "embed", "base"};
     std::unordered_set<const Node*> gone;
+    std::vector<const Node*> all;
     std::vector<Node*> tree;
     for (auto it = left_over.begin(); it != left_over.end();) {
         Node* const top = it->first;
@@ -236,18 +237,20 @@ void PageScript::Impl::letGoTrees() {
             if (n->template_content) tree.push_back(n->template_content);
         }
         if (stays) continue;
-        for (Node* n : tree) {
-            registrations.erase(n);
-            slot_last.erase(n);
-            told_selections.erase(n);
-            image_fired.erase(n);
-            if (host.forms) host.forms->forget(n);
-            taken_out.erase(n);
-            doc.letGo(n);
-            gone.insert(n);
-        }
+        all.insert(all.end(), tree.begin(), tree.end());
+        gone.insert(tree.begin(), tree.end());
     }
-    if (gone.empty()) return;
+    if (all.empty()) return;
+    if (host.let_go) host.let_go(all);
+    for (const Node* n : all) {
+        registrations.erase(n);
+        slot_last.erase(n);
+        told_selections.erase(n);
+        image_fired.erase(n);
+        if (host.forms) host.forms->forget(n);
+        taken_out.erase(const_cast<Node*>(n));
+        doc.letGo(const_cast<Node*>(n));
+    }
     std::erase_if(adopters, [&](const auto& a) { return gone.contains(a.first); });
     ids_found.clear();
     imgs_by_source.clear();

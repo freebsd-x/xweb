@@ -38,6 +38,7 @@ struct Page {
     std::string navigated, refused;
     std::vector<std::string> opened;   // window.open's, as the browser was asked
     std::vector<const Node*> activated, submitted;
+    std::vector<std::pair<const Node*, size_t>> let_go;   // and how many attributes each still had when told
     const Node* submitted_by = nullptr;
     std::vector<std::string> fetched;
     std::vector<std::function<void()>> pending;   // network answers, delivered by deliver()
@@ -97,6 +98,9 @@ struct Page {
             return std::shared_ptr<const std::unordered_map<std::string, std::string>>(m);
         };
         host.activate = [this](const Node* n) { activated.push_back(n); };
+        host.let_go = [this](const std::vector<const Node*>& nodes) {
+            for (const Node* n : nodes) let_go.emplace_back(n, n->attrs.size());
+        };
         // A stylesheet already fetched: here.css.
         host.sheet_state = [](const std::string& url) -> std::optional<bool> {
             if (url == "https://example.org/here.css") return true;
@@ -1632,6 +1636,8 @@ TEST(Script, RemovedElementsAreEmptied) {
     EXPECT_TRUE(n["a"]->children.empty() && n["a"]->attrs.empty() && n["ab"]->attrs.empty() && !n["ab"]->parent && text->data.empty());
     EXPECT_TRUE(n["ei"]->attrs.empty() && old->data.empty());
     EXPECT_TRUE(n["g"]->attrs.empty() && n["h"]->attrs.empty() && n["h"]->children.empty());
+    EXPECT_EQ(1, std::ranges::count(p.let_go, std::pair<const Node*, size_t>(n["a"], 3)));   // (told of once, as it was)
+    for (const char* id : {"b", "bi", "c", "d", "f", "stays"}) EXPECT_EQ(0, std::ranges::count(p.let_go, n[id], &std::pair<const Node*, size_t>::first)) << id;
     EXPECT_EQ(1u, n["b"]->children.size());               // (a script has something in it)
     EXPECT_EQ("kept by a script", n["bi"]->textContent());
     EXPECT_EQ("moved", n["c"]->textContent());

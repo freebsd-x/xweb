@@ -94,6 +94,10 @@ public:
         // it's to be in, or that nothing of is to be selected.)
         std::function<std::optional<PageSelection>()> page_selection;
         std::function<void(const Node* root, const PageSelection*)> select_page;
+        // These have been out of the page a while and nothing can come to them again: what's kept
+        // by any of them can go. (As they were, then emptied. Told while scripts' memory is being
+        // collected: no script may run, nor anything be asked of the page's.)
+        std::function<void(const std::vector<const Node*>&)> let_go;
         // A page's own "Copy" button: to the clipboard, with how it looks (html, or empty). False: not
         // now (it's only for a page that was just clicked or typed in).
         std::function<bool(const std::string& text, const std::string& html)> copy_text;
