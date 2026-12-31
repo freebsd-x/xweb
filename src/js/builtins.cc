@@ -368,17 +368,11 @@ bool ownProperty(Runtime& rt, Object* o, const PropertyKey& key, Property& out) 
 std::vector<PropertyKey> ownKeysOf(Runtime& rt, Object* o) {
     if (o->cls == ObjectClass::Proxy) return proxyOwnKeys(rt, o);
     std::vector<PropertyKey> keys = o->ownKeys();
-    if (o->cls == ObjectClass::Array) keys.insert(keys.begin() + static_cast<std::ptrdiff_t>(std::count_if(keys.begin(), keys.end(), [](const PropertyKey& k) {
+    // (After the elements, or a String's characters.)
+    if (o->cls == ObjectClass::Array || (o->cls == ObjectClass::String && o->primitive.isString())) keys.insert(keys.begin() + static_cast<std::ptrdiff_t>(std::count_if(keys.begin(), keys.end(), [](const PropertyKey& k) {
                                                                     return !k.isSymbol() && !k.name.empty() && k.name[0] >= u'0' && k.name[0] <= u'9';
                                                                 })),
                                                   PropertyKey(u"length"));
-    if (o->cls == ObjectClass::String && o->primitive.isString()) {
-        // A String's characters first, then length, then its other properties.
-        std::vector<PropertyKey> front;
-        for (size_t i = 0; i < o->primitive.asString().size(); ++i) front.emplace_back(Runtime::numberToString(static_cast<double>(i)));
-        front.emplace_back(u"length");
-        keys.insert(keys.begin(), front.begin(), front.end());
-    }
     keys.erase(std::remove_if(keys.begin(), keys.end(), [](const PropertyKey& k) { return !k.isSymbol() && k.name == u"__frozen"; }), keys.end());
     return keys;
 }
@@ -1301,6 +1295,7 @@ void Runtime::installBuiltins() {
         return c;
     };
     Object* error_ctor = errorCtor("Error", error_prototype, nullptr);
+    method(error_ctor, u"isError", 1, [](Runtime&, const Value&, Args a) { return Value::boolean(arg(a, 0).isObject() && arg(a, 0).asObject()->cls == ObjectClass::Error); });
     method(error_prototype, u"toString", 0, [](Runtime& rt, const Value& t, Args) {
         if (!t.isObject()) rt.throwError("TypeError", "Error.prototype.toString needs an object");
         const Value n = rt.get(t, u"name"), m = rt.get(t, u"message");

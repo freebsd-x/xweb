@@ -197,6 +197,76 @@ const char* const kEsPrelude = R"JS(
     },
   });
 
+  // ── A map's value, put in if it's missing ──
+  for (const M of [Map, WM]) {
+    const { get, set, has } = M.prototype;
+    add(M.prototype, {
+      getOrInsert(key, value) {
+        if (apply(has, this, [key])) return apply(get, this, [key]);
+        apply(set, this, [key, value]);
+        return value;
+      },
+      getOrInsertComputed(key, make) {
+        const had = apply(has, this, [key]);
+        fn(make, 'what makes the value');
+        if (had) return apply(get, this, [key]);
+        const value = make(key);
+        apply(set, this, [key, value]);
+        return value;
+      },
+    });
+  }
+
+  // ── Numbers added up exactly, rounded once ──
+  add(Math, {
+    sumPrecise(items) {
+      if (items === null || items === undefined) throw new TypeError('not iterable');
+      // Parts that don't overlap, the smallest first (Shewchuk); in halves of 2^1000's
+      // scale if they'd run over.
+      const parts = [];
+      let special = 0, odd = false, any = false, scale = 1;
+      const plus = x => {
+        let n = 0;
+        for (let i = 0; i < parts.length; i++) {
+          let y = parts[i];
+          if ((x < 0 ? -x : x) < (y < 0 ? -y : y)) { const t = x; x = y; y = t; }
+          const hi = x + y, lo = y - (hi - x);
+          if (lo) parts[n++] = lo;
+          x = hi;
+        }
+        parts.length = n;
+        parts[n] = x;
+      };
+      for (const v of items) {
+        if (typeof v !== 'number') throw new TypeError('not a number');
+        if (v !== v || v === Infinity || v === -Infinity) { special += v; odd = true; }
+        if (!Object.is(v, -0)) any = true;
+        if (odd) continue;
+        if (scale === 1 && (v > 1e290 || v < -1e290)) {
+          scale = 2 ** -64;
+          for (let i = 0; i < parts.length; i++) parts[i] *= scale;
+        }
+        plus(v * scale);
+      }
+      if (odd) return special;
+      if (!any) return -0;
+      let n = parts.length, hi = 0, lo = 0;
+      if (n) hi = parts[--n];
+      while (n > 0) {
+        const x = hi, y = parts[--n];
+        hi = x + y;
+        lo = y - (hi - x);
+        if (lo) break;
+      }
+      // (Halfway: what's below says which way.)
+      if (n > 0 && ((lo < 0 && parts[n - 1] < 0) || (lo > 0 && parts[n - 1] > 0))) {
+        const y = lo * 2, x = hi + y;
+        if (y === x - hi) hi = x;
+      }
+      return hi / scale;
+    },
+  });
+
   // ── Sets ──
   {
     const SP = Set.prototype, has = SP.has, addTo = SP.add, del = SP.delete, values = SP.values;
@@ -473,7 +543,27 @@ const char* const kEsPrelude = R"JS(
         return f === undefined || f === null ? { value: undefined, done: true } : apply(f, it, []);
       },
     });
+    function* joining(list) {
+      for (const { o, open } of list) {
+        const it = apply(open, o, []);
+        if (!isObj(it)) throw new TypeError('not an iterator');
+        const rec = direct(it);
+        for (let v; (v = step(rec)) !== DONE;) {
+          let on = false;
+          try { yield v; on = true; } finally { if (!on) close(it); }
+        }
+      }
+    }
     add(Iterator, {
+      concat(...items) {
+        const list = [];
+        for (let i = 0; i < items.length; i++) {
+          const o = items[i];
+          if (!isObj(o)) throw new TypeError('not iterable');
+          put(list, i, { o, open: fn(o[iteratorKey], 'its iterator') });
+        }
+        return made(joining(list));
+      },
       from(o) {
         const rec = flattenable(o, true);
         if (apply(hasInstance, Iterator, [rec.it])) return rec.it;

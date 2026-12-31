@@ -42,6 +42,18 @@ TEST(JsDeathTest, LettersHaveTheirCasesInTheSandbox) {
         testing::ExitedWithCode(0), "");
 }
 
+TEST(Js, AStringsOwnKeysOnce) {
+    EXPECT_EQ(run("[Object.keys('ab'), Object.values('ab'), Object.entries('ab').length, Reflect.ownKeys(Object.assign(new String('ab'), {x: 1, 5: 2}))].join(' ')"),
+              "0,1 a,b 2 0,1,5,length,x");
+}
+
+TEST(Js, SomeOfEs2026) {
+    EXPECT_EQ(run("const m = new Map([['a', 1]]); [m.getOrInsert('a', 2), m.getOrInsert('b', 3), m.getOrInsertComputed('c', k => k + k), m.size, new WeakMap().getOrInsert(m, 4)].join()"), "1,3,cc,3,4");
+    EXPECT_EQ(run("[Math.sumPrecise([0.1, 0.2, 0.3]), Math.sumPrecise([1e308, 1e308, -1e308]), Math.sumPrecise([1e20, 0.1, -1e20]), Object.is(Math.sumPrecise([]), -0), Math.sumPrecise([Infinity, 1]), Math.sumPrecise([1e308, 1e308])].join()"), "0.6,1e+308,0.1,true,Infinity,Infinity");
+    EXPECT_EQ(run("let closed = 0; const g = function* () { try { yield 1; yield 2 } finally { closed++ } }; const i = Iterator.concat([8], g(), 'never'.split('')); [i.next().value, i.next().value, i.return().done, i.next().done, closed, Iterator.concat().next().done].join()"), "8,1,true,true,1,true");
+    EXPECT_EQ(run("[Error.isError(new TypeError('x')), Error.isError({__proto__: Error.prototype}), Error.isError()].join()"), "true,false,false");
+}
+
 TEST(Js, Arithmetic) {
     EXPECT_EQ(run("1 + 2 * 3"), "7");
     EXPECT_EQ(run("0.1 + 0.2"), "0.30000000000000004");
