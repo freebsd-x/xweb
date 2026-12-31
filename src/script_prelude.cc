@@ -1150,7 +1150,12 @@ const char* const kScriptPrelude = R"JS(
       if (this._targets.has(el)) return;
       this._targets.set(el, -1);
       live(this, true);
-      afterLayout(() => this._check(true));
+      // (One look for all that are observed at once: a look a target, each at every target,
+      // was hundreds times hundreds on youtube.com.)
+      if (!this._queued) {
+        this._queued = true;
+        afterLayout(() => { this._queued = false; this._check(true); });
+      }
       keepChecking(true);
     }
     _check(firstOnly) {
