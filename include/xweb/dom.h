@@ -145,6 +145,8 @@ void attachDeclarativeShadowRoots(class Document& doc);
 // (a layout or a style not made again yet) always finds a node there. The first ones each by
 // itself, for the many small documents; a page's later ones in blocks, whose memory goes back
 // to the system once all in one have been let go of. Reading one then finds zeroes, an empty comment.
+// (Its addresses stay this store's, and no other node is ever made there. Given back by the thread
+// scripts run on, the window's, as that's the one that reads nodes.)
 class NodeStore {
 public:
     NodeStore() = default;

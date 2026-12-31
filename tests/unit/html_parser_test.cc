@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <new>
 #include <string>
 
 #include "xweb/html_parser.h"
@@ -72,6 +73,19 @@ TEST(HtmlParser, SummaryClicksToggleTheirDetails) {
     EXPECT_EQ(detailsToggledBy(find("a")), nullptr);   // the link takes it
     EXPECT_EQ(detailsToggledBy(find("t")), nullptr);   // not the first summary
     EXPECT_EQ(detailsToggledBy(find("p")), nullptr);
+}
+
+// What a block given back reads as: were a string or a list of all zeroes no longer an empty
+// one, NodeStore couldn't do as it does.
+TEST(Dom, ANodeOfZeroesIsAnEmptyComment) {
+    alignas(Node) unsigned char bytes[sizeof(Node)] = {};
+    const Node& n = *std::launder(reinterpret_cast<const Node*>(bytes));
+    EXPECT_EQ(NodeType::Comment, n.type);
+    EXPECT_TRUE(n.name.empty() && n.data.empty() && n.name == "" && std::string(n.data.c_str()).empty());
+    EXPECT_TRUE(n.attrs.empty() && n.children.empty() && n.attrs.begin() == n.attrs.end() && !n.attr("id"));
+    EXPECT_TRUE(!n.parent && !n.template_content && !n.shadow_root && !n.shadow_host && !n.template_host && !n.xml() && !n.motions());
+    EXPECT_EQ(0u, n.state());
+    EXPECT_TRUE(n.rare().adopted_css.empty() && n.textContent().empty());
 }
 
 // A page's nodes in blocks: one whose nodes have all been let go of is given back, and reads as
