@@ -599,6 +599,7 @@ void Runtime::runJobs() {
         Job j = std::move(jobs_.front());
         jobs_.pop_front();
         if (++ran > 10'000'000) throw Terminated{"too many microtasks"};
+        if ((ran & 15) == 0 && on_breathe) on_breathe();
         Caught failed;
         try {
             switch (j.kind) {

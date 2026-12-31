@@ -672,6 +672,7 @@ struct VideoPlayer {
     bool needs_keys = false;
     std::vector<web::MediaKey> keys;
     uint64_t version = 0;               // the frame shown
+    bool shown_early = false, resized = false;   // shown while a script ran, the page not told yet; and it was of a new size
     double time_said = 0;               // when "timeupdate" was last said (seconds)
     uint32_t shown_w = 0, shown_h = 0;   // its pictures' size, as last shown
     // Sound: muted (the page's say, its muted attribute to begin with) and its volume;
@@ -2016,8 +2017,11 @@ public:
         wantNearImages(at);
         // (Not by a draw before the next may be, for a video's new frame: one after another,
         // they'd put off the scripts' animation frames for ever.)
-        if (drawIn() <= 0) drawn_at_ = std::chrono::steady_clock::now();
-        canvas_drawn_ = false;
+        // (Nor by one while a script runs: that's for a video or a scroll alone, and the page's own comes yet.)
+        if (!XApplication::breathing()) {
+            if (drawIn() <= 0) drawn_at_ = std::chrono::steady_clock::now();
+            canvas_drawn_ = false;
+        }
         ++perf_.paints;
         perf_.report();
         Timed timed{perf_.on, perf_.paint_ms};
@@ -5672,7 +5676,8 @@ private:
         const std::shared_ptr<const web::Raster> raster = script->canvasImage(canvas, version);
         if (!raster || raster->empty()) return nullptr;
         auto& [shown_version, image] = canvas_images_[canvas];
-        if (shown_version != version || image.width == 0) {
+        // (Not a half-drawn one, while its script runs: as it was, till that's done.)
+        if ((shown_version != version && !XApplication::breathing()) || image.width == 0) {
             shown_version = version;
             retireImageId(image.id);
             image.raster = raster;
@@ -7927,6 +7932,23 @@ public:
             return false;
         }
         return !node_->changedOnlyHidden();
+    }
+
+    // While a script runs (XApplication::setOnBreathe): the playing videos' new pictures, over
+    // the page as it was last laid out. The scripts hear of them after (videoFrame). A YouTube
+    // page's start keeps us for 200 ms at a time, some 15 s: its video was drawn 5 times a
+    // second, the sound going on.
+    bool videosMeanwhile() {
+        static const bool off = std::getenv("XWEB_NO_VIDEO_MEANWHILE") != nullptr;   // (for measuring)
+        if (off || hidden_) return false;
+        bool any = false;
+        const auto look = [&](Page& p) {
+            for (const auto& [n, v] : p.videos)
+                if (v && v->decoder && v->frame_due && v->shown_w && v->decoder->playing() && nextPicture(p, *v, n)) v->shown_early = any = true;
+        };
+        if (const std::shared_ptr<Page> page = node_->sharedPage()) look(*page);
+        for (const auto& [iframe, child] : node_->framePages()) look(*child);
+        return any;
     }
 
     // This tab in front again, or behind another: its page's scripts told (and its frames').
@@ -10363,32 +10385,35 @@ private:
 
     // A new frame: shown as the video's picture, drawn again (not laid out); now and then
     // "timeupdate".
+    // The decoder's newest picture, in the page from now on (false: it's there already).
+    bool nextPicture(Page& p, VideoPlayer& v, const web::Node* n) {
+        auto image = std::make_shared<LoadedImage>();
+        image->readable = v.readable;
+        if (!v.decoder->frame(v.version, image->pixels, image->width, image->height)) return false;
+        if (v.shown_w && (image->width != v.shown_w || image->height != v.shown_h)) v.resized = true;
+        v.shown_w = image->width;
+        v.shown_h = image->height;
+        image->id = nextImageId();
+        std::shared_ptr<LoadedImage>& last = node_->picturesOf(&p)->images[web::videoSource(n)];
+        if (last) retireImageId(last->id);
+        last = std::move(image);
+        return true;
+    }
     void videoFrame(const std::weak_ptr<Page>& weak, const std::weak_ptr<VideoPlayer>& wv, const web::Node* n) {
         std::shared_ptr<Page> p = weak.lock();
         std::shared_ptr<VideoPlayer> v = wv.lock();
         if (!p || !v || !v->decoder) return;
         v->frame_due = false;
-        auto image = std::make_shared<LoadedImage>();
-        image->readable = v->readable;
         const bool sound_only = v->decoder->width() == 0;
-        if (!sound_only && !v->decoder->frame(v->version, image->pixels, image->width, image->height)) return;
+        const bool fresh = !sound_only && nextPicture(*p, *v, n);
+        if (!std::exchange(v->shown_early, false) && !fresh && !sound_only) return;
         // (Not a silent one beside the text, an advertisement going round and round.)
         if (!sound_only && !hidden_ && v->decoder->playing() && ((!v->muted && v->sound_allowed) || XApplication::isFullscreen())) watched();
-        const bool resized = v->shown_w && (image->width != v->shown_w || image->height != v->shown_h);
-        v->shown_w = image->width;
-        v->shown_h = image->height;
-        if (!sound_only) {
-            image->id = nextImageId();
-            Page* shown = node_->picturesOf(p.get());
-            std::shared_ptr<LoadedImage>& last = shown->images[web::videoSource(n)];
-            if (last) retireImageId(last->id);
-            last = std::move(image);
-            if (shown == node_->page()) {
-                node_->repaint();
-                XApplication::post([] {});   // (the loop comes round to draw it)
-            }
+        if (fresh && node_->picturesOf(p.get()) == node_->page()) {
+            node_->repaint();
+            XApplication::post([] {});   // (the loop comes round to draw it)
         }
-        if (resized && p->script) {
+        if (std::exchange(v->resized, false) && p->script) {
             p->script->mediaEvent(const_cast<web::Node*>(n), "resize");
             if (dirtied(p)) node_->scriptChanged();
         }
@@ -13686,6 +13711,7 @@ int webViewMain(int argc, char** argv) {
         browser.onFrame();
     });
     XApplication::setDrawNeeded([] { return browser.drawNeeded(); });
+    XApplication::setOnBreathe([] { return browser.videosMeanwhile(); });
     XApplication::setOnShown([](bool shown) { browser.setShown(shown); });
     XApplication::setOnTabClose([](bool window) { browser.closeAsked(window); });
     XApplication::setOnResize([](int w, int h) { browser.windowResized(w, h); });

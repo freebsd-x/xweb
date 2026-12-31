@@ -44,6 +44,7 @@ struct Page {
     std::vector<std::function<void()>> pending;   // network answers, delivered by deliver()
     std::map<const Node*, PageScript::Host::MediaState> media;   // a pretend player's, by element
     std::string media_ops;
+    int breaths = 0;   // how often the window could draw between
     std::optional<PageScript::Host::PageSelection> selected;
     std::pair<float, float> box_at;   // how far #scrolls is scrolled   // of the page's text, as a browser has it
     // What's left over collected, as it is once the page has been quiet for a while.
@@ -70,6 +71,7 @@ struct Page {
         host.url = "https://example.org/dir/page.html";
         host.base = host.url;
         host.forms = &forms;
+        host.breathe = [this] { ++breaths; };
         host.console = [this](std::string_view level, const std::string& text) { console += std::string(level) + ":" + text + "\n"; };
         host.navigate = [this](const std::string& url) { navigated = url; };
         host.open_window = [this](const std::string& url) { opened.push_back(url); };
@@ -7047,4 +7049,17 @@ TEST(WebAudio, WhatAPageGetsWrong) {
         </script>)HTML");
     EXPECT_EQ(p.console, "log:TypeError\nlog:InvalidAccessError\nlog:TypeError\nlog:InvalidStateError\nlog:InvalidStateError\nlog:InvalidStateError\nlog:no error sine\nlog:TypeError\n"
                          "log:RangeError\nlog:NotSupportedError\nlog:IndexSizeError\nlog:NotSupportedError\nlog:TypeError\nlog:NotSupportedError\nlog:no error 22050\nlog:no error true\nlog:5 function\n");
+}
+
+// The window gets to draw a video between many short tasks, not only within a long one: each
+// task's steps are counted from none.
+TEST(Script, TheWindowBreathesBetweenShortTasks) {
+    Page p("<body><script>for (let i = 0; i < 40; i++) setTimeout(() => {}, 0);</script>");
+    p.breaths = 0;
+    for (int i = 0; i < 40 && p.script->busy(); ++i) p.script->tick();
+    EXPECT_GE(p.breaths, 40);
+    Page q("<body><script>setTimeout(() => { for (let i = 0; i < 400; i++) queueMicrotask(() => {}); }, 0);</script>");
+    q.breaths = 0;
+    for (int i = 0; i < 5 && q.script->busy(); ++i) q.script->tick();
+    EXPECT_GE(q.breaths, 20);
 }

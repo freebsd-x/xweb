@@ -4079,6 +4079,7 @@ void PageScript::tick(bool draw) {
     const bool timers_wait = s.hidden && now < s.hidden_timers_at;
     if (s.hidden && !timers_wait) s.hidden_timers_at = now + 1000;
     for (int ran = 0; ran < 5000 && (ran == 0 || s.now() - now < 30); ++ran) {
+        if (s.rt.on_breathe) s.rt.on_breathe();   // (its steps are counted a task: many short ones came to no breath)
         const double at = s.now();
         auto it = std::min_element(s.timers.begin(), s.timers.end(), [](const Impl::Timer& a, const Impl::Timer& b) {
             return a.due < b.due || (a.due == b.due && a.id < b.id);
@@ -4116,6 +4117,7 @@ void PageScript::tick(bool draw) {
         for (size_t i = 0; i < s.running_frames.size(); ++i) {
             const Value fn = s.running_frames[i].second;
             if (!s.rt.isCallable(fn)) continue;   // cancelled during this round
+            if (s.rt.on_breathe) s.rt.on_breathe();
             timed("frame", fn, [&] { s.task([&] { s.rt.call(fn, Value::undefined(), std::span<const Value>(&stamp, 1)); }); });
         }
         s.running_frames.clear();
