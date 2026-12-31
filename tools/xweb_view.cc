@@ -7889,6 +7889,7 @@ public:
 
     void onFrame() {
         loadIfShown();
+        formsOnFrame();
         refreshIfDue();
         cameraFollowsPage();
         followTitle();
@@ -8019,6 +8020,8 @@ private:
         // own it is: gone to without loading, while that page is still here.
         uint64_t page = 0;
         size_t at = 0;
+        // What was typed into its fields (web::formSnapshot), to be there when it's come back to.
+        std::string form;
     };
     static constexpr size_t kMaxHistory = 900;   // (restore() takes 1000)
 
@@ -8117,8 +8120,61 @@ private:
         if (replaced) out += " " + std::to_string(static_cast<long>(replaced->scroll)) + " " + replaced->url;
         out += "\n" + std::to_string(index) + "\n";
         for (const Entry& e : history) out += std::to_string(static_cast<long>(e.scroll)) + " " + e.url + "\n";
+        // What was typed into those pages' fields: "#form <which> <hex>", this one's first and then
+        // the nearest, as long as there's room (an entry's own line begins with a number).
+        std::vector<size_t> near;
+        for (size_t i = 0; i < history.size(); ++i) if (!history[i].form.empty()) near.push_back(i);
+        const auto far = [&](size_t i) { return i > index ? i - index : index - i; };
+        std::ranges::sort(near, [&](size_t a, size_t b) { return far(a) < far(b); });
+        size_t room = kMostForms;
+        for (const size_t i : near) {
+            const std::string& form = history[i].form;
+            if (form.size() * 2 > room) continue;
+            room -= form.size() * 2;
+            out += "#form " + std::to_string(i) + " ";
+            for (const unsigned char c : form) out += "0123456789abcdef"[c >> 4], out += "0123456789abcdef"[c & 15];
+            out += "\n";
+        }
         return out;
     }
+    static constexpr size_t kMostForms = 96 * 1024;   // of a tab's state, 256 KB at most (tab_session.h)
+
+    // What's in the shown page's fields, into its entry (as its scroll is, on leaving it); whether
+    // that's other than it had.
+    bool keepForm() {
+        const std::shared_ptr<Page> page = node_ ? node_->sharedPage() : nullptr;
+        if (!page || !page->doc || index_ >= history_.size() || history_[index_].page != generation_.load() || page->shown_as != generation_.load()) return false;
+        form_seen_ = page->forms.version;
+        std::string now = web::formSnapshot(page->doc->root(), page->forms);
+        if (now == history_[index_].form) return false;
+        history_[index_].form = std::move(now);
+        return true;
+    }
+    // A little after the last change in a field: kept by the compositor too, for the tab opened
+    // again (Ctrl+Shift+T) and for the next start after a sudden end. And the fields a page's
+    // scripts made after it came get what was kept for them.
+    void formsOnFrame() {
+        const std::shared_ptr<Page> page = node_ ? node_->sharedPage() : nullptr;
+        if (!page || !page->doc || page->shown_as != generation_.load()) return;
+        const auto now = std::chrono::steady_clock::now();
+        if (form_again_at_ && now >= *form_again_at_) {
+            form_again_at_.reset();
+            if (form_for_ == generation_.load() && index_ < history_.size() && !history_[index_].form.empty()) {
+                const uint64_t before = page->forms.version;
+                web::restoreFormSnapshot(page->doc->root(), page->forms, history_[index_].form);
+                if (page->forms.version != before) { ++page->changes; node_->invalidate(); XApplication::requestFrame(); }
+                form_seen_ = page->forms.version;
+            }
+        }
+        if (page->forms.version == form_seen_) return;
+        if (page->forms.version != form_changing_) { form_changing_ = page->forms.version; form_changed_at_ = now; }
+        if (now - form_changed_at_ < std::chrono::milliseconds(800)) return XApplication::wakeIn(200);
+        if (keepForm() && keepable(page->url)) fbx::xkit::saveTabState(state(history_, index_, bounces_));
+    }
+    uint64_t form_seen_ = 0, form_changing_ = 0, form_for_ = 0;
+    std::chrono::steady_clock::time_point form_changed_at_{};
+    std::optional<std::chrono::steady_clock::time_point> form_again_at_;
+    std::string form_to_restore_;
 
     bool restore(const std::string& text) {
         std::vector<std::string> lines;
@@ -8129,6 +8185,22 @@ private:
             at = eol + 1;
         }
         if (lines.size() < 4 || lines[0] != kHandoffMagic) return false;
+        std::vector<std::pair<size_t, std::string>> forms;
+        std::erase_if(lines, [&](const std::string& l) {
+            if (!l.starts_with("#")) return false;
+            const size_t space = l.find(' ', 6);
+            if (!l.starts_with("#form ") || space == std::string::npos || (l.size() - space - 1) % 2 != 0) return true;   // (not known: left out)
+            const auto digit = [](char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1; };
+            std::string form;
+            for (size_t i = space + 1; i + 1 < l.size(); i += 2) {
+                const int hi = digit(l[i]), lo = digit(l[i + 1]);
+                if (hi < 0 || lo < 0) return true;
+                form += static_cast<char>(hi * 16 + lo);
+            }
+            forms.emplace_back(std::strtoul(l.c_str() + 6, nullptr, 10), std::move(form));
+            return true;
+        });
+        if (lines.size() < 4) return false;
         std::vector<Entry> history;
         for (size_t i = 3; i < lines.size() && history.size() < 1000; ++i) {
             const size_t space = lines[i].find(' ');
@@ -8137,6 +8209,7 @@ private:
         }
         const size_t index = static_cast<size_t>(std::strtoul(lines[2].c_str(), nullptr, 10));
         if (index >= history.size()) return false;
+        for (auto& [which, form] : forms) if (which < history.size()) history[which].form = std::move(form);
         const web::Url u = web::parseUrl(sourceOf(history[index].url));
         if (u.scheme != "http" && u.scheme != "https" && history[index].url != kNewTab) return false;   // (a web page, or a new tab's blank one)
         bounces_ = std::atoi(lines[1].c_str());
@@ -8153,6 +8226,7 @@ private:
     // `bounced`: a redirect took us there). If none can be started, here, as before,
     // just without that site's cookies.
     void handOff(const std::string& url, Mode mode, bool bounced) {
+        if (mode == Mode::New) (void)keepForm();
         std::vector<Entry> history = history_;
         size_t index = index_;
         if (mode == Mode::New) {
@@ -8185,6 +8259,7 @@ private:
 
     void pushHistory(const std::string& url) { pushHistory(url, node_->scrollY()); }
     void pushHistory(const std::string& url, float scroll) {   // (where this one is scrolled to)
+        (void)keepForm();
         if (index_ < history_.size()) {
             history_[index_].scroll = scroll;
             history_.resize(index_ + 1);
@@ -8201,6 +8276,7 @@ private:
         const auto target = static_cast<long>(index_) + delta;
         if (target < 0 || target >= static_cast<long>(history_.size())) return;
         history_[index_].scroll = node_->scrollY();
+        (void)keepForm();
         replaced_.reset();
         index_ = static_cast<size_t>(target);
         const Entry to = history_[index_];
@@ -8314,6 +8390,9 @@ private:
         web::js::forgetParsed();   // the last page's, never run
         load_started_ = std::chrono::steady_clock::now();
         const float restore = mode == Mode::History ? history_[index_].scroll : (mode == Mode::Reload ? node_->scrollY() : 0);
+        form_for_ = mine;
+        form_to_restore_ = mode == Mode::History && index_ < history_.size() ? history_[index_].form : std::string();
+        form_again_at_.reset();
         std::optional<std::string> built_in;
         if (url == kNewTab) {
             const Color c = newTabGround();
@@ -8478,6 +8557,17 @@ private:
         }
         page->shown_at = std::chrono::steady_clock::now();
         page->shown_as = generation_.load();
+        // Come back to (Back, a tab opened again, a session restored): what was typed into its
+        // fields is there again, where the page is still as it was; and once more in a moment,
+        // for the fields its scripts make.
+        if (form_for_ == generation_.load() && !form_to_restore_.empty() && page->doc) {
+            web::restoreFormSnapshot(page->doc->root(), page->forms, form_to_restore_);
+            if (index_ < history_.size()) history_[index_].form = std::move(form_to_restore_);
+            form_again_at_ = page->shown_at + std::chrono::milliseconds(1500);
+            XApplication::wakeIn(1500);
+        }
+        form_to_restore_.clear();
+        form_seen_ = form_changing_ = page->forms.version;
         cameraFollowsPage();
         showAddress(page->url);
         node_->scrollTo(scroll);
