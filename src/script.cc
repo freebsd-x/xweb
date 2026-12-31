@@ -3515,11 +3515,15 @@ KeyName keyName(int evdev) {
 }  // namespace
 
 bool PageScript::key(Node* target, bool down, const std::string& given, int key_code, uint32_t modifiers, int evdev) {
-    if (down && given != "Escape") impl_->user_acted = true;
     Impl& s = *impl_;
     if (!target) target = s.doc.body() ? s.doc.body() : s.doc.root();
     const KeyName name = keyName(evdev);
     std::string key = given;
+    // The user's doing something in the page, but by Escape, a modifier alone, or a shortcut, which
+    // may well be the browser's: Alt+D goes to its address field. (What one puts in a field, as
+    // Ctrl+V does, is told as typed.)
+    if (const std::string is = given == "Unidentified" && name.key ? name.key : given; down && !(modifiers & (2 | 4 | 8)))
+        s.user_acted = s.user_acted || (is != "Escape" && is != "Shift" && is != "Control" && is != "Alt" && is != "AltGraph" && is != "Meta" && is != "CapsLock" && is != "Unidentified");
     bool repeat = false;
     if (evdev) {
         const auto held = s.keys_held.find(evdev);

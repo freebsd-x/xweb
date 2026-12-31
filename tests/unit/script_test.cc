@@ -4187,6 +4187,18 @@ TEST(Script, APageAsksBeforeItsLeft) {
     EXPECT_FALSE(asks("onbeforeunload = () => 1; onbeforeunload = null"));
     EXPECT_TRUE(asks("addEventListener('beforeunload', (e) => { if (e instanceof BeforeUnloadEvent && e.cancelable && e.returnValue === '') e.preventDefault() })"));
     EXPECT_FALSE(asks("addEventListener('beforeunload', () => { throw 1 })"));
+    // A key counts as a click does, but not a modifier alone, a shortcut or Escape.
+    const auto by_key = [](const std::string& key, uint32_t modifiers) {
+        Page p("<body><script>onbeforeunload = () => 1</script></body>");
+        (void)p.script->key(nullptr, true, key, 0, modifiers);
+        return p.script->asksBeforeLeaving();
+    };
+    EXPECT_TRUE(by_key("a", 0));
+    EXPECT_TRUE(by_key("A", 1));
+    EXPECT_FALSE(by_key("Alt", 4));
+    EXPECT_FALSE(by_key("Shift", 0));
+    EXPECT_FALSE(by_key("d", 4));
+    EXPECT_FALSE(by_key("Escape", 0));
 }
 
 TEST(Script, GoingElsewhereOnThePageIsHashchange) {
