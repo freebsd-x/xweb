@@ -373,6 +373,9 @@ public:
     // browsers show words of theirs.) Whether it's left then is the browser's, as is asking only
     // once for each leaving.
     [[nodiscard]] bool asksBeforeLeaving();
+    // Whether it could: something hears "beforeunload", and the user did something in it.
+    // Nothing of the page's is run.
+    [[nodiscard]] bool mayAskBeforeLeaving() const;
     // Laid out anew: what's observed (ResizeObserver, IntersectionObserver) is looked at
     // again, as a task. False: there's none, and nothing to come round for.
     bool laidOut();

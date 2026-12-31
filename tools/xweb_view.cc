@@ -7899,6 +7899,7 @@ public:
     // This tab in front again, or behind another: its page's scripts told (and its frames').
     void setShown(bool shown) {
         hidden_ = !shown;
+        if (shown) can_close_ = false;
         if (waits_ && shown) loadsIn(std::chrono::milliseconds(150));   // (there to stay: not on its way behind another)
         if (hidden_ && XApplication::isFullscreen()) XApplication::setFullscreen(false);   // (another tab, with its bars)
         const std::shared_ptr<Page> page = node_->sharedPage();
@@ -7980,6 +7981,7 @@ public:
     void onFrame() {
         loadIfShown();
         formsOnFrame();
+        sayIfMayAsk();
         refreshIfDue();
         cameraFollowsPage();
         followTitle();
@@ -8503,6 +8505,36 @@ private:
         return true;
     }
     bool leaving_asked_ = false, leaving_ok_ = false;
+
+    // The desktop closes tabs, without a word from their process: one whose page may ask to
+    // stay says so beforehand, and is then asked (closeAsked).
+    void sayIfMayAsk() {
+        const std::shared_ptr<Page> page = node_ ? node_->sharedPage() : nullptr;
+        const bool may = !can_close_ && page && page->script && page->shown_as == generation_.load() && page->script->mayAskBeforeLeaving();
+        if (may == may_ask_told_) return;
+        may_ask_told_ = may;
+        XApplication::tellTabClosing(may ? fbx::shared::TabClosing::MayAsk : fbx::shared::TabClosing::WontAsk);
+    }
+public:
+    void closeAsked(bool window) {
+        const auto close = [this, window] {
+            // (Its window may stay for another tab's sake: this one isn't asked again till
+            // it's in front again.)
+            can_close_ = true;
+            may_ask_told_ = false;
+            XApplication::tellTabClosing(fbx::shared::TabClosing::Close, window);
+        };
+        // (Its page has a box of its own up: that's no reason to stay.)
+        if (!leaving_asked_ && (Dialog::isOpen() || !asksToStay(close))) return close();
+        XApplication::tellTabClosing(fbx::shared::TabClosing::Asking);
+    }
+    // The window's only tab, closed by this process itself.
+    void closeOnly() {
+        if (!asksToStay([] { std::_Exit(0); })) std::_Exit(0);
+    }
+
+private:
+    bool may_ask_told_ = false, can_close_ = false;
 
     void navigate(const std::string& url, Mode mode, std::optional<web::FormSubmission> post = std::nullopt, bool here = false) {
         if (asksToStay([this, url, mode, post, here] { navigate(url, mode, post, here); })) return;
@@ -12896,7 +12928,7 @@ int webViewMain(int argc, char** argv) {
         // The desktop does it, whichever it is and whatever its page is doing (and shows the
         // next first): this process is told to end when it's this one's. The only tab: the
         // window's closed.
-        if (tabs->titles.size() <= 1) std::_Exit(0);
+        if (tabs->titles.size() <= 1) return browser.closeOnly();
         if (i < tabs->ids.size()) fbx::xkit::closeTab(tabs->ids[i], [](bool) { refresh_tabs(); });
     };
     tabs->add = [] { browser.newTab(); };
@@ -13524,6 +13556,7 @@ int webViewMain(int argc, char** argv) {
     });
     XApplication::setDrawNeeded([] { return browser.drawNeeded(); });
     XApplication::setOnShown([](bool shown) { browser.setShown(shown); });
+    XApplication::setOnTabClose([](bool window) { browser.closeAsked(window); });
     XApplication::setOnResize([](int w, int h) { browser.windowResized(w, h); });
     static std::chrono::steady_clock::time_point pointer_let_go{};
     XApplication::setOnPointerHeld([](bool on) {

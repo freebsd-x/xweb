@@ -3768,6 +3768,16 @@ void PageScript::resized(float w, float h) {
     s.drainMicrotasks();
 }
 
+bool PageScript::mayAskBeforeLeaving() const {
+    Impl& s = *impl_;
+    if (!s.user_acted) return false;
+    const auto hears = [&](Object* window) { return s.hears_leaving || s.hasHandler(window, u"beforeunload"); };
+    if (hears(s.rt.global())) return true;
+    for (const auto& [n, f] : s.frame_scopes)
+        if (f.events && f.iframe && s.connected(f.iframe) && hears(f.events)) return true;
+    return false;
+}
+
 bool PageScript::asksBeforeLeaving() {
     Impl& s = *impl_;
     if (s.leaving) return false;   // (asked from inside: a handler that goes elsewhere itself)

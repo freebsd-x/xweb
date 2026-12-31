@@ -1409,6 +1409,7 @@ struct PageScript::Impl {
         if (fn.isNullish()) return;
         bool capture = false, once = false;
         const std::u16string t = rt.toStringValue(type);
+        if (t == u"beforeunload") hears_leaving = true;
         // A passive listener can't keep the page from scrolling. What scrolls is, on the
         // window, the document, <html> and <body>, unless it says it isn't.
         bool passive = false;
@@ -1630,6 +1631,7 @@ struct PageScript::Impl {
     };
     std::vector<EventPath*> dispatching;   // the innermost last
     const Object* leaving = nullptr;       // a beforeunload being told (asksBeforeLeaving)
+    bool hears_leaving = false;            // something has listened for "beforeunload" (it may not any more)
     bool user_acted = false;               // clicked or typed in it, since it was opened
 
     // Dispatches through the target's ancestors and the window; true unless cancelled.
