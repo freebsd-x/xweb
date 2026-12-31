@@ -2723,6 +2723,7 @@ public:
         static const char* kLastLine[] = {"auto", "start", "end", "left", "right", "center", "justify"};
         if (want("text-align-last")) out["text-align-last"] = kLastLine[static_cast<size_t>(s->last_line)];
         if (want("hyphens")) out["hyphens"] = s->hyphens_none ? "none" : "manual";
+        if (want("scrollbar-width")) out["scrollbar-width"] = s->scrollbar_none ? "none" : "auto";
         if (want("word-spacing")) out["word-spacing"] = px(s->word_spacing);
         static const char* kOverflowWrap[] = {"normal", "break-word", "anywhere"};
         for (const char* name : {"overflow-wrap", "word-wrap"})
@@ -3245,7 +3246,7 @@ public:
     [[nodiscard]] std::optional<web::ElementRect> thumbOf(int pin, bool down, float across = kBar) const {
         const web::Pin& p = *pinAt(pin);
         const auto now = p.scroller ? scrolledBox(p.scroller) : std::nullopt;
-        if (!now || !(down ? p.down && p.maxTop() > 0 : p.across && p.maxLeft() > 0)) return std::nullopt;
+        if (!now || !(down ? p.down && p.bar_down && p.maxTop() > 0 : p.across && p.bar_across && p.maxLeft() > 0)) return std::nullopt;
         const float length = down ? p.h : p.w, all = down ? p.content_h : p.content_w;
         if (length < 24 || (down ? p.w : p.h) < 2 * kBar) return std::nullopt;
         const float thumb = std::clamp(length * length / all, 20.0f, length);

@@ -89,6 +89,7 @@ struct Pin {
     float x = 0, w = 0, h = 0;   // (and `y`)
     float content_w = 0, content_h = 0;
     bool across = false, down = false;   // which ways it can be scrolled by the user
+    bool bar_across = true, bar_down = true;   // whether its bars may be seen
     [[nodiscard]] float maxLeft() const { return std::max(0.0f, content_w - w); }
     [[nodiscard]] float maxTop() const { return std::max(0.0f, content_h - h); }
 };

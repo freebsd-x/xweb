@@ -4,6 +4,9 @@
 #include "xweb/focus.h"
 #include "xweb/forms.h"
 
+#include <ctype.h>   // (before xlocale.h, which otherwise leaves out some of it)
+#include <wctype.h>
+#include <xlocale.h>
 #include <algorithm>
 #include <cstring>
 #include <unordered_set>
@@ -323,19 +326,45 @@ FontSpec fontOf(const ComputedStyle& s) {
     return f;
 }
 
+uint32_t decodeAt(std::string_view s, size_t i, size_t& len);
+
+// A character in the other case, whatever the user's language is.
+uint32_t inCase(uint32_t cp, bool upper) {
+    if (cp < 0x80) return upper ? (cp >= 'a' && cp <= 'z' ? cp - 32 : cp) : (cp >= 'A' && cp <= 'Z' ? cp + 32 : cp);
+    static const locale_t kAll = newlocale(LC_CTYPE_MASK, "C.UTF-8", nullptr);
+    if (!kAll) return cp;
+    return static_cast<uint32_t>(upper ? towupper_l(static_cast<wint_t>(cp), kAll) : towlower_l(static_cast<wint_t>(cp), kAll));
+}
+
+// text-transform. What it makes is as many bytes as it was, so that a place in the text is
+// the same place in the page's own (what's selected and found): a letter that isn't stays.
 std::string transformed(std::string_view in, TextTransform t, bool& at_word_start) {
     std::string out(in);
-    if (t == TextTransform::Uppercase) {
-        std::transform(out.begin(), out.end(), out.begin(),
-                       [](char c) { return (c >= 'a' && c <= 'z') ? static_cast<char>(c - 32) : c; });
-    } else if (t == TextTransform::Lowercase) {
-        std::transform(out.begin(), out.end(), out.begin(),
-                       [](char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c; });
-    } else if (t == TextTransform::Capitalize) {
-        for (char& c : out) {
-            if (at_word_start && c >= 'a' && c <= 'z') c = static_cast<char>(c - 32);
-            at_word_start = isSpaceChar(c);
+    if (t != TextTransform::Uppercase && t != TextTransform::Lowercase && t != TextTransform::Capitalize) return out;
+    const auto put = [&](size_t i, size_t len, uint32_t cp) {
+        const size_t takes = cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+        if (takes != len || i + len > out.size()) return;
+        if (len == 1) { out[i] = static_cast<char>(cp); return; }
+        static constexpr uint32_t kLead[] = {0, 0, 0xC0, 0xE0, 0xF0};
+        for (size_t k = len; k-- > 1; cp >>= 6) out[i + k] = static_cast<char>(0x80 | (cp & 0x3F));
+        out[i] = static_cast<char>(kLead[len] | cp);
+    };
+    for (size_t i = 0, len = 1; i < in.size(); i += len) {
+        const uint32_t cp = decodeAt(in, i, len);
+        if (t == TextTransform::Capitalize) {
+            // The first letter of each word, after any quote or bracket before it. Neither an
+            // apostrophe nor a full stop inside a word starts another (don't, e.g.).
+            const bool letter = cp >= 0x80 ? !(cp >= 0x2000 && cp <= 0x206F) && !(cp >= 0x3000 && cp <= 0x303F) && cp != 0xA0 && cp != 0xAB && cp != 0xBB && cp != 0xBF && cp != 0xA1
+                                           : (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') || (cp >= '0' && cp <= '9');
+            if (letter) {
+                if (at_word_start) put(i, len, inCase(cp, true));
+                at_word_start = false;
+            } else if (cp != '\'' && cp != 0x2019 && cp != '.' && cp != '_') at_word_start = true;
+            continue;
         }
+        const uint32_t to = inCase(cp, t == TextTransform::Uppercase);
+        if (to != cp) put(i, len, to);
+        else if (cp == 0xDF && t == TextTransform::Uppercase && i + 2 <= out.size()) out[i] = out[i + 1] = 'S';   // (ß: two letters, and two bytes)
     }
     return out;
 }
@@ -6482,6 +6511,9 @@ private:
             pin.scroller = b.node;
             pin.x = op.x, pin.y = op.y, pin.w = op.w, pin.h = op.h;
             pin.across = s.scrolls_x, pin.down = s.scrolls_y;
+            // (Nor a box's that isn't to be seen itself: a closed menu's, on ko.wikipedia.org.)
+            const bool seen = !s.scrollbar_none && !s.hidden && opacity > 0;
+            pin.bar_across = seen && !s.no_bar_x, pin.bar_down = seen && !s.no_bar_y;
             out_->ops.push_back(std::move(op));
             if (scrolls) {
                 beginPin(pin);

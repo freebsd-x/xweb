@@ -2644,6 +2644,9 @@ struct ScopeRules {
     std::vector<IndexedSelector> host;      // rules whose subject is :host(...)
     std::deque<SlottedRule> slotted;
     std::deque<PartRule> parts;             // aimed at shadow trees of this tree's elements
+    // Rules made here of the page's own (barRule), which the tables point into.
+    struct Made { ComplexSelector selector; css::Rule rule; };
+    std::vector<std::shared_ptr<const Made>> made;
 };
 
 struct Scope {
@@ -3949,6 +3952,37 @@ private:
         }
     }
 
+    // A rule for ::-webkit-scrollbar, as one for the box itself that says which of its bars
+    // are to be seen. None if it says nothing of that (its colours aren't used).
+    static std::shared_ptr<const ScopeRules::Made> barRule(const ComplexSelector& sel, const css::Rule& rule) {
+        auto made = std::make_shared<ScopeRules::Made>();
+        const auto add = [&](const char* text, bool important) {
+            for (Declaration& d : css::parseDeclarations(text)) {
+                d.important = important;
+                made->rule.declarations.push_back(std::move(d));
+            }
+        };
+        for (const Declaration& d : rule.declarations) {
+            size_t i = 0;
+            while (i < d.value.size() && d.value[i].type == TokenType::Whitespace) ++i;
+            if (i >= d.value.size()) continue;
+            const Token& t = d.value[i];
+            if (d.name == "display") add(keyword(d.value) == "none" ? "-fbx-bars: none" : "-fbx-bars: both", d.important);
+            else if (d.name == "width" || d.name == "height") {
+                if (t.type != TokenType::Number && t.type != TokenType::Dimension && t.type != TokenType::Percentage) continue;
+                const bool none = t.number == 0;
+                add(d.name == "width" ? (none ? "-fbx-bar-down: none" : "-fbx-bar-down: seen") : (none ? "-fbx-bar-across: none" : "-fbx-bar-across: seen"), d.important);
+            }
+        }
+        if (made->rule.declarations.empty()) return nullptr;
+        made->rule.media = rule.media;
+        made->rule.containers = rule.containers;
+        made->rule.layer = rule.layer;
+        made->selector = sel;
+        std::erase_if(made->selector.parts.back().simple, [](const SimpleSelector& x) { return x.kind == SimpleKind::PseudoElement; });
+        return made;
+    }
+
     void index(const ComplexSelector& sel, const css::Rule& rule, Origin origin) {
         const CompoundSelector& last = sel.parts.back();
         Buckets* buckets = &target_->normal;
@@ -3959,6 +3993,14 @@ private:
             else if (s.name == "placeholder") buckets = &target_->placeholder;
             else if (s.name == "backdrop") buckets = &target_->backdrop;
             else if (s.name == "marker") buckets = &target_->marker;
+            else if (s.name == "-webkit-scrollbar") {
+                if (std::ranges::count(last.simple, SimpleKind::PseudoElement, &SimpleSelector::kind) != 1) return;
+                if (auto made = barRule(sel, rule)) {
+                    target_->made.push_back(std::move(made));
+                    index(target_->made.back()->selector, target_->made.back()->rule, origin);
+                }
+                return;
+            }
             else if (s.name == "slotted" && target_host_) {
                 SlottedRule r{sel, &s, &rule, origin, ++order_};
                 auto& simple = r.slot_side.parts.back().simple;
@@ -5595,7 +5637,7 @@ private:
         else if (p == "text-transform") to.text_transform = from.text_transform;
         else if (p == "word-break") to.word_break = from.word_break, to.break_word = from.break_word;
         else if (p == "overflow-wrap" || p == "word-wrap") to.overflow_wrap = from.overflow_wrap;
-        else if (p == "white-space") to.white_space = from.white_space;
+        else if (p == "white-space" || p == "white-space-collapse" || p == "text-wrap-mode") to.white_space = from.white_space;
         else if (p == "text-overflow") to.text_overflow_ellipsis = from.text_overflow_ellipsis;
         else if (p == "pointer-events") to.pointer_events_none = from.pointer_events_none;
         else if (p == "cursor") to.cursor = from.cursor;
@@ -5611,6 +5653,7 @@ private:
         else if (p == "word-spacing") to.word_spacing = from.word_spacing;
         else if (p == "tab-size" || p == "-moz-tab-size") to.tab_size = from.tab_size, to.tab_px = from.tab_px;
         else if (p == "caption-side") to.caption_bottom = from.caption_bottom;
+        else if (p == "scrollbar-width") to.scrollbar_none = from.scrollbar_none;
         else if (p == "user-select" || p == "-webkit-user-select") to.unselectable = from.unselectable;
         else if (p == "text-align-last") to.last_line = from.last_line;
         else if (p == "hyphens" || p == "-webkit-hyphens") to.hyphens_none = from.hyphens_none;
@@ -7039,12 +7082,31 @@ private:
             else if (kw == "clip") s.text_overflow_ellipsis = false;
             return;
         }
-        if (p == "white-space") {
-            if (kw == "normal") s.white_space = WhiteSpace::Normal;
-            else if (kw == "pre") s.white_space = WhiteSpace::Pre;
-            else if (kw == "nowrap") s.white_space = WhiteSpace::NoWrap;
-            else if (kw == "pre-wrap" || kw == "break-spaces") s.white_space = WhiteSpace::PreWrap;
-            else if (kw == "pre-line") s.white_space = WhiteSpace::PreLine;
+        if (p == "white-space" || p == "white-space-collapse" || p == "text-wrap-mode") {
+            // What's kept of spaces and line breaks, and whether lines wrap: apart, or both
+            // together in the old words. (Line breaks kept and no wrapping: wraps, here.)
+            enum { Collapse, Breaks, Keep } keep = Collapse;
+            bool wrap = true;
+            if (p != "white-space") {
+                keep = s.white_space == WhiteSpace::Pre || s.white_space == WhiteSpace::PreWrap ? Keep : s.white_space == WhiteSpace::PreLine ? Breaks : Collapse;
+                wrap = s.white_space != WhiteSpace::Pre && s.white_space != WhiteSpace::NoWrap;
+            }
+            for (const Token& t : v) {
+                if (t.type == TokenType::Whitespace) continue;
+                const std::string n = lower(t.text);
+                if (n == "initial") keep = p == "text-wrap-mode" ? keep : Collapse, wrap = p == "white-space-collapse" ? wrap : true;
+                else if (p != "text-wrap-mode" && n == "collapse") keep = Collapse;
+                else if (p != "text-wrap-mode" && (n == "preserve" || n == "break-spaces")) keep = Keep;
+                else if (p != "text-wrap-mode" && n == "preserve-breaks") keep = Breaks;
+                else if (p != "white-space-collapse" && n == "nowrap") wrap = false;
+                else if (p != "white-space-collapse" && n == "wrap") wrap = true;
+                else if (p == "white-space" && n == "normal") {}
+                else if (p == "white-space" && n == "pre") keep = Keep, wrap = false;
+                else if (p == "white-space" && n == "pre-wrap") keep = Keep;
+                else if (p == "white-space" && n == "pre-line") keep = Breaks;
+                else return;   // (a word it doesn't have: as if it weren't there)
+            }
+            s.white_space = keep == Breaks ? WhiteSpace::PreLine : keep == Keep ? (wrap ? WhiteSpace::PreWrap : WhiteSpace::Pre) : wrap ? WhiteSpace::Normal : WhiteSpace::NoWrap;
             return;
         }
         if (p == "text-indent") { oneLength(s.text_indent, false); return; }
@@ -7053,8 +7115,8 @@ private:
             for (const Token& t : v) {
                 const std::string n = lower(t.text);
                 balance = balance || n == "balance";
-                if (p == "text-wrap" && n == "nowrap" && s.white_space == WhiteSpace::Normal) s.white_space = WhiteSpace::NoWrap;
-                if (p == "text-wrap" && n == "wrap" && s.white_space == WhiteSpace::NoWrap) s.white_space = WhiteSpace::Normal;
+                if (p == "text-wrap" && n == "nowrap") s.white_space = s.white_space == WhiteSpace::Normal ? WhiteSpace::NoWrap : s.white_space == WhiteSpace::PreWrap ? WhiteSpace::Pre : s.white_space;
+                if (p == "text-wrap" && n != "nowrap" && t.type == TokenType::Ident) s.white_space = s.white_space == WhiteSpace::NoWrap ? WhiteSpace::Normal : s.white_space == WhiteSpace::Pre ? WhiteSpace::PreWrap : s.white_space;
             }
             s.balance = balance;
             return;
@@ -7080,6 +7142,15 @@ private:
             if (v.empty() || v[0].number < 0) return;
             if (v[0].type == TokenType::Number) s.tab_size = std::min(static_cast<float>(v[0].number), 1000.0f), s.tab_px = false;
             else if (v[0].type == TokenType::Dimension && dimensionPx(v[0], lengthContext(s), px)) s.tab_size = std::clamp(px, 0.0f, 10000.0f), s.tab_px = true;
+            return;
+        }
+        if (p == "scrollbar-width") {
+            if (kw == "none" || kw == "thin" || kw == "auto" || kw == "initial" || kw == "unset") s.scrollbar_none = kw == "none";
+            return;
+        }
+        if (p.starts_with("-fbx-bar")) {   // (from ::-webkit-scrollbar: barRule)
+            if (p != "-fbx-bar-down") s.no_bar_x = kw == "none";
+            if (p != "-fbx-bar-across") s.no_bar_y = kw == "none";
             return;
         }
         if (p == "user-select" || p == "-webkit-user-select") {

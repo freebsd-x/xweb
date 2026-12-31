@@ -3547,6 +3547,69 @@ TEST(Inline, HyphensNone) {
     EXPECT_EQ((Lines{{"hy-", LineJoin::None}, {"phen", LineJoin::Hyphen}}), linesOf("<div style='width:25px;hyphens:none'><p style='hyphens:manual'>hy&shy;phen</div>"));
 }
 
+// A box that scrolls and says its bars aren't to be seen: scrollbar-width, or ::-webkit-scrollbar.
+TEST(Scrolling, BarsNotToBeSeen) {
+    // Which bars may be seen of the box: d(own), a(cross).
+    const auto bars = [](const char* css) {
+        const auto r = layout((std::string("<style>#s{width:50px;height:50px;overflow:auto}") + css + "</style><div id=s class=c><div style='width:200px;height:200px'></div></div>").c_str());
+        std::string out;
+        for (const Pin& p : r.page.pins)
+            if (p.scroller) out += std::string(p.down && p.bar_down ? "d" : "") + (p.across && p.bar_across ? "a" : "") + ".";
+        return out;
+    };
+    EXPECT_EQ("da.", bars(""));
+    EXPECT_EQ(".", bars("#s{scrollbar-width:none}"));
+    EXPECT_EQ("da.", bars("#s{scrollbar-width:thin}"));
+    EXPECT_EQ(".", bars("#s::-webkit-scrollbar{display:none}"));
+    EXPECT_EQ(".", bars("::-webkit-scrollbar{display:none}"));
+    EXPECT_EQ("a.", bars(".c::-webkit-scrollbar{width:0}"));
+    EXPECT_EQ("d.", bars(".c::-webkit-scrollbar{height:0px}"));
+    EXPECT_EQ("da.", bars("#s::-webkit-scrollbar{width:8px;height:8px;background:red}"));
+    EXPECT_EQ("da.", bars("::-webkit-scrollbar{display:none} #s::-webkit-scrollbar{display:block}"));
+    EXPECT_EQ("da.", bars("#t::-webkit-scrollbar{display:none} #s::-webkit-scrollbar-thumb{display:none}"));
+    EXPECT_EQ(".", bars("#s{visibility:hidden}"));
+    EXPECT_EQ(".", bars("body{opacity:0}"));
+    EXPECT_EQ("da.", bars("body{opacity:.5}"));
+    EXPECT_EQ("da.", bars("@media (max-width:1px){#s::-webkit-scrollbar{display:none}}"));
+}
+
+// What's kept of spaces and breaks, and whether lines wrap, apart as well as together.
+TEST(Inline, WhiteSpaceInParts) {
+    const auto lines = [](const char* css) {
+        std::string out;
+        for (const auto& l : linesOf((std::string("<div style='width:20px;") + css + "'>aa  bb\ncc</div>").c_str())) out += l.first + "|";
+        return out;
+    };
+    EXPECT_EQ("aa|bb|cc|", lines(""));
+    const std::string pre = lines("white-space:pre"), pre_wrap = lines("white-space:pre-wrap"), nowrap = lines("white-space:nowrap"), pre_line = lines("white-space:pre-line");
+    EXPECT_NE(pre, pre_wrap);
+    EXPECT_NE(pre, nowrap);
+    EXPECT_EQ(nowrap, lines("text-wrap:nowrap"));
+    EXPECT_EQ(nowrap, lines("text-wrap-mode:nowrap"));
+    EXPECT_EQ(nowrap, lines("white-space:collapse nowrap"));
+    EXPECT_EQ(pre, lines("white-space:pre-wrap;text-wrap:nowrap"));
+    EXPECT_EQ(pre, lines("white-space-collapse:preserve;text-wrap-mode:nowrap"));
+    EXPECT_EQ(pre, lines("white-space:preserve nowrap"));
+    EXPECT_EQ(pre_wrap, lines("white-space-collapse:preserve"));
+    EXPECT_EQ(pre_wrap, lines("white-space:pre;text-wrap:wrap"));
+    EXPECT_EQ(pre_line, lines("white-space-collapse:preserve-breaks"));
+    EXPECT_EQ(nowrap, lines("white-space:nowrap;white-space:nonsense"));
+    EXPECT_EQ("aa|bb|cc|", lines("white-space:nowrap;text-wrap:balance"));
+}
+
+// text-transform in every alphabet with two cases, and where words begin.
+TEST(Inline, CaseInEveryAlphabet) {
+    const auto text = [](const char* how, const char* s) {
+        const Lines l = linesOf((std::string("<div style='text-transform:") + how + "'>" + s + "</div>").c_str());
+        return l.empty() ? std::string() : l[0].first;
+    };
+    EXPECT_EQ("ÉCOLE ПРИВЕТ ΑΒΓ STRASSE", text("uppercase", "école привет αβγ straße"));
+    EXPECT_EQ("école привет", text("lowercase", "ÉCOLE ПРИВЕТ"));
+    EXPECT_EQ("École Привет Ab", text("capitalize", "école привет ab"));
+    EXPECT_EQ("Don't (See) Well-Known 3rd E.g. \u201cSo\u201d", text("capitalize", "don't (see) well-known 3rd e.g. \u201cso\u201d"));
+    EXPECT_EQ("한국어 ABC", text("uppercase", "한국어 abc"));
+}
+
 // word-spacing: so much more at each space, inherited, and counted as a line fills.
 TEST(Inline, WordSpacing) {
     const auto xs = [](const char* html) {
