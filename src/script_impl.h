@@ -1558,6 +1558,11 @@ struct PageScript::Impl {
                     }
                     const Value r = rt.call(handler, Value::object(target), std::span<const Value>(&ev, 1));
                     if (r.isBoolean() && !r.asBoolean()) preventDefault(event);
+                    // (A beforeunload handler's answer is what it would have the user told, unless it's nothing.)
+                    if (event == leaving && !r.isNullish()) {
+                        preventDefault(event);
+                        if (rt.toStringValue(rt.get(ev, u"returnValue")).empty()) rt.put(event, u"returnValue", Value::string(rt.toStringValue(r)), js::kDefaultFlags);
+                    }
                 });
             }
         }
@@ -1624,6 +1629,8 @@ struct PageScript::Impl {
         size_t at = 0;
     };
     std::vector<EventPath*> dispatching;   // the innermost last
+    const Object* leaving = nullptr;       // a beforeunload being told (asksBeforeLeaving)
+    bool user_acted = false;               // clicked or typed in it, since it was opened
 
     // Dispatches through the target's ancestors and the window; true unless cancelled.
     bool dispatch(Object* target_obj, Object* event) {
@@ -1711,7 +1718,7 @@ struct PageScript::Impl {
             {u"wheel", u"WheelEvent"}, {u"focus", u"FocusEvent"}, {u"blur", u"FocusEvent"}, {u"focusin", u"FocusEvent"},
             {u"focusout", u"FocusEvent"}, {u"input", u"InputEvent"}, {u"beforeinput", u"InputEvent"}, {u"submit", u"SubmitEvent"}, {u"copy", u"ClipboardEvent"}, {u"cut", u"ClipboardEvent"}, {u"paste", u"ClipboardEvent"},
             {u"toggle", u"ToggleEvent"}, {u"beforetoggle", u"ToggleEvent"}, {u"unhandledrejection", u"PromiseRejectionEvent"},
-            {u"message", u"MessageEvent"}, {u"popstate", u"PopStateEvent"}, {u"hashchange", u"HashChangeEvent"}, {u"resize", u"UIEvent"}};
+            {u"message", u"MessageEvent"}, {u"beforeunload", u"BeforeUnloadEvent"}, {u"popstate", u"PopStateEvent"}, {u"hashchange", u"HashChangeEvent"}, {u"resize", u"UIEvent"}};
         if (const auto it = kinds.find(type); it != kinds.end()) return it->second;
         if (type.starts_with(u"pointer")) return u"PointerEvent";
         if (type.starts_with(u"mouse")) return u"MouseEvent";

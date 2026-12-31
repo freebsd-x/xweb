@@ -3024,6 +3024,7 @@ void PageScript::setModifiers(uint32_t modifiers) { impl_->pointer.modifiers = m
 bool PageScript::pointerHeld() const { return impl_->pointer.buttons != 0; }
 
 bool PageScript::click(Node* target, float page_x, float page_y) {
+    impl_->user_acted = true;
     // (While the pointer's held it isn't over anything: nothing there is clicked by it.)
     const bool held = impl_->pointer.locked != nullptr;
     if (held) target = impl_->pointer.locked;
@@ -3208,6 +3209,7 @@ void PageScript::pointerMoved(Node* target, Node* from, float page_x, float page
 }
 
 bool PageScript::pointerPressed(Node* target, bool down, float page_x, float page_y, int button) {
+    if (down) impl_->user_acted = true;
     Impl& s = *impl_;
     Impl::Pointer& p = s.pointer;
     const int bit = button == 1 ? 4 : button == 2 ? 2 : 1;
@@ -3449,6 +3451,7 @@ void PageScript::change(Node* control) {
     impl_->fire(control, u"change", true, false);
 }
 void PageScript::typed(Node* field, const std::string& was, const std::string& type, const std::string& data) {
+    impl_->user_acted = true;
     Impl& s = *impl_;
     if (s.host.forms) s.host.forms->touch(field);
     if (s.typing.field != field) s.typing = {field, was};
@@ -3512,6 +3515,7 @@ KeyName keyName(int evdev) {
 }  // namespace
 
 bool PageScript::key(Node* target, bool down, const std::string& given, int key_code, uint32_t modifiers, int evdev) {
+    if (down && given != "Escape") impl_->user_acted = true;
     Impl& s = *impl_;
     if (!target) target = s.doc.body() ? s.doc.body() : s.doc.root();
     const KeyName name = keyName(evdev);
@@ -3758,6 +3762,35 @@ void PageScript::resized(float w, float h) {
         s.callGlobal(u"__xwebMediaChanged", {});   // (matchMedia's lists: those now otherwise)
     });
     s.drainMicrotasks();
+}
+
+bool PageScript::asksBeforeLeaving() {
+    Impl& s = *impl_;
+    if (s.leaving) return false;   // (asked from inside: a handler that goes elsewhere itself)
+    std::vector<Object*> windows{s.rt.global()};
+    for (const auto& [n, f] : s.frame_scopes)
+        if (f.events && f.events != s.rt.global() && f.iframe && s.connected(f.iframe)) windows.push_back(f.events);
+    bool asks = false;
+    for (Object* w : windows) {
+        const auto was = s.frame_scopes.size();
+        Object* e = s.makeEvent(u"beforeunload", false, true);
+        if (const auto it = s.event_protos.find(u"BeforeUnloadEvent"); it != s.event_protos.end()) e->prototype = it->second;
+        s.rt.put(e, u"returnValue", Value::string(u""), js::kDefaultFlags);
+        std::vector<Value> held{Value::object(e)};
+        for (Object* o : windows) held.push_back(Value::object(o));
+        s.rt.temp_lists.push_back(&held);
+        s.leaving = e;
+        bool kept = false;
+        s.task([&] {
+            kept = !s.dispatch(w, e);
+            kept = !s.rt.toStringValue(s.rt.get(Value::object(e), u"returnValue")).empty() || kept;
+        });
+        s.leaving = nullptr;
+        s.rt.temp_lists.pop_back();
+        asks = asks || kept;
+        if (s.frame_scopes.size() != was) break;   // (frames came or went: the ones after may be gone)
+    }
+    return asks && s.user_acted;
 }
 
 void PageScript::imageLoaded(const std::string& url, bool ok) {

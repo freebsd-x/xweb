@@ -366,6 +366,12 @@ public:
     // (history.scrollRestoration = "manual").
     bool traversed(size_t entry);
     void scrolled();
+    // Before the page is left, or its tab closed: "beforeunload", at its window and its frames'.
+    // True: it asks for the user to be asked first (something of theirs isn't saved). Never
+    // before the user has clicked or typed in it. (It says nothing of its own for them to read:
+    // browsers show words of theirs.) Whether it's left then is the browser's, as is asking only
+    // once for each leaving.
+    [[nodiscard]] bool asksBeforeLeaving();
     // Laid out anew: what's observed (ResizeObserver, IntersectionObserver) is looked at
     // again, as a task. False: there's none, and nothing to come round for.
     bool laidOut();

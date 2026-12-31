@@ -4165,6 +4165,30 @@ TEST(Script, OlderNamesHearWhatNobodyElseDoes) {
     EXPECT_EQ(p.console, "log:mousewheel P -120\nlog:wheel BODY -120\n") << p.console;
 }
 
+// A page asks before it's left: by cancelling, by returnValue, or by what its handler returns;
+// not before the user has done anything in it.
+TEST(Script, APageAsksBeforeItsLeft) {
+    const auto asks = [](const std::string& script, bool acted = true) {
+        Page p("<body><input id=i><script>" + script + "</script></body>");
+        if (acted) (void)p.script->click(p.byId("i"), 1, 1);
+        return p.script->asksBeforeLeaving();
+    };
+    EXPECT_FALSE(asks(""));
+    EXPECT_FALSE(asks("addEventListener('beforeunload', () => {})"));
+    EXPECT_TRUE(asks("addEventListener('beforeunload', (e) => e.preventDefault())"));
+    EXPECT_FALSE(asks("addEventListener('beforeunload', (e) => e.preventDefault())", false));
+    EXPECT_TRUE(asks("addEventListener('beforeunload', (e) => { e.returnValue = 'Not saved' })"));
+    EXPECT_FALSE(asks("addEventListener('beforeunload', (e) => { e.returnValue = '' })"));
+    EXPECT_FALSE(asks("addEventListener('beforeunload', () => 'only a handler property may answer so')"));
+    EXPECT_TRUE(asks("window.onbeforeunload = () => 'Not saved'"));
+    EXPECT_FALSE(asks("window.onbeforeunload = () => undefined"));
+    EXPECT_FALSE(asks("window.onbeforeunload = () => null"));
+    EXPECT_TRUE(asks("document.body.setAttribute('onbeforeunload', 'return 1')"));
+    EXPECT_FALSE(asks("onbeforeunload = () => 1; onbeforeunload = null"));
+    EXPECT_TRUE(asks("addEventListener('beforeunload', (e) => { if (e instanceof BeforeUnloadEvent && e.cancelable && e.returnValue === '') e.preventDefault() })"));
+    EXPECT_FALSE(asks("addEventListener('beforeunload', () => { throw 1 })"));
+}
+
 TEST(Script, GoingElsewhereOnThePageIsHashchange) {
     Page p(R"(<body><script>
         const at = location.href;
