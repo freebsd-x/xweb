@@ -178,6 +178,7 @@ TEST(Js, Library) {
     EXPECT_EQ(run("String.fromCodePoint(0x1F600).length + 'abc'.at(-1) + 'abc'.codePointAt(1)"), "2c98");
     EXPECT_EQ(run("[parseInt('08'), parseInt('ff', 16), parseFloat('.5e1x'), Number(''), Number('0b101'), Number('12px')].join()"), "8,255,5,0,5,NaN");
     EXPECT_EQ(run("[(255).toString(2), (0.5).toString(16), (1234.5678).toFixed(2), (0.00001).toPrecision(2), (12345).toLocaleString()].join(' ')"), "11111111 0.8 1234.57 0.000010 12,345");
+    EXPECT_EQ(run("const a = [1234.5, null, 'x', [5678]]; a.push(a); a.toLocaleString() + ' ' + [{toLocaleString(l, o) { return l + o; }}].toLocaleString('ko', 7) + ' ' + new Float64Array([4321]).toLocaleString()"), "1,234.5,,x,5,678, ko7 4,321");
     EXPECT_EQ(run("[Math.round(2.5), Math.round(-2.5), Math.max(), Math.min(1, -0) === 0, Math.trunc(-4.7), Math.sign(-3)].join()"), "3,-2,-Infinity,true,-4,-1");
     EXPECT_EQ(run("JSON.stringify({a: [1, 'two', null, undefined, () => 1], b: undefined, c: {d: true}}, null, 1)"),
               "{\n \"a\": [\n  1,\n  \"two\",\n  null,\n  null,\n  null\n ],\n \"c\": {\n  \"d\": true\n }\n}");

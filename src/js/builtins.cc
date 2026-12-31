@@ -2005,7 +2005,23 @@ void Runtime::installBuiltins() {
         if (rt.isCallable(join)) return rt.call(join, t, {});
         return rt.call(rt.get(Value::object(rt.object_prototype), u"toString"), t, {});
     });
-    method(array_prototype, u"toLocaleString", 0, [](Runtime& rt, const Value& t, Args) { return rt.call(rt.get(t, u"join"), t, {}); });
+    // Each as it writes itself ([1234.5].toLocaleString() is "1,234.5"), told the language and options.
+    method(array_prototype, u"toLocaleString", 0, [](Runtime& rt, const Value& t, Args a) {
+        Object* o = thisObject(rt, t);
+        static thread_local std::vector<Object*> writing;   // a cycle as ""
+        if (std::find(writing.begin(), writing.end(), o) != writing.end()) return Value::string(u"");
+        writing.push_back(o);
+        struct Pop { ~Pop() { writing.pop_back(); } } pop;
+        const uint64_t n = rt.lengthOf(o);
+        std::u16string out;
+        for (uint64_t i = 0; i < n; ++i) {
+            if (i) out += u',';
+            const Value v = elementAt(rt, o, i);
+            if (!v.isNullish()) out += *rt.toString(rt.call(rt.get(v, u"toLocaleString"), v, a));
+            if (out.size() > (1u << 29)) rt.throwError("RangeError", "string too long");
+        }
+        return Value::string(std::move(out));
+    });
     method(array_prototype, u"reverse", 0, [](Runtime& rt, const Value& t, Args) {
         Object* o = thisObject(rt, t);
         if (o->cls == ObjectClass::Array && o->extensible) {

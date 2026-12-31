@@ -726,6 +726,11 @@ bool dimensionPx(const Token& t, const LengthContext& c, float& out) {
         if (c.ch_asked) *c.ch_asked = true;
     }
     else if (u == "ex") out = v * c.font_size * 0.5f;
+    // (Of the root's font, by its size alone; a capital's height, as most fonts have it; and the
+    // width of a full-width character.)
+    else if (u == "rex" || u == "rch") out = v * c.root_font_size * 0.5f;
+    else if (u == "cap" || u == "rcap") out = v * (u == "cap" ? c.font_size : c.root_font_size) * 0.7f;
+    else if (u == "ic" || u == "ric") out = v * (u == "ic" ? c.font_size : c.root_font_size);
     else if (u == "lh") out = v * (c.line_height > 0 ? c.line_height : c.font_size * 1.2f);
     else if (u == "rlh") out = v * (c.root_line_height > 0 ? c.root_line_height : c.root_font_size * 1.2f);
     else if (u == "pt") out = v * 96.0f / 72.0f;

@@ -525,6 +525,17 @@ TEST(Values, EveryViewportUnit) {
     EXPECT_FLOAT_EQ(r.box("f").w, 40);   // 3dvw is 30, clamped to 2em (20) each side
 }
 
+TEST(Values, UnitsOfTheFont) {
+    const auto r = layout("<style>html{font-size:20px}body{margin:0;font-size:10px}</style><div id=a style='width:3ic'></div><div id=b style='width:10cap'></div>"
+                          "<div id=c style='width:10rex'></div><div id=d style='width:10rch'></div><div id=e style='width:calc(1ric + 1rcap)'></div>",
+                          1000);
+    EXPECT_FLOAT_EQ(r.box("a").w, 30);
+    EXPECT_FLOAT_EQ(r.box("b").w, 70);
+    EXPECT_FLOAT_EQ(r.box("c").w, 100);
+    EXPECT_FLOAT_EQ(r.box("d").w, 100);
+    EXPECT_FLOAT_EQ(r.box("e").w, 34);
+}
+
 TEST(Paint, AClipPathIsAStackingContext) {
     // opensuse.org's screenshot: an <img> with a clip-path after its frame's positioned
     // ::before goes over it, painted in turn with positioned boxes.
