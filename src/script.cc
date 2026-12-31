@@ -3771,7 +3771,13 @@ void PageScript::resized(float w, float h) {
 bool PageScript::mayAskBeforeLeaving() const {
     Impl& s = *impl_;
     if (!s.user_acted) return false;
-    const auto hears = [&](Object* window) { return s.hears_leaving || s.hasHandler(window, u"beforeunload"); };
+    if (s.hears_leaving) return true;
+    // (A body's onbeforeunload="..." is its window's.)
+    const auto hears = [&](Object* window) {
+        if (s.hasHandler(window, u"beforeunload")) return true;
+        const Node* body = s.bodyOfWindow(window);
+        return body && body->attr("onbeforeunload");
+    };
     if (hears(s.rt.global())) return true;
     for (const auto& [n, f] : s.frame_scopes)
         if (f.events && f.iframe && s.connected(f.iframe) && hears(f.events)) return true;

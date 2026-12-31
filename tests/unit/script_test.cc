@@ -4171,8 +4171,15 @@ TEST(Script, APageAsksBeforeItsLeft) {
     const auto asks = [](const std::string& script, bool acted = true) {
         Page p("<body><input id=i><script>" + script + "</script></body>");
         if (acted) (void)p.script->click(p.byId("i"), 1, 1);
-        return p.script->asksBeforeLeaving();
+        const bool may = p.script->mayAskBeforeLeaving(), does = p.script->asksBeforeLeaving();
+        EXPECT_TRUE(may || !does) << script;   // (one that asks was known to be able to)
+        return does;
     };
+    {
+        Page p("<body><input id=i><script>onbeforeunload = () => 1; onbeforeunload = null</script></body>");
+        (void)p.script->click(p.byId("i"), 1, 1);
+        EXPECT_FALSE(p.script->mayAskBeforeLeaving());
+    }
     EXPECT_FALSE(asks(""));
     EXPECT_FALSE(asks("addEventListener('beforeunload', () => {})"));
     EXPECT_TRUE(asks("addEventListener('beforeunload', (e) => e.preventDefault())"));
