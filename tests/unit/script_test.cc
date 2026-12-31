@@ -1608,7 +1608,7 @@ TEST(Script, RemovedElementsAreEmptied) {
             const c = document.getElementById('c'); c.remove(); document.body.append(c);
             stays.innerHTML = '<p>new</p>';
         };
-        more.onclick = () => { f.remove(); for (let i = 0; i < 150000; i++) list = {i}; };
+        more.onclick = () => { document.getElementById('f')?.remove(); for (let i = 0; i < 40000; i++) list = {i}; };
         </script>)HTML");
     std::map<std::string, Node*> n;
     for (const char* id : {"a", "ab", "b", "bi", "c", "d", "e", "ei", "f", "stays"}) n[id] = p.byId(id);
@@ -1619,8 +1619,11 @@ TEST(Script, RemovedElementsAreEmptied) {
     (void)p.script->takeChanges(styles, others);
     for (int twice = 0; twice < 2; ++twice) {
         EXPECT_EQ(2u, n["a"]->children.size());
-        (void)p.script->click(p.byId("more"), 1, 1);
-        for (int i = 0; i < 40 && p.script->busy(); ++i) p.script->tick();
+        // (Till there's enough to collect: a script's own collection may have come in between.)
+        for (int i = 0; i < 20 && !p.script->rest(60'000); ++i) {
+            (void)p.script->click(p.byId("more"), 1, 1);
+            for (int k = 0; k < 40 && p.script->busy(); ++k) p.script->tick();
+        }
         ASSERT_TRUE(p.script->rest(60'000));
         while (const auto wait = p.script->rest(60'000)) std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int>(*wait) + 10));
     }
