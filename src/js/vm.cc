@@ -64,6 +64,7 @@ struct VmCode {
     std::unique_ptr<jit::Code> jit;
     uint32_t heat = 0;
     bool jit_tried = false;
+    bool strict = false;   // the function's
     bool mapped = false;   // arguments[i] and parameter i are one, and one of them is written (Compiler::mapped)
     bool light = false;   // machine code from end to end: called without runVm (runLight)
     bool pure = false;        // light, and works on nothing but its registers
@@ -234,6 +235,7 @@ public:
             for (Node* k : f.body->kids) survey(k, false);
         if (direct_eval_) fail("direct eval");
         code_->needs_env = makes_functions_;
+        code_->strict = f.strict;
         // In sloppy code, a parameter and its place in `arguments` are one variable: a plugin of
         // old changes its first parameter, and passes `arguments` on. (Where neither's written
         // there's nothing to it. Not known of: writes by functions inside, or by what `arguments`
@@ -2865,7 +2867,7 @@ static bool charCodeAtFast(Runtime& rt, const Object* f, Value* r, const uint32_
         code.jit_guessed_wrong.push_back(wrong - 1);
         return compileJit(code);
     }
-    if (op == OpSite || op == OpLoop) return code.jit.get();   // (by design, now and then)
+    if (op == OpSite || op == OpLoop || op == OpEndFinally) return code.jit.get();   // (by design, now and then)
     if (++code.jit_misses[pc] < kJitMisses || code.jit_retired.size() >= kJitRecompiles + code.jit_guessed_wrong.size()) return code.jit.get();
     code.jit_avoid.push_back(pc);
     code.jit_misses.clear();
@@ -3561,21 +3563,6 @@ struct JitHelpers {
             return false;
         }
     }
-    // a + b, neither an object (nothing of the page's is called): as binaryOp has it, a
-    // string's joining and what it throws.
-    static bool add(void* p, const uint32_t* o) noexcept {
-        JitCtx& c = *static_cast<JitCtx*>(p);
-        const Value &a = c.r[o[2]], &b = c.r[o[3]];
-        if (a.isObject() || b.isObject()) return false;
-        try {
-            c.r[o[1]] = c.in->binaryOp(Op::Add, a, b);
-            return true;
-        } catch (...) {
-            t_thrown = std::current_exception();
-            c.thrown = true;
-            return false;
-        }
-    }
     // d += s, as runVm's OpAddInPlace: a string nothing else holds grows where it is.
     static bool addInPlace(void* p, const uint32_t* o) noexcept {
         JitCtx& c = *static_cast<JitCtx*>(p);
@@ -3618,6 +3605,62 @@ struct JitHelpers {
         }
         return false;
     }
+    // o.k = v the whole way (Runtime::set), and what it found, or added, remembered.
+    // (Its values its own: a setter may change the registers.)
+    static void setSlowly(Runtime& rt, VmCode& code, uint32_t set_at, const Value base, const PropertyKey& key, const Value v, bool strict) {
+        Object* const obj = base.isObject() ? base.asObject() : nullptr;
+        const Shape* before = obj ? obj->shape() : nullptr;
+        noteLookup(obj && set_at < code.set_cache.size() && code.set_cache[set_at].shape ? "set: the slow way, cache on another" : "set: the slow way", obj, &key, &base);
+        rt.set(base, key, v, strict);
+        // What it found, or what it added, kept for the next time.
+        if (obj && obj->shape() && !obj->ownLater() && shapeKey(key) &&
+            (obj->cls == ObjectClass::Ordinary || obj->cls == ObjectClass::Function)) {
+            VmCode::PropCache c;
+            const ptrdiff_t at = obj->shape()->find(key, Object::keyHash(key));
+            if (at >= 0 && before == obj->shape()) {
+                c.shape = obj->shape();
+                c.slot = static_cast<uint32_t>(at);
+                rememberSet(code, set_at, c);
+            } else if (at >= 0 && before && obj->shape()->parent() == before &&
+                       static_cast<size_t>(at) + 1 == obj->shape()->count() && obj->slot(static_cast<size_t>(at)).flags == kDefaultFlags) {
+                bool ok = true;
+                Object* p = obj->prototype;
+                const Shape* chain[3] = {};
+                for (int i = 0; i < 3 && p; ++i, p = p->prototype) {
+                    if (!p->shape() || p->ownLater()) ok = false;
+                    chain[i] = p->shape();
+                }
+                if (ok && !p) {
+                    c.added = obj->shape();
+                    std::copy(chain, chain + 3, c.chain);
+                    rememberSet(code, set_at, c);
+                }
+            }
+        }
+    }
+    // A name from outside, and if that was a data property of the global object with nothing
+    // in the way, where it was (cachedGlobal and loadFree read it from there).
+    static Value findGlobal(Interpreter& in, VmCode& code, Env* closure, Object* global, bool plain_global, uint32_t ni) {
+        Name* nm = code.nodes[ni];
+        Object* with = nullptr;
+        // (Not cached when a with scope was passed on the way: its object may have the
+        // name later, and then it's that.)
+        if (plain_global && global->elements.empty() && !in.findBinding(closure, nm->str, nullptr, nullptr, &with, in.nameHash(nm), nm) && !with &&
+            nm->scope_hops != -2 && in.globalObject(closure) == global) {
+            const ptrdiff_t at = global->ownPos(in.nameKey(nm), in.nameHash(nm));
+            if (at >= 0)
+                if (const Property* p = global->ownAt(static_cast<size_t>(at), in.nameKey(nm), in.nameHash(nm)); p && !(p->flags & kAccessor)) {
+                    code.globals[code.free_nodes.of(ni)] = {in.rt_.scope_gen, static_cast<uint32_t>(at)};
+                    return p->value;
+                }
+        }
+        return in.lookup(closure, nm->str, in.nameHash(nm), nullptr, nm);
+    }
+    // An instruction whose fast path kept saying no, done whole, as the interpreter does it:
+    // the function around it stays machine code. (youtube.com: more than half the calls
+    // the interpreter ran were of functions left to it for one such place.) False: it threw, or
+    // it's the interpreter's still (a name in a `with`).
+    static bool wholly(void* p, const uint32_t* o) noexcept;
     // A closure's variable set. (A global's, or one that mayn't be: the interpreter's.)
     static bool storeFree(void* p, const uint32_t* o) noexcept {
         JitCtx& c = *static_cast<JitCtx*>(p);
@@ -4322,6 +4365,76 @@ uint32_t JitEntry::enter(const JitEntry& e, uint32_t pc) {
     return pc;
 }
 
+bool JitHelpers::wholly(void* p, const uint32_t* o) noexcept {
+    JitCtx& c = *static_cast<JitCtx*>(p);
+    Value* const r = c.r;
+    Runtime& rt = *c.rt;
+    const auto keyOf = [&](uint32_t node) -> const PropertyKey& {
+        Name* m = c.code->nodes[node];
+        if (!m->key) m->key = std::make_unique<PropertyKey>(m->str);
+        return *m->key;
+    };
+    const Opc op = static_cast<Opc>(o[0]);
+    // The short way first; what threw there has.
+    bool done = false;
+    switch (op) {
+        case OpGetNamed: done = getNamed(p, o); break;
+        case OpSetNamed: done = setNamed(p, o); break;
+        case OpGetElem: done = getElem(p, o); break;
+        case OpSetElem: done = setElem(p, o); break;
+        case OpLoadFree: done = loadFree(p, o); break;
+        case OpLoadCallee: done = loadCallee(p, o); break;
+        case OpBEq: case OpBNe: done = looseEq(r, o); break;
+        default: break;
+    }
+    if (done || c.thrown) return done;
+    try {
+        JitEntry::siteAt(*c.frame, *c.code, c.in->prog_.get(), *c.site);   // (an error made here says where)
+        switch (op) {
+            case OpGetNamed: {
+                const Value base = r[o[2]];
+                Value got = rt.get(base, keyOf(o[3]));
+                r[o[1]] = std::move(got);
+                return true;
+            }
+            case OpSetNamed:
+                setSlowly(rt, *c.code, c.code->set_nodes.of(o[2]), r[o[1]], keyOf(o[2]), r[o[3]], c.code->strict);
+                return true;
+            case OpGetElem: {
+                const Value base = r[o[2]], k = r[o[3]];
+                Value got = rt.get(base, rt.toPropertyKey(k));
+                r[o[1]] = std::move(got);
+                return true;
+            }
+            case OpSetElem: {
+                const Value base = r[o[1]], k = r[o[2]], v = r[o[3]];
+                rt.set(base, rt.toPropertyKey(k), v, c.code->strict);
+                return true;
+            }
+            case OpLoadFree: case OpLoadCallee: {
+                const uint32_t ni = op == OpLoadFree ? o[2] : o[3];
+                Object* with = nullptr;
+                if (!c.in->findBinding(c.closure, c.code->nodes[ni]->str, nullptr, nullptr, &with) && with) return false;
+                Value got = findGlobal(*c.in, *c.code, c.closure, c.global, c.plain_global, ni);
+                r[o[1]] = std::move(got);
+                if (op == OpLoadCallee) r[o[2]] = Value::undefined();
+                return true;
+            }
+            case OpBAdd: case OpBEq: case OpBNe: {
+                const Value a = r[o[2]], b = r[o[3]];
+                Value got = c.in->binaryOp(op == OpBAdd ? Op::Add : op == OpBEq ? Op::Eq : Op::Ne, a, b);
+                r[o[1]] = std::move(got);
+                return true;
+            }
+            default: return false;
+        }
+    } catch (...) {
+        t_thrown = std::current_exception();
+        c.thrown = true;
+        return false;
+    }
+}
+
 namespace {
 const jit::Helpers& jitHelpers() {
     static const jit::Helpers h = [] {
@@ -4372,7 +4485,7 @@ const jit::Helpers& jitHelpers() {
         x.append_free = &JitHelpers::appendFree;
         x.mod = &JitHelpers::mod;
         x.imod = &JitHelpers::imod;
-        x.add = &JitHelpers::add;
+        x.wholly = &JitHelpers::wholly;
         x.add_in_place = &JitHelpers::addInPlace;
         return x;
     }();
@@ -4447,6 +4560,12 @@ Value Interpreter::runLight(Object* f, VmCode& code, const Value& this_in, const
 Value JitHelpers::lightStopped(Interpreter& callee, Object* f, VmCode& code, const jit::Code* jit, const jit::Frame& jf, const JitCtx& c, uint32_t pc, const Value& made,
                                const Value& this_in, const std::span<const Value>& args, Object* new_target) {
     JitEntry::siteAt(jf, code, callee.prog_.get(), *c.site);
+    // A return that came through a `finally`, none further out: that's its end.
+    if (const uint32_t* o = code.ops.data() + pc; !c.thrown && o[0] == OpEndFinally && o[3] == kNone && c.r[o[1]].asNumber() == kFinReturn) {
+        Value& v = c.r[o[2]];
+        if (new_target && !v.isObject()) return made;
+        return std::move(v);
+    }
     if (c.thrown) {
         if (code.handlers.empty()) throwAgain();
     } else if (jit == code.jit.get() && jit->fast(pc)) {
@@ -4679,22 +4798,7 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
         const Property* p = global->ownAt(c.pos, nameKey(nm), nameHash(nm));
         return p && !(p->flags & kAccessor) ? &p->value : nullptr;
     };
-    const auto findGlobal = [&](uint32_t ni) -> Value {
-        Name* nm = code.nodes[ni];
-        Object* with = nullptr;
-        // (Not cached when a with scope was passed on the way: its object may have the
-        // name later, and then it's that.)
-        if (plain_global && global->elements.empty() && !findBinding(closure, nm->str, nullptr, nullptr, &with, nameHash(nm), nm) && !with &&
-            nm->scope_hops != -2 && globalObject(closure) == global) {
-            const ptrdiff_t at = global->ownPos(nameKey(nm), nameHash(nm));
-            if (at >= 0)
-                if (const Property* p = global->ownAt(static_cast<size_t>(at), nameKey(nm), nameHash(nm)); p && !(p->flags & kAccessor)) {
-                    code.globals[code.free_nodes.of(ni)] = {rt_.scope_gen, static_cast<uint32_t>(at)};
-                    return p->value;
-                }
-        }
-        return lookup(closure, nm->str, nameHash(nm), nullptr, nm);
-    };
+    const auto findGlobal = [&](uint32_t ni) -> Value { return JitHelpers::findGlobal(*this, code, closure, global, plain_global, ni); };
     const auto setEnv = [&](Env* e) {
         env = e;
         rt_.env_stack.back() = e;
@@ -5019,34 +5123,7 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                             break;
                         }
                         if (!m->key) m->key = std::make_unique<PropertyKey>(m->str);
-                        const Shape* before = obj ? obj->shape() : nullptr;
-                        noteLookup(obj && set_at < code.set_cache.size() && code.set_cache[set_at].shape ? "set: the slow way, cache on another" : "set: the slow way", obj, m->key.get(), &r[o[1]]);
-                        rt_.set(r[o[1]], *m->key, r[o[3]], strict);
-                        // What it found, or what it added, kept for the next time.
-                        if (obj && obj->shape() && !obj->ownLater() && shapeKey(*m->key) &&
-                            (obj->cls == ObjectClass::Ordinary || obj->cls == ObjectClass::Function)) {
-                            VmCode::PropCache c;
-                            const ptrdiff_t at = obj->shape()->find(*m->key, Object::keyHash(*m->key));
-                            if (at >= 0 && before == obj->shape()) {
-                                c.shape = obj->shape();
-                                c.slot = static_cast<uint32_t>(at);
-                                rememberSet(code, set_at, c);
-                            } else if (at >= 0 && before && obj->shape()->parent() == before &&
-                                       static_cast<size_t>(at) + 1 == obj->shape()->count() && obj->slot(static_cast<size_t>(at)).flags == kDefaultFlags) {
-                                bool ok = true;
-                                Object* p = obj->prototype;
-                                const Shape* chain[3] = {};
-                                for (int i = 0; i < 3 && p; ++i, p = p->prototype) {
-                                    if (!p->shape() || p->ownLater()) ok = false;
-                                    chain[i] = p->shape();
-                                }
-                                if (ok && !p) {
-                                    c.added = obj->shape();
-                                    std::copy(chain, chain + 3, c.chain);
-                                    rememberSet(code, set_at, c);
-                                }
-                            }
-                        }
+                        JitHelpers::setSlowly(rt_, code, set_at, r[o[1]], *m->key, r[o[3]], strict);
                         pc += 4;
                         break;
                     }

@@ -381,7 +381,9 @@ public:
         }
         // Falling off the end (never, as compiled: a return ends each function).
         exitTo(static_cast<uint32_t>(ops_.size()));
-        if (fast == 0) return false;
+        // (An empty function's its return alone: come into all the same, so that calls of it
+        // needn't be the interpreter's.)
+        if (fast == 0 && ops_[starts_[0]] != OpReturnUndef) return false;
         std::vector<std::pair<size_t, uint32_t>> not_numbers;
         for (const Later& l : later_) {
             const auto write_pending = [&] {
@@ -2400,7 +2402,8 @@ private:
     bool otherwise(uint32_t pc) {
         if (in_place_) return false;
         switch (static_cast<Opc>(ops_[pc])) {
-            case OpBAdd: return callOut(helpers_.add, pc);
+            case OpGetNamed: case OpSetNamed: case OpGetElem: case OpSetElem: case OpLoadFree: case OpLoadCallee: case OpBAdd: case OpBEq: case OpBNe:
+                return callOut(helpers_.wholly, pc);
             case OpAddInPlace: return callOut(helpers_.add_in_place, pc);
             default: return false;
         }
@@ -2440,6 +2443,14 @@ private:
                 keeps_ = true;
                 return true;
             }
+            // On, as a `finally` come to from above it ends; a return or a throw that waited for
+            // it, or a jump out: the interpreter's.
+            case OpEndFinally:
+                if (in_place_) return false;
+                a_.load(RAX, RBX, reg(o[1]));
+                a_.test64(RAX, RAX);   // (kFinNormal's bits: 0.0)
+                guard(NE);
+                return true;
             case OpLoop:
                 a_.subMem32Imm8(R12, kFrameFuel, 1);
                 guard(LE);

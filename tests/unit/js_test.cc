@@ -1393,6 +1393,67 @@ TEST(Js, MachineCodeCallsOutAsTheInterpreterWould) {
               "19962028,five,5992|5993|5994|5995|5996|5997|5998|5999,9,6001,five,42000,2999.5,0:1000:2000:3000:4000:5000,15000");
 }
 
+// A place whose fast path keeps saying no is done whole by a call out (JitHelpers::wholly),
+// the function around it machine code still: each function here is run hot over values of
+// every kind, and gives what a fresh one (the interpreter's) gives for the same ones, what's
+// thrown and where from included.
+TEST(Js, PlacesDoneWholeAsTheInterpreterWould) {
+    EXPECT_EQ(run(R"X((function () {
+  const odd = () => {
+    class P { get x() { return this.v } set x(n) { this.v = n * 2 } }
+    const p = new P; p.v = 3;
+    const fz = Object.freeze({ x: 1, 0: 'z' });
+    const bad = { get x() { throw new RangeError('no x') }, set x(v) { throw new RangeError('not x') }, valueOf() { return 7 } };
+    const dict = { x: 5 }; for (let i = 0; i < 80; i++) dict['k' + i] = i; delete dict.k3;
+    const px = new Proxy({ x: 9 }, { get: (t, k) => k in t ? t[k] : 'px', set: (t, k, v) => (t[k] = v, true) });
+    return [p, fz, bad, dict, px, null, undefined, 'str', 12, true, Symbol.iterator, 10n, [1, 2, 3], new Uint8Array(3),
+            { x: 'own' }, Object.create({ x: 'up' }), Object.create(null), function f() {}, new Date(0), /r/, { valueOf() { return '1' } }];
+  };
+  const bodies = [
+    ['a', 'return a.x'], ['a', 'a.x = 4; return a.x'], ['a', '"use strict"; a.x = 4; return a.x'],
+    ['a', 'return a["x"] + String(a[0])'], ['a, k', 'return a[k]'], ['a, k', 'a[k] = 5; return a[k]'],
+    ['a, k', '"use strict"; a[k] = 5; return a[k]'], ['a', 'return a == 1'], ['a', 'return a != "1"'], ['a, k', 'return a == k'],
+    ['a', 'return a + 1'], ['a, k', 'return a + k'], ['a', 'try { return a.x } finally { a = 1 }'],
+    ['a', 'try { a.x = 1 } finally { try { a = a + 1 } finally { k9 = 1 } } return a'],
+    ['a', 'for (const i of [1, 2]) { try { if (i == a) continue; if (a == null) break; return a.x } finally { k9 = i } } return k9'],
+    ['a', 'try { return a.x } catch (e) { return "c:" + e.message } finally { k9 = 2 }'],
+    ['a', ''], ['a', 'return typeof nowhere9 + (a == 12 ? nowhere9 : 1)'], ['a', 'return gv9(a)'],
+    ['a', 'this.q = a; try { return a } finally { this.w = 1 }'],
+  ];
+  globalThis.k9 = 0;
+  globalThis.gv9 = v => typeof v;
+  const say = (f, a, k, make) => {
+    try {
+      const v = make ? new f(a, k) : f(a, k);
+      if (make) return 'made ' + (v === a) + Object.keys(v ?? {}).join();
+      return typeof v + ':' + (typeof v === 'object' && v ? Object.prototype.toString.call(v) : String(v));
+    } catch (e) { return 'threw ' + (e && e.name) + ': ' + (e && e.message) + ' ' + /:(\d+)/.exec(String(e.stack))?.[1] }
+  };
+  const wrong = [];
+  let asked = 0;
+  const keys = ['x', 0, 1, -1, 1.5, 'length', Symbol.iterator, null, { toString() { return 'x' } }];
+  for (const [params, body] of bodies)
+    for (const make of [false, true]) {
+      const hot = new Function(params, body);
+      const caller = (a, k) => say(hot, a, k, make);
+      for (let turn = 0; turn < 40; turn++) {
+        const mine = odd(), its = odd();
+        for (let i = 0; i < mine.length; i++) {
+          const k = keys[(turn + i) % keys.length];
+          const got = caller(mine[i], k);
+          if (turn % 8 === 7) {
+            const want = say(new Function(params, body), its[i], k, make);
+            asked++;
+            if (got !== want) wrong.push(body + ' #' + i + ' ' + String(k?.toString === keys[8].toString ? 'obj' : k) + (make ? ' new' : '') + ': ' + got + ' not ' + want);
+          }
+        }
+      }
+    }
+  return asked + ' ' + wrong.length + ' ' + wrong.slice(0, 6).join('\n');
+})())X"),
+              "4200 0 ");
+}
+
 // Which names an inner function takes from outside, and which are its own (vm.cc's
 // namesIn): defaults, blocks, loops, switches, catches and fields.
 TEST(Js, InnerFunctionsTakeOnlyWhatIsNotTheirs) {
