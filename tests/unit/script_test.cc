@@ -1599,19 +1599,21 @@ TEST(Script, RemovedElementsLetGo) {
 // ... and what the elements themselves hold, once the page has been styled without them.
 TEST(Script, RemovedElementsAreEmptied) {
     Page p(R"HTML(<body><div id=a class=x title=t>text <b id=ab>bold</b></div><div id=b><i id=bi>kept by a script</i></div><div id=c>moved</div>
-        <div id=d><style>.z{}</style>d</div><div id=e><input id=ei value=v></div><div id=f>unstyled yet</div><div id=stays>s</div>
+        <div id=d><style>.z{}</style>d</div><div id=e><input id=ei value=v></div><div id=f>unstyled yet</div><div id=g title=g>g</div><div id=h title=h>h</div><div id=stays>s</div>
         <button id=go>1</button><button id=more>2</button><script>
         let held, list;
         go.onclick = () => {
             held = document.getElementById('bi');
             for (const id of ['a', 'b', 'd', 'e']) document.getElementById(id).remove();
             const c = document.getElementById('c'); c.remove(); document.body.append(c);
+            // Taken out, then put into something else that's out.
+            const g = document.getElementById('g'), h = document.getElementById('h'); g.remove(); h.remove(); h.append(g); g.remove(); h.append(g);
             stays.innerHTML = '<p>new</p>';
         };
         more.onclick = () => { document.getElementById('f')?.remove(); for (let i = 0; i < 40000; i++) list = {i}; };
         </script>)HTML");
     std::map<std::string, Node*> n;
-    for (const char* id : {"a", "ab", "b", "bi", "c", "d", "e", "ei", "f", "stays"}) n[id] = p.byId(id);
+    for (const char* id : {"a", "ab", "b", "bi", "c", "d", "e", "ei", "f", "g", "h", "stays"}) n[id] = p.byId(id);
     Node* const text = n["a"]->children[0];
     Node* const old = n["stays"]->children[0];
     (void)p.script->click(p.byId("go"), 1, 1);
@@ -1629,6 +1631,7 @@ TEST(Script, RemovedElementsAreEmptied) {
     }
     EXPECT_TRUE(n["a"]->children.empty() && n["a"]->attrs.empty() && n["ab"]->attrs.empty() && !n["ab"]->parent && text->data.empty());
     EXPECT_TRUE(n["ei"]->attrs.empty() && old->data.empty());
+    EXPECT_TRUE(n["g"]->attrs.empty() && n["h"]->attrs.empty() && n["h"]->children.empty());
     EXPECT_EQ(1u, n["b"]->children.size());               // (a script has something in it)
     EXPECT_EQ("kept by a script", n["bi"]->textContent());
     EXPECT_EQ("moved", n["c"]->textContent());

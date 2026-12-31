@@ -212,7 +212,7 @@ void PageScript::Impl::letGoTrees() {
     std::vector<Node*> tree;
     for (auto it = left_over.begin(); it != left_over.end();) {
         Node* const top = it->first;
-        if (treeTop(top) != top || top == doc.root()) {   // (put somewhere again)
+        if (treeTop(top) != top || top == doc.root() || gone.contains(top)) {   // (put somewhere again; or gone with that)
             it = left_over.erase(it);
             continue;
         }
@@ -242,7 +242,8 @@ void PageScript::Impl::letGoTrees() {
             told_selections.erase(n);
             image_fired.erase(n);
             if (host.forms) host.forms->forget(n);
-            n->letGo();
+            taken_out.erase(n);
+            doc.letGo(n);
             gone.insert(n);
         }
     }

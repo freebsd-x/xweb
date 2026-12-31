@@ -73,3 +73,30 @@ TEST(HtmlParser, SummaryClicksToggleTheirDetails) {
     EXPECT_EQ(detailsToggledBy(find("t")), nullptr);   // not the first summary
     EXPECT_EQ(detailsToggledBy(find("p")), nullptr);
 }
+
+// A page's nodes in blocks: one whose nodes have all been let go of is given back, and reads as
+// empty comments; one with a node still wanted stays, that node as it was.
+TEST(Dom, BlocksOfNodesLetGoAreGivenBack) {
+    Document d;
+    std::vector<Node*> nodes;
+    for (int i = 0; i < 5000; ++i) {
+        Node* n = nodes.emplace_back(d.make(NodeType::Element));
+        n->name = "a-name-that-is-longer-than-fits-in-a-string-itself";
+        n->attrs.push_back({"class", "a value that's longer than fits in a string itself"});
+        n->makeRare().public_id = "x";
+        if (i) nodes[static_cast<size_t>(i) - 1]->children.push_back(n), n->parent = nodes[static_cast<size_t>(i) - 1];
+    }
+    const size_t held = d.nodes().blocksHeld();
+    EXPECT_GT(held, 40u);
+    Node* const kept = nodes[3000];
+    for (Node* n : nodes)
+        if (n != kept) d.letGo(n), d.letGo(n);
+    EXPECT_EQ(2u, d.nodes().blocksHeld());   // (the kept one's, and the last, not full yet)
+    for (const Node* n : nodes)
+        if (n != kept) ASSERT_TRUE(!n->isElement() && n->name.empty() && n->attrs.empty() && n->children.empty() && !n->parent && n->rare().public_id.empty() && !n->attr("class"));
+    EXPECT_EQ("a value that's longer than fits in a string itself", *kept->attr("class"));
+    kept->children.clear();
+    for (Node* n : nodes) d.letGo(n);
+    EXPECT_EQ(1u, d.nodes().blocksHeld());
+    EXPECT_EQ("new", (nodes[0] = d.make(NodeType::Text), nodes[0]->data = "new"));
+}

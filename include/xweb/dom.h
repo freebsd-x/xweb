@@ -13,7 +13,8 @@ namespace fbx::xweb {
 // A script's stylesheet's text: never changed, so the same pointer is the same text.
 using SheetText = std::shared_ptr<const std::string>;
 
-enum class NodeType { Document, Doctype, Element, Text, Comment, Fragment };
+// (A node of nothing but zeroes, whose block has been given back, is an empty comment: NodeStore.)
+enum class NodeType { Comment, Document, Doctype, Element, Text, Fragment };
 enum class Namespace { Html, Svg, MathMl, Other };
 
 // An element or attribute read as XML (DOMParser's application/xml): its namespace, by
@@ -98,11 +99,6 @@ public:
     void insertBefore(Node* child, Node* before);   // before == nullptr appends
     void remove(Node* child);
 
-    // One taken out of the page that nothing can come to again: all it held let go of. (It stays
-    // itself, bare: what may still name it, a layout or a style not made again yet, finds an
-    // element with nothing in it, as if a script had emptied it.)
-    void letGo() noexcept;
-
     // All descendant text, in order. Doesn't recurse, so depth can't overflow it.
     [[nodiscard]] std::string textContent() const;
 
@@ -110,7 +106,10 @@ public:
     [[nodiscard]] const Node* containingShadowRoot() const noexcept;
 
 private:
+    friend class NodeStore;
     std::unique_ptr<NodeRare> rare_;
+    uint32_t place_ = 0;    // which of its document's it is
+    bool let_go_ = false;
 };
 
 // The children a node has in the composed tree, the one that's rendered: a shadow host's
@@ -142,6 +141,34 @@ void attachDeclarativeShadowRoots(class Document& doc);
     return v && v->size() == 4 && (*v)[0] != '\0' && std::equal(v->begin(), v->end(), "lazy", [](char a, char b) { return (a | 0x20) == b; });
 }
 
+// A document's nodes, where they stay as long as it does: what may still name one that has gone
+// (a layout or a style not made again yet) always finds a node there. The first ones each by
+// itself, for the many small documents; a page's later ones in blocks, whose memory goes back
+// to the system once all in one have been let go of. Reading one then finds zeroes, an empty comment.
+class NodeStore {
+public:
+    NodeStore() = default;
+    ~NodeStore();
+    NodeStore(const NodeStore&) = delete;
+    NodeStore& operator=(const NodeStore&) = delete;
+    Node* make(NodeType type);
+    // One taken out of the page that nothing can come to again: all it held goes.
+    void letGo(Node* n) noexcept;
+    [[nodiscard]] size_t blocksHeld() const noexcept;   // (for tests: those not given back)
+
+private:
+    static constexpr size_t kSingle = 1000, kBlockBytes = 16384, kChunkBlocks = 64;
+    static constexpr size_t kPerBlock = kBlockBytes / sizeof(Node);
+    struct Block {
+        Node* nodes = nullptr;
+        uint32_t made = 0, gone = 0;
+        bool given_back = false;
+    };
+    std::vector<std::unique_ptr<Node>> single_;
+    std::vector<Block> blocks_;
+    std::vector<void*> chunks_;   // what blocks are cut from, kChunkBlocks each
+};
+
 class Document {
 public:
     Document();
@@ -149,7 +176,9 @@ public:
     // this only looks at it, and mustn't outlive it.
     explicit Document(Node* elsewhere) : root_(elsewhere) {}
     [[nodiscard]] Node* root() const noexcept { return root_; }
-    [[nodiscard]] Node* make(NodeType type);
+    [[nodiscard]] Node* make(NodeType type) { return nodes_->make(type); }
+    void letGo(Node* n) noexcept { nodes_->letGo(n); }
+    [[nodiscard]] const NodeStore& nodes() const noexcept { return *nodes_; }
     [[nodiscard]] Node* documentElement() const noexcept;
     [[nodiscard]] Node* body() const noexcept;
     [[nodiscard]] Node* head() const noexcept;
@@ -158,7 +187,7 @@ public:
     bool scripting = false;   // parsed for a page whose scripts run: <noscript> isn't shown
 
 private:
-    std::vector<std::unique_ptr<Node>> nodes_;
+    std::unique_ptr<NodeStore> nodes_ = std::make_unique<NodeStore>();
     Node* root_;
 };
 

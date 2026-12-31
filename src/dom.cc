@@ -1,6 +1,9 @@
 #include "xweb/dom.h"
 
+#include <sys/mman.h>
+
 #include <algorithm>
+#include <new>
 #include <utility>
 
 namespace fbx::xweb {
@@ -26,12 +29,60 @@ void Node::remove(Node* child) {
     child->parent = nullptr;
 }
 
-void Node::letGo() noexcept {
-    std::vector<Attribute>().swap(attrs);
-    std::vector<Node*>().swap(children);
-    std::string().swap(data);
-    rare_.reset();
-    parent = template_content = shadow_root = shadow_host = template_host = nullptr;
+Node* NodeStore::make(NodeType type) {
+    const size_t at = single_.size() + (blocks_.empty() ? 0 : (blocks_.size() - 1) * kPerBlock + blocks_.back().made);
+    Node* n = nullptr;
+    if (single_.size() < kSingle) {
+        n = single_.emplace_back(std::make_unique<Node>()).get();
+    } else {
+        if (blocks_.empty() || blocks_.back().made == kPerBlock) {
+            const size_t in_chunk = blocks_.size() % kChunkBlocks;
+            if (in_chunk == 0) {
+                chunks_.reserve(chunks_.size() + 1);
+                void* chunk = mmap(nullptr, kChunkBlocks * kBlockBytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+                if (chunk == MAP_FAILED) throw std::bad_alloc();
+                chunks_.push_back(chunk);
+            }
+            blocks_.push_back({reinterpret_cast<Node*>(static_cast<char*>(chunks_.back()) + in_chunk * kBlockBytes)});
+        }
+        Block& b = blocks_.back();
+        n = new (b.nodes + b.made) Node();
+        ++b.made;
+    }
+    n->type = type;
+    n->place_ = static_cast<uint32_t>(at);
+    return n;
+}
+
+void NodeStore::letGo(Node* n) noexcept {
+    if (n->let_go_) return;
+    const uint32_t place = n->place_;
+    const NodeType type = n->type;
+    std::destroy_at(n);
+    new (n) Node();
+    n->type = type;
+    n->place_ = place;
+    n->let_go_ = true;
+    if (place < kSingle) return;
+    Block& b = blocks_[(place - kSingle) / kPerBlock];
+    if (++b.gone < kPerBlock) return;
+    // (Fresh pages in their place, that are nowhere till they're touched. If that can't be had,
+    // it stays as it is.)
+    for (size_t i = 0; i < kPerBlock; ++i) std::destroy_at(b.nodes + i);
+    if (mmap(b.nodes, kBlockBytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0) == MAP_FAILED)
+        std::fill_n(reinterpret_cast<char*>(b.nodes), kBlockBytes, '\0');
+    b.given_back = true;
+}
+
+size_t NodeStore::blocksHeld() const noexcept {
+    return static_cast<size_t>(std::count_if(blocks_.begin(), blocks_.end(), [](const Block& b) { return !b.given_back; }));
+}
+
+NodeStore::~NodeStore() {
+    for (const Block& b : blocks_)
+        if (!b.given_back)
+            for (size_t i = 0; i < b.made; ++i) std::destroy_at(b.nodes + i);
+    for (void* chunk : chunks_) munmap(chunk, kChunkBlocks * kBlockBytes);
 }
 
 std::string Node::textContent() const {
@@ -154,12 +205,6 @@ void attachDeclarativeShadowRoots(Document& doc) {
 
 Document::Document() {
     root_ = make(NodeType::Document);
-}
-
-Node* Document::make(NodeType type) {
-    nodes_.push_back(std::make_unique<Node>());
-    nodes_.back()->type = type;
-    return nodes_.back().get();
 }
 
 Node* Document::documentElement() const noexcept {
