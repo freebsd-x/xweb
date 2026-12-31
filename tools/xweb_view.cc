@@ -11205,6 +11205,9 @@ public:
         const float x = (static_cast<float>(event.value_a_) - at.x_) / g_zoom;   // (in the page's pixels)
         const float y = (static_cast<float>(event.value_b_) - at.y_) / g_zoom;
         Page* page = node_->page();
+        // A press anywhere on the page, whatever is there and with any button: the keyboard is the
+        // page's, no longer the address field's or the find bar's.
+        if (event.type_ == InputEventType::MouseButton && event.char_value_ != 0) XApplication::requestFocus(shared_from_this());
         // The wheel, and a pinch: the page's scripts first (a map zooms by them). What they
         // cancel is theirs; else it scrolls, or zooms the page.
         if (event.type_ == InputEventType::GesturePinchBegin || event.type_ == InputEventType::GesturePinchEnd) {
