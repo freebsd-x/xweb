@@ -55,6 +55,27 @@ TEST(Js, ASuperMethodAsATag) {
     EXPECT_EQ(run(page), "q3,TypeError");
 }
 
+// In sloppy code a parameter and its place in `arguments` are one variable (an old plugin
+// changes its first parameter, then passes `arguments` on).
+TEST(Js, AParameterAndItsArgumentAreOne) {
+    EXPECT_EQ(run("const all = function () { return [].join.call(arguments, '/') }; ["
+                  "(function (a) { a = 9; return all.apply(this, arguments) })(1, 2),"
+                  "(function (a, b) { var a = a || 5, c = arguments; b += 1; b++; a++; return all.apply(null, c) })(0, 2, 3),"
+                  "(function (a, b) { [a, b] = [b, a]; return arguments[0] + '' + arguments[1] })(1, 2),"
+                  "(function (a, b) { b = 3; return arguments.length + ',' + arguments[1] })(1),"
+                  "(function (a) { arguments[0] = 5; return a })(1),"
+                  "(function (a, b) { for (var i = 0; i < arguments.length; i++) arguments[i] *= 2; return a + b })(1, 2),"
+                  "(function (a) { arguments[0]++; const f = () => a; return f() + a })(1),"
+                  "(function (a) { a = 4; const f = () => a; return f() + ':' + arguments[0] })(1),"
+                  "(function (a) { for (a of [7, 8]); return arguments[0] })(1),"
+                  "(function (a) { delete arguments[0]; a = 2; return arguments[0] })(1),"
+                  "(function (a, i) { a = a || {}; for (i = 1; i < arguments.length; i++) a[arguments[i]] = i; return Object.keys(a).join('') })(null, 0, 'x', 'y')"
+                  "].join(' ')"),
+              "9/2 6/4/3 21 1,undefined 5 6 4 4:4 8  1xy");
+    EXPECT_EQ(run("[(function (a) { 'use strict'; a = 5; return arguments[0] })(1), (function (a, b = 1) { a = 5; return arguments[0] })(1),"
+                  " (function (a) { let r = 0; for (let i = 0; i < 3000; i++) { a = i; r += arguments[0] } return r })(1)].join()"), "1,1,4498500");
+}
+
 TEST(Js, AStringsOwnKeysOnce) {
     EXPECT_EQ(run("[Object.keys('ab'), Object.values('ab'), Object.entries('ab').length, Reflect.ownKeys(Object.assign(new String('ab'), {x: 1, 5: 2}))].join(' ')"),
               "0,1 a,b 2 0,1,5,length,x");
@@ -1032,7 +1053,7 @@ TEST(Js, ArgumentsAndFunctionsPropertiesPutOff) {
     is("(function() { return typeof arguments[5] + typeof arguments[-1] + typeof arguments['x'] + arguments[0.5] + arguments['1'] })(1, 2)", "undefinedundefinedundefinedundefined2");
     is("(function() { var x = arguments[0]; arguments[0] = 9; return x + arguments[0] + arguments.length })(1)", "11");
     is("(function() { arguments.length = 7; return arguments.length })(1)", "7");
-    is("(function(a) { a = 5; return arguments[0] })(1)", "1");
+    is("(function(a) { a = 5; return arguments[0] })(1)", "5");
     is("(function() { return (function() { return arguments.length + [].slice.call(arguments).join() }).apply(null, arguments) })(4, 5)", "24,5");
     is("(function() { return (() => arguments[1])() })(4, 5)", "5");
     is("(function() { try { throw 1 } catch (e) { return arguments[0] + arguments.length } })(8)", "9");

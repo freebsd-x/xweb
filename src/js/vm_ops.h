@@ -81,6 +81,8 @@ enum Opc : uint32_t {
     OpNeedArguments, // d                   : made there, unless they have been (put off)
     OpArgLen,        // d a                 : arguments.length, not making them for it
     OpArgElem,       // d a k               : arguments[k]
+    OpArgSync,       // a i s               : parameter i is s now: so is arguments[i], if it has one (mapped)
+    OpParamSync,     // a i d               : and the other way: d is arguments[i], if it has one
     OpRestArgs,      // d from              : the arguments from `from` on, as an array
     OpJumpIfNotUndef,// s t
     OpCheckObjectCoercible, // s           : destructuring null or undefined is a TypeError

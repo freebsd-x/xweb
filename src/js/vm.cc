@@ -64,6 +64,7 @@ struct VmCode {
     std::unique_ptr<jit::Code> jit;
     uint32_t heat = 0;
     bool jit_tried = false;
+    bool mapped = false;   // arguments[i] and parameter i are one, and one of them is written (Compiler::mapped)
     bool light = false;   // machine code from end to end: called without runVm (runLight)
     bool pure = false;        // light, and works on nothing but its registers
     // Where a direct call goes in (jit::Direct), while it's light; and the program it's of,
@@ -233,6 +234,11 @@ public:
             for (Node* k : f.body->kids) survey(k, false);
         if (direct_eval_) fail("direct eval");
         code_->needs_env = makes_functions_;
+        // In sloppy code, a parameter and its place in `arguments` are one variable: a plugin of
+        // old changes its first parameter, and passes `arguments` on. (Where neither's written
+        // there's nothing to it. Not known of: writes by functions inside, or by what `arguments`
+        // is passed to.) Such a function isn't made machine code of.
+        code_->mapped = code_->jit_tried = (writes_param_ || writes_arguments_) && !f.strict && f.simple_params && f.uses_arguments && !f.arrow && !f.is_generator && !f.is_async;
         scopes_.emplace_back();
         scope_env_.push_back(-1);
         if (!f.simple_params) {
@@ -266,6 +272,13 @@ public:
                 // them: mostly a loop copies them (what compilers make of `...args`).
                 emit(OpEmpty, {l.reg});
                 later_arguments_ = &l;
+                // (Made from the parameters' registers: not where they're in a scope.)
+                if (code_->mapped)
+                    for (const Node* p : f.params)
+                        if (const auto it = scopes_.back().find(p->str); it != scopes_.back().end() && it->second.slot >= 0) {
+                            emit(OpNeedArguments, {l.reg});
+                            break;
+                        }
             } else {
                 emit(OpArguments, {l.reg});
             }
@@ -408,6 +421,7 @@ private:
         const bool fn_like = n->fn || n->kind == N::ClassExpr || n->kind == N::ClassDecl;
         if (fn_like) makes_functions_ = true;
         const bool in = inside || fn_like;
+        if (!in) noteWrites(n);
         if (in && (n->kind == N::Identifier)) sees(n);
         if (n->kind == N::Call && n->a && n->a->kind == N::Identifier && n->a->str == u"eval") direct_eval_ = true;
         // (A shorthand property's value is its name.)
@@ -676,6 +690,60 @@ private:
         return l == later_arguments_ ? l : nullptr;
     }
     const Local* later_arguments_ = nullptr;
+    bool writes_param_ = false, writes_arguments_ = false;   // in its own code (see VmCode::mapped)
+    // Of a survey of its own code: whether this writes one of either.
+    void noteWrites(const Node* n) {
+        if (info_->strict || !info_->uses_arguments || info_->arrow) return;
+        const auto to = [&](Node* t) {
+            if (!t) return;
+            if (t->kind == N::Member) {
+                if (t->a->kind == N::Identifier && t->a->str == u"arguments") writes_arguments_ = true;
+                return;
+            }
+            std::vector<std::u16string> names;
+            patternNames(t, names);
+            for (const Node* p : info_->params)
+                if (p->kind == N::Identifier && std::ranges::find(names, std::u16string(p->str)) != names.end()) writes_param_ = true;
+        };
+        switch (n->kind) {
+            case N::Assign: case N::Update: case N::ForIn: case N::ForOf: to(n->a); break;
+            case N::VarDecl:
+                for (const Node* d : n->kids)
+                    if (d->b) to(d->a);
+                break;
+            default: break;
+        }
+    }
+    // The parameter this is, when what's written to it shows in `arguments` (-1: isn't, or doesn't).
+    int mappedParam(const Local* l) const {
+        if (!code_->mapped || !l || !later_arguments_) return -1;
+        for (size_t i = 0; i < info_->params.size(); ++i) {
+            const auto it = scopes_[0].find(info_->params[i]->str);
+            if (it != scopes_[0].end() && &it->second == l && l->reg == i) return static_cast<int>(i);
+        }
+        return -1;
+    }
+    void paramWritten(const Local* l, uint32_t v) {
+        if (const int i = mappedParam(l); i >= 0) emit(OpArgSync, {later_arguments_->reg, static_cast<uint32_t>(i), v});
+    }
+    // After a write to arguments[…].
+    void argumentsWritten(const Node* t) {
+        if (!code_->mapped || !later_arguments_ || t->kind != N::Member || t->a->kind != N::Identifier || t->a->str != u"arguments" ||
+            findLocalAsIs(u"arguments") != later_arguments_) return;
+        for (size_t i = 0; i < info_->params.size(); ++i) {
+            const Local& l = scopes_[0].find(info_->params[i]->str)->second;
+            if (mappedParam(&l) != static_cast<int>(i)) continue;
+            if (l.slot < 0) {
+                emit(OpParamSync, {later_arguments_->reg, static_cast<uint32_t>(i), l.reg});
+                continue;
+            }
+            TempMark m(*this);
+            const uint32_t v = temp();
+            emit(OpLoadCap, {v, capArg(l), node(info_->params[i])});
+            emit(OpParamSync, {later_arguments_->reg, static_cast<uint32_t>(i), v});
+            emit(OpStoreCap, {capArg(l), v, node(info_->params[i])});
+        }
+    }
 
     // A block's let, const (and their dead zones): registers of their own, below any temp.
     // Returns the block scope it made (an index in block_envs; it's entered now), or -1.
@@ -888,11 +956,12 @@ private:
                 if (d->b) expr(d->b, t);
                 else emit(OpUndef, {t});
                 if (lexical) emit(OpInitCap, {capArg(*l), t});
-                else emit(OpStoreCap, {capArg(*l), t, node(d->a)});
+                else emit(OpStoreCap, {capArg(*l), t, node(d->a)}), paramWritten(l, t);
                 continue;
             }
             if (d->b) {
                 expr(d->b, l->reg);
+                paramWritten(l, l->reg);
             } else if (lexical) {
                 emit(OpUndef, {l->reg});
             }
@@ -1894,6 +1963,7 @@ private:
                     return;
                 }
                 emit(OpStoreCap, {capArg(*l), v, node(t)});
+                paramWritten(l, v);
                 return;
             }
             if (l->is_const) {
@@ -1903,6 +1973,7 @@ private:
             }
             if (l->lexical) emit(OpCheckLex, {l->reg, node(t)});
             if (l->reg != v) emit(OpMov, {l->reg, v});
+            paramWritten(l, v);
             return;
         }
         if (t->str == u"arguments" && !info_->arrow) fail("arguments");
@@ -1910,6 +1981,10 @@ private:
     }
 
     void assign(Node* n, uint32_t dst) {
+        assignWhat(n, dst);
+        argumentsWritten(n->a);
+    }
+    void assignWhat(Node* n, uint32_t dst) {
         Node* t = n->a;
         if (n->op == Op::None && (t->kind == N::ArrayPattern || t->kind == N::ObjectPattern)) {
             TempMark m(*this);
@@ -1955,6 +2030,7 @@ private:
                 emit(OpLoadCap, {old, capArg(*l), node(t)});
                 const uint32_t r = value(n->b);
                 emit(OpAppendCap, {dst, capArg(*l), old, r});
+                paramWritten(l, dst);
                 return;
             }
             if (l && !l->lexical && l->slot < 0 && !logical) {
@@ -1965,6 +2041,7 @@ private:
                     const uint32_t old = copyOf(l->reg);
                     binWith(l->reg, old, n->b, n->op);
                 }
+                paramWritten(l, l->reg);
                 if (dst != l->reg) emit(OpMov, {dst, l->reg});
                 return;
             }
@@ -2020,6 +2097,10 @@ private:
     }
 
     void update(Node* n, uint32_t dst) {
+        updateWhat(n, dst);
+        argumentsWritten(n->a);
+    }
+    void updateWhat(Node* n, uint32_t dst) {
         Node* t = n->a;
         const bool prefix = (n->flags & kPrefix) != 0;
         const Opc step = n->op == Op::Inc ? OpInc : OpDec;
@@ -2037,6 +2118,7 @@ private:
                     emit(step, {l->reg, old});
                     if (old != dst) emit(OpMov, {dst, old});
                 }
+                paramWritten(l, l->reg);
                 return;
             }
             const uint32_t cur = temp();
@@ -4677,6 +4759,7 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
     };
     const auto calleeName = [](const Name* call) { return call->str.empty() ? std::string("expression") : utf8(call->str); };   // (callSite)
 
+    const auto argKey = [](uint32_t i) { return PropertyKey(utf16(std::to_string(i))); };
     const auto makeArguments = [&]() -> Object* {
         static const std::vector<PropertyKey> k_index = [] {
             std::vector<PropertyKey> out;
@@ -4686,7 +4769,9 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
         thread_local static const PropertyKey k_length(u"length"), k_callee(u"callee"), k_values(u"values"), k_caller(u"caller");
         Object* a = rt_.allocate<Object>(rt_.object_prototype, ObjectClass::Arguments);
         a->reserveProps(args.size() + 3);
-        for (size_t i = 0; i < args.size(); ++i) a->defineNew(i < k_index.size() ? k_index[i] : PropertyKey(utf16(std::to_string(i))), {args[i]});
+        // (Made late, where parameters may have been changed since: those as they are now.)
+        for (size_t i = 0; i < args.size(); ++i)
+            a->defineNew(i < k_index.size() ? k_index[i] : PropertyKey(utf16(std::to_string(i))), {code.mapped && i < code.nparams ? r[i] : args[i]});
         a->defineNew(k_length, {Value::number(static_cast<double>(args.size())), nullptr, nullptr, kWritable | kConfigurable});
         a->defineNew(PropertyKey(rt_.sym_iterator), {rt_.get(Value::object(rt_.array_prototype), k_values), nullptr, nullptr, kWritable | kConfigurable});
         // callee: the function itself, in sloppy code with plain parameters (frameworks'
@@ -5972,6 +6057,16 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                         if (r[o[1]].isEmpty()) r[o[1]] = Value::object(makeArguments());
                         pc += 2;
                         break;
+                    case OpArgSync:
+                        if (r[o[1]].isObject())
+                            if (Property* p = r[o[1]].asObject()->own(argKey(o[2])); p && o[2] < args.size() && !(p->flags & kAccessor)) p->value = r[o[3]];
+                        pc += 4;
+                        break;
+                    case OpParamSync:
+                        if (r[o[1]].isObject())
+                            if (const Property* p = r[o[1]].asObject()->own(argKey(o[2])); p && o[2] < args.size() && !(p->flags & kAccessor)) r[o[3]] = p->value;
+                        pc += 4;
+                        break;
                     case OpArgLen: {
                         if (r[o[2]].isEmpty()) r[o[1]].setNumber(static_cast<double>(args.size()));
                         else r[o[1]] = rt_.get(r[o[2]], PropertyKey(u"length"));
@@ -5984,7 +6079,7 @@ Value Interpreter::runVm(Object* f, VmCode& code, const Value& this_in, std::spa
                             const double d = k.isNumber() ? k.asNumber() : -1;
                             const auto at_arg = d >= 0 && d < static_cast<double>(args.size()) ? static_cast<size_t>(d) : args.size();
                             if (at_arg < args.size() && static_cast<double>(at_arg) == d) {
-                                r[o[1]] = args[at_arg];
+                                r[o[1]] = code.mapped && at_arg < code.nparams ? Value(r[at_arg]) : args[at_arg];
                                 pc += 4;
                                 break;
                             }
