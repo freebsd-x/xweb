@@ -2201,8 +2201,18 @@ void PageScript::Impl::installWindow() {
             if (fid == id) fn = Value::undefined();
         return Value::undefined();
     });
-    method(g, u"requestIdleCallback", 1, addTimer(false));
-    method(g, u"cancelIdleCallback", 1, clearTimer);
+    method(g, u"__xwebIdle", 2, [self](Runtime& rt, const Value&, Args a) {
+        if (!rt.isCallable(arg(a, 0))) rt.throwError("TypeError", "not a function");
+        if (self->idles.size() >= kMaxTimers) rt.throwError("RangeError", "too many idle callbacks");
+        const double now = self->now(), wait = rt.toNumber(arg(a, 1));
+        self->idles.push_back({self->next_timer++, arg(a, 0), now, wait > 0 ? now + wait : 1e18});
+        return Value::number(self->idles.back().id);
+    });
+    method(g, u"__xwebIdleCancel", 1, [self](Runtime& rt, const Value&, Args a) {
+        const int id = static_cast<int>(rt.toIntegerOrInfinity(arg(a, 0)));
+        std::erase_if(self->idles, [id](const Idle& i) { return i.id == id; });
+        return Value::undefined();
+    });
     // The browser's side of fetch() and XMLHttpRequest (script_fetch.cc), which the
     // prelude builds them on.
     method(g, u"__xwebIdb", 1, [self](Runtime&, const Value&, Args a) { return self->askIdb(a); });
@@ -3981,6 +3991,7 @@ std::optional<double> PageScript::dueIn() const {
     const double now = impl_->now();
     for (const Impl::Timer& t : s.timers) in = std::min(in.value_or(1e9), std::max(t.due, s.hidden ? s.hidden_timers_at : 0.0) - now);
     if (!s.frames.empty() && !s.hidden) in = std::min(in.value_or(1e9), s.last_frames + 16 - now);
+    if (!s.idles.empty()) in = std::min(in.value_or(1e9), 2.0);
     if (s.load_waits) in = std::min(in.value_or(1e9), s.load_images.empty() && s.load_scripts.empty() ? 0.0 : s.load_by - now);
     // XWEB_PROBE's time (see tick), on a page with nothing else to do.
     static const bool probing = std::getenv("XWEB_PROBE") != nullptr;
@@ -4012,6 +4023,33 @@ std::optional<double> PageScript::rest(double quiet_ms) {
 }
 
 bool PageScript::framesDue() const { return !impl_->hidden && !impl_->frames.empty() && impl_->now() - impl_->last_frames >= 15; }
+
+// One of what waits for the page to be idle, at a tick's end: when nothing else is due and the
+// tick itself was short (its drawing comes first); or one that has waited as long as it may.
+// (Run as timers of 1 ms, youtube.com's work for later went before its title and its list.)
+void PageScript::Impl::runIdle(double began) {
+    // (A page that's never idle, an animation of ours too slow for it, isn't kept from it for good.)
+    constexpr double kLongest = 5000, kShort = 8, kMost = 50, kLeast = 3;
+    if (idles.empty()) return;
+    const double t = now();
+    auto it = std::min_element(idles.begin(), idles.end(), [](const Idle& a, const Idle& b) { return a.by < b.by; });
+    const bool late = it->by <= t;
+    double room = kMost;
+    if (!late) {
+        it = idles.begin();
+        if (t - it->asked < kLongest) {
+            if (!tasks.empty() || !sheet_events.empty() || t - began > kShort) return;
+            for (const Timer& x : timers) room = std::min(room, x.due - t);
+            if (!frames.empty() && !hidden) room = std::min(room, last_frames + 16 - t);
+            if (room < kLeast) return;
+        }
+    }
+    const Value fn = it->fn;
+    idles.erase(it);
+    const Value given[] = {Value::boolean(late), Value::number(late ? 0 : room)};
+    task([&] { rt.call(fn, Value::undefined(), given); });
+    drainMicrotasks();
+}
 
 void PageScript::tick(bool draw) {
     Impl& s = *impl_;
@@ -4123,6 +4161,7 @@ void PageScript::tick(bool draw) {
         s.running_frames.clear();
         s.drainMicrotasks();
     }
+    s.runIdle(now);
     s.collect();
 }
 
@@ -4130,7 +4169,7 @@ bool PageScript::waitingForScript() const { return !impl_->waiting_for.empty(); 
 
 bool PageScript::busy() const {
     static const bool probing = std::getenv("XWEB_PROBE") != nullptr;
-    return !impl_->timers.empty() || !impl_->tasks.empty() || !impl_->frames.empty() || impl_->load_waits || !impl_->sheet_events.empty() || !impl_->toggled.empty() || impl_->inbox->count.load() > 0 ||
+    return !impl_->timers.empty() || !impl_->tasks.empty() || !impl_->idles.empty() || !impl_->frames.empty() || impl_->load_waits || !impl_->sheet_events.empty() || !impl_->toggled.empty() || impl_->inbox->count.load() > 0 ||
            (probing && !impl_->probe_done);
 }
 

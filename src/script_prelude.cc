@@ -493,6 +493,8 @@ const char* const kScriptPrelude = R"JS(
   // browser's __xwebFetch.
   const queueTask = global.__xwebTask || ((f) => setTimeout(f, 0));
   delete global.__xwebTask;
+  const whenIdle = global.__xwebIdle || ((f) => setTimeout(() => f(false, 50), 1)), notIdle = global.__xwebIdleCancel || clearTimeout;
+  delete global.__xwebIdle; delete global.__xwebIdleCancel;
   const textRects = global.__xwebTextRects || (() => []);   // (a text node's boxes: Range)
   delete global.__xwebTextRects;
   // What's selected of the page's text, and to select it (both the Selection's).
@@ -1043,19 +1045,15 @@ const char* const kScriptPrelude = R"JS(
     return clone(value);
   };
 
-  // requestIdleCallback: soon, with time to spare.
-  let idleId = 0;
-  const idleTimers = new Map();
+  // requestIdleCallback: once there's nothing else to do, or by its timeout.
   function requestIdleCallback(cb, options) {
-    const id = ++idleId;
-    idleTimers.set(id, setTimeout(() => {
-      idleTimers.delete(id);
-      const end = Date.now() + 50;
-      cb({ didTimeout: false, timeRemaining: () => Math.max(0, end - Date.now()) });
-    }, 1));
-    return id;
+    if (typeof cb !== 'function') throw new TypeError("Failed to execute 'requestIdleCallback' on 'Window': parameter 1 is not of type 'Function'.");
+    return whenIdle((late, room) => {
+      const end = performance.now() + room;
+      cb({ didTimeout: late, timeRemaining: () => Math.max(0, end - performance.now()) });
+    }, Number(options?.timeout) || 0);
   }
-  function cancelIdleCallback(id) { clearTimeout(idleTimers.get(id)); idleTimers.delete(id); }
+  function cancelIdleCallback(id) { notIdle(id); }
 
   // IntersectionObserver and ResizeObserver: each target reported after it's
   // observed, from its laid-out box (enough for lazy loading and layout code to go on).
@@ -3591,7 +3589,7 @@ const char* const kScriptPrelude = R"JS(
     const soon = (level, first, run) => {
       const job = { run };
       waiting[2 * level + (first ? 0 : 1)].push(job);
-      queueTask(() => { for (const q of waiting) if (q.length) { q.shift().run(); return; } });
+      (level === 2 ? whenIdle : queueTask)(() => { for (const q of waiting) if (q.length) { q.shift().run(); return; } });
       return job;
     };
     const levelOf = (o, signal) => { const p = o.priority ?? signal?.priority ?? 'user-visible', at = levels.indexOf(p); if (at < 0) throw new TypeError("The provided value '" + p + "' is not a valid enum value of type TaskPriority."); return at; };

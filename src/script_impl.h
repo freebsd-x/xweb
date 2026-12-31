@@ -419,6 +419,7 @@ struct PageScript::Impl {
         }
         domRoots(roots);
         for (const Task& t : tasks) roots.push_back(t.fn);
+        for (const Idle& i : idles) roots.push_back(i.fn);
         for (const Timer& t : timers) {
             roots.push_back(t.fn);
             roots.insert(roots.end(), t.args.begin(), t.args.end());
@@ -833,6 +834,15 @@ struct PageScript::Impl {
         double at;   // when it was posted
     };
     std::deque<Task> tasks;             // to run as soon as may be, each a task (posted messages)
+    // What waits till there's nothing else to do (requestIdleCallback, a background task):
+    // called with whether it couldn't wait longer, and for how many ms there's time.
+    struct Idle {
+        int id;
+        Value fn;
+        double asked, by;   // when it was asked for; when it's run however busy the page is
+    };
+    std::deque<Idle> idles;
+    void runIdle(double began);
     Value look_again;                   // the prelude's, that looks at what's observed; and whether anything is,
     bool observing = false, looking = false;   // and whether it's among the tasks already
     double last_frames = -1000;         // when the animation frames last ran

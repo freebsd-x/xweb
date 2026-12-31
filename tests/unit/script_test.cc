@@ -957,6 +957,31 @@ TEST(Interfaces, WrongFieldsLookWrong) {
     EXPECT_EQ(p.console, "log:begj begj\nlog:egj\n");
 }
 
+// What's to wait till the page is idle goes after what's due, however early it was asked for;
+// by its timeout however busy the page is; not once it's taken back.
+TEST(Interfaces, IdleWorkWaitsItsTurn) {
+    Page p(R"(<body><script>
+        const say = (s) => () => console.log(s), spin = (ms) => { const end = performance.now() + ms; while (performance.now() < end); };
+        requestIdleCallback((d) => { console.log('idle ' + d.didTimeout + ' ' + (d.timeRemaining() > 0 && d.timeRemaining() <= 50)); });
+        cancelIdleCallback(requestIdleCallback(say('never')));
+        scheduler.postTask(say('background'), { priority: 'background' });
+        scheduler.postTask(say('visible'));
+        let turns = 0;
+        const busy = () => { spin(10); if (++turns < 6) setTimeout(busy, 0); else console.log('done'); };
+        busy();
+    </script></body>)");
+    for (int i = 0; i < 400 && p.script->busy(); ++i) { p.script->tick(); std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+    EXPECT_EQ(p.console, "log:visible\nlog:done\nlog:idle false true\nlog:background\n");
+    Page q(R"(<body><script>
+        let on = true;
+        requestIdleCallback((d) => { on = false; console.log(d.didTimeout, d.timeRemaining(), performance.now() - t0 >= 40); }, { timeout: 40 });
+        const t0 = performance.now(), busy = () => { const end = performance.now() + 10; while (performance.now() < end); if (on) setTimeout(busy, 0); };
+        busy();
+    </script></body>)");
+    for (int i = 0; i < 400 && q.script->busy(); ++i) q.script->tick();
+    EXPECT_EQ(q.console, "log:true 0 true\n");
+}
+
 TEST(Interfaces, PermissionsRoomAndTasks) {
     Page p(R"(<body><script>(async () => {
         const ask = async (n) => { try { const s = await navigator.permissions.query({ name: n }); return s.name + '=' + s.state; } catch (e) { return e.name; } };
