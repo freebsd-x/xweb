@@ -89,6 +89,15 @@
 #include "xweb/text_measurer.h"
 #include "xweb/url.h"
 
+// What the page has finished with goes back to the system: by default the allocator keeps all it
+// ever had for itself (a chat open for five minutes held 120 MB and was counted for 550).
+// (opt.retain, on by default here. Read by libc's malloc as the program starts, each made from this
+// file: a tab's too.)
+extern "C" {
+extern const char* malloc_conf;
+const char* malloc_conf = "retain:false";
+}
+
 using namespace fbx::xkit;
 namespace fs = std::filesystem;
 namespace web = fbx::xweb;
