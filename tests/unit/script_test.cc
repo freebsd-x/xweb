@@ -6866,6 +6866,31 @@ TEST(WebAudio, DecodedFilesHaveABound) {
     Page::more = nullptr;
 }
 
+TEST(WebAudio, FilesWaitingHaveABound) {
+    using Done = std::function<void(std::optional<std::vector<std::vector<float>>>)>;
+    static std::vector<Done> asked;
+    Page::more = [](PageScript::Host& host) {
+        host.decode_audio = [](std::string, int, Done done) { asked.push_back(std::move(done)); };
+    };
+    {
+        Page p(R"HTML(<!DOCTYPE html><body><button id=k>x</button><script>
+            const c = new OfflineAudioContext(1, 128, 44100);
+            k.onclick = async () => { try { await c.decodeAudioData(new ArrayBuffer(100 << 20)); console.log('ok'); } catch (e) { console.log(e.name); } };
+            </script>)HTML");
+        for (int i = 0; i < 3; ++i) p.script->click(p.byId("k"), 5, 5), settle(p);
+        EXPECT_EQ(asked.size(), 2u);
+        EXPECT_EQ(p.console, "warn:A sound file wasn't decoded: this page has too many waiting already.\nlog:EncodingError\n");
+        p.console.clear();
+        asked[0](std::vector<std::vector<float>>{{0.5f}});   // one's done: there's room for one more
+        settle(p);
+        p.script->click(p.byId("k"), 5, 5), settle(p);
+        EXPECT_EQ(asked.size(), 3u);
+        EXPECT_EQ(p.console, "log:ok\n");
+        asked.clear();
+    }
+    Page::more = nullptr;
+}
+
 TEST(WebAudio, WhatAPageGetsWrong) {
     Page p(R"HTML(<!DOCTYPE html><body><script>
         const c = new OfflineAudioContext(1, 128, 44100), d = new OfflineAudioContext(1, 128, 44100);

@@ -521,20 +521,37 @@ inline void retireVideo(std::shared_ptr<fbx::xkit::VideoDecoder> decoder) {
 }
 
 // A page's sound files are decoded two at a time: a game gives dozens at once.
-void decodeAside(std::function<void()> work) {
-    struct Queue {
-        std::mutex mutex;
-        std::deque<std::function<void()>> waiting;
-        int running = 0;
+struct DecodeQueue {
+    struct Item {
+        std::weak_ptr<const void> page;
+        std::function<void()> work;
     };
-    static Queue& q = *new Queue;   // (its threads may outlast main())
+    std::mutex mutex;
+    std::deque<Item> waiting;
+    int running = 0;
+    static DecodeQueue& get() {
+        static DecodeQueue& q = *new DecodeQueue;   // (its threads may outlast main())
+        return q;
+    }
+    // What waits for a page that has gone (its files with it) is let go of.
+    void dropGone() {
+        std::vector<Item> gone;   // (ended after the lock is)
+        const std::lock_guard lock(mutex);
+        for (Item& i : waiting) if (i.page.expired()) gone.push_back(std::move(i));
+        std::erase_if(waiting, [](const Item& i) { return !i.work || i.page.expired(); });
+    }
+};
+void decodeAside(std::weak_ptr<const void> page, std::function<void()> work) {
+    DecodeQueue& q = DecodeQueue::get();
+    q.dropGone();
     {
         const std::lock_guard lock(q.mutex);
-        q.waiting.push_back(std::move(work));
+        q.waiting.push_back({std::move(page), std::move(work)});
         if (q.running >= 2) return;
         ++q.running;
     }
     fbx::aside([] {
+        DecodeQueue& q = DecodeQueue::get();
         for (;;) {
             std::function<void()> next;
             {
@@ -543,7 +560,7 @@ void decodeAside(std::function<void()> work) {
                     --q.running;
                     return;
                 }
-                next = std::move(q.waiting.front());
+                next = std::move(q.waiting.front().work);
                 q.waiting.pop_front();
             }
             next();
@@ -674,6 +691,7 @@ struct VideoPlayer {
 };
 
 struct Page {
+    ~Page() { DecodeQueue::get().dropGone(); }
     Page() : forms(own_forms) {}
     // A blank frame's, live: its document is among its owner's nodes, and its scripts and
     // what its controls hold are its owner's.
@@ -8953,7 +8971,7 @@ private:
             return std::make_shared<Out>(*bus, std::move(fill));
         };
         host.decode_audio = [this, weak](std::string bytes, int rate, std::function<void(std::optional<std::vector<std::vector<float>>>)> done) {
-            decodeAside([this, weak, rate, bytes = std::move(bytes), done = std::move(done)] {
+            decodeAside(weak, [this, weak, rate, bytes = std::move(bytes), done = std::move(done)] {
                 if (weak.expired()) return;   // (the page has gone)
                 auto got = std::make_shared<std::optional<std::vector<std::vector<float>>>>(std::in_place);
                 std::string error;
@@ -11130,7 +11148,9 @@ public:
                 if (!middle) {
                     bool none = node_->linkAt(x, y) != nullptr;
                     if (!none && page && page->script) {   // (a page may say no: selectstart)
+                        const std::shared_ptr<Page> asked = node_->sharedPage();
                         none = !page->script->selectionStarts(node_->nodeAt(x, y));
+                        if (node_->sharedPage() != asked) return true;   // (its script went somewhere else)
                         if (dirtied(page)) changed();
                     }
                     node_->beginSelection(x, y, none ? 0 : clicks_);
@@ -11548,6 +11568,8 @@ private:
                 if (button == 0 && hit->link.empty() && child.script) {
                     refused = !child.script->selectionStarts(hit->node);
                     if (dirtied(&child)) node_->frameChanged();
+                    // (Its script may have put another page in the frame, or taken the frame away.)
+                    if (const auto now = node_->frameAt(hit->iframe, x, y); !now || now->page != hit->page) return true;
                 }
                 node_->beginSelection(x, y, button != 0 || !hit->link.empty() || refused ? 0 : clicks_, hit->iframe);
             }

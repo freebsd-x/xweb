@@ -26,6 +26,7 @@ struct Sounds {
     std::map<const uint8_t*, std::weak_ptr<const SoundSamples>> given;
     // The files decoded for the page, as long as it keeps them.
     std::vector<std::weak_ptr<js::BufferData>> decoded;
+    size_t waiting = 0;   // the bytes of those given and not decoded yet
     size_t decodedBytes() {
         size_t all = 0;
         std::erase_if(decoded, [&](const auto& d) {
@@ -38,6 +39,8 @@ struct Sounds {
 };
 // All of a page's decoded files together (they're twice that at most: once more as they play).
 constexpr size_t kMostDecoded = 512u << 20;
+// ... and of files given to be decoded that haven't been yet.
+constexpr size_t kMostWaiting = 256u << 20;
 
 constexpr size_t kMostGraphs = 64, kMostHeard = 12;
 
@@ -208,10 +211,17 @@ void PageScript::Impl::installAudio() {
             std::string bytes;
             Object* promise = rt.newPromise();
             if (!rt.bufferBytes(arg(a, 2), bytes) || !self->host.decode_audio) return rt.resolvePromise(promise, Value::null()), Value::object(promise);
+            if (sounds->waiting + bytes.size() > kMostWaiting) {
+                if (self->host.console) self->host.console("warn", "A sound file wasn't decoded: this page has too many waiting already.");
+                return rt.resolvePromise(promise, Value::null()), Value::object(promise);
+            }
+            const size_t size = bytes.size();
+            sounds->waiting += size;
             rt.detachArrayBuffer(arg(a, 2));
             self->pending_fetches.push_back(promise);
-            self->host.decode_audio(std::move(bytes), static_cast<int>(g.rate()), [self, promise, sounds, alive = std::weak_ptr<bool>(self->alive)](std::optional<std::vector<std::vector<float>>> got) {
+            self->host.decode_audio(std::move(bytes), static_cast<int>(g.rate()), [self, promise, sounds, size, alive = std::weak_ptr<bool>(self->alive)](std::optional<std::vector<std::vector<float>>> got) {
                 if (alive.expired()) return;
+                sounds->waiting -= std::min(sounds->waiting, size);
                 if (got) {
                     size_t more = 0;
                     for (const auto& c : *got) more += c.size() * sizeof(float);
