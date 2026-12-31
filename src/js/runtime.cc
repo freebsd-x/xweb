@@ -3675,15 +3675,17 @@ Value Interpreter::evalCall(Node* n, Env* env, bool strict) {
             if ((callee->flags & kOptional) && this_value.isNullish()) return cutShort();
             fn = rt_.get(this_value, memberKey(callee, env, strict));
         }
-    } else if (callee->kind == N::OptionalChain && callee->a->kind == N::Member && !(callee->flags & kParenthesized)) {
+    } else if (callee->kind == N::OptionalChain && callee->a->kind == N::Member && callee->a->a->kind != N::Super) {
+        // (a?.b)(): called on a, as a?.b() is. (With no a there's nothing to call: an error, that.)
         Node* m = callee->a;
         this_value = eval(m->a, env, strict);
         if (cut_ || ((m->flags & kOptional) && this_value.isNullish())) {
             cut_ = false;
-            return Value::undefined();
+            this_value = Value::undefined();
+        } else {
+            here(m);
+            fn = rt_.get(this_value, memberKey(m, env, strict));
         }
-        here(m);
-        fn = rt_.get(this_value, memberKey(m, env, strict));
     } else if (callee->kind == N::Identifier && !(callee->flags & kParenthesized) && cachedBinding(env, callee)) {
         fn = eval(callee, env, strict);   // where it was last time: no with statement's
     } else if (callee->kind == N::Identifier && !(callee->flags & kParenthesized)) {

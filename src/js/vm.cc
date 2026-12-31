@@ -2138,7 +2138,8 @@ private:
         const uint32_t self = temp();
         Label* saved_short = short_;
         Label* chain = nullptr;
-        if (callee->kind == N::Member || (callee->kind == N::OptionalChain && callee->a->kind == N::Member && !(callee->flags & kParenthesized))) {
+        // ((a?.b)(), too: called on a. With no a there's nothing to call: an error, that.)
+        if (callee->kind == N::Member || (callee->kind == N::OptionalChain && callee->a->kind == N::Member)) {
             Node* mem = callee->kind == N::Member ? callee : callee->a;
             if (mem->a->kind == N::Super) {
                 // super.m(...): found on the home object's prototype, called on this.
@@ -2158,6 +2159,14 @@ private:
                 emit(OpGetElem, {fn, self, value(mem->b)});
             } else {
                 emit(OpGetNamed, {fn, self, node(mem)});
+            }
+            if (chain) {
+                short_ = saved_short;
+                const uint32_t got = jumpFwd(OpJump);
+                place(chain);
+                emit(OpUndef, {fn});
+                emit(OpUndef, {self});
+                patchHere(got);
             }
             }
         } else if (callee->kind == N::Identifier && !(callee->flags & kParenthesized) && !findLocal(callee->str)) {
@@ -2183,13 +2192,6 @@ private:
             for (size_t i = 0; i < n->kids.size(); ++i) (void)temp();
             for (size_t i = 0; i < n->kids.size(); ++i) expr(n->kids[i], start + static_cast<uint32_t>(i));
             emit(OpCall, {dst, fn, self, start, static_cast<uint32_t>(n->kids.size()), callSite(n)});
-        }
-        if (chain) {
-            short_ = saved_short;
-            const uint32_t to_end = jumpFwd(OpJump);
-            place(chain);
-            emit(OpUndef, {dst});
-            patchHere(to_end);
         }
     }
 

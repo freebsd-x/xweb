@@ -42,6 +42,13 @@ TEST(JsDeathTest, LettersHaveTheirCasesInTheSandbox) {
         testing::ExitedWithCode(0), "");
 }
 
+TEST(Js, AnOptionalMemberInParenthesesIsCalledOnItsObject) {
+    const char* page = "const o = {x: 1, f() { return this?.x }, g: {x: 2, f() { return this.x }}}; let n; const e = f => { try { return f() } catch (x) { return x.name } };"
+                       "[(o?.f)(), (o?.g.f)(), (o.g?.['f'])(), (o?.f)?.(), (n?.f)?.(), e(() => (n?.f)()), e(() => (n?.f.g)()), (o?.f)`a`, n?.f(), o?.nope?.()].join()";
+    EXPECT_EQ(run(page), "1,2,2,1,,TypeError,TypeError,1,,");
+    EXPECT_EQ(run(("(function () { " + std::string(page).insert(std::string(page).rfind("[(o?.f)"), "return ") + " })()").c_str()), "1,2,2,1,,TypeError,TypeError,1,,");
+}
+
 TEST(Js, AStringsOwnKeysOnce) {
     EXPECT_EQ(run("[Object.keys('ab'), Object.values('ab'), Object.entries('ab').length, Reflect.ownKeys(Object.assign(new String('ab'), {x: 1, 5: 2}))].join(' ')"),
               "0,1 a,b 2 0,1,5,length,x");
