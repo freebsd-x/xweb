@@ -20,6 +20,7 @@
 #include <xkit/application.h>
 #include "xkit/audio_stream.h"
 #include "xkit/media_file.h"
+#include "xkit/dialog.h"
 #include "xkit/overlay.h"
 #include <xkit/app_settings.h>
 #include <xkit/clipboard.h>
@@ -8284,6 +8285,8 @@ private:
     void travel(int delta) {
         const auto target = static_cast<long>(index_) + delta;
         if (target < 0 || target >= static_cast<long>(history_.size())) return;
+        // (To another place of the page that's here, it isn't left.)
+        if (const Entry& to = history_[static_cast<size_t>(target)]; (to.page == 0 || to.page != generation_.load()) && asksToStay([this, delta] { travel(delta); })) return;
         history_[index_].scroll = node_->scrollY();
         (void)keepForm();
         replaced_.reset();
@@ -8378,7 +8381,35 @@ private:
 
     // A form's request is the next page.
     // `here`: in this process whatever the site (a new one couldn't be started).
+    // The page that's shown asks not to be left without a word (its "beforeunload", once whoever's
+    // at it has done something there): they're asked, with words of ours, and `go` is what
+    // leaves it, or nothing does. True: asked (or being asked already), `go` not done yet.
+    bool asksToStay(std::function<void()> go) {
+        if (leaving_ok_) return false;
+        if (leaving_asked_) return true;                // (one question at a time: this going is dropped)
+        const std::shared_ptr<Page> page = node_ ? node_->sharedPage() : nullptr;
+        if (!page || !page->script || page->shown_as != generation_.load() || !page->script->asksBeforeLeaving()) return false;
+        (void)dirtied(page);
+        leaving_asked_ = true;
+        std::fprintf(stderr, "[nav] the page asks before it's left\n");
+        Dialog::confirm("Leave this page?", "What you entered on it may not be saved.", "Leave",
+                        [this, go = std::move(go), mine = generation_.load()] {
+                            leaving_asked_ = false;
+                            if (generation_.load() != mine) return;      // (gone meanwhile by itself)
+                            leaving_ok_ = true;
+                            go();
+                            leaving_ok_ = false;
+                        },
+                        [this] {
+                            leaving_asked_ = false;
+                            if (index_ < history_.size()) showAddress(history_[index_].url);   // (not the one typed)
+                        });
+        return true;
+    }
+    bool leaving_asked_ = false, leaving_ok_ = false;
+
     void navigate(const std::string& url, Mode mode, std::optional<web::FormSubmission> post = std::nullopt, bool here = false) {
+        if (asksToStay([this, url, mode, post, here] { navigate(url, mode, post, here); })) return;
         if (!here && !post && otherSite(url)) {
             handOff(url, mode, false);
             return;
