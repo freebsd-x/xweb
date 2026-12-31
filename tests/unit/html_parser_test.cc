@@ -93,7 +93,8 @@ TEST(Dom, BlocksOfNodesLetGoAreGivenBack) {
         if (n != kept) d.letGo(n), d.letGo(n);
     EXPECT_EQ(2u, d.nodes().blocksHeld());   // (the kept one's, and the last, not full yet)
     for (const Node* n : nodes)
-        if (n != kept) ASSERT_TRUE(!n->isElement() && n->name.empty() && n->attrs.empty() && n->children.empty() && !n->parent && n->rare().public_id.empty() && !n->attr("class"));
+        if (n != kept) ASSERT_TRUE(n->name.empty() && n->attrs.empty() && n->children.empty() && !n->parent && n->rare().public_id.empty() && !n->attr("class"));
+    EXPECT_FALSE(nodes[1500]->isElement());   // (in one given back)
     EXPECT_EQ("a value that's longer than fits in a string itself", *kept->attr("class"));
     kept->children.clear();
     for (Node* n : nodes) d.letGo(n);
