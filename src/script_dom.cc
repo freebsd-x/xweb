@@ -391,6 +391,8 @@ void PageScript::Impl::afterRemove(Node* parent, Node* child, Node* prev, Node* 
 
 void PageScript::Impl::afterAttr(Node* n, const std::string& name, const std::string* old) {
     if (name == "href" && n->isHtml("link")) newSheet(n);
+    if (name == "type" && old && n->isHtml("input") && old->size() == 8 &&
+        std::ranges::equal(*old, std::string_view("password"), {}, [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c; })) n->was_password = true;
     if (name == "id") ids_found.clear();
     if (names_known && (name == "id" || name == "name"))
         if (const std::string* v = n->attr(name)) names_ever.insert(*v);

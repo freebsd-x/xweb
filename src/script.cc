@@ -2872,6 +2872,7 @@ void PageScript::Impl::install() {
 void PageScript::setLanguage(std::string_view language) { g_language = shared::webLanguage(language); }
 
 PageScript::PageScript(Document& doc, Host host) : impl_(std::make_unique<Impl>(doc, std::move(host))) {
+    if (impl_->host.forms) impl_->host.forms->scripted = true;
     setQueryForms(impl_->host.forms);
     impl_->install();
 }
@@ -3070,6 +3071,7 @@ bool PageScript::Impl::clicked(Node* n, const std::function<bool()>& tell) {
         if (other) host.forms->setChecked(other, true);
         dirty = true;
     } else if (box && (kind == ControlKind::Checkbox || !was) && connected(n)) {
+        if (clicking.empty()) host.forms->touch(n);   // (not a script's click())
         fire(n, u"input", true, false);
         fire(n, u"change", true, false);
     }
@@ -3434,16 +3436,21 @@ bool PageScript::edit(Node* host, const std::string& type, const std::string& da
     return done;
 }
 
-void PageScript::input(Node* control) { impl_->fire(control, u"input", true, false); }
+void PageScript::input(Node* control) {
+    if (impl_->host.forms) impl_->host.forms->touch(control);
+    impl_->fire(control, u"input", true, false);
+}
 void PageScript::selectionMoved() {
     if (const FormState* f = impl_->host.forms; f && f->focused) impl_->selectionMoved(f->focused);
 }
 void PageScript::change(Node* control) {
+    if (impl_->host.forms) impl_->host.forms->touch(control);
     impl_->markAnswered(control);
     impl_->fire(control, u"change", true, false);
 }
 void PageScript::typed(Node* field, const std::string& was, const std::string& type, const std::string& data) {
     Impl& s = *impl_;
+    if (s.host.forms) s.host.forms->touch(field);
     if (s.typing.field != field) s.typing = {field, was};
     const bool has_data = type == "insertText" || type == "insertFromPaste";
     s.fire(field, u"input", true, false, [&](Object* e) {

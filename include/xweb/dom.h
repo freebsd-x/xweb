@@ -67,6 +67,7 @@ public:
     bool mixed = false;          // a check box neither on nor off (its indeterminate, set by a script)
     bool targeted = false;       // what the address's #name names (:target, setTarget())
     bool answered = false;       // a field changed by whoever's at the page, or sent with its form (:user-invalid)
+    bool was_password = false;   // a field that was a password's before a script changed its type ("Show password")
     bool popover_open = false;   // a [popover] element shown (showPopover, a popovertarget button)
     uint32_t motions_serial = 0;                    // another for each change of those; 0: none
     // What selectors see of it that isn't in its attributes (:defined, :modal,

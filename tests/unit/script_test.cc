@@ -6866,6 +6866,26 @@ TEST(WebAudio, DecodedFilesHaveABound) {
     Page::more = nullptr;
 }
 
+// What's kept of a half filled form: what whoever's at the page did, from the first letter on, not
+// what its scripts did; and no password that's been shown.
+TEST(Script, HalfFilledForms) {
+    Page p(R"HTML(<!DOCTYPE html><body><input id=typed name=typed><input id=script name=script><input id=box type=checkbox name=box><input id=other type=checkbox name=other>
+        <input id=pw type=password name=q><script>
+        document.getElementById('script').value = 'by the script'; other.click(); pw.type = 'text';
+        </script>)HTML");
+    p.forms.setValue(p.byId("typed"), "hel");
+    p.script->typed(p.byId("typed"), "he", "insertText", "l");
+    p.forms.setValue(p.byId("pw"), "hunter2");
+    p.script->typed(p.byId("pw"), "", "insertText", "2");
+    p.script->click(p.byId("box"), 5, 5);
+    const std::string kept = formSnapshot(p.doc->root(), p.forms);
+    EXPECT_NE(kept.find("hel"), std::string::npos);
+    EXPECT_NE(kept.find("box"), std::string::npos);
+    EXPECT_EQ(kept.find("by the script"), std::string::npos);
+    EXPECT_EQ(kept.find("other"), std::string::npos);
+    EXPECT_EQ(kept.find("hunter2"), std::string::npos);
+}
+
 TEST(WebAudio, FilesWaitingHaveABound) {
     using Done = std::function<void(std::optional<std::vector<std::vector<float>>>)>;
     static std::vector<Done> asked;

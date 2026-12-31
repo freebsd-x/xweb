@@ -225,3 +225,115 @@ TEST(Forms, AnEucKrPageSubmitsInEucKr) {
     ASSERT_TRUE(sub);
     EXPECT_EQ(sub->url, "http://h/s?q=%ED%95%9C");
 }
+
+// A half filled form, kept and put back when its page is opened again.
+constexpr const char* kHalfForm = R"H(<form><input id=who name=who value=me><textarea id=say name=say>dear</textarea><input id=n type=number name=n>
+    <input id=yes type=checkbox name=yes><input id=no type=checkbox name=no checked>
+    <input id=r1 type=radio name=r value=1 checked><input id=r2 type=radio name=r value=2>
+    <select id=one name=one><option>a<option>b<option value=x>c</select>
+    <select id=many name=many multiple><option selected>a<option>b<option>c</select></form>)H";
+void fillHalf(const Document& doc, FormState& st) {
+    st.setValue(byId(doc, "who"), "you\"\n: 3:한글");
+    st.setValue(byId(doc, "say"), "line one\nline two");
+    st.setValue(byId(doc, "n"), "42");
+    st.activate(byId(doc, "yes"));
+    st.activate(byId(doc, "no"));
+    st.activate(byId(doc, "r2"));
+    st.select(byId(doc, "one"), 2);
+    st.choose(byId(doc, "many"), optionsOf(byId(doc, "many"))[2], true);
+}
+
+TEST(FormSnapshot, ComesBackInTheSamePage) {
+    const auto doc = parseHtml(kHalfForm), again = parseHtml(kHalfForm);
+    FormState st, now;
+    EXPECT_EQ("", formSnapshot(doc->root(), st));
+    fillHalf(*doc, st);
+    const std::string kept = formSnapshot(doc->root(), st);
+    restoreFormSnapshot(again->root(), now, kept);
+    EXPECT_EQ("you\": 3:한글", now.value(byId(*again, "who")));
+    EXPECT_EQ("line one\nline two", now.value(byId(*again, "say")));
+    EXPECT_EQ("42", now.value(byId(*again, "n")));
+    EXPECT_TRUE(now.checked(byId(*again, "yes")));
+    EXPECT_FALSE(now.checked(byId(*again, "no")));
+    EXPECT_FALSE(now.checked(byId(*again, "r1")));
+    EXPECT_TRUE(now.checked(byId(*again, "r2")));
+    EXPECT_EQ(2, now.selected(byId(*again, "one")));
+    const auto many = optionsOf(byId(*again, "many"));
+    EXPECT_TRUE(now.chosen(byId(*again, "many"), many[0]) && !now.chosen(byId(*again, "many"), many[1]) && now.chosen(byId(*again, "many"), many[2]));
+    EXPECT_EQ(kept, formSnapshot(again->root(), now));   // (and is kept from there)
+    // What's been touched meanwhile stays; put back as it was, it's nothing to keep.
+    now.setValue(byId(*again, "who"), "third");
+    restoreFormSnapshot(again->root(), now, kept);
+    EXPECT_EQ("third", now.value(byId(*again, "who")));
+}
+
+TEST(FormSnapshot, NeverWhatIsSecret) {
+    const auto doc = parseHtml(R"H(<input type=password name=a><input type=hidden name=b><input type=file name=c><input name=d autocomplete=off>
+        <form autocomplete=OFF><input name=e></form><input name=f autocomplete=new-password><input name=g autocomplete=current-password>
+        <input name=h autocomplete=one-time-code><input name=i autocomplete="section-a CC-Number"><input name=j autocomplete=cc-csc>
+        <input name=user_passwd><input id=cardNumber><textarea name=k autocomplete=off></textarea><select name=l autocomplete=off><option>1<option>2</select>
+        <input id=shown name=z><input id=fine name=fine>)H");
+    const_cast<Node*>(byId(*doc, "shown"))->was_password = true;   // ("Show password")
+    FormState st;
+    std::vector<const Node*> todo{doc->root()};
+    while (!todo.empty()) {
+        const Node* n = todo.back();
+        todo.pop_back();
+        if (controlKind(n) == ControlKind::Select) st.select(n, 1);
+        else if (controlKind(n) != ControlKind::None) st.setValue(n, "SECRET");
+        todo.insert(todo.end(), n->children.begin(), n->children.end());
+    }
+    st.setValue(byId(*doc, "fine"), "fine");
+    const std::string kept = formSnapshot(doc->root(), st);
+    EXPECT_NE(std::string::npos, kept.find("fine"));
+    EXPECT_EQ(std::string::npos, kept.find("SECRET"));
+    // Nor into one that has become so.
+    const auto now = parseHtml("<input id=fine name=fine autocomplete=off>");
+    FormState other;
+    restoreFormSnapshot(now->root(), other, kept);
+    EXPECT_EQ("", other.value(byId(*now, "fine")));
+}
+
+TEST(FormSnapshot, OnlyIntoTheSamePage) {
+    const auto put = [](const char* was, const char* is) {
+        const auto a = parseHtml(was), b = parseHtml(is);
+        FormState st, now;
+        st.setValue(byId(*a, "q"), "typed");
+        restoreFormSnapshot(b->root(), now, formSnapshot(a->root(), st));
+        return now.value(byId(*b, "q"));
+    };
+    EXPECT_EQ("typed", put("<input id=q name=q value=1>", "<p>more</p><div><input id=q name=q value=1></div>"));
+    EXPECT_EQ("2", put("<input id=q name=q value=1>", "<input id=q name=q value=2>"));
+    EXPECT_EQ("1", put("<input id=q name=q value=1>", "<input id=q name=other value=1>"));
+    EXPECT_EQ("", put("<input id=q name=q>", "<input id=q name=q type=email>"));
+    EXPECT_EQ("", put("<input id=q name=q>", "<textarea id=q name=q></textarea>"));
+    // Fields alike: only where there are as many.
+    EXPECT_EQ("", put("<input name=x><input id=q name=q><input id=q name=q>", "<input name=x><input id=q name=q>"));
+    // A list whose options aren't the ones there were.
+    const auto a = parseHtml("<select id=s><option>1<option>2</select>"), b = parseHtml("<select id=s><option>1<option>3</select>");
+    FormState st, now;
+    st.select(byId(*a, "s"), 1);
+    restoreFormSnapshot(b->root(), now, formSnapshot(a->root(), st));
+    EXPECT_EQ(0, now.selected(byId(*b, "s")));
+}
+
+TEST(FormSnapshot, BoundsAndNonsense) {
+    std::string html = "<input id=big name=big><input id=small name=small>";
+    for (int i = 0; i < 20; ++i) html += "<input id=f" + std::to_string(i) + ">";
+    const auto doc = parseHtml(html);
+    FormState st;
+    st.setValue(byId(*doc, "big"), std::string(20000, 'B'));
+    st.setValue(byId(*doc, "small"), "s");
+    for (int i = 0; i < 20; ++i) st.setValue(byId(*doc, "f" + std::to_string(i)), std::string(10000, 'f'));
+    const std::string kept = formSnapshot(doc->root(), st);
+    EXPECT_LE(kept.size(), kMaxSnapshotBytes);
+    EXPECT_GT(kept.size(), 50000u);
+    EXPECT_EQ(std::string::npos, kept.find('B'));
+    FormState now;
+    for (const std::string& bad : {std::string("nonsense"), std::string("fbx-form 1\n"), std::string("fbx-form 1\n99999999:x"), kept.substr(0, kept.size() - 1),
+                                   std::string("fbx-form 1\n5:"), std::string("fbx-form 1\n0:0:"), std::string("fbx-form 1\n:::"), std::string(kMaxSnapshotBytes + 1, '1')})
+        restoreFormSnapshot(doc->root(), now, bad);
+    EXPECT_EQ("", now.value(byId(*doc, "small")));
+    restoreFormSnapshot(nullptr, now, kept);
+    EXPECT_EQ("", formSnapshot(nullptr, now));
+}

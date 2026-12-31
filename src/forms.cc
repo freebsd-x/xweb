@@ -13,6 +13,7 @@
 #include <random>
 
 #include <unordered_map>
+#include <unordered_set>
 
 #include "js/regexp.h"
 #include "xweb/encoding.h"
@@ -948,6 +949,172 @@ std::optional<FormSubmission> submitForm(const Node* form, const Node* submitter
         out.body += "--" + boundary + "--\r\n";
     }
     return out;
+}
+
+bool FormState::touched(const Node* control) const {
+    const auto it = states_.find(control);
+    return it != states_.end() && it->second.touched;
+}
+
+namespace {
+
+// Each field that may be kept, in the page's order, shadow trees too, with what it's known by:
+// its kind, type, name and id, and which of those alike it is. (How many are alike is in it too:
+// with one more or one less, which is which isn't known.)
+struct KeptField {
+    const Node* node;
+    std::string known;
+};
+bool isSecret(const Node* n) {
+    if (n->was_password) return true;
+    const auto off = [](const Node* e) { return lower(attrOr(e, "autocomplete")).find("off") != std::string::npos; };
+    if (off(n)) return true;
+    if (const Node* form = formOwner(n); form && off(form)) return true;
+    const std::string how = lower(attrOr(n, "autocomplete"));
+    for (const char* secret : {"password", "one-time-code", "cc-"})
+        if (how.find(secret) != std::string::npos) return true;
+    // (Pages that don't say so: by the names such fields have.)
+    for (const char* attr : {"name", "id"}) {
+        const std::string name = lower(attrOr(n, attr));
+        for (const char* secret : {"passw", "passcode", "pwd", "cvc", "cvv", "cardn", "card-n", "card_n", "ssn", "otp"})
+            if (name.find(secret) != std::string::npos) return true;
+    }
+    return false;
+}
+std::vector<KeptField> keptFields(const Node* root) {
+    std::vector<KeptField> out;
+    std::vector<const Node*> todo;
+    if (root) todo.push_back(root);
+    while (!todo.empty() && out.size() < kMaxFormEntries) {
+        const Node* n = todo.back();
+        todo.pop_back();
+        todo.insert(todo.end(), n->children.rbegin(), n->children.rend());
+        if (n->shadow_root) todo.push_back(n->shadow_root);
+        switch (controlKind(n)) {
+            case ControlKind::Text: case ControlKind::TextArea: case ControlKind::Checkbox: case ControlKind::Radio:
+            case ControlKind::Select: case ControlKind::Range: case ControlKind::Color: break;
+            default: continue;
+        }
+        const std::string name = attrOr(n, "name"), id = attrOr(n, "id");
+        if (name.size() + id.size() > 512) continue;
+        std::string known = n->name + '\n' + lower(attrOr(n, "type")) + '\n' + name + '\n' + id;
+        // (Of a group's buttons, each by its value.)
+        if (const ControlKind k = controlKind(n); k == ControlKind::Radio || k == ControlKind::Checkbox) known += '\n' + attrOr(n, "value").substr(0, 512);
+        out.push_back({n, std::move(known)});
+    }
+    std::unordered_map<std::string, size_t> all, so_far;
+    for (const KeptField& f : out) ++all[f.known];
+    for (KeptField& f : out) {
+        const size_t count = all[f.known], nth = so_far[f.known]++;
+        f.known += '\n' + std::to_string(nth) + '/' + std::to_string(count);
+    }
+    return out;
+}
+
+// What a field has in it, as text; a list's: which of its options, and their values.
+std::string inField(const Node* n, const FormState& forms) {
+    switch (controlKind(n)) {
+        case ControlKind::Checkbox:
+        case ControlKind::Radio: return forms.checked(n) ? "1" : "0";
+        case ControlKind::Select: {
+            std::string out;
+            const std::vector<const Node*> options = optionsOf(n);
+            const bool several = n->attr("multiple") != nullptr;
+            const int one = several ? -1 : forms.selected(n);
+            for (size_t i = 0; i < options.size(); ++i)
+                if (several ? forms.chosen(n, options[i]) : static_cast<int>(i) == one) out += std::to_string(i) + ' ' + optionValue(options[i]) + '\n';
+            return out;
+        }
+        default: return forms.value(n);
+    }
+}
+
+std::string printOf(std::string_view s) {
+    uint64_t h = 14695981039346656037u;
+    for (const char c : s) h = (h ^ static_cast<uint8_t>(c)) * 1099511628211u;
+    return std::to_string(h);
+}
+
+constexpr std::string_view kSnapshotHead = "fbx-form 1\n";
+void addPart(std::string& out, std::string_view part) { out += std::to_string(part.size()) + ':' + std::string(part); }
+std::optional<std::string_view> takePart(std::string_view& from) {
+    size_t n = 0, i = 0;
+    while (i < from.size() && i < 8 && from[i] >= '0' && from[i] <= '9') n = n * 10 + static_cast<size_t>(from[i++] - '0');
+    if (i == 0 || i >= from.size() || from[i] != ':' || n > from.size() - i - 1) return std::nullopt;
+    const std::string_view part = from.substr(i + 1, n);
+    from.remove_prefix(i + 1 + n);
+    return part;
+}
+
+}  // namespace
+
+std::string formSnapshot(const Node* root, const FormState& forms) {
+    std::string out;
+    const FormState page;   // (what the page itself says)
+    for (const KeptField& f : keptFields(root)) {
+        if ((forms.scripted && !forms.touched(f.node)) || isSecret(f.node)) continue;
+        const std::string now = inField(f.node, forms), was = inField(f.node, page);
+        if (now == was || now.size() > kMaxSnapshotField) continue;
+        // (A radio button turned off is another of its group turned on.)
+        if (controlKind(f.node) == ControlKind::Radio && now == "0") continue;
+        std::string field;
+        addPart(field, f.known);
+        addPart(field, printOf(was));
+        addPart(field, now);
+        if (kSnapshotHead.size() + out.size() + field.size() > kMaxSnapshotBytes) continue;
+        out += field;
+    }
+    return out.empty() ? out : std::string(kSnapshotHead) + out;
+}
+
+void restoreFormSnapshot(const Node* root, FormState& forms, std::string_view snapshot) {
+    if (!root || snapshot.size() > kMaxSnapshotBytes || !snapshot.starts_with(kSnapshotHead)) return;
+    snapshot.remove_prefix(kSnapshotHead.size());
+    struct Kept { std::string_view was, now; };
+    std::unordered_map<std::string_view, Kept> kept;
+    while (!snapshot.empty()) {
+        const auto known = takePart(snapshot), was = known ? takePart(snapshot) : std::nullopt, now = was ? takePart(snapshot) : std::nullopt;
+        if (!now) return;   // (not whole: none of it)
+        kept.emplace(*known, Kept{*was, *now});
+    }
+    const FormState page;
+    for (const KeptField& f : keptFields(root)) {
+        const auto it = kept.find(f.known);
+        if (it == kept.end() || forms.touched(f.node) || isSecret(f.node)) continue;
+        // Only into the field as it was: the page's own words the same, and still in it.
+        const std::string was = inField(f.node, page), now(it->second.now);
+        if (printOf(was) != it->second.was || inField(f.node, forms) != was) continue;
+        switch (controlKind(f.node)) {
+            case ControlKind::Checkbox: forms.setChecked(f.node, now == "1"); break;
+            case ControlKind::Radio:
+                if (const Node* other = forms.chosenOf(f.node); now != "1" || (other && forms.touched(other))) continue;
+                forms.setChecked(f.node, true);
+                break;
+            case ControlKind::Select: {
+                // Its options where they were, with the values they had.
+                std::unordered_set<size_t> chosen;
+                const std::vector<const Node*> options = optionsOf(f.node);
+                std::string same;
+                for (size_t i = 0, at = 0; i < options.size(); ++i) {
+                    const std::string line = std::to_string(i) + ' ' + optionValue(options[i]) + '\n';
+                    if (now.compare(at, line.size(), line) != 0) continue;
+                    chosen.insert(i);
+                    at += line.size();
+                    same += line;
+                }
+                if (same != now) continue;
+                if (f.node->attr("multiple")) {
+                    for (size_t i = 0; i < options.size(); ++i)
+                        if (forms.chosen(f.node, options[i]) != chosen.contains(i)) forms.choose(f.node, options[i], chosen.contains(i));
+                } else {
+                    forms.select(f.node, chosen.empty() ? -1 : static_cast<int>(*chosen.begin()));
+                }
+                break;
+            }
+            default: forms.setValue(f.node, fieldValue(f.node, now)); break;
+        }
+        forms.touch(f.node);
+    }
 }
 
 }  // namespace fbx::xweb

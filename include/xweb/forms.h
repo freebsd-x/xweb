@@ -124,6 +124,13 @@ public:
     // Everything in the form back to what the page said.
     void reset(const Node* form);
 
+    // Changed by whoever's at the page, from the first letter on (not by a script): kept over the
+    // page's being opened again (formSnapshot).
+    void touch(const Node* control) { states_[control].touched = true; }
+    [[nodiscard]] bool touched(const Node* control) const;
+    // The page has scripts, which may change fields too. Without, whoever's at it did.
+    bool scripted = false;
+
     // The control being typed into, and where in it (a byte offset into value()).
     const Node* focused = nullptr;
     size_t caret = 0;
@@ -164,6 +171,7 @@ private:
         bool has_checked = false;
         bool checked = false;
         int selected = -2;   // -2: as the page said
+        bool touched = false;
         std::vector<ChosenFile> files;
         uint64_t files_version = 0;
         std::optional<std::unordered_set<const Node*>> several;   // a list that takes several: those chosen, once that's changed
@@ -171,6 +179,17 @@ private:
     std::unordered_map<const Node*, State> states_;
     std::unordered_map<const Node*, Selection> selections_;   // of the fields without the keyboard
 };
+
+// What whoever's at the page put in its fields, to be there again when it's opened again: text
+// to keep, "" when there's nothing. Never what's secret or what the page asks not to have kept
+// (passwords, codes, cards, autocomplete="off"), hidden fields or files. 64 KB at most, and no
+// field with more than 16.
+[[nodiscard]] std::string formSnapshot(const Node* root, const FormState& forms);
+// ... and put back, each where the same field is, as the page had it then, and nobody has
+// touched it yet. No script is told. What isn't a snapshot does nothing. May be done again once
+// a page's scripts have made more fields.
+void restoreFormSnapshot(const Node* root, FormState& forms, std::string_view snapshot);
+inline constexpr size_t kMaxSnapshotBytes = 64 << 10, kMaxSnapshotField = 16 << 10;
 
 struct FormSubmission {
     std::string url;   // where to go: for GET, with the data as its query
