@@ -1632,6 +1632,8 @@ struct PageScript::Impl {
     std::vector<EventPath*> dispatching;   // the innermost last
     const Object* leaving = nullptr;       // a beforeunload being told (asksBeforeLeaving)
     bool hears_leaving = false;            // something has listened for "beforeunload" (it may not any more)
+    const Node* composing_in = nullptr;    // the field an input method is at work in (only compared), and what's there
+    std::string composing;
     bool user_acted = false;               // clicked or typed in it, since it was opened
 
     // Dispatches through the target's ancestors and the window; true unless cancelled.
@@ -1720,7 +1722,7 @@ struct PageScript::Impl {
             {u"wheel", u"WheelEvent"}, {u"focus", u"FocusEvent"}, {u"blur", u"FocusEvent"}, {u"focusin", u"FocusEvent"},
             {u"focusout", u"FocusEvent"}, {u"input", u"InputEvent"}, {u"beforeinput", u"InputEvent"}, {u"submit", u"SubmitEvent"}, {u"copy", u"ClipboardEvent"}, {u"cut", u"ClipboardEvent"}, {u"paste", u"ClipboardEvent"},
             {u"toggle", u"ToggleEvent"}, {u"beforetoggle", u"ToggleEvent"}, {u"unhandledrejection", u"PromiseRejectionEvent"},
-            {u"message", u"MessageEvent"}, {u"beforeunload", u"BeforeUnloadEvent"}, {u"popstate", u"PopStateEvent"}, {u"hashchange", u"HashChangeEvent"}, {u"resize", u"UIEvent"}};
+            {u"message", u"MessageEvent"}, {u"beforeunload", u"BeforeUnloadEvent"}, {u"compositionstart", u"CompositionEvent"}, {u"compositionupdate", u"CompositionEvent"}, {u"compositionend", u"CompositionEvent"}, {u"popstate", u"PopStateEvent"}, {u"hashchange", u"HashChangeEvent"}, {u"resize", u"UIEvent"}};
         if (const auto it = kinds.find(type); it != kinds.end()) return it->second;
         if (type.starts_with(u"pointer")) return u"PointerEvent";
         if (type.starts_with(u"mouse")) return u"MouseEvent";

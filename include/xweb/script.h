@@ -351,6 +351,11 @@ public:
     // (event.inputType, event.data). Its change is told once it's left, or with Enter
     // (`committed`), if by then it has something else in it.
     void typed(Node* field, const std::string& was, const std::string& type, const std::string& data);
+    // An input method at work in it: `type` is compositionstart, compositionupdate or compositionend,
+    // `data` what's put together so far. (What it changes is told by `typed`, as insertCompositionText.)
+    // It ends too when the keyboard leaves the field, as it is then.
+    void composition(Node* field, const std::string& type, const std::string& data);
+    [[nodiscard]] bool composes(const Node* field) const;   // it has begun there, and not ended
     void committed(Node* field);
     // `evdev`: which key it is on the keyboard (0: not known), whatever it types.
     bool key(Node* target, bool down, const std::string& key, int key_code, uint32_t modifiers, int evdev = 0);

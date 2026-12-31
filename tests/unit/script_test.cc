@@ -4165,6 +4165,25 @@ TEST(Script, OlderNamesHearWhatNobodyElseDoes) {
     EXPECT_EQ(p.console, "log:mousewheel P -120\nlog:wheel BODY -120\n") << p.console;
 }
 
+// An input method at work in a field: it's told as it goes, and the page's input knows it's not finished.
+TEST(Script, ASyllableBeingPutTogether) {
+    Page p(R"HTML(<body><input id=i><script>
+        const i = document.getElementById('i');
+        for (const t of ['compositionstart', 'compositionupdate', 'compositionend'])
+            i.addEventListener(t, (e) => console.log(t, e instanceof CompositionEvent, e.data, e.bubbles));
+        i.addEventListener('input', (e) => console.log(e.inputType, e.data, e.isComposing));
+        </script></body>)HTML");
+    p.console.clear();
+    auto* i = p.byId("i");
+    p.script->composition(i, "compositionstart", "");
+    p.script->composition(i, "compositionupdate", "ha");
+    p.script->typed(i, "", "insertCompositionText", "ha");
+    p.script->composition(i, "compositionend", "ha");
+    p.script->typed(i, "ha", "insertText", "x");
+    EXPECT_EQ(p.console, "log:compositionstart true  true\nlog:compositionupdate true ha true\nlog:insertCompositionText ha true\n"
+                         "log:compositionend true ha true\nlog:insertText x false\n") << p.console;
+}
+
 // A page asks before it's left: by cancelling, by returnValue, or by what its handler returns;
 // not before the user has done anything in it.
 TEST(Script, APageAsksBeforeItsLeft) {

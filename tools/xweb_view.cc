@@ -2066,7 +2066,8 @@ public:
         const bool caret = caretShown();
         for (size_t i = 0; i < layout_.ops.size(); ++i) {
             const web::PaintOp& op = layout_.ops[i];
-            if (caret && sel_focus_ && sel_focus_->op == i) fill(dl, spotX(*sel_focus_) + at.x_, op.y + at.y_, 1, op.h, op.color);
+            const bool composes = sel_host_ && !composing_.empty() && sel_focus_ && sel_focus_->op == i;
+            if (caret && !composes && sel_focus_ && sel_focus_->op == i) fill(dl, spotX(*sel_focus_) + at.x_, op.y + at.y_, 1, op.h, op.color);
             // Selected text: lit behind it, in Windows' selection blue.
             while (selected < sel_pieces_.size() && sel_pieces_[selected].op < i) ++selected;
             for (size_t f = selected; f < sel_pieces_.size() && sel_pieces_[f].op == i; ++f)
@@ -2113,7 +2114,10 @@ public:
             if (y > view_bottom_ + kOffscreenMargin || y + op.h < -kOffscreenMargin) continue;
             switch (op.kind) {
                 case web::PaintKind::Rect: fill(dl, op.x + at.x_, y, op.w, op.h, op.color, op.radius); break;
-                case web::PaintKind::Text: text(dl, op, op.x + at.x_, text_y_[i] + at.y_); break;
+                case web::PaintKind::Text:
+                    text(dl, op, op.x + at.x_, text_y_[i] + at.y_);
+                    if (composes) paintComposing(dl, op, spotX(*sel_focus_) + at.x_, y, text_y_[i] + at.y_, sel_focus_->byte < op.text.size());
+                    break;
                 case web::PaintKind::Image: image(dl, op, op.x + at.x_, y); break;
                 case web::PaintKind::Gradient: gradient(dl, op, op.x + at.x_, y); break;
                 case web::PaintKind::Svg: inlineSvg(dl, op, op.x + at.x_, y); break;
@@ -2142,6 +2146,19 @@ public:
         const Page* p = selectionPage();
         return sel_host_ && p && p->forms.focused == sel_host_ && (sel_empty_ || (sel_anchor_ && sel_focus_ && *sel_anchor_ == *sel_focus_));
     }
+    // What's being put together, after it the caret; over what comes after, if anything does.
+    void paintComposing(fbx::xrender::DisplayList& dl, const web::PaintOp& by, float x, float y, float text_y, bool over) {
+        web::PaintOp t = by;
+        t.kind = web::PaintKind::Text;
+        t.text = composing_;
+        t.gradient.reset();
+        t.font.letter_spacing = 0;
+        t.w = measurer_.width(t.text, t.font);
+        const bool light = 0.2126f * t.color.r + 0.7152f * t.color.g + 0.0722f * t.color.b > 140;
+        if (over) fill(dl, x, y, t.w + 1, t.h, light ? web::Color{50, 54, 62, 255} : web::Color{225, 232, 242, 255});
+        plainText(dl, t, x, text_y);
+        fill(dl, x + t.w, y, 1, t.h, t.color);
+    }
     void paintEmptyCaret(fbx::xrender::DisplayList& dl, Offset at) {
         const Page* p = selectionPage();
         const auto r = seenOf(p, sel_host_);
@@ -2151,7 +2168,14 @@ public:
         if (!r || !st) return;
         const float x = st->border_width[web::Left] + st->padding[web::Left].resolve(r->w), y = st->border_width[web::Top] + st->padding[web::Top].resolve(r->w);
         const float h = std::min(st->font_size * 1.2f, r->h - y);
-        if (x < r->w && h > 0) fill(dl, r->x + at.x_ + x, r->y + at.y_ + y, 1, h, st->color);
+        if (x >= r->w || h <= 0) return;
+        if (composing_.empty()) return fill(dl, r->x + at.x_ + x, r->y + at.y_ + y, 1, h, st->color);
+        web::PaintOp by;
+        by.h = h;
+        by.color = st->color;
+        by.font = {st->font_size, st->font_weight, st->italic, st->font_family, 0};
+        const float top = r->y + at.y_ + y;
+        paintComposing(dl, by, r->x + at.x_ + x, top, top + measurer_.ascent(by.font) - 0.8f * by.font.size, false);
     }
     // Two lines, dark and light, so it shows on any page.
     static void paintRing(fbx::xrender::DisplayList& dl, const web::ElementRect& r, Offset at) {
@@ -3863,6 +3887,7 @@ public:
     void clearSelection() {
         const bool any = sel_anchor_ || !sel_pieces_.empty() || sel_empty_ || sel_away_;
         sel_away_ = false;
+        composing_.clear();
         sel_anchor_.reset();
         sel_focus_.reset();
         sel_pieces_.clear();
@@ -3874,6 +3899,13 @@ public:
         sel_frame_ = nullptr;
     }
 
+    // What an input method is putting together in an editable box: drawn at the caret, and the
+    // page's only once it's finished (an editor with a text of its own makes nothing of half a syllable).
+    void setComposing(const std::string& text) {
+        if (text == composing_) return;
+        composing_ = text;
+        repaint();
+    }
     // The caret in an editable box, which is its selection's moving end: with nothing selected,
     // drawn while the box has the keyboard.
     [[nodiscard]] const web::Node* selectionHost() {
@@ -6393,6 +6425,7 @@ private:
     const web::Node* sel_host_ = nullptr;    // the editable box it's in, and stays in (null: none; only ever compared)
     bool sel_away_ = false, sel_forward_ = true, sel_caret_ = false;   // its text isn't shown just now: selected when it is
     bool sel_empty_ = false;                 // that has no text: the caret's at its start
+    std::string composing_;                  // what an input method is putting together there (setComposing)
     float caret_x_ = -1;                     // how far along Up and Down go (below 0: where the caret is)
     std::array<SelRun, 2> sel_runs_;   // the first and last runs selected, to know them again
     struct FindPiece {
@@ -11242,6 +11275,7 @@ public:
                 if (down) XApplication::capturePointerBeyond(shared_from_this());
                 const PressedIn to = down ? pressedAt(x, y) : right_press_;
                 right_press_ = down ? to : PressedIn{};
+                if (down) keysTo(to.frame.lock());   // (the page's, or the frame's it's in)
                 tellPress(to, down, x, y, 2, event.modifiers_);
             }
             if (!down) contextMenu(static_cast<float>(event.value_a_), static_cast<float>(event.value_b_), x, y);
@@ -11468,16 +11502,26 @@ public:
             focusNext(event.modifiers_ & 1 ? -1 : 1);   // Tab: the next thing on the page (or the one before)
             return true;
         }
-        if (!field) return scrollKey(nullptr, event);
+        if (!field) {
+            if (event.type_ == InputEventType::ImeCommit) composed_ = {};   // (its field was left: it's finished there)
+            return scrollKey(nullptr, event);
+        }
         if (web::controlKind(field) == web::ControlKind::None && web::editingHost(field) == field) return editorKey(page, field, event);
         if (!web::isTypedInto(web::controlKind(field))) return keyOn(page, field, event) || (inputPage() == page && scrollKey(page->forms.focused, event));
         if (event.type_ == InputEventType::ImeCommit) {
             if (!ime_text_.take(event)) return true;   // (more of it follows)
+            if (compose(ime_text_.text(), true)) return true;
+            // (Finished once its field was left, come back to or not: it's in there already.)
+            if (const Composed was = std::exchange(composed_, {}); was.field && was.text == ime_text_.text() && !(was.field == field && composesIn(page, field))) return true;
             if (!ime_text_.text().empty())
                 edit([&](TextEditState& e) {
                     e.anchor = ime_text_.replaceFrom(e.text, e.cursor);   // what it was made from
                     e.insert(ime_text_.text());
                 }, ime_text_.text() == " " ? EditKind::Boundary : EditKind::Insert);
+            return true;
+        }
+        if (event.type_ == InputEventType::ImePreedit) {
+            if (ime_text_.take(event)) (void)compose(ime_text_.text(), false);
             return true;
         }
         if (event.type_ == InputEventType::ImeQuery) {
@@ -12154,7 +12198,8 @@ private:
         auto* bus = XApplication::getBus();
         if (!bus || web::controlKind(field) == web::ControlKind::Password) return;
         const std::string value = page->forms.value(field);
-        const size_t to = std::min(page->forms.caret, value.size());
+        // (What it's putting together itself it knows.)
+        const size_t to = std::min(composingIn(page, field) ? composed_.at : page->forms.caret, value.size());
         const auto [x, y, h] = node_->caretBox(field, value, to);
         sayToIme(*bus, std::string_view(value).substr(0, to), query, x, y, h);
     }
@@ -12173,6 +12218,83 @@ private:
                   {reinterpret_cast<const uint8_t*>(&c), sizeof(c)}, [](const fbx::shared::XBusMessage&) {});
     }
     fbx::shared::ImeText ime_text_;
+    // What an input method is putting together in a field: in its value from the first letter, as in
+    // other browsers, changed there with each and left there when it's finished.
+    struct Composed {
+        std::weak_ptr<Page> page;
+        const web::Node* field = nullptr;
+        size_t at = 0;                                       // where it begins in the value
+        std::string text;
+    };
+    Composed composed_;
+    // Begun in that field, which has had the keyboard since.
+    [[nodiscard]] bool composesIn(Page* page, const web::Node* field) const {
+        return field && composed_.field == field && composed_.page.lock().get() == page && page->forms.focused == field &&
+               (!page->script || page->script->composes(field));
+    }
+    // And still where it was put.
+    [[nodiscard]] bool composingIn(Page* page, const web::Node* field) const {
+        if (!composesIn(page, field)) return false;
+        const std::string value = page->forms.value(field);
+        return composed_.at <= value.size() && value.compare(composed_.at, composed_.text.size(), composed_.text) == 0;
+    }
+    // At the end of a value that has only the first of it.
+    [[nodiscard]] bool cutShort(Page* page, const web::Node* field) const {
+        if (composed_.text.empty() || !composesIn(page, field) || composingIn(page, field)) return false;
+        const std::string value = page->forms.value(field);
+        return value.size() >= composed_.at && composed_.text.starts_with(std::string_view(value).substr(composed_.at));
+    }
+    // It's `text` now (`done`: and that's final; none: nothing after all). False: nothing was being
+    // put together, and nothing is now.
+    bool compose(const std::string& text, bool done) {
+        const std::shared_ptr<Page> page = inputShared();
+        const web::Node* field = page ? page->forms.focused : nullptr;
+        if (!field) return false;
+        // (Its scripts may go elsewhere, or put something else in it.)
+        const auto tell = [&](const char* type, const std::string& data) {
+            if (!page->script) return true;
+            page->script->composition(const_cast<web::Node*>(field), type, data);
+            if (dirtied(page)) changed();
+            return inputPage() == page.get() && page->forms.focused == field;
+        };
+        if (composesIn(page.get(), field) && !composingIn(page.get(), field)) {
+            // Its page has written the value anew: it's before the caret there, or no more.
+            const std::string value = page->forms.value(field);
+            const size_t caret = std::min(page->forms.caret, value.size()), n = composed_.text.size();
+            if (caret >= n && value.compare(caret - n, n, composed_.text) == 0) composed_.at = caret - n;
+            else {
+                const std::string was = std::exchange(composed_, {}).text;
+                if (!tell("compositionend", was)) return true;
+            }
+        }
+        if (!composingIn(page.get(), field)) {
+            if (done || text.empty()) return false;
+            composed_ = {};
+            if (!tell("compositionstart", {})) return true;
+            composed_ = {page, field, std::min({page->forms.caret, page->forms.anchor, page->forms.value(field).size()}), {}};
+        }
+        if (text != composed_.text) {
+            if (!tell("compositionupdate", text)) return true;
+            if (!composingIn(page.get(), field)) return composed_ = {}, true;
+            const size_t from = composed_.at, to = from + composed_.text.size();
+            composed_.text = text;
+            edit([&](TextEditState& e) {
+                if (to > from) e.anchor = from, e.cursor = to;   // (else what's selected goes for it)
+                if (text.empty()) e.deleteSelection();
+                else e.insert(text);
+            }, EditKind::Insert, "insertCompositionText", &text);
+            // (A field with room for less has only the first of it.)
+            while (cutShort(page.get(), field)) {
+                while (composed_.text.size() > 1 && (static_cast<unsigned char>(composed_.text.back()) & 0xC0) == 0x80) composed_.text.pop_back();
+                composed_.text.pop_back();
+            }
+        }
+        if (done || text.empty()) {
+            composed_ = {};
+            if (inputPage() == page.get() && page->forms.focused == field) (void)tell("compositionend", text);
+        }
+        return true;
+    }
 
     void focusField(const web::Node* field, size_t caret) {
         Page* page = inputPage();
@@ -12243,8 +12365,14 @@ private:
     // A key in one (its scripts have had it): what's typed goes in at the caret; the arrows, Home
     // and End move it, with Shift selecting.
     bool editorKey(Page* page, const web::Node* host, const fbx::shared::InputMessage& event) {
+        if (event.type_ == fbx::shared::InputEventType::ImePreedit) {
+            if (!ime_text_.take(event)) return true;
+            node_->setComposing(ime_text_.text());
+            return true;
+        }
         if (event.type_ == fbx::shared::InputEventType::ImeCommit) {
             if (!ime_text_.take(event) || ime_text_.text().empty()) return true;
+            node_->setComposing({});
             const std::string before = beforeCaret();
             const size_t from = ime_text_.replaceFrom(before, before.size());
             const size_t chars = static_cast<size_t>(std::count_if(before.begin() + static_cast<ptrdiff_t>(from), before.end(), [](char c) { return (static_cast<unsigned char>(c) & 0xC0) != 0x80; }));
@@ -12329,7 +12457,7 @@ private:
 
     // An edit to the focused field, through the toolkit's own editing rules.
     template <typename F>
-    void edit(F&& f, EditKind kind = EditKind::Boundary, const char* what = nullptr) {
+    void edit(F&& f, EditKind kind = EditKind::Boundary, const char* what = nullptr, const std::string* data = nullptr) {
         Page* page = inputPage();
         if (!page || !web::isTypedInto(web::controlKind(page->forms.focused))) return;
         const web::Node* field = page->forms.focused;
@@ -12354,7 +12482,7 @@ private:
         page->forms.anchor = std::min(e.anchor, page->forms.value(field).size());
         if (really && page->script) {
             const web::Typed did = web::typedInto(was.text, was.cursor, e.text);
-            page->script->typed(const_cast<web::Node*>(field), was.text, what ? what : did.type, did.data);
+            page->script->typed(const_cast<web::Node*>(field), was.text, what ? what : did.type, data ? *data : did.data);
         }
         changed();
     }

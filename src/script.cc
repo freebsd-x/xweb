@@ -3257,6 +3257,8 @@ void PageScript::focusMoved(Node* from, Node* to) {
     const auto tell = [&](Node* n, const char16_t* type, bool bubbles, Node* related) {
         s.fire(n, type, bubbles, false, [&](Object* e) { s.rt.put(e, u"relatedTarget", related ? s.wrap(related) : Value::null(), js::kEnumerable | js::kConfigurable); });
     };
+    if (from && from == s.composing_in) composition(from, "compositionend", std::string(s.composing));
+    s.composing_in = nullptr;
     if (from) {
         committed(from);
         tell(from, u"blur", false, to);
@@ -3455,12 +3457,23 @@ void PageScript::typed(Node* field, const std::string& was, const std::string& t
     Impl& s = *impl_;
     if (s.host.forms) s.host.forms->touch(field);
     if (s.typing.field != field) s.typing = {field, was};
-    const bool has_data = type == "insertText" || type == "insertFromPaste";
+    const bool composing = type == "insertCompositionText";
+    const bool has_data = composing || type == "insertText" || type == "insertFromPaste";
     s.fire(field, u"input", true, false, [&](Object* e) {
+        if (composing) s.rt.put(e, u"isComposing", Value::boolean(true), js::kEnumerable | js::kConfigurable);
         s.rt.put(e, u"inputType", str(type), js::kEnumerable | js::kConfigurable);
         s.rt.put(e, u"data", has_data ? str(data) : Value::null(), js::kEnumerable | js::kConfigurable);
     });
 }
+void PageScript::composition(Node* field, const std::string& type, const std::string& data) {
+    impl_->user_acted = true;
+    impl_->composing_in = type == "compositionend" ? nullptr : field;
+    impl_->composing = data;
+    impl_->fire(field, js::utf16(type), true, type != "compositionend", [&](Object* e) {
+        impl_->rt.put(e, u"data", str(data), js::kEnumerable | js::kConfigurable);
+    });
+}
+bool PageScript::composes(const Node* field) const { return field && impl_->composing_in == field; }
 void PageScript::committed(Node* field) {
     Impl& s = *impl_;
     if (!field || s.typing.field != field) return;
