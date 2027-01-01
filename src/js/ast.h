@@ -231,9 +231,13 @@ struct LazyBody {
 
 // What reading a let-go body found, kept while a function around it is let go too: read
 // again for a call, that one passes over this body to its end instead of reading it (and
-// each inside it) once more. By its "{"'s place, in Program::passed.
+// each inside it) once more. By its "{"'s place, in Program::passed. (Or read by a helper,
+// before anyone came to it: readAlongside.)
 struct PassedBody {
     uint32_t end = 0, end_line = 0;   // its "}"
+    uint32_t line = 0;                // its "{"'s, counted from where end_line is
+    uint32_t start = 0;               // where its function starts (an arrow's: UINT32_MAX)
+    bool is_async = false, is_generator = false;   // its function: what it was read as
     int deep = 0;                     // how deep its nesting went
     bool new_target = false, super_property = false, super_call = false, no_in = false, was_strict = false;   // where it was
     bool strict = false, uses_arguments = false, own_arguments = false, uses_this = false, scope_escapes = false;
@@ -317,7 +321,8 @@ struct Program {
             throwSite().line_starts = nullptr;
         }
     }
-    std::u16string text;             // its source, which its functions' texts are parts of
+    std::u16string_view text;        // its source, which its functions' texts are parts of
+    std::u16string own_text;         // (kept here; a helper's is the program's it reads for)
     std::string url;                 // a module's (or a script's) URL, for import() and import.meta
     std::vector<uint32_t> line_starts;   // the offset each line starts at, for columns
     uint32_t make_offset = 0;        // set by the parser: where the token being read starts
@@ -388,7 +393,7 @@ inline void ensureBody(FunctionInfo* fn) {
 // What parseAhead made of it, if it did: nobody else's from then on.
 std::unique_ptr<Program> takeParsed(std::string_view source, bool module);
 std::unique_ptr<Program> parse(std::u16string_view source, std::string& error, bool strict = false, bool module = false,
-                               const EvalContext* eval = nullptr);
+                               const EvalContext* eval = nullptr, unsigned helpers = 0);   // (threads of its own besides, for a long one)
 
 [[nodiscard]] bool isIdStart(char32_t c);
 [[nodiscard]] bool isIdPart(char32_t c);

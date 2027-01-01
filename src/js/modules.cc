@@ -5,6 +5,7 @@
 #include <charconv>
 #include <list>
 #include <mutex>
+#include <thread>
 #include <algorithm>
 #include <map>
 #include <new>
@@ -931,7 +932,9 @@ void parseAhead(const std::string& source, bool module) {
     // (Small ones parse in no time, and needn't be found again.)
     if (source.size() < 4096) return;
     std::string error;
-    std::unique_ptr<Program> prog = module ? parse(utf16(source), error, true, true) : parse(utf16(source), error);
+    // (The page waits for a long one: some of the computer's cores, not all.)
+    const unsigned helpers = source.size() < (256u << 10) ? 0 : std::min(3u, std::max(1u, std::thread::hardware_concurrency()) / 2);
+    std::unique_ptr<Program> prog = parse(utf16(source), error, module, module, nullptr, helpers);
     if (!prog) return;   // reported when it's run
     surveyNames(*prog);
     compileAhead(*prog);

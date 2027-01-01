@@ -1086,6 +1086,57 @@ TEST(Js, CompiledAheadRunsTheSame) {
     forgetParsed();
 }
 
+// A long script's functions are read by helpers first, on threads of their own: it's as if they
+// weren't, for functions that only look like ones, or are others by what's around them, too.
+TEST(Js, ReadAlongsideRunsTheSame) {
+    std::string code = "var out = [], o = {}, late = [];\n";
+    for (int i = 0; code.size() < (600u << 10); ++i) {
+        const std::string n = std::to_string(i);
+        code += "o.f" + n + "=function(a,b){var c=a+" + n + ";\nreturn function(d){return c+d+b.length+arguments.length}};\n";
+        code += "function g" + n + "(x){function h(y){return y*2}return h(x)+(z=>z+x)(1)}";
+        if (i % 40) continue;
+        code += "out.push(o.f" + n + "(1,'ab')(2),g" + n + "(" + n + "),o.f" + n + ".toString().length);\n";
+        // (In a string, a template, a regular expression and a comment: none is one.)
+        code += "out.push('x=function(){return 1}',`q=function(a){${function(z){return z+1}(2)}}`,/=function(a){}/.test('=functiona'),(function(a/*=function(*/,b){return a+b})(1,2));\n";
+        code += "out.push((function(){'use strict';var t=function(){return this===undefined};return t()})(),(function(){return function(){return this===undefined}})()());\n";
+        code += "late.push(async function(w){return await(w)},async\tfunction(w){await null;return await (w)});out.push([...(function*(){var k=function(yield_){return yield_};yield(k(1));yield 2})()].join('-'));\n";
+        code += "class A" + n + "{#p=" + n + ";constructor(){this.k=function(){return new.target===undefined}}m(){var self=this,q=function(){return self.#p};return q()+this.k()}};out.push(new A" + n + "().m());\n";
+        code += "for(var i" + n + "=(function(a){return'p'in a})({p:1}),j" + n + "=0;j" + n + "<1;j" + n + "++)out.push(i" + n + ");\n";
+        code += "try{(function(){\n\nnull.x})()}catch(e){out.push(String(e.stack).replace(/^[^\\n]*/,'').match(/\\d+/)[0])}";
+        code += "out.push((function(v){return function(){return eval('v')}})(" + n + ")());\n";
+    }
+    code += "late.forEach((f,i)=>f(i).then(v=>out.push('l'+v)));";
+    for (const bool strict : {false, true}) {
+        const std::string all = (strict ? "\"use strict\";" : "") + code;
+        std::string got[2];
+        for (const bool ahead : {false, true}) {
+            forgetParsed();
+            if (ahead) std::thread([&] { parseAhead(all, false); }).join();
+            Runtime rt;
+            auto r = rt.evaluate(all, "t");
+            ASSERT_TRUE(r.ok) << r.error;
+            r = rt.evaluate("out.join()", "u");
+            ASSERT_TRUE(r.ok);
+            got[ahead] = utf8(*rt.toString(r.value));
+        }
+        EXPECT_GT(got[0].size(), 1000u);
+        EXPECT_EQ(got[0], got[1]);
+        // A mistake far into it: the same one, at the same place.
+        const std::string bad = all + "\nvar z = function(y){ let y = 1 };";
+        std::string errors[2];
+        for (const bool ahead : {false, true}) {
+            forgetParsed();
+            if (ahead) std::thread([&] { parseAhead(bad, false); }).join();
+            Runtime rt;
+            const auto r = rt.evaluate(bad, "t");
+            EXPECT_FALSE(r.ok);
+            errors[ahead] = r.error;
+        }
+        EXPECT_EQ(errors[0], errors[1]);
+    }
+    forgetParsed();
+}
+
 // arguments made only when they're needed; functions' own properties likewise.
 TEST(Js, ArgumentsAndFunctionsPropertiesPutOff) {
     Runtime rt;

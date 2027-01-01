@@ -9,6 +9,9 @@
 #include <limits>
 #include <utility>
 #include <map>
+#include <mutex>
+#include <system_error>
+#include <thread>
 #include <unordered_set>
 #include <stdexcept>
 #include <unordered_map>
@@ -70,6 +73,25 @@ public:
         functionBody(fn);
     }
     void neverLazy() { lazy_ok_ = false; }
+
+    // A helper's (readAlongside): the function expression at `begin`, what its body came to
+    // left in Program::passed. Where it ended, or 0 if it isn't one that can be read there, or
+    // it goes on past `stop`.
+    size_t oneFunction(size_t begin, size_t stop) {
+        if (lexical_.empty()) {
+            fn_ = newFunction();
+            pushScope(&around_);
+            base_lexical_depth_ = lexical_.size();
+            may_go_ = 1;   // (whatever's around it may be: its body is to be noted)
+        }
+        stop_at_ = stop;
+        lex_.reset(begin, 1);
+        advance();
+        (void)functionExpression();
+        p_.functions.resize(1);
+        var_sets_.clear();
+        return prev_end_;
+    }
 
     Node* program() {
         FunctionInfo* top = newFunction();
@@ -970,6 +992,7 @@ private:
         // Known before the body: it decides what `yield` and `await` mean there.
         fn->is_async = is_async;
         fn->is_generator = generator;
+        fn->source = src_.substr(begin);   // (to its end, once that's known)
         FunctionInfo* outer = fn_;
         const bool outer_strict = strict_;
         const size_t outer_base = base_lexical_depth_;
@@ -1033,7 +1056,9 @@ private:
     // Whether the function starting here looks called where it is, `(function () {…})()`
     // or `!function () {…}()`: its body is wanted at once. (A callback, `f(function () {…})`,
     // needn't be.)
-    [[nodiscard]] bool calledAtOnce(uint32_t begin) const {
+    [[nodiscard]] bool calledAtOnce(uint32_t begin) const { return calledAtOnce(src_, begin); }
+public:
+    [[nodiscard]] static bool calledAtOnce(std::u16string_view src_, size_t begin) {
         size_t i = begin;
         const auto back = [&] {
             while (i > 0 && (src_[i - 1] == u' ' || src_[i - 1] == u'\n' || src_[i - 1] == u'\r' || src_[i - 1] == u'\t')) --i;
@@ -1047,6 +1072,12 @@ private:
                  (outside >= u'0' && outside <= u'9') || (outside >= u'a' && outside <= u'z') || (outside >= u'A' && outside <= u'Z'));
     }
 
+private:
+    // Where a function starts, its parameters read (an arrow's isn't said).
+    [[nodiscard]] uint32_t startOf(const FunctionInfo* fn) const {
+        return fn->source.data() ? static_cast<uint32_t>(fn->source.data() - src_.data()) : std::numeric_limits<uint32_t>::max();
+    }
+
     // Lets a body just read go: see LazyBody.
     void letGo(FunctionInfo* fn, uint32_t pos, uint32_t line, uint32_t end, uint32_t end_line, bool no_in, bool was_strict,
                size_t had_functions) {
@@ -1057,7 +1088,7 @@ private:
         // (Only a function that may be let go as well reads this one again.)
         if (may_go_ > 0) {
             PassedBody& b = p_.passed[pos];
-            b = PassedBody{end, end_line, deepest_ - depth_, non_arrow_depth_ > 0, super_property_ok_, super_call_ok_, no_in, was_strict,
+            b = PassedBody{end, end_line, line, startOf(fn), fn->is_async, fn->is_generator, deepest_ - depth_, non_arrow_depth_ > 0, super_property_ok_, super_call_ok_, no_in, was_strict,
                            fn->strict, fn->uses_arguments, fn->own_arguments, fn->uses_this, fn->scope_escapes, fn->names};
         }
         fn->body = nullptr;
@@ -1075,7 +1106,7 @@ private:
         if (it == p_.passed.end()) return false;
         PassedBody& b = it->second;
         if (b.new_target != (non_arrow_depth_ > 0) || b.super_property != super_property_ok_ || b.super_call != super_call_ok_ ||
-            b.no_in != no_in_ || b.was_strict != strict_)
+            b.no_in != no_in_ || b.was_strict != strict_ || b.start != startOf(fn) || b.is_async != fn->is_async || b.is_generator != fn->is_generator)
             return false;
         fn->lazy = std::make_unique<LazyBody>(LazyBody{&p_, cur_.begin, cur_.line, b.new_target, b.super_property, b.super_call, b.no_in});
         fn->strict = strict_ = b.strict;
@@ -1084,7 +1115,7 @@ private:
         fn->uses_this = b.uses_this;
         fn->scope_escapes = b.scope_escapes;
         deepest_ = std::max(deepest_, depth_ + b.deep);
-        lex_.reset(b.end, b.end_line);
+        lex_.reset(b.end, b.end_line - b.line + cur_.line);   // (a helper counts from its own start)
         if (may_go_ > 0) {
             fn->names = b.names;
         } else {   // (what's around it stays: nobody comes by again)
@@ -1139,6 +1170,7 @@ private:
         }
         while (!is(u"}")) {
             if (cur_.type == Tok::Eof) fail("missing } at the end of a function");
+            if (cur_.begin > stop_at_) fail("too long for a helper");
             body->kids.push_back(statementListItem());
         }
         in_function_ = saved_top;
@@ -2509,6 +2541,8 @@ private:
     int deepest_ = 0;                  // the most depth_ has been, in the function being read
     static constexpr int kLazyNesting = 150;
     bool lazy_ok_ = true;
+    size_t stop_at_ = std::numeric_limits<size_t>::max();   // a helper's: see oneFunction
+    std::vector<std::u16string> around_;
     int may_go_ = 0;                   // functions around here that may be let go once read
     FunctionInfo* fn_ = nullptr;
     std::vector<std::vector<std::u16string>*> lexical_;
@@ -2556,10 +2590,74 @@ void readBody(FunctionInfo* fn) {
     }
 }
 
-std::unique_ptr<Program> parse(std::u16string_view source, std::string& error, bool strict, bool module, const EvalContext* eval) {
+namespace {
+// Reads a long script's functions on several threads, before it's read from its start: each
+// takes a part of the text, and reads what looks like a function there (`function (`) as if
+// by itself. What it found goes in Program::passed, by where the body starts, and only
+// counts if the reading from the start comes to a function's body just there, in the same
+// surroundings (passOver): one that was in a string, or is strict by what's around it, is
+// never asked for. (youtube.com's main script, 9.8 million characters in 32,000 functions,
+// took 0.5 s on one thread, while its page waited.)
+void readAlongside(Program& prog, bool strict, unsigned threads) {
+    constexpr size_t kPart = 128u << 10, kLongest = 512u << 10;
+    const std::u16string_view text = prog.text;
+    // (Strict from its first line: most of its functions are then too.)
+    strict = strict || prog.module || text.substr(0, 13) == u"\"use strict\";" || text.substr(0, 13) == u"'use strict';";
+    std::atomic<size_t> next{0};
+    std::mutex mutex;
+    const auto work = [&]() noexcept {
+        try {
+            Program mine;
+            mine.text = text;
+            mine.module = prog.module;
+            std::unique_ptr<Parser> parser;
+            const auto one = [&](size_t at, size_t stop) -> size_t {
+                try {
+                    if (!parser) {
+                        parser = std::make_unique<Parser>(text, mine, strict);
+                        if (mine.module) parser->setModule();
+                    }
+                    return parser->oneFunction(at, stop);
+                } catch (const ParseError&) {
+                    parser.reset();   // (left in the middle of things)
+                    return 0;
+                }
+            };
+            for (size_t part; (part = next.fetch_add(kPart)) < text.size();) {
+                const size_t end = std::min(part + kPart, text.size());
+                for (size_t at = part; at < end;) {
+                    at = text.find(u"function", at);
+                    if (at == text.npos || at >= end) break;
+                    const char16_t before = at > 0 ? text[at - 1] : u'\0', after = at + 8 < text.size() ? text[at + 8] : u'\0';
+                    // (One called where it's written is kept whole: what's in it is looked through.)
+                    const bool is_one = (after == u'(' || after == u' ' || after == u'*') && before != u'.' && !isIdPart(before) && !Parser::calledAtOnce(text, at);
+                    const size_t ended = is_one ? one(at, at + kLongest) : 0;
+                    at = ended > at ? ended : at + 8;
+                }
+            }
+            parser.reset();
+            const std::lock_guard<std::mutex> lock(mutex);
+            prog.passed.merge(mine.passed);
+            prog.kept_names.merge(mine.kept_names);   // (the names themselves stay where they are)
+        } catch (...) {   // (out of memory: it's read without)
+        }
+    };
+    std::vector<std::thread> others;
+    try {
+        for (unsigned i = 0; i < threads; ++i) others.emplace_back(work);
+    } catch (const std::system_error&) {   // (as many as there are)
+    }
+    work();
+    for (std::thread& t : others) t.join();
+}
+}  // namespace
+
+std::unique_ptr<Program> parse(std::u16string_view source, std::string& error, bool strict, bool module, const EvalContext* eval, unsigned helpers) {
     auto prog = std::make_unique<Program>();
     prog->module = module;
-    prog->text.assign(source);
+    prog->own_text.assign(source);
+    prog->text = prog->own_text;
+    if (helpers && !eval) readAlongside(*prog, strict, helpers);
     Parser parser(prog->text, *prog, strict);
     if (module) parser.setModule();
     if (eval) {

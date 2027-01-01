@@ -56,7 +56,7 @@ libxweb = static_library('xweb',
   dependencies : [xraster_dep, egl_dep.partial_dependency(compile_args : true), glesv2_dep.partial_dependency(compile_args : true)],
 )
 
-xweb_dep = declare_dependency(link_with : libxweb, include_directories : xweb_inc, dependencies : [xraster_dep, libcrypto_dep, dependency('zlib')])
+xweb_dep = declare_dependency(link_with : libxweb, include_directories : xweb_inc, dependencies : [xraster_dep, libcrypto_dep, dependency('zlib'), dependency('threads')])
 xweb_root_inc = include_directories('../../include')
 
 # Runs scripts on our JavaScript engine.
