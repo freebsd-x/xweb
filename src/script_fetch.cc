@@ -275,20 +275,23 @@ Value PageScript::Impl::browserFetch(Args a) {
             done(std::move(r));
             if (!ok || *dropped) forget();
             if (!ok) *dropped = true;   // (nothing follows it anyway)
-        }, [self, alive, sink, dropped, forget](std::string piece, bool end, std::string error) {
-            if (alive.expired() || *dropped) return;
+        }, [self, alive, sink, dropped, forget](std::string piece, bool end, std::string error) -> bool {
+            if (alive.expired() || *dropped) return false;
+            bool enough = false;   // (the prelude's function says so: aborted, or its stream cancelled)
             self->rt.setStepBudget(kTaskBudget);
             self->task([&] {
                 const Value args[3] = {piece.empty() ? Value::null() : Value::object(self->rt.newArrayBuffer(piece)), Value::boolean(end),
                                        error.empty() ? Value::undefined() : str(error)};
-                self->rt.call(sink, Value::undefined(), std::span<const Value>(args, 3));
+                const Value said = self->rt.call(sink, Value::undefined(), std::span<const Value>(args, 3));
+                enough = said.isBoolean() && said.asBoolean();
             });
             self->drainMicrotasks();
             self->dirty.set = true;
-            if (end) {
+            if (end || enough) {
                 *dropped = true;
                 forget();
             }
+            return !*dropped;
         });
     };
     const auto send = [self, sync](const Host::Request& rq, std::function<void(Host::Response)> done) {

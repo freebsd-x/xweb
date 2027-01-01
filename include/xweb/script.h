@@ -208,9 +208,11 @@ public:
         // The same, the answer's body as it arrives (a video's bytes as they come, a chat's
         // words as they're written): `head` once, with all but the body, or, not ok, why it
         // failed (nothing follows); then `piece` for each part of the body, in order, the
-        // last with `end` (and `error`, if it stopped short). Nothing: bodies come whole.
+        // last with `end` (and `error`, if it stopped short). `piece` says whether more's
+        // wanted: not once the page has aborted it or cancelled its stream, and then the
+        // browser is to stop the transfer. Nothing: bodies come whole.
         std::function<void(const Request&, std::function<void(Response)> head,
-                           std::function<void(std::string piece, bool end, std::string error)> piece)> fetch_pieces;
+                           std::function<bool(std::string piece, bool end, std::string error)> piece)> fetch_pieces;
         // The same, waited for (a synchronous XMLHttpRequest: open(method, url, false)).
         // Nothing: not here, and such a request is sent the usual way instead.
         std::function<std::optional<Response>(const Request&)> fetch_sync;

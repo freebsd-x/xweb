@@ -6142,10 +6142,10 @@ TEST(Script, FetchBodiesComeAsTheyArrive) {
     host.base = host.url;
     host.console = [&console](std::string_view, const std::string& text) { console += text + "\n"; };
     std::map<std::string, std::function<void(PageScript::Host::Response)>> heads;
-    std::map<std::string, std::function<void(std::string, bool, std::string)>> pieces;
+    std::map<std::string, std::function<bool(std::string, bool, std::string)>> pieces;
     host.fetch = [&](const PageScript::Host::Request&, std::function<void(PageScript::Host::Response)>) { console += "asked for whole\n"; };
     host.fetch_pieces = [&](const PageScript::Host::Request& r, std::function<void(PageScript::Host::Response)> head,
-                            std::function<void(std::string, bool, std::string)> piece) {
+                            std::function<bool(std::string, bool, std::string)> piece) {
         heads[r.url] = std::move(head);
         pieces[r.url] = std::move(piece);
     };
@@ -6192,6 +6192,65 @@ TEST(Script, FetchBodiesComeAsTheyArrive) {
     pieces.at("https://other.example/secret")("secret", true, {});
     turn();
     EXPECT_EQ(console.substr(console.find('\n') + 1), "refused TypeError\n") << console;   // (after the notice of why)
+}
+
+// A page that aborts a fetch, before its answer or in the middle of it, or cancels its stream:
+// the next piece is told that no more is wanted, so the browser stops the transfer. (Each
+// preview youtube.com gave up went on to its end, and what was wanted waited for it.)
+TEST(Script, AbandonedFetchesWantNoMore) {
+    auto doc = parseHtml(R"(<body><script>
+        const stop = {};
+        const ask = (name) => { stop[name] = new AbortController(); return fetch('/' + name, { method: 'POST', body: 'x', signal: stop[name].signal }); };
+        ask('kept').then(async r => { const t = await r.text(); console.log('kept ' + t); });
+        ask('early').catch(e => console.log('early ' + e.name));
+        ask('midway').then(async r => { const c = r.body.getReader(); await c.read(); try { await c.read(); } catch (e) { console.log('midway ' + e.name); } });
+        ask('cancelled').then(async r => { const c = r.body.getReader(); await c.read(); await c.cancel(); console.log('cancelled'); });
+        addEventListener('resize', () => { (innerWidth === 500 ? stop.early : stop.midway).abort(); });
+        </script>)");
+    std::string console;
+    PageScript::Host host;
+    host.url = "https://example.org/page.html";
+    host.base = host.url;
+    host.console = [&console](std::string_view, const std::string& text) { console += text + "\n"; };
+    std::map<std::string, std::function<void(PageScript::Host::Response)>> heads;
+    std::map<std::string, std::function<bool(std::string, bool, std::string)>> pieces;
+    host.fetch = [&](const PageScript::Host::Request&, std::function<void(PageScript::Host::Response)>) {};
+    host.fetch_pieces = [&](const PageScript::Host::Request& r, std::function<void(PageScript::Host::Response)> head,
+                            std::function<bool(std::string, bool, std::string)> piece) {
+        const std::string name = r.url.substr(r.url.rfind('/') + 1);
+        heads[name] = std::move(head);
+        pieces[name] = std::move(piece);
+    };
+    auto script = std::make_unique<PageScript>(*doc, host);
+    script->run([](const std::string&) { return std::nullopt; });
+    const auto turn = [&] { for (int i = 0; i < 5; ++i) script->tick(); };
+    const auto head = [&](const std::string& name) {
+        PageScript::Host::Response r;
+        r.ok = true;
+        r.status = 200;
+        r.url = "https://example.org/" + name;
+        heads.at(name)(r);
+        turn();
+    };
+    turn();
+    ASSERT_EQ(heads.size(), 4u);
+    script->resized(500, 500);
+    turn();
+    for (const char* name : {"kept", "early", "midway", "cancelled"}) head(name);
+    EXPECT_TRUE(pieces.at("kept")("a", false, {}));
+    EXPECT_FALSE(pieces.at("early")("a", false, {}));
+    EXPECT_TRUE(pieces.at("midway")("a", false, {}));
+    EXPECT_TRUE(pieces.at("cancelled")("a", false, {}));
+    turn();
+    script->resized(600, 500);
+    turn();
+    EXPECT_TRUE(pieces.at("kept")("b", false, {}));
+    EXPECT_FALSE(pieces.at("midway")("b", false, {}));
+    EXPECT_FALSE(pieces.at("cancelled")("b", false, {}));
+    EXPECT_FALSE(pieces.at("midway")("c", true, {}));   // (nor after)
+    (void)pieces.at("kept")("c", true, {});
+    turn();
+    EXPECT_EQ(console, "early AbortError\ncancelled\nmidway AbortError\nkept abc\n");
 }
 
 // new Worker(url, {type: 'module'}): its imports by the page's way, a blob the page made too;

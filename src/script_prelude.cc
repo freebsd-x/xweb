@@ -868,12 +868,15 @@ const char* const kScriptPrelude = R"JS(
     // fed from here, whether or not the page has asked for it yet.
     let control = null;
     const arriving = new ReadableStream({ start(c) { control = c; } });
+    // (Gives back true once none of it's wanted any more: the browser stops the transfer.)
     const sink = (chunk, end, error) => {
+      if (req.signal && req.signal.aborted) return true;
       try {
         if (chunk) control.enqueue(new Uint8Array(chunk));
         if (end && error) control.error(new TypeError('network error'));
         else if (end) control.close();
-      } catch (e) {}   // (closed by an abort already)
+      } catch (e) { return true; }   // (closed already: cancelled)
+      return false;
     };
     const done = native(req.url, req.method, [...req.headers], req._source, req.mode, req.credentials, false, sink).then(([status, url, type, buf, headers, kind, streamed]) => {
       if (req.signal && req.signal.aborted) throw abortError(req.signal);

@@ -9508,7 +9508,7 @@ private:
         // xfetch as a stream. Not a GET, which may come from what's kept between visits and
         // is asked for whole.
         host.fetch_pieces = [this, weak, refusal, answer](const web::PageScript::Host::Request& req, std::function<void(web::PageScript::Host::Response)> head,
-                                                          std::function<void(std::string, bool, std::string)> piece) {
+                                                          std::function<bool(std::string, bool, std::string)> piece) {
             web::PageScript::Host::Response refused;
             refused.error = refusal(req);
             if (!refused.error.empty()) {
@@ -9530,7 +9530,7 @@ private:
                     if (!p || !p->script) return;
                     const bool came = r.ok;
                     head(std::move(r));
-                    if (came && !streamed) piece(std::move(body), true, {});   // all of it at once
+                    if (came && !streamed) (void)piece(std::move(body), true, {});   // all of it at once
                     if (dirtied(p)) node_->scriptChanged();
                 });
                 if (!ok || !streamed) return;
@@ -9540,6 +9540,7 @@ private:
                     std::mutex  mutex;
                     std::string bytes;
                     bool        end = false, failed = false, posted = false;
+                    bool        enough = false;   // the page wants no more of it (aborted, or its stream cancelled)
                 };
                 auto come = std::make_shared<Come>();
                 using Piece = fbx::xkit::WebFetchStream::Piece;
@@ -9549,11 +9550,15 @@ private:
                     // The page has gone: dropping the stream stops the transfer (looked at
                     // each second, however long its server says nothing).
                     if (weak.expired()) return;
-                    if (how == Piece::Waiting) continue;
-                    const bool end = how != Piece::Data;
                     bool post = false;
+                    const bool end = how != Piece::Data && how != Piece::Waiting;
                     {
                         std::lock_guard lock(come->mutex);
+                        // (Nor one the page has given up: youtube.com's previews, one for each
+                        // video the pointer rests on, went on to their ends, and the pictures
+                        // scrolled to took 3 s each to come.)
+                        if (come->enough) return;
+                        if (how == Piece::Waiting) continue;
                         come->bytes += bytes;
                         come->end = end;
                         come->failed = how == Piece::Failed;
@@ -9572,7 +9577,10 @@ private:
                             }
                             std::shared_ptr<Page> p = weak.lock();
                             if (!p || !p->script) return;
-                            piece(std::move(bytes), end, failed ? "the connection was lost" : "");
+                            if (!piece(std::move(bytes), end, failed ? "the connection was lost" : "")) {
+                                std::lock_guard lock(come->mutex);
+                                come->enough = true;
+                            }
                             if (dirtied(p)) node_->scriptChanged();
                         });
                     if (end) return;
