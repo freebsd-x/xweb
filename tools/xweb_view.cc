@@ -12997,8 +12997,10 @@ int webViewMain(int argc, char** argv) {
         return b;
     };
     // Back, Forward, Reload and Home: icons, as in other browsers; a screen reader has their names.
-    button(ICON_ARROW_LEFT, kNavButtonWidth, [] { browser.back(); })->setAccessibilityLabel(fbx::xkit::tr("Back"));
-    button(ICON_ARROW_RIGHT, kNavButtonWidth, [] { browser.forward(); })->setAccessibilityLabel(fbx::xkit::tr("Forward"));
+    const auto go_back = button(ICON_ARROW_LEFT, kNavButtonWidth, [] { browser.back(); });
+    go_back->setAccessibilityLabel(fbx::xkit::tr("Back"));
+    const auto go_forward = button(ICON_ARROW_RIGHT, kNavButtonWidth, [] { browser.forward(); });
+    go_forward->setAccessibilityLabel(fbx::xkit::tr("Forward"));
     button(ICON_REFRESH, kNavButtonWidth, [] { browser.reload(); })->setAccessibilityLabel(fbx::xkit::tr("Reload"));
     button(ICON_HOME, kNavButtonWidth, [] { browser.home(); })->setAccessibilityLabel(fbx::xkit::tr("Home"));
     address->setFixedSize(0, 30);   // (as wide as the buttons leave it)
@@ -13670,8 +13672,11 @@ int webViewMain(int argc, char** argv) {
     root->addChild(toolbar);
     root->addChild(std::make_shared<FlexibleWidget>(page_area));
 
-    XApplication::setOnFrame([toolbar, address, find_field, find_row, find_count] {
+    XApplication::setOnFrame([toolbar, address, go_back, go_forward, find_field, find_row, find_count] {
         watchedStill();
+        // (Greyed with nowhere to go, as in the right-click menu.)
+        go_back->setDisabled(!browser.canGoBack());
+        go_forward->setDisabled(!browser.canGoForward());
         // (The theme comes after the window does, and may change: the toolbar's the shown tab's,
         // the address field the strip's, so it shows on the toolbar as in Windows 11.)
         const TabColours c = tabColours();
