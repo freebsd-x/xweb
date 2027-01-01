@@ -4642,7 +4642,7 @@ Value JitHelpers::lightStopped(Interpreter& callee, Object* f, VmCode& code, con
     }
     if (c.thrown) {
         if (code.handlers.empty()) throwAgain();
-    } else if (jit == code.jit.get() && jit->fast(pc)) {
+    } else if (jit && jit == code.jit.get() && jit->fast(pc)) {   // (none: a call further in found it not worth making)
         jitMissed(code, pc, static_cast<Opc>(code.ops[pc]));
     }
     callee.owns_scopes_ = Interpreter::ownsScopes(f->code->info);

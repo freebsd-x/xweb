@@ -2530,6 +2530,28 @@ TEST(Js, PlacesRememberSeveralShapes) {
               "1,2,3,4,getter,6, 6000 now,  on P got 6000");
 }
 
+// A function called by machine code stops part way, when what it called has meanwhile had its
+// own machine code given up: gone on with by the interpreter. (Crashed: youtube.com, scrolled.)
+TEST(Js, MachineCodeGivenUpWhileItsCallGoesOn) {
+    EXPECT_EQ(run(R"JS(
+        (function () {
+          const plain = () => 1, bound = ((a) => a).bind(null, 7);   // (a bound one is the interpreter's to call)
+          function f(g, h) { g(); return h(); }
+          function F(g, h) { g(); this.v = h(); }
+          const drive = (g, h, n) => { let v; for (let i = 0; i < n; i++) v = f(g, h); return v; };
+          const driveNew = (g, h, n) => { let v; for (let i = 0; i < n; i++) v = new F(g, h).v; return v; };
+          drive(plain, plain, 40000);
+          driveNew(plain, plain, 40000);
+          let turn = 0;
+          const a = drive(() => { if (++turn === 5) for (let i = 0; i < 100; i++) f(plain, bound); }, bound, 9);
+          turn = 0;
+          const b = driveNew(() => { if (++turn === 5) for (let i = 0; i < 100; i++) new F(plain, bound); }, bound, 9);
+          return a + ' ' + b;
+        })()
+        )JS"),
+              "7 7");
+}
+
 // A function's tree goes once it's compiled, but for what its code still asks of it: names,
 // texts, what's called in an error, and the functions and classes inside (their parameters'
 // defaults, fields and arrows' expressions with them), at whatever time each first runs.
