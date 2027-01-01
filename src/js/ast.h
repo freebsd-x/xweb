@@ -377,6 +377,9 @@ void surveyNames(Program& prog);
 // The same for one function, whose nodes are about to go: the names kept by its program.
 // False if it can't be done.
 bool surveyFunction(Program& prog, FunctionInfo* fn);
+// Compiles a program's longer functions that will be called as soon as it runs, before it
+// does: on the thread that read it, while nobody else has it.
+void compileAhead(Program& prog);
 // Reads a let-go body again: before anything looks at `body` or `function_decls`.
 void readBody(FunctionInfo* fn);
 inline void ensureBody(FunctionInfo* fn) {

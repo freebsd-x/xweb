@@ -1041,6 +1041,51 @@ TEST(Js, ParsedAheadRunsTheSame) {
     forgetParsed();
 }
 
+// The longer functions called where they're written are compiled on the thread that read them:
+// one inside another, with parameters that are patterns, text from it, and what can't be compiled.
+TEST(Js, CompiledAheadRunsTheSame) {
+    const std::string pad = "/*" + std::string(1100, 'x') + "*/";
+    const std::string nested = "var seen = [], outside = 'o'; (function (a, { b, c = 3 }) {" + pad +
+        " var r = (function (d, [e]) {" + pad + " class K { static s = d; m(x = e) { return x + outside } } seen.push(new K().m(), K.s, /a+/.exec('caat')[0], `t${d}t`, arguments.length);"
+        " return (() => {" + pad + " return [a, b, c, d, e].join('') })() })(4, [5]); seen.push(r);"
+        " for (let i = 0; i < 3; i++) seen.push((() => i)()); try { throw { q: a } } catch ({ q }) { seen.push(q) } finally { seen.push('f') }"
+        " })(1, { b: 2 }); (function () {" + pad + " seen.push(eval('1+1')) })(); var text = (function f(z) {" + pad + " return f.toString().length + f.name + f.length })(0);"
+        " !function* () {" + pad + " yield 1 }(); (async function () {" + pad + " await 0; seen.push('late') })(); seen.join() + text";
+    std::string deep_ = "(function () {" + pad + " return ";
+    for (int i = 0; i < 380; ++i) deep_ += "[";
+    deep_ += "1";
+    for (int i = 0; i < 380; ++i) deep_ += "]";
+    deep_ += ".length })() + '" + std::string(4096, 'd') + "'.length";
+    std::string deeper_ = "(function () {" + pad + " return ";   // (more than is compiled: run as it stands)
+    for (int i = 0; i < 600; ++i) deeper_ += "!";
+    deeper_ += "1 })() + '" + std::string(4096, 'd') + "'";
+    deeper_ += ".length";
+    const std::string deep = deep_, deeper = deeper_;
+    std::vector<std::string> plain;
+    for (const std::string* s : {&nested, &deep, &deeper}) {
+        Runtime rt;
+        const auto r = rt.evaluate(*s, "t");
+        ASSERT_TRUE(r.ok) << r.error;
+        plain.push_back(utf8(*rt.toString(r.value)));
+    }
+    EXPECT_EQ(plain[0].substr(0, plain[0].find("f,2")), "5o,4,aa,t4t,2,12345,0,1,2,1,");
+    forgetParsed();
+    for (int round = 0; round < 3; ++round) {
+        std::vector<std::thread> threads;
+        for (const std::string* s : {&nested, &deep, &deeper, &nested}) threads.emplace_back([s] { parseAhead(*s, false); });
+        for (std::thread& t : threads) t.join();   // (ended, and whatever was theirs with them)
+        size_t at = 0;
+        for (const std::string* s : {&nested, &deep, &deeper}) {
+            Runtime rt;
+            const auto r = rt.evaluate(*s, "t");
+            ASSERT_TRUE(r.ok) << r.error;
+            EXPECT_EQ(utf8(*rt.toString(r.value)), plain[at++]);
+            rt.collectGarbage();
+        }
+    }
+    forgetParsed();
+}
+
 // arguments made only when they're needed; functions' own properties likewise.
 TEST(Js, ArgumentsAndFunctionsPropertiesPutOff) {
     Runtime rt;

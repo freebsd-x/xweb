@@ -2591,6 +2591,22 @@ VmCode* vmCodeForSlow(FunctionInfo* info) {
     }
 }
 
+void compileAhead(Program& prog) {
+    // (youtube.com's main script is one function of 1.6 million words: 0.2 s of the page's
+    // own thread. Those whose body wasn't let go are those called where they're written;
+    // short ones take no time.)
+    constexpr size_t kLong = 1000;
+    std::vector<FunctionInfo*> soon;
+    for (FunctionInfo& f : prog.functions)
+        if (f.own && f.body && !f.lazy && f.source.size() >= kLong) soon.push_back(&f);
+    // What's around a function first: once that's compiled, the nodes left of this one's
+    // parameters are other ones (KeepWhatRuns).
+    std::sort(soon.begin(), soon.end(), [](const FunctionInfo* a, const FunctionInfo* b) {
+        return a->source.data() != b->source.data() ? std::less<const char16_t*>()(a->source.data(), b->source.data()) : a->source.size() > b->source.size();
+    });
+    for (FunctionInfo* f : soon) (void)vmCodeFor(f);
+}
+
 // ── Running ──
 
 namespace {
