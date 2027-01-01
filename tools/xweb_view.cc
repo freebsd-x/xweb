@@ -9489,6 +9489,81 @@ private:
                 });
             });
         };
+        // The same, the body given as it arrives (a video's bytes as they come): asked of
+        // xfetch as a stream. Not a GET, which may come from what's kept between visits and
+        // is asked for whole.
+        host.fetch_pieces = [this, weak, refusal, answer](const web::PageScript::Host::Request& req, std::function<void(web::PageScript::Host::Response)> head,
+                                                          std::function<void(std::string, bool, std::string)> piece) {
+            web::PageScript::Host::Response refused;
+            refused.error = refusal(req);
+            if (!refused.error.empty()) {
+                XApplication::post([weak, head, refused] {
+                    if (weak.lock()) head(refused);
+                });
+                return;
+            }
+            fbx::aside([this, weak, req, answer, head = std::move(head), piece = std::move(piece)] {
+                fbx::xkit::WebFetchStream got;
+                if (req.method == "GET" || req.method == "HEAD") got.head = scriptWebBlocking(req.method, req.url, req.headers, req.body, req.cookies);
+                else got = fbx::xkit::scriptWebStreamBlocking(req.method, req.url, req.headers, req.body, req.cookies);
+                const bool streamed = static_cast<bool>(got.stream);
+                web::PageScript::Host::Response r = answer(req, std::move(got.head));
+                const bool ok = r.ok;
+                std::string body = std::exchange(r.body, {});
+                XApplication::post([this, weak, head, piece, r = std::move(r), body = std::move(body), streamed]() mutable {
+                    std::shared_ptr<Page> p = weak.lock();
+                    if (!p || !p->script) return;
+                    const bool came = r.ok;
+                    head(std::move(r));
+                    if (came && !streamed) piece(std::move(body), true, {});   // all of it at once
+                    if (dirtied(p)) node_->scriptChanged();
+                });
+                if (!ok || !streamed) return;
+                // What has come and not been given yet: one call on this window's thread
+                // takes all of it, however many pieces it came in meanwhile.
+                struct Come {
+                    std::mutex  mutex;
+                    std::string bytes;
+                    bool        end = false, failed = false, posted = false;
+                };
+                auto come = std::make_shared<Come>();
+                using Piece = fbx::xkit::WebFetchStream::Piece;
+                for (;;) {
+                    std::string bytes;
+                    const Piece how = got.next(bytes, std::chrono::seconds(1));
+                    // The page has gone: dropping the stream stops the transfer (looked at
+                    // each second, however long its server says nothing).
+                    if (weak.expired()) return;
+                    if (how == Piece::Waiting) continue;
+                    const bool end = how != Piece::Data;
+                    bool post = false;
+                    {
+                        std::lock_guard lock(come->mutex);
+                        come->bytes += bytes;
+                        come->end = end;
+                        come->failed = how == Piece::Failed;
+                        post = !std::exchange(come->posted, true);
+                    }
+                    if (post)
+                        XApplication::post([this, weak, piece, come] {
+                            std::string bytes;
+                            bool end = false, failed = false;
+                            {
+                                std::lock_guard lock(come->mutex);
+                                bytes.swap(come->bytes);
+                                end = come->end;
+                                failed = come->failed;
+                                come->posted = false;
+                            }
+                            std::shared_ptr<Page> p = weak.lock();
+                            if (!p || !p->script) return;
+                            piece(std::move(bytes), end, failed ? "the connection was lost" : "");
+                            if (dirtied(p)) node_->scriptChanged();
+                        });
+                    if (end) return;
+                }
+            });
+        };
         // WebSockets: xfetch connects and speaks the protocol (fbx::xkit::openWebSocketBlocking),
         // and the messages come and go on a stream of this page's own (shared/web_socket_stream.h):
         // a thread reads it, its events posted here; another writes what the page sends, so a

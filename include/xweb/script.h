@@ -205,6 +205,12 @@ public:
             std::string error;          // when not ok: why
         };
         std::function<void(const Request&, std::function<void(Response)> done)> fetch;
+        // The same, the answer's body as it arrives (a video's bytes as they come, a chat's
+        // words as they're written): `head` once, with all but the body, or, not ok, why it
+        // failed (nothing follows); then `piece` for each part of the body, in order, the
+        // last with `end` (and `error`, if it stopped short). Nothing: bodies come whole.
+        std::function<void(const Request&, std::function<void(Response)> head,
+                           std::function<void(std::string piece, bool end, std::string error)> piece)> fetch_pieces;
         // The same, waited for (a synchronous XMLHttpRequest: open(method, url, false)).
         // Nothing: not here, and such a request is sent the usual way instead.
         std::function<std::optional<Response>(const Request&)> fetch_sync;

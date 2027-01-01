@@ -427,6 +427,7 @@ struct PageScript::Impl {
         for (auto& [id, fn] : frames) roots.push_back(fn);
         for (auto& [id, fn] : running_frames) roots.push_back(fn);
         for (Object* p : pending_fetches) roots.push_back(Value::object(p));
+        for (const Value& v : fetch_sinks) roots.push_back(v);
         for (auto& [id, s] : sockets) roots.push_back(s.on_event);
         roots.push_back(blob_lookup);
         for (const Value* v : {&audio_listener, &audio_parts, &audio_kept}) roots.push_back(*v);
@@ -851,6 +852,7 @@ struct PageScript::Impl {
     // frames): a rooted place, as a collection may run inside any of them.
     std::vector<std::pair<int, Value>> running_frames;
     std::vector<Object*> pending_fetches;   // fetch promises waiting on the browser
+    std::vector<Value> fetch_sinks;         // the prelude's functions for answers still arriving (Host::fetch_pieces)
     // The page's open WebSockets (script_fetch.cc), by the ids their scripts know them by.
     struct OpenSocket {
         std::shared_ptr<Host::Socket> link;

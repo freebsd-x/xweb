@@ -190,8 +190,16 @@ Value PageScript::Impl::browserFetch(Args a) {
 
     std::weak_ptr<bool> alive = this->alive;
     Impl* self = this;
+    // Its body as it arrives, given to the prelude's function (its 8th argument: a chunk or
+    // null, whether that's the end, and why if it stopped short): fetch()'s, where the
+    // browser can, and the page may read the body.
+    const bool sync_asked = arg(a, 6).isBoolean() && arg(a, 6).asBoolean() && host.fetch_sync;
+    const Value sink = arg(a, 7);
+    const bool streamed = host.fetch_pieces && rt.isCallable(sink) && !opaque && !sync_asked;
+    // (Set once the page was refused the answer: what comes of it after goes nowhere.)
+    auto dropped = std::make_shared<bool>(false);
     // What the page gets of a response: its parts, or (`why` said) nothing.
-    auto shape = [self, origin, same, opaque, with_credentials](Host::Response r, std::string& why) -> Value {
+    auto shape = [self, origin, same, opaque, with_credentials, streamed](Host::Response r, std::string& why) -> Value {
             Runtime& rt = self->rt;
             const auto fail = [&](const std::string& w) {
                 why = w.empty() ? "failed" : w;
@@ -223,7 +231,7 @@ Value PageScript::Impl::browserFetch(Args a) {
             std::vector<Value> header_values;
             for (const auto& [k, v] : shown) header_values.push_back(Value::object(rt.newArray({str(k), str(v)})));
             Object* parts = rt.newArray({Value::number(r.status), str(r.url), str(r.content_type), Value::object(rt.newArrayBuffer(r.body)),
-                                         Value::object(rt.newArray(std::move(header_values))), str(type)});
+                                         Value::object(rt.newArray(std::move(header_values))), str(type), Value::boolean(streamed)});
             return Value::object(parts);
     };
     // A synchronous request: the response waited for here, then given back at once.
@@ -235,7 +243,7 @@ Value PageScript::Impl::browserFetch(Args a) {
     } else {
         pending_fetches.push_back(promise);
         // Settle the page's promise from a response the page may have (or not).
-        finish = [self, alive, promise, shape](Host::Response r) {
+        finish = [self, alive, promise, shape, dropped](Host::Response r) {
             if (alive.expired()) return;
             self->net_cookie.reset();   // its Set-Cookie may have changed document.cookie
             auto& pend = self->pending_fetches;
@@ -246,11 +254,43 @@ Value PageScript::Impl::browserFetch(Args a) {
                 const Value parts = shape(std::move(r), why);
                 if (!why.empty()) self->rt.rejectPromise(promise, Value::object(self->rt.newError("TypeError", "Failed to fetch: " + why)));
                 else self->rt.resolvePromise(promise, parts);
+                if (!why.empty()) *dropped = true;
             });
             self->drainMicrotasks();
             self->dirty.set = true;   // (what its handlers changed, they've said)
         };
     }
+    if (streamed) fetch_sinks.push_back(sink);
+    const auto forget = [self, sink] {
+        const auto it = std::find_if(self->fetch_sinks.begin(), self->fetch_sinks.end(), [&](const Value& v) { return v.isObject() && v.asObject() == sink.asObject(); });
+        if (it != self->fetch_sinks.end()) self->fetch_sinks.erase(it);
+    };
+    // The request itself (a preflight before it goes the usual way, whole).
+    const auto send_it = [self, alive, streamed, sink, dropped, forget](const Host::Request& rq, const std::function<void(Host::Response)>& done,
+                                                                        const std::function<void(const Host::Request&, std::function<void(Host::Response)>)>& whole) {
+        if (!streamed) return whole(rq, done);
+        self->host.fetch_pieces(rq, [alive, done, dropped, forget](Host::Response r) {
+            if (alive.expired()) return;
+            const bool ok = r.ok;
+            done(std::move(r));
+            if (!ok || *dropped) forget();
+            if (!ok) *dropped = true;   // (nothing follows it anyway)
+        }, [self, alive, sink, dropped, forget](std::string piece, bool end, std::string error) {
+            if (alive.expired() || *dropped) return;
+            self->rt.setStepBudget(kTaskBudget);
+            self->task([&] {
+                const Value args[3] = {piece.empty() ? Value::null() : Value::object(self->rt.newArrayBuffer(piece)), Value::boolean(end),
+                                       error.empty() ? Value::undefined() : str(error)};
+                self->rt.call(sink, Value::undefined(), std::span<const Value>(args, 3));
+            });
+            self->drainMicrotasks();
+            self->dirty.set = true;
+            if (end) {
+                *dropped = true;
+                forget();
+            }
+        });
+    };
     const auto send = [self, sync](const Host::Request& rq, std::function<void(Host::Response)> done) {
         if (!sync) return self->host.fetch(rq, std::move(done));
         std::optional<Host::Response> r = self->host.fetch_sync(rq);
@@ -270,7 +310,7 @@ Value PageScript::Impl::browserFetch(Args a) {
         return parts;
     };
     if (same || opaque || simple) {
-        send(*req, finish);
+        send_it(*req, finish, send);
         return answer();
     }
     // A preflight first: may this page send this method and these headers?
@@ -289,7 +329,7 @@ Value PageScript::Impl::browserFetch(Args a) {
         for (const auto& n : asked) list += (list.empty() ? "" : ",") + n;
         pre.headers.emplace_back("Access-Control-Request-Headers", list);
     }
-    send(pre, [self, alive, req, finish, send, origin, with_credentials, asked](Host::Response r) {
+    send(pre, [self, alive, req, finish, send, send_it, forget, origin, with_credentials, asked](Host::Response r) {
         if (alive.expired()) return;
         std::string why;
         if (!r.ok) why = r.error.empty() ? "the preflight request failed" : r.error;
@@ -312,10 +352,11 @@ Value PageScript::Impl::browserFetch(Args a) {
             Host::Response refused;
             refused.error = "CORS preflight: " + why;
             self->report("CORS: " + why + " (" + req->url + ")");
+            forget();
             finish(refused);
             return;
         }
-        send(*req, finish);
+        send_it(*req, finish, send);
     });
     return answer();
 }

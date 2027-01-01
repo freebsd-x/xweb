@@ -6106,6 +6106,85 @@ TEST(Script, WorkersTakePorts) {
     EXPECT_EQ(console, "log:got fetched back hi; fetched heard early true; fetched heard late true; made back hi; made heard early true; made heard late true; refused DataCloneError\n");
 }
 
+// fetch(): where the browser gives an answer's body as it arrives (Host::fetch_pieces), the
+// page has the response once its head is in and reads each part as it comes, not when all
+// of it has; text() still waits for the whole; one that stops short fails the read; and
+// one the page may not see (CORS) is refused at its head, whatever comes after.
+TEST(Script, FetchBodiesComeAsTheyArrive) {
+    auto doc = parseHtml(R"(<body><script>
+        const text = (b) => new TextDecoder().decode(b);
+        fetch('/video', { method: 'POST', body: 'a' }).then(async (r) => {
+            console.log('head ' + r.status + ' ' + r.headers.get('x-kind') + ' ' + r.bodyUsed);
+            const reader = r.body.getReader();
+            for (;;) { const { value, done } = await reader.read(); if (done) break; console.log('part ' + text(value)); }
+            console.log('end');
+        });
+        fetch('/whole', { method: 'POST', body: 'b' }).then(r => r.text()).then(t => console.log('text ' + t));
+        fetch('/short', { method: 'POST', body: 'c' }).then(async (r) => {
+            const reader = r.body.getReader();
+            console.log('short ' + text((await reader.read()).value));
+            try { await reader.read(); console.log('short went on'); } catch (e) { console.log('short ' + e.name); }
+        });
+        fetch('https://other.example/secret', { method: 'POST', body: 'd' }).then(() => console.log('seen'), e => console.log('refused ' + e.name));
+        </script>)");
+    std::string console;
+    PageScript::Host host;
+    host.url = "https://example.org/page.html";
+    host.base = host.url;
+    host.console = [&console](std::string_view, const std::string& text) { console += text + "\n"; };
+    std::map<std::string, std::function<void(PageScript::Host::Response)>> heads;
+    std::map<std::string, std::function<void(std::string, bool, std::string)>> pieces;
+    host.fetch = [&](const PageScript::Host::Request&, std::function<void(PageScript::Host::Response)>) { console += "asked for whole\n"; };
+    host.fetch_pieces = [&](const PageScript::Host::Request& r, std::function<void(PageScript::Host::Response)> head,
+                            std::function<void(std::string, bool, std::string)> piece) {
+        heads[r.url] = std::move(head);
+        pieces[r.url] = std::move(piece);
+    };
+    auto script = std::make_unique<PageScript>(*doc, host);
+    script->run([](const std::string&) { return std::nullopt; });
+    const auto turn = [&] { for (int i = 0; i < 5; ++i) script->tick(); };
+    const auto head = [&](const std::string& url) {
+        PageScript::Host::Response r;
+        r.ok = true;
+        r.status = 200;
+        r.url = url;
+        r.headers = {{"x-kind", "stream"}};
+        heads.at(url)(r);
+        turn();
+    };
+    turn();
+    ASSERT_EQ(heads.size(), 4u);
+    const std::string at = "https://example.org";
+    head(at + "/video");
+    EXPECT_EQ(console, "head 200 stream false\n");   // before any of its body
+    pieces.at(at + "/video")("one", false, {});
+    turn();
+    EXPECT_EQ(console, "head 200 stream false\npart one\n");   // read while the rest is still to come
+    pieces.at(at + "/video")("two", false, {});
+    pieces.at(at + "/video")({}, true, {});
+    turn();
+    EXPECT_EQ(console, "head 200 stream false\npart one\npart two\nend\n");
+    console.clear();
+    head(at + "/whole");
+    pieces.at(at + "/whole")("all ", false, {});
+    turn();
+    EXPECT_EQ(console, "");   // text() waits for the end
+    pieces.at(at + "/whole")("of it", true, {});
+    turn();
+    EXPECT_EQ(console, "text all of it\n");
+    console.clear();
+    head(at + "/short");
+    pieces.at(at + "/short")("some", false, {});
+    pieces.at(at + "/short")({}, true, "the connection was lost");
+    turn();
+    EXPECT_EQ(console, "short some\nshort TypeError\n");
+    console.clear();
+    head("https://other.example/secret");   // no Access-Control-Allow-Origin
+    pieces.at("https://other.example/secret")("secret", true, {});
+    turn();
+    EXPECT_EQ(console.substr(console.find('\n') + 1), "refused TypeError\n") << console;   // (after the notice of why)
+}
+
 // new Worker(url, {type: 'module'}): its imports by the page's way, a blob the page made too;
 // what's sent to it meanwhile waits. One that can't load is the Worker's error; import() in
 // a classic one works as well.

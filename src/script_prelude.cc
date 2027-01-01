@@ -864,12 +864,29 @@ const char* const kScriptPrelude = R"JS(
       res._url = req.url;
       return Promise.resolve(res);
     }
-    const done = native(req.url, req.method, [...req.headers], req._source, req.mode, req.credentials).then(([status, url, type, buf, headers, kind]) => {
+    // Its body as it arrives, where the browser can give it so (`streamed`): the stream is
+    // fed from here, whether or not the page has asked for it yet.
+    let control = null;
+    const arriving = new ReadableStream({ start(c) { control = c; } });
+    const sink = (chunk, end, error) => {
+      try {
+        if (chunk) control.enqueue(new Uint8Array(chunk));
+        if (end && error) control.error(new TypeError('network error'));
+        else if (end) control.close();
+      } catch (e) {}   // (closed by an abort already)
+    };
+    const done = native(req.url, req.method, [...req.headers], req._source, req.mode, req.credentials, false, sink).then(([status, url, type, buf, headers, kind, streamed]) => {
       if (req.signal && req.signal.aborted) throw abortError(req.signal);
       const res = new Response(null, { status: 200, headers });
       res._status = status;
       res._statusText = statusTexts[status] || '';
-      res[bodyData] = new Uint8Array(buf);
+      if (streamed) {
+        res[bodyData] = undefined;
+        res._stream = arriving;
+        if (req.signal) req.signal.addEventListener('abort', () => { try { control.error(abortError(req.signal)); } catch (e) {} });
+      } else {
+        res[bodyData] = new Uint8Array(buf);
+      }
       res._url = url; res._redirected = kind !== 'opaque' && url !== req.url.split('#')[0]; res._type = kind;
       return res;
     });
