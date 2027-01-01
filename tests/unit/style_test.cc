@@ -2795,6 +2795,52 @@ TEST(Restyle, ChangedWhileOutOfThePage) {
     }
 }
 
+// A part that stays hidden isn't gone through at each restyle (YouTube's page left behind, its
+// 18,000 elements): what's put in it, with styles from where it was, loses them all the same,
+// a new element around it or not; and shown again, it's styled.
+TEST(Restyle, AHiddenPartWithThingsPutIn) {
+    auto doc = parseHtml(R"(<!doctype html><style>
+        .off { display: none }
+        .page:has(.mark) { color: rgb(4, 5, 6) }
+        b { color: rgb(7, 8, 9) }
+      </style>
+      <div id=app class=page><div id=old class=off><p id=p>was <i id=i>here</i></p></div>
+      <div id=now><b id=b><u id=u>y</u></b><span id=s>z</span></div></div>)");
+    auto styles = std::make_unique<StyledDocument>(*doc, css::MediaContext{800, 600});
+    Node* const old = elementById(*doc, "old");
+    Node* const now = elementById(*doc, "now");
+    Node* const b = elementById(*doc, "b");
+    Node* const s = elementById(*doc, "s");
+    const auto restyle = [&](const std::vector<const Node*>& told, const char* step) {
+        auto made = StyledDocument::withStyleAttributes({}, told, *doc, css::MediaContext{800, 600}, StyledDocument::SheetLoader{},
+                                                        StyledDocument::ChMeasure{}, nullptr, *styles);
+        ASSERT_TRUE(made) << step;
+        styles = std::move(made);
+        expectSameAsFresh(*doc, *styles, step);
+    };
+    EXPECT_EQ(styles->styleOf(elementById(*doc, "p")), nullptr);
+    setAttribute(s, "class", "mark");
+    restyle({s}, "beside the hidden part");
+    EXPECT_EQ(styles->styleOf(elementById(*doc, "p")), nullptr);
+    // One styled where it was, put in the hidden part.
+    now->remove(b);
+    old->insertBefore(b, nullptr);
+    restyle({now, old, b}, "put in");
+    EXPECT_EQ(styles->styleOf(elementById(*doc, "u")), nullptr);
+    setAttribute(s, "class", "");
+    restyle({s}, "beside it again");
+    // Shown: all of it styled.
+    setAttribute(old, "class", "");
+    restyle({old}, "shown");
+    ASSERT_NE(styles->styleOf(elementById(*doc, "i")), nullptr);
+    EXPECT_EQ(styles->styleOf(b)->color, (Color{7, 8, 9, 255}));
+    setAttribute(old, "class", "off");
+    restyle({old}, "hidden again");
+    EXPECT_EQ(styles->styleOf(elementById(*doc, "i")), nullptr);
+    setAttribute(s, "class", "mark");
+    restyle({s}, "and beside it once more");
+}
+
 // What a rule's :has() finds (by what's kept of each element, for a class or a tag) is what
 // querySelector's does, which walks what's in each.
 TEST(Restyle, HasFindsWhatQueriesDo) {

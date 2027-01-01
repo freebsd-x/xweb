@@ -7941,11 +7941,26 @@ public:
     bool videosMeanwhile() {
         static const bool off = std::getenv("XWEB_NO_VIDEO_MEANWHILE") != nullptr;   // (for measuring)
         if (off || hidden_) return false;
+        // XWEB_DEBUG_IMAGES=1: how long the videos went without a look (a script's long step, or
+        // styling, layout and drawing, which have no breath in them).
+        static const bool debug = std::getenv("XWEB_DEBUG_IMAGES") != nullptr;
+        if (debug) {
+            static auto last = std::chrono::steady_clock::now();
+            const auto now = std::chrono::steady_clock::now();
+            if (const double ms = std::chrono::duration<double, std::milli>(now - last).count(); ms > 150) std::fprintf(stderr, "[video] no look for %.0f ms\n", ms);
+            last = now;
+        }
         bool any = false;
         const auto look = [&](Page& p) {
             for (const auto& [n, v] : p.videos)
                 if (v && v->decoder && v->frame_due && v->shown_w && v->decoder->playing() && nextPicture(p, *v, n)) v->shown_early = any = true;
         };
+        // (Put back however this is left: the count of XWEB_DEBUG_IMAGES goes by it.)
+        struct Looking {
+            bool& on;
+            explicit Looking(bool& flag) : on(flag) { on = true; }
+            ~Looking() { on = false; }
+        } looking{looking_meanwhile_};
         if (const std::shared_ptr<Page> page = node_->sharedPage()) look(*page);
         for (const auto& [iframe, child] : node_->framePages()) look(*child);
         return any;
@@ -10472,8 +10487,22 @@ private:
         std::shared_ptr<LoadedImage>& last = node_->picturesOf(&p)->images[web::videoSource(n)];
         if (last) retireImageId(last->id);
         last = std::move(image);
+        // XWEB_DEBUG_IMAGES=1: the pictures taken each second, and how many of them over a running script.
+        static const bool debug = std::getenv("XWEB_DEBUG_IMAGES") != nullptr;
+        if (debug) {
+            static auto since = std::chrono::steady_clock::now();
+            static int taken = 0, early = 0;
+            ++taken;
+            if (looking_meanwhile_) ++early;
+            if (const auto now = std::chrono::steady_clock::now(); now - since >= std::chrono::seconds(1)) {
+                std::fprintf(stderr, "[video] %d pictures in %.1f s (%d over a running script)\n", taken, std::chrono::duration<double>(now - since).count(), early);
+                since = now;
+                taken = early = 0;
+            }
+        }
         return true;
     }
+    bool looking_meanwhile_ = false;
     void videoFrame(const std::weak_ptr<Page>& weak, const std::weak_ptr<VideoPlayer>& wv, const web::Node* n) {
         std::shared_ptr<Page> p = weak.lock();
         std::shared_ptr<VideoPlayer> v = wv.lock();

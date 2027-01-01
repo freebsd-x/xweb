@@ -690,6 +690,7 @@ private:
     std::shared_ptr<const void> index_kept_;
     std::shared_ptr<const void> gathered_;   // the rules and where they came from (StyleResolver::Gathered)
     std::shared_ptr<void> under_;   // what's in each element, for the next restyle in part (StyleResolver::under)
+    size_t under_whole_ = 0;        // how many of them a page's whole came to, when last made afresh
     bool reusable_ = false;
     bool uses_has_ = true;   // (till known not to)
     bool uses_counters_ = false;   // a counter-reset, -set, -increment or counter() somewhere

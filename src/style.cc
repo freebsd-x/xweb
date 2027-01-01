@@ -1,5 +1,6 @@
 #include "xweb/style.h"
 
+#include <map>
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -3303,6 +3304,7 @@ public:
         while (!todo.empty()) {
             const Node* e = todo.back();
             todo.pop_back();
+            ++dbg_dropped_;
             out_.keys_.erase(e);
             out_.styles_.erase(e);
             out_.before_.erase(e);
@@ -3320,6 +3322,12 @@ public:
         // A selector asks about style attributes ([style*=none]): their changes are any
         // other attribute's (inven.co.kr's, restyled all of it twice a second).
         std::vector<const Node*> changed = changed_in, attributes = attributes_in;
+        // What has something changed in it, or put in it (walk: what's hidden as before,
+        // with nothing of these in it, has nothing styled in it either).
+        for (const Node* n : attributes)
+            for (const Node* p = n; p; p = p->parent)
+                if (!changed_in_.insert(p).second) break;
+        changes_known_ = true;
         if (style_selector_) {
             attributes.insert(attributes.end(), changed.begin(), changed.end());
             changed.clear();
@@ -3804,10 +3812,15 @@ public:
     }
     const char* dbg_why_ = "";   // why nothing could be kept (XWEB_DEBUG_RESTYLE)
     size_t dbg_kept_ = 0, dbg_roots_ = 0, dbg_shared_ = 0, dbg_visited_ = 0, dbg_erased_ = 0, dbg_skipped_ = 0;
+    std::map<std::string, int> dbg_names_;
+    size_t dbg_under_ = 0, dbg_forgot_ = 0, dbg_dropped_ = 0;
+    bool under_cleared_ = false;   // the summaries were all forgotten for this restyle (withStyleAttributes)
     // restyle(): kept elements with nothing changed in them left unwalked (on_path_: those
     // with something that changed in them, or that changed).
     bool skip_kept_ = false, erase_as_walked_ = false;
     std::unordered_set<const Node*> on_path_;
+    std::unordered_set<const Node*> changed_in_;   // restyle: each element with an attribute changed, or put in, and what it's in
+    bool changes_known_ = false;
 
 private:
     // A script's sheet: its text's looked up by where it is, not by what it is.
@@ -8765,6 +8778,7 @@ private:
     Under under(const Node* n) {
         if (const auto it = under_->find(n); it != under_->end()) return it->second;
         Under u;
+        ++dbg_under_;
         for (const Node* c : n->children) {
             if (!c->isElement()) continue;
             const Under in = under(c);
@@ -8784,6 +8798,7 @@ private:
         while (!todo.empty()) {
             const Node* e = todo.back();
             todo.pop_back();
+            ++dbg_forgot_;
             under_->erase(e);
             if (e->shadow_root) todo.push_back(e->shadow_root);
             todo.insert(todo.end(), e->children.begin(), e->children.end());
@@ -8862,6 +8877,12 @@ private:
                 const auto st = previous_->styles_.find(el);
                 if (st != previous_->styles_.end()) kept = st->second;
             }
+        }
+        // XWEB_DEBUG_RESTYLE=2: which elements weren't kept, by name and class.
+        static const bool dbg_which = std::getenv("XWEB_DEBUG_RESTYLE") && std::getenv("XWEB_DEBUG_RESTYLE")[0] == '2';
+        if (dbg_which && !kept) {
+            const std::string* cls = el->attr("class");
+            ++dbg_names_[el->name + "." + (cls ? cls->substr(0, 40) : std::string()) + (el->parent ? " in " + el->parent->name : std::string())];
         }
         if (kept) {
             const auto keep = [&](const ComputedStyle* style) { return moved(style); };
@@ -8962,8 +8983,16 @@ private:
         const ComputedStyle& s = *style;
         // Nothing below gets a box; but an SVG's hidden parts can still be drawn by <use>.
         if (s.display == Display::None && el->ns != Namespace::Svg) {
-            if (erase_as_walked_)
-                for (const Node* c : el->children) dropStyles(c);   // (styled before, maybe)
+            // (Styled before, maybe. Not in one hidden before too with nothing put in it since:
+            // a YouTube page left behind, hidden, had its 18,000 elements gone through at each
+            // restyle.)
+            if (erase_as_walked_) {
+                bool as_before = false;
+                if (changes_known_ && previous_ && !changed_in_.count(el))
+                    if (const auto was = previous_->styles_.find(el); was != previous_->styles_.end()) as_before = was->second->display == Display::None;
+                if (!as_before)
+                    for (const Node* c : el->children) dropStyles(c);
+            }
             return;
         }
         // Kept, and nothing changed in it: nor anything in it.
@@ -9158,6 +9187,7 @@ StyledDocument::StyledDocument(const Document& doc, css::MediaContext media, con
     // that one worked it all out again (youtube.com, styled whole each time a script put
     // elements in, then in part: two thirds of each restyle in part, 3-4 ms).
     under_ = resolver.under_;
+    under_whole_ = resolver.under_->size();
     if (previous) checkReuse(doc, loader);
 }
 
@@ -9316,7 +9346,13 @@ std::unique_ptr<StyledDocument> StyledDocument::withStyleAttributes(const std::v
         for (const Node* n : changed) resolver.forget(n, false);
         for (const Node* n : attributes) resolver.forget(n, true);
         // (Those of what's gone from the page.)
-        if (resolver.under_->size() > 2 * out->styles_.size() + 5000) resolver.under_->clear();
+        // (Those of what's gone from the page, by what a page's whole came to when last made
+        // afresh: against the styled elements alone, a page with a hidden part as large again
+        // had them all made again at each restyle, YouTube's 11,000.)
+        if (resolver.under_->size() > 2 * std::max(previous.under_whole_, previous.styles_.size()) + 5000) {
+            resolver.under_->clear();
+            resolver.under_cleared_ = true;
+        }
     }
     const auto t0 = std::chrono::steady_clock::now();
     if (!resolver.restyle(changed, attributes)) {
@@ -9327,7 +9363,14 @@ std::unique_ptr<StyledDocument> StyledDocument::withStyleAttributes(const std::v
         std::fprintf(stderr, "[restyle] in part: %zu + %zu changed, %zu styled, %zu kept, %zu skipped, %.1f ms\n", changed.size(), attributes.size(), resolver.dbg_visited_,
                      resolver.dbg_kept_, resolver.dbg_skipped_, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
         // (Most of it styled again: what was said to have changed, to find why.)
-        if (resolver.dbg_visited_ > 200 && resolver.dbg_kept_ * 10 < resolver.dbg_visited_)
+        std::fprintf(stderr, "[restyle]   summaries: %zu forgotten, %zu made again; %zu styles dropped\n", resolver.dbg_forgot_, resolver.dbg_under_, resolver.dbg_dropped_);
+        if (!resolver.dbg_names_.empty() && resolver.dbg_visited_ > 100) {
+            std::vector<std::pair<int, std::string>> most;
+            for (const auto& [name, count] : resolver.dbg_names_) most.emplace_back(count, name);
+            std::sort(most.rbegin(), most.rend());
+            for (size_t i = 0; i < most.size() && i < 8; ++i) std::fprintf(stderr, "[restyle]   styled %d <%s>\n", most[i].first, most[i].second.c_str());
+        }
+        if ((resolver.dbg_visited_ > 200 && resolver.dbg_kept_ * 10 < resolver.dbg_visited_) || (!resolver.dbg_names_.empty() && resolver.dbg_visited_ > 100))
             for (const auto* list : {&changed, &attributes})
                 for (const Node* n : *list) {
                     std::string attrs;
@@ -9336,6 +9379,7 @@ std::unique_ptr<StyledDocument> StyledDocument::withStyleAttributes(const std::v
                 }
     }
     out->under_ = resolver.under_;
+    out->under_whole_ = resolver.under_cleared_ ? resolver.under_->size() : previous.under_whole_;
     out->anew_known_ = resolver.moving_.empty();   // (else those kept are copies, elsewhere)
     out->checkReuse(doc, loader);
     return out;
