@@ -943,13 +943,21 @@ public:
         if constexpr (std::is_same_v<T, Object>)
             if (c->cls != ObjectClass::Proxy) c->setShape(&root_shape_);
         cells_.push_back(c);
+        if ((allocations_ & 1023) == 0 && !dead_.empty()) [[unlikely]] freeDead(4096);
         return c;
     }
+    // The last collection's dead cells, freed some at a time: as new ones are made, and by
+    // the embedder between tasks. (All at once, they were a third of a collection's pause.)
+    // How many are left.
+    size_t freeDead(size_t most);
+    // An object made with a coroutine: the collector unwinds those nothing reaches.
+    void noteCoroutine(Object* holder) { co_holders_.push_back(holder); }
     // Frees what nothing reachable refers to. Between scripts, or at a safe point while
     // one runs (safePoint): then the running stacks are scanned for cells
     // (conservatively), along with each call's function, this and arguments, the
     // interpreter's heap buffers (TempRoots) and the embedder's (host_roots).
-    void collectGarbage();
+    // What's found dead is freed before it returns, or (`now` false) left to freeDead.
+    void collectGarbage(bool now = true);
     [[nodiscard]] size_t heapSize() const noexcept { return cells_.size(); }
     // The heap's size after the last collection, whatever ran it (mid-script or between
     // tasks): what the embedder's own collections measure growth from.
@@ -1078,6 +1086,8 @@ private:
     ModuleLoader module_loader_;
     std::unique_ptr<Modules, ModulesDeleter> modules_;
     std::vector<Cell*> cells_;
+    std::vector<Cell*> dead_;            // off cells_, found dead, not freed yet (freeDead)
+    std::vector<Object*> co_holders_;    // each live object with a coroutine (noteCoroutine)
     size_t cells_sorted_ = 0;   // so many of cells_, from the start, by address
     size_t allocations_ = 0;
     size_t live_after_gc_ = 0;

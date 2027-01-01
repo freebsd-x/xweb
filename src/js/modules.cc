@@ -754,6 +754,7 @@ void step(Runtime& rt, Object* seq_holder) {
         r->promise = rt.newPromise();
         r->holder = rt.allocate<Object>(nullptr, ObjectClass::Internal);
         r->holder->co = std::make_shared<Coroutine>(rt, CoKind::Module);
+        rt.noteCoroutine(r->holder);
         Coroutine& co = *r->holder->co;
         co.module = r;
         co.holder = r->holder;

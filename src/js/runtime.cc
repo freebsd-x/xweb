@@ -515,6 +515,7 @@ Runtime::~Runtime() {
     for (size_t i = 0; i < cells_.size(); ++i)
         if (auto* o = dynamic_cast<Object*>(cells_[i]); o && o->co) unwindCoroutine(*o->co);
     for (Cell* c : cells_) delete c;
+    for (Cell* c : dead_) delete c;
     for (Env* e : env_pool) delete e;
 }
 
@@ -1420,14 +1421,29 @@ size_t Runtime::firstGc() {
     return first;
 }
 
-void Runtime::collectGarbage() { collect(false); }
+void Runtime::collectGarbage(bool now) {
+    collect(false);
+    if (now) (void)freeDead(dead_.size());
+}
 
 void Runtime::collectMidScript() {
     if (!current_co && !onEngineStack()) return;   // only from the interpreter, on its stacks
     collect(true);
 }
 
+size_t Runtime::freeDead(size_t most) {
+    for (size_t n = std::min(most, dead_.size()); n > 0; --n) {
+        if (dead_.size() > 8) __builtin_prefetch(dead_[dead_.size() - 9]);
+        Cell* c = dead_.back();
+        dead_.pop_back();
+        delete c;
+    }
+    if (dead_.empty()) std::vector<Cell*>().swap(dead_);
+    return dead_.size();
+}
+
 void Runtime::collect(bool mid_script) {
+    (void)freeDead(dead_.size());   // (few, if any: more are freed than are made)
     ++place_gen;
     // (Asked for with a script on the stack all the same: as one mid-script, for the embedder.)
     collecting_mid_script = mid_script || call_depth > 0 || !env_stack.empty();
@@ -1441,8 +1457,11 @@ void Runtime::collect(bool mid_script) {
         const Runtime& rt;
         size_t before, external;
         std::chrono::steady_clock::time_point began;
+        std::chrono::steady_clock::time_point marked = began, weak = began, swept = began;   // when each part was done
         ~Report() {
             if (!on) return;
+            const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+            std::fprintf(stderr, "[gc]   marking %.1f ms, weak ones and coroutines %.1f ms, freeing %.1f ms\n", ms(began, marked), ms(marked, weak), ms(weak, swept));
             size_t live_external = 0;
             for (const Cell* c : rt.cells_)
                 if (c->cell_kind == Cell::Kind::Object) {
@@ -1585,10 +1604,26 @@ void Runtime::collect(bool mid_script) {
     };
     const char* from = "root";
     const Cell* from_cell = nullptr;
+    // Each waits a few turns between being taken and looked at, the memory fetched meanwhile:
+    // on a heap of a million, nearly every cell is out of the processor's caches.
+    constexpr size_t kAhead = 16;
     const auto drain = [&] {
-    while (!todo.empty()) {
-        Cell* c = todo.back();
-        todo.pop_back();
+    std::array<Cell*, kAhead> ahead{};
+    size_t at = 0, waiting = 0;
+    while (!todo.empty() || waiting) {
+        Cell* next = nullptr;
+        if (!todo.empty()) {
+            next = todo.back();
+            todo.pop_back();
+            ++waiting;
+            __builtin_prefetch(next, 1);
+            __builtin_prefetch(reinterpret_cast<const char*>(next) + 64);
+            __builtin_prefetch(reinterpret_cast<const char*>(next) + 128);
+        }
+        Cell* c = std::exchange(ahead[at], next);
+        at = (at + 1) % kAhead;
+        if (!c) continue;
+        --waiting;
         if (check && !known.count(c)) {
             std::string what;
             if (auto* e = dynamic_cast<Env*>(const_cast<Cell*>(from_cell))) {
@@ -1693,6 +1728,7 @@ void Runtime::collect(bool mid_script) {
     }
     };
     drain();
+    if (debug) report.marked = std::chrono::steady_clock::now();
     // Ephemerons: a weak collection's value is live when its key is, which can make
     // more keys live; round again until nothing changes.
     const auto reached = [](const Value& v) {
@@ -1723,6 +1759,8 @@ void Runtime::collect(bool mid_script) {
     }
     for (Object* m : weak_collections) {
         Object::Rare& r = *m->rareIf();
+        // (Most lose nothing: then they, and their index, stay as they are.)
+        if (std::all_of(r.entries.begin(), r.entries.end(), [&](const auto& e) { return !e.first.isEmpty() && reached(e.first); })) continue;
         std::vector<std::pair<Value, Value>> kept;
         for (auto& e : r.entries)
             if (!e.first.isEmpty() && reached(e.first)) kept.push_back(std::move(e));
@@ -1734,15 +1772,20 @@ void Runtime::collect(bool mid_script) {
         if (!reached(r->primitive)) r->primitive = Value::undefined();
     // Coroutines nothing reaches unwind now, before what their frames refer to goes.
     // Unwinding runs no JavaScript and makes nothing new.
-    for (size_t i = 0; i < cells_.size(); ++i) {
-        auto* o = cells_[i]->cell_kind == Cell::Kind::Object ? static_cast<Object*>(cells_[i]) : nullptr;
-        if (o && !o->marked && o->co && o->co->state == CoState::Suspended) unwindCoroutine(*o->co);
+    for (size_t i = 0; i < co_holders_.size(); ++i) {
+        Object* o = co_holders_[i];
+        if (!o->marked && o->co && o->co->state == CoState::Suspended) unwindCoroutine(*o->co);
     }
+    std::erase_if(co_holders_, [](const Object* o) { return !o->marked; });
     if (!collecting_mid_script && host_sweep) host_sweep();
+    if (debug) report.weak = std::chrono::steady_clock::now();
     std::vector<Cell*> live;
     live.reserve(cells_.size());
     size_t sorted_kept = 0;
+    // (At once, for finding uses of what's been freed.)
+    static const bool at_once = check || std::getenv("XWEB_GC_STRESS") != nullptr;
     for (size_t i = 0; i < cells_.size(); ++i) {
+        if (i + 16 < cells_.size()) __builtin_prefetch(cells_[i + 16], 1);
         Cell* c = cells_[i];
         // Mid-script, symbols stay: one may be in use as a key in a C++ list (an object's
         // keys being walked) that no root reaches. They're small; the next collection
@@ -1751,12 +1794,15 @@ void Runtime::collect(bool mid_script) {
             c->marked = false;
             live.push_back(c);
             if (i < cells_sorted_) ++sorted_kept;
-        } else {
+        } else if (at_once) {
             delete c;
+        } else {
+            dead_.push_back(c);
         }
     }
     cells_.swap(live);
     cells_sorted_ = sorted_kept;
+    if (debug) report.swept = std::chrono::steady_clock::now();
     // The scopes calls keep off the heap aren't swept, so their marks are cleared here.
     for (Env* e : owned_stack) e->marked = false;
     allocations_ = cells_.size();

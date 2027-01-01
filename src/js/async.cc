@@ -687,6 +687,7 @@ Value startCoroutineFunction(Runtime& rt, Object* f, Env* env) {
         Object* fallback = info->is_async ? rt.async_generator_prototype : rt.generator_prototype;
         Object* g = rt.allocate<Object>(proto.isObject() ? proto.asObject() : fallback, info->is_async ? ObjectClass::AsyncGenerator : ObjectClass::Generator);
         g->co = std::make_shared<Coroutine>(rt, info->is_async ? CoKind::AsyncGenerator : CoKind::Generator);
+        rt.noteCoroutine(g);
         g->co->function = f;
         g->co->env = env;
         g->co->holder = g;
@@ -695,6 +696,7 @@ Value startCoroutineFunction(Runtime& rt, Object* f, Env* env) {
     // An async function: its body runs now, until its first await.
     Object* holder = internalObject(rt);
     holder->co = std::make_shared<Coroutine>(rt, CoKind::AsyncFunction);
+    rt.noteCoroutine(holder);
     Coroutine& co = *holder->co;
     co.function = f;
     co.env = env;
@@ -732,6 +734,7 @@ Value startVmCoroutine(Runtime& rt, Object* f, const Value& this_value, std::spa
         Object* fallback = info->is_async ? rt.async_generator_prototype : rt.generator_prototype;
         Object* g = rt.allocate<Object>(proto.isObject() ? proto.asObject() : fallback, info->is_async ? ObjectClass::AsyncGenerator : ObjectClass::Generator);
         g->co = std::make_shared<Coroutine>(rt, info->is_async ? CoKind::AsyncGenerator : CoKind::Generator);
+        rt.noteCoroutine(g);
         prepare(*g->co);
         g->co->holder = g;
         return Value::object(g);
@@ -739,6 +742,7 @@ Value startVmCoroutine(Runtime& rt, Object* f, const Value& this_value, std::spa
     // An async function: its body runs now, until its first await.
     Object* holder = internalObject(rt);
     holder->co = std::make_shared<Coroutine>(rt, CoKind::AsyncFunction);
+    rt.noteCoroutine(holder);
     Coroutine& co = *holder->co;
     prepare(co);
     co.holder = holder;

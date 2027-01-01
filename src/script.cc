@@ -4001,6 +4001,8 @@ std::optional<double> PageScript::dueIn() const {
 }
 
 std::optional<double> PageScript::rest(double quiet_ms) {
+    // What the last collection left to free, a few ms at a time.
+    if (impl_->rt.freeDead(20'000) > 0) return 5;
     // A collection holds the page up (some 50 ms for a news page's), so only while nobody's
     // using it, and once it has loaded.
     constexpr double kQuiet = 2000, kAfterLoad = 3000, kOften = 5000, kSeldom = 120'000;
@@ -4016,9 +4018,10 @@ std::optional<double> PageScript::rest(double quiet_ms) {
     if (s.rest_at < 0) s.rest_at = now + kAfterLoad;
     if (const double wait = std::max(s.rest_at - now, kQuiet - quiet_ms); wait > 0) return wait;
     const size_t before = s.rt.heapSize();
-    s.rt.collectGarbage();
+    s.rt.collectGarbage(/*now=*/false);
     s.rest_every = before - s.rt.liveAfterGc() < before / 8 ? std::min(s.rest_every * 2, kSeldom) : kOften;
     s.rest_at = s.now() + s.rest_every;
+    if (s.rt.freeDead(20'000) > 0) return 5;
     return std::nullopt;
 }
 

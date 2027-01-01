@@ -52,7 +52,16 @@ struct Page {
         for (int i = 0; i < 40 && script->busy(); ++i) script->tick();
         ASSERT_TRUE(script->rest(60'000).has_value());   // (not right after it has loaded)
         std::this_thread::sleep_for(std::chrono::milliseconds(3100));
-        EXPECT_FALSE(script->rest(60'000).has_value());
+        EXPECT_TRUE(rested());
+    }
+    // A collection, then what it found dead freed in as many turns as it takes (a few ms each).
+    bool rested() {
+        for (int i = 0; i < 1000; ++i) {
+            const auto again = script->rest(60'000);
+            if (!again) return true;
+            if (*again > 100) return false;
+        }
+        return false;
     }
     void deliver() {
         while (!pending.empty()) {
@@ -1703,7 +1712,7 @@ TEST(Script, RestFreesWhatsLeftOver) {
     ASSERT_TRUE(used.has_value());
     EXPECT_GT(*used, 1000);
     // Then once, and there's nothing more to do.
-    EXPECT_FALSE(p.script->rest(60'000).has_value());
+    EXPECT_TRUE(p.rested());
     EXPECT_FALSE(p.script->rest(60'000).has_value());
     const auto r = p.script->rest(0);
     EXPECT_FALSE(r.has_value());   // so little is left that it isn't worth another
