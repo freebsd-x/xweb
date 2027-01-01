@@ -1641,6 +1641,24 @@ private:
         return n && n->ns == Namespace::Svg && n->name == "svg" && !n->attr("width") && !n->attr("height");
     }
 
+    // aspect-ratio: an absolutely positioned box's width from its height: one given, a
+    // percentage too, or what `top` and `bottom` leave (the player of YouTube's video
+    // previews, height: calc(100% + 2px), was 0 wide and its video never seen).
+    std::optional<float> ratioWidthIn(const Box& k, std::optional<float> cb_height) const {
+        const ComputedStyle& s = *k.style;
+        if (s.aspect_ratio <= 0 || !s.width.is_auto || (!cb_height && (s.height.is_auto || s.height.hasPercent()))) return std::nullopt;
+        float h;   // (of the box box-sizing names)
+        if (!s.height.is_auto) {
+            h = s.height.resolve(cb_height.value_or(0));
+        } else if (!s.height_fit && !s.offset[Top].is_auto && !s.offset[Bottom].is_auto && (s.offset[Left].is_auto || s.offset[Right].is_auto)) {
+            h = *cb_height - s.offset[Top].resolve(*cb_height) - s.offset[Bottom].resolve(*cb_height) - k.margin[Top] - k.margin[Bottom];
+            if (!s.border_box) h -= k.frameHeight();
+        } else {
+            return std::nullopt;
+        }
+        return std::max(0.0f, h * s.aspect_ratio - (s.border_box ? k.frameWidth() : 0));
+    }
+
     void layoutOutOfFlow(Box& k, float cb_width, std::optional<float> cb_height = std::nullopt) {
         const ComputedStyle& s = *k.style;
         // A fixed box's containing block is the viewport, known from the start: `inset: 0`
@@ -1653,10 +1671,13 @@ private:
         // A positioned picture keeps its own size between its offsets (CSS 2.1 10.3.8,
         // 10.6.5): the far offsets give way, not the picture.
         const bool replaced = k.kids.size() == 1 && k.kids[0]->kind == BoxKind::Replaced && k.kids[0]->node == k.node;
+        const std::optional<float> shaped = replaced ? std::nullopt : ratioWidthIn(k, cb_height);
         float width;
         if (!widthIsAuto(s, base)) {
             width = s.width.resolve(base);
             if (s.border_box) width -= frame;
+        } else if (shaped) {
+            width = *shaped;
         } else if (!replaced && !s.offset[Left].is_auto && !s.offset[Right].is_auto) {
             width = base - s.offset[Left].resolve(base) - s.offset[Right].resolve(base) - frame - k.margin[Left] - k.margin[Right];
             // width: fit-content between offsets (an open <dialog>, a popover): its content's
@@ -1687,8 +1708,9 @@ private:
             float h = s.height.resolve(base_h);
             if (s.border_box) h -= k.frameHeight();
             own = std::max(0.0f, h);
-        } else if (cb_height && !replaced && !s.height_fit && !s.offset[Top].is_auto && !s.offset[Bottom].is_auto) {
-            // Both edges given: as tall as they leave.
+        } else if (cb_height && !replaced && !s.height_fit && !s.offset[Top].is_auto && !s.offset[Bottom].is_auto && (s.aspect_ratio <= 0 || shaped)) {
+            // Both edges given: as tall as they leave (one with a shape and a width of its
+            // own is as tall as that makes it).
             own = std::max(0.0f, base_h - s.offset[Top].resolve(base_h) - s.offset[Bottom].resolve(base_h) - k.frameHeight() - k.margin[Top] - k.margin[Bottom]);
         } else if (!replaced && s.height.is_auto) {
             own = ratioHeight(k);

@@ -3039,6 +3039,41 @@ TEST(Block, AspectRatioWidthFromHeightWhenShrinkWrapped) {
     EXPECT_FLOAT_EQ(r.box("f").w, 30);
 }
 
+// An absolutely positioned box with aspect-ratio takes its width from a percentage height,
+// or from what its offsets leave, and its height from a width (YouTube's video previews, in a box 0 wide, never showed
+// their pictures). The sizes are Chromium's.
+TEST(Block, AspectRatioWidthOfAPositionedBox) {
+    struct Case { const char* style; float x, y, w, h; };
+    const Case cases[] = {
+        {"height:50%", 0, 0, 200, 100},
+        {"height:calc(100% + 2px)", 0, 0, 404, 202},
+        {"top:10px;bottom:30px", 0, 10, 320, 160},
+        {"top:10px;bottom:30px;right:5px;padding:10px;border:5px solid", 205, 10, 290, 160},
+        {"height:50%;padding:10px;border:5px solid;box-sizing:border-box", 0, 0, 200, 100},
+        {"top:10px;bottom:30px;padding:10px;border:5px solid;box-sizing:border-box", 0, 10, 320, 160},
+        {"height:50%;max-width:60px", 0, 0, 60, 100},
+        {"height:50%;width:40px", 0, 0, 40, 100},
+        {"inset:10px", 10, 10, 480, 240},
+        {"inset:10px;height:100%", 10, 10, 400, 200},
+        {"inset:10px;width:50%", 10, 10, 250, 125},
+        {"inset:0;margin:auto;width:100px", 200, 75, 100, 50},
+        {"top:10px;bottom:30px;width:100px", 0, 10, 100, 50},
+        {"top:10px;bottom:30px;width:fit-content", 0, 10, 320, 160},
+        {"height:50%;left:10px;right:10px", 10, 0, 200, 100},
+        {"height:100px;left:10px;right:10px", 10, 0, 200, 100},
+        {"left:0", 0, 0, 0, 0},
+        {"height:50%;width:fit-content", 0, 0, 200, 100},
+    };
+    for (const Case& c : cases) {
+        const auto r = layout("<div style='position:relative;width:500px;height:200px'><div id=t style='position:absolute;aspect-ratio:2;" + std::string(c.style) + "'></div></div>");
+        const auto b = r.box("t");
+        EXPECT_NEAR(b.x, c.x, 0.01) << c.style;
+        EXPECT_NEAR(b.y, c.y, 0.01) << c.style;
+        EXPECT_NEAR(b.w, c.w, 0.01) << c.style;
+        EXPECT_NEAR(b.h, c.h, 0.01) << c.style;
+    }
+}
+
 TEST(Lines, UnitlessCalcLineHeightIsAFactor) {
     // Tailwind 4's `--text-base--line-height: calc(1.5)`: so many times the font size,
     // inherited as the number (nodejs.org's paragraphs were 1.5px a line, overprinted).
