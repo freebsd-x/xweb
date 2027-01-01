@@ -12984,9 +12984,15 @@ int webViewMain(int argc, char** argv) {
     toolbar->setPadding(6);
     toolbar->setGap(6);
     toolbar->setCrossAxisAlignment(CrossAxisAlignment::Center);
-    const auto button = [&toolbar](const std::string& label, float width, std::function<void()> action) {
+    // Only its icon till the pointer's over it (then the theme's hover, round), as Chrome's.
+    const auto seamless = [](const std::shared_ptr<ButtonWidget>& b, float radius) {
+        b->setBackgroundColor(fbx::xkit::kTransparent);
+        b->setBorderRadius(radius);
+    };
+    const auto button = [&toolbar, &seamless](const std::string& label, float width, std::function<void()> action) {
         auto b = std::make_shared<ButtonWidget>(label, std::move(action));
         b->setFixedSize(width, 30);
+        seamless(b, 15);
         toolbar->addChild(b);
         return b;
     };
@@ -13018,6 +13024,7 @@ int webViewMain(int argc, char** argv) {
     // The star: this page kept as a favourite or not (Ctrl+D), as in Edge.
     static auto star = std::make_shared<ButtonWidget>("☆", [] { browser.toggleBookmark(); });
     star->setFixedSize(28, 24);
+    seamless(star, 12);
     star->setFontSize(textSize(TextRole::Subtitle));
     star->setStackAnchor(StackAnchor::TopRight);
     star->setMargin(3, 3, 0, 0);
