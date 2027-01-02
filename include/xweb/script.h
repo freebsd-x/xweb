@@ -322,6 +322,10 @@ public:
     // The wheel turned, dx and dy in pixels (a pinch: with kCtrl, as other browsers tell it).
     // False: the page used it, so it doesn't scroll.
     bool wheel(Node* target, float page_x, float page_y, float dx, float dy);
+    // Who would hear of that: a listener that may keep the page from scrolling, or one that's
+    // only told (passive). Runs nothing and makes nothing: for asking in the middle of a script.
+    enum class WheelHeard { Nobody, Told, MayKeep };
+    [[nodiscard]] WheelHeard wheelHeard(const Node* target) const;
     // The keys held with whatever comes next from the pointer (1 Shift, 2 Ctrl, 4 Alt, 8 Super).
     void setModifiers(uint32_t modifiers);
     // Whether a pressed pointer goes on being told to the page wherever it is.

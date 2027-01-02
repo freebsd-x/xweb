@@ -6194,6 +6194,22 @@ TEST(Script, FetchBodiesComeAsTheyArrive) {
     EXPECT_EQ(console.substr(console.find('\n') + 1), "refused TypeError\n") << console;   // (after the notice of why)
 }
 
+// Who hears of a wheel's turn, asked without telling anybody: only what it's over and what
+// that's in, and whether it might keep the page from scrolling.
+TEST(Script, WhoHearsTheWheel) {
+    Page page("<div id=plain><p id=in>a</p></div><div id=map><p id=town>b</p></div><div id=told>c</div><div id=attr onwheel='1'>d</div><div id=handler>e</div>"
+              "<script>const $ = id => document.getElementById(id); let n = 0;"
+              "$('map').addEventListener('wheel', () => ++n); $('told').addEventListener('wheel', () => ++n, {passive: true});"
+              "$('handler').onwheel = () => ++n; $('plain').addEventListener('click', () => ++n);</script>");
+    using Heard = PageScript::WheelHeard;
+    const auto heard = [&](const char* id) { return page.script->wheelHeard(page.byId(id)); };
+    EXPECT_EQ(heard("in"), Heard::Nobody);
+    EXPECT_EQ(heard("town"), Heard::MayKeep);
+    EXPECT_EQ(heard("told"), Heard::Told);
+    EXPECT_EQ(heard("attr"), Heard::MayKeep);
+    EXPECT_EQ(heard("handler"), Heard::MayKeep);
+}
+
 // A page that aborts a fetch, before its answer or in the middle of it, or cancels its stream:
 // the next piece is told that no more is wanted, so the browser stops the transfer. (Each
 // preview youtube.com gave up went on to its end, and what was wanted waited for it.)

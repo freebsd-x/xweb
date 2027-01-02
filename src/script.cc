@@ -3149,6 +3149,35 @@ bool PageScript::contextMenu(Node* target, float page_x, float page_y) {
     return go_on;
 }
 
+PageScript::WheelHeard PageScript::wheelHeard(const Node* target) const {
+    Impl& s = *impl_;
+    if (s.pointer.locked) target = s.pointer.locked;
+    WheelHeard heard = WheelHeard::Nobody;
+    const auto ask = [&](Object* o) {
+        if (s.hasHandler(o, u"wheel")) heard = WheelHeard::MayKeep;   // (on the window it's passive, but seldom there)
+        const Object* l = s.listenerList(o, false);
+        if (!l) return;
+        for (const Value& e : l->elements) {
+            if (!e.isObject()) continue;
+            const js::Property* type = e.asObject()->own(PropertyKey(u"type"));
+            if (!type || !type->value.isString() || type->value.asString() != u"wheel") continue;
+            const js::Property* passive = e.asObject()->own(PropertyKey(u"passive"));
+            const bool told = passive && passive->value.isBoolean() && passive->value.asBoolean();
+            heard = std::max(heard, told ? WheelHeard::Told : WheelHeard::MayKeep);
+        }
+    };
+    for (const Node* n = target; n; n = [&] {
+             const Node* in = assignedSlot(n);
+             return in ? in : n->parent ? n->parent : n->shadow_host;
+         }()) {
+        // (A node no script has met has no listener, but may have an onwheel="".)
+        if (const auto it = s.wrappers.find(n); it != s.wrappers.end()) ask(it->second);
+        else if (n->attr("onwheel")) heard = WheelHeard::MayKeep;
+    }
+    ask(s.rt.global());
+    return heard;
+}
+
 bool PageScript::wheel(Node* target, float page_x, float page_y, float dx, float dy) {
     Impl& s = *impl_;
     if (s.pointer.locked) target = s.pointer.locked;

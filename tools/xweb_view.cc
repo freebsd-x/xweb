@@ -11841,6 +11841,36 @@ private:
             if (dirtied(child)) node_->frameChanged();
         }
     }
+public:
+    // In a breath (XApplication::breathe: a script is running): whether a turn of it is for
+    // after, as a listener of what it's over may use it, or as it zooms. Run there, in the
+    // middle of another script, a map's would find its page half changed.
+    bool wheelWaits(uint32_t modifiers) {
+        Page* page = node_->page();
+        if (!page || (modifiers & 2)) return true;
+        float cx = 0, cy = 0;
+        XApplication::cursorPosition(cx, cy);
+        const Offset at = node_->getAbsoluteOffset();
+        const float x = (cx - at.x_) / g_zoom, y = (cy - at.y_) / g_zoom;
+        const auto hit = frameUnder(x, y);
+        const web::PageScript* script = hit && hit->page ? hit->page->script.get() : page->script.get();
+        return script && script->wheelHeard(hit && hit->page ? hit->node : node_->nodeAt(x, y)) == web::PageScript::WheelHeard::MayKeep;
+    }
+
+private:
+    // One that scrolled at once, told to those that only hear of it.
+    void tellWheel(float x, float y, float dx, float dy, uint32_t modifiers) {
+        Page* page = node_->page();
+        if (!page) return;
+        const auto hit = frameUnder(x, y);
+        Page* const in = hit && hit->page ? hit->page.get() : page;
+        if (!in->script) return;
+        in->script->setModifiers(modifiers);
+        (void)(hit && hit->page ? in->script->wheel(hit->node, hit->x, hit->y, dx, dy) : in->script->wheel(const_cast<web::Node*>(node_->nodeAt(x, y)), x, y, dx, dy));
+        if (!dirtied(in)) return;
+        if (in == page) changed();
+        else node_->frameChanged();
+    }
     // The wheel turned `dy` pixels' worth (down: more than 0) where the pointer is. True:
     // the page's scripts, or its frame's, used it.
     bool wheelToPage(float dy, uint32_t modifiers, float dx = 0) {
@@ -11860,6 +11890,12 @@ private:
             if (modifiers & 2) return false;
             return modifiers & 1 ? node_->wheelBoxes(over, dx + dy, 0) : node_->wheelBoxes(over, dx, dy);
         };
+        if (XApplication::breathing()) {   // (see wheelWaits: nobody may keep this one)
+            XApplication::post([this, self = std::weak_ptr(shared_from_this()), x, y, dx, dy, modifiers] {
+                if (self.lock()) tellWheel(x, y, dx, dy, modifiers);
+            });
+            return turn(node_->deepestAt(x, y));
+        }
         if (const auto hit = frameUnder(x, y); hit && hit->page) {
             if (hit->page->script) {
                 hit->page->script->setModifiers(modifiers);
@@ -13840,6 +13876,10 @@ int webViewMain(int argc, char** argv) {
     });
     XApplication::setDrawNeeded([] { return browser.drawNeeded(); });
     XApplication::setOnBreathe([] { return browser.videosMeanwhile(); });
+    XApplication::setWheelWaits([](const fbx::shared::InputMessage& turn) {
+        const auto page = g_page_element.lock();
+        return page && page->wheelWaits(turn.modifiers_);
+    });
     XApplication::setOnShown([](bool shown) { browser.setShown(shown); });
     XApplication::setOnTabClose([](bool window) { browser.closeAsked(window); });
     XApplication::setOnResize([](int w, int h) { browser.windowResized(w, h); });
