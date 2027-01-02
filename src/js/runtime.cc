@@ -1615,7 +1615,17 @@ void Runtime::collect(bool mid_script, bool breathes) {
     size_t looked_at = 0;
     const auto breathe = [&] {
         if (!breathes || !on_collecting || Clock::now() - breathed < std::chrono::milliseconds(8)) return;
+        // (Nothing should be made in it. Were it, no collection starts inside this one, and
+        // what's new is kept, with all it holds.)
+        const size_t had = cells_.size();
+        ++gc_inhibit;
         on_collecting();
+        --gc_inhibit;
+        if (cells_.size() > had) {
+            if (check) std::fprintf(stderr, "[gc-check] %zu cells made in a collection\n", cells_.size() - had);
+            if (check) known.insert(cells_.begin() + static_cast<ptrdiff_t>(had), cells_.end());
+            todo.insert(todo.end(), cells_.begin() + static_cast<ptrdiff_t>(had), cells_.end());
+        }
         breathed = Clock::now();
     };
     const auto drain = [&] {
@@ -1792,6 +1802,7 @@ void Runtime::collect(bool mid_script, bool breathes) {
     if (!collecting_mid_script && host_sweep) host_sweep();
     if (debug) report.weak = std::chrono::steady_clock::now();
     breathe();
+    drain();
     std::vector<Cell*> live;
     live.reserve(cells_.size());
     size_t sorted_kept = 0;

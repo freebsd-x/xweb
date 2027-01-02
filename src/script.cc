@@ -3175,6 +3175,7 @@ PageScript::WheelHeard PageScript::wheelHeard(const Node* target) const {
         else if (n->attr("onwheel")) heard = WheelHeard::MayKeep;
     }
     ask(s.rt.global());
+    if (const Impl::FrameScope* f = target ? s.frameHolding(target) : nullptr) ask(f->events);   // (its window, in a frame of this page's own)
     return heard;
 }
 

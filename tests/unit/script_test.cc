@@ -6208,6 +6208,13 @@ TEST(Script, WhoHearsTheWheel) {
     EXPECT_EQ(heard("told"), Heard::Told);
     EXPECT_EQ(heard("attr"), Heard::MayKeep);
     EXPECT_EQ(heard("handler"), Heard::MayKeep);
+    // In a frame of the page's own, its window hears too, and not the page's.
+    Page outer("<body><iframe id=f></iframe><script>const w = document.getElementById('f').contentWindow; w.document.body.innerHTML = '<p>in it</p>';"
+               "if (location.hash !== '#no') w.addEventListener('wheel', () => 1, {passive: false});</script>");
+    const Node* in = outer.script->frameDocument(outer.byId("f"));
+    ASSERT_NE(in, nullptr);
+    EXPECT_EQ(outer.script->wheelHeard(in), Heard::MayKeep);
+    EXPECT_EQ(outer.script->wheelHeard(outer.byId("f")), Heard::Nobody);
 }
 
 // A page that aborts a fetch, before its answer or in the middle of it, or cancels its stream:

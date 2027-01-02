@@ -11891,8 +11891,9 @@ private:
             return modifiers & 1 ? node_->wheelBoxes(over, dx + dy, 0) : node_->wheelBoxes(over, dx, dy);
         };
         if (XApplication::breathing()) {   // (see wheelWaits: nobody may keep this one)
-            XApplication::post([this, self = std::weak_ptr(shared_from_this()), x, y, dx, dy, modifiers] {
-                if (self.lock()) tellWheel(x, y, dx, dy, modifiers);
+            XApplication::post([this, self = std::weak_ptr(shared_from_this()), was = std::weak_ptr(node_->sharedPage()), x, y, dx, dy, modifiers] {
+                const auto there = self.lock();
+                if (const auto shown = was.lock(); there && shown && shown == node_->sharedPage()) tellWheel(x, y, dx, dy, modifiers);
             });
             return turn(node_->deepestAt(x, y));
         }

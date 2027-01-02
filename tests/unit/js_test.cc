@@ -894,6 +894,29 @@ TEST(Js, CollectsWhileAScriptRuns) {
 
 // A collection of a large heap has breaths in it, for a playing video's next picture; not one
 // asked for all at once, as when the page goes.
+// Nothing's to be made while a collection shows a video's picture; what is made all the same
+// is kept, and what it holds, and no collection starts inside that one.
+TEST(Js, MadeInACollection) {
+    Runtime rt;
+    rt.setGcGrowth(100'000'000);   // (none of its own accord)
+    ASSERT_TRUE(rt.evaluate("globalThis.kept = []; for (let i = 0; i < 600000; ++i) kept.push({i});", "t").ok);
+    rt.collectGarbage(true);
+    const size_t before = rt.heapSize();
+    size_t made = 0;
+    rt.on_collecting = [&] {
+        for (int i = 0; i < 50; ++i, made += 2) {
+            Object* o = rt.newObject();
+            rt.put(o, u"in", Value::object(rt.newObject()), kWritable);
+        }
+    };
+    rt.collectGarbage(false);
+    EXPECT_GE(made, 100u);
+    EXPECT_EQ(rt.heapSize(), before + made);
+    rt.on_collecting = nullptr;
+    rt.collectGarbage(true);
+    EXPECT_EQ(rt.heapSize(), before);
+}
+
 TEST(Js, ACollectionBreathes) {
     Runtime rt;
     int breaths = 0;
