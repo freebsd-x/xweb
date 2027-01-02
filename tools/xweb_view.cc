@@ -8865,6 +8865,7 @@ private:
         }
         host.forms = &page->forms;
         host.breathe = [] { XApplication::breathe(); };
+        host.collecting = [] { XApplication::showNext(); };
         if (!frame && XApplication::isFullscreen()) XApplication::setFullscreen(false);   // (it was the last page's)
         if (!frame) let_go_ = false;
         if (!frame && XApplication::isPointerHeld()) XApplication::holdPointer(false);

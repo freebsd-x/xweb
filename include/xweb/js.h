@@ -796,6 +796,9 @@ public:
     // Called now and then as a script runs, for whoever's kept waiting by it. It mustn't
     // run any, nor touch the page.
     std::function<void()> on_breathe;
+    // And in a collection that holds the page up. Nothing of this runtime may be touched in
+    // it, let alone run: an event told to a script makes an object.
+    std::function<void()> on_collecting;
     // A new task (an event, a timer) starts with the whole budget again.
     void resetSteps() { steps_ = 0; }
     // For machine code that counts steps itself (js/jit.h).
@@ -1100,7 +1103,7 @@ private:
     size_t gc_due_ = gc_next_;     // as the last collection set it (see putOffGc)
     size_t external_since_gc_ = 0;
     void collectMidScript();
-    void collect(bool mid_script);
+    void collect(bool mid_script, bool breathes);
     std::vector<std::shared_ptr<struct Program>> programs_;   // every script's tree, kept for its functions
     std::unordered_map<std::u16string, std::shared_ptr<struct Program>> eval_cache_;   // eval'd source, parsed once
     friend Value evalCode(Runtime& rt, const std::u16string& source, Env* env, bool strict, bool direct);

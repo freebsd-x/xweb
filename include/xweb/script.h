@@ -166,6 +166,7 @@ public:
         // `charset`: what to read it as if the response doesn't say (a script's charset
         // attribute; "utf-8" for modules; empty: as the page is).
         std::function<void()> breathe;   // called now and then as scripts run (js::Runtime::on_breathe)
+        std::function<void()> collecting;   // and in a collection of their memory (js::Runtime::on_collecting)
         // Called from any thread when there's something for tick() to do (a worker's
         // message): brings the page's loop round.
         std::function<void()> wake;

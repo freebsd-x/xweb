@@ -1422,13 +1422,14 @@ size_t Runtime::firstGc() {
 }
 
 void Runtime::collectGarbage(bool now) {
-    collect(false);
+    // (All at once: the page may be going, and nothing of it to be drawn.)
+    collect(false, !now);
     if (now) (void)freeDead(dead_.size());
 }
 
 void Runtime::collectMidScript() {
     if (!current_co && !onEngineStack()) return;   // only from the interpreter, on its stacks
-    collect(true);
+    collect(true, true);
 }
 
 size_t Runtime::freeDead(size_t most) {
@@ -1442,7 +1443,7 @@ size_t Runtime::freeDead(size_t most) {
     return dead_.size();
 }
 
-void Runtime::collect(bool mid_script) {
+void Runtime::collect(bool mid_script, bool breathes) {
     (void)freeDead(dead_.size());   // (few, if any: more are freed than are made)
     ++place_gen;
     // (Asked for with a script on the stack all the same: as one mid-script, for the embedder.)
@@ -1607,6 +1608,16 @@ void Runtime::collect(bool mid_script) {
     // Each waits a few turns between being taken and looked at, the memory fetched meanwhile:
     // on a heap of a million, nearly every cell is out of the processor's caches.
     constexpr size_t kAhead = 16;
+    // A playing video's next picture is shown meanwhile. (A page with a million cells held
+    // its video up for 150 ms.) That draws what's laid out already, and runs no script.
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point breathed = Clock::now();
+    size_t looked_at = 0;
+    const auto breathe = [&] {
+        if (!breathes || !on_collecting || Clock::now() - breathed < std::chrono::milliseconds(8)) return;
+        on_collecting();
+        breathed = Clock::now();
+    };
     const auto drain = [&] {
     std::array<Cell*, kAhead> ahead{};
     size_t at = 0, waiting = 0;
@@ -1623,6 +1634,7 @@ void Runtime::collect(bool mid_script) {
         Cell* c = std::exchange(ahead[at], next);
         at = (at + 1) % kAhead;
         if (!c) continue;
+        if ((++looked_at & 0x7FF) == 0) breathe();
         --waiting;
         if (check && !known.count(c)) {
             std::string what;
@@ -1779,6 +1791,7 @@ void Runtime::collect(bool mid_script) {
     std::erase_if(co_holders_, [](const Object* o) { return !o->marked; });
     if (!collecting_mid_script && host_sweep) host_sweep();
     if (debug) report.weak = std::chrono::steady_clock::now();
+    breathe();
     std::vector<Cell*> live;
     live.reserve(cells_.size());
     size_t sorted_kept = 0;

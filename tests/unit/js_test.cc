@@ -892,6 +892,23 @@ TEST(Js, CollectsWhileAScriptRuns) {
     EXPECT_LT(rt.heapSize(), 50'000u);
 }
 
+// A collection of a large heap has breaths in it, for a playing video's next picture; not one
+// asked for all at once, as when the page goes.
+TEST(Js, ACollectionBreathes) {
+    Runtime rt;
+    int breaths = 0;
+    rt.setGcGrowth(100'000'000);   // (none of its own accord)
+    ASSERT_TRUE(rt.evaluate("globalThis.kept = []; for (let i = 0; i < 600000; ++i) kept.push({i});", "t").ok);
+    rt.on_collecting = [&] { ++breaths; };
+    rt.collectGarbage(true);
+    EXPECT_EQ(breaths, 0);
+    rt.collectGarbage(false);
+    EXPECT_GE(breaths, 1);
+    const Runtime::Result r = rt.evaluate("kept.length + kept[599999].i", "t");
+    ASSERT_TRUE(r.ok);
+    EXPECT_EQ(utf8(rt.toStringValue(r.value)), "1199999");
+}
+
 // What a click starts isn't stopped by a collection soon due: it comes half as late again,
 // once, however many clicks, and the one after it as ever.
 TEST(Js, ACollectionIsPutOffOnce) {
