@@ -892,6 +892,26 @@ TEST(Js, CollectsWhileAScriptRuns) {
     EXPECT_LT(rt.heapSize(), 50'000u);
 }
 
+// What a click starts isn't stopped by a collection soon due: it comes half as late again,
+// once, however many clicks, and the one after it as ever.
+TEST(Js, ACollectionIsPutOffOnce) {
+    const auto made = [](int puts) {   // how many objects are made before a collection stops the script
+        Runtime rt;
+        rt.setGcGrowth(20'000);
+        for (int i = 0; i < puts; ++i) rt.putOffGc();
+        int n = 0;
+        while (rt.mid_script_collections == 0 && n < 200) {
+            (void)rt.evaluate("for (let i = 0; i < 1000; ++i) ({});", "t");
+            ++n;
+        }
+        return n;
+    };
+    const int usual = made(0), once = made(1);
+    EXPECT_GT(once, usual + usual / 4);
+    EXPECT_LT(once, usual * 2);
+    EXPECT_EQ(made(5), once);
+}
+
 TEST(Js, DivisionAfterPostfixIncrement) {
     EXPECT_EQ(run("var d = 10, k = [1, 2, 3, 4]; var y = d++ / 2; var z = k[d-- / 5 >> 1]; y + ',' + z + ',' + d"), "5,2,10");
 }

@@ -3035,6 +3035,7 @@ bool PageScript::pointerHeld() const { return impl_->pointer.buttons != 0; }
 
 bool PageScript::click(Node* target, float page_x, float page_y) {
     impl_->user_acted = true;
+    impl_->rt.putOffGc();   // (what it starts is waited for)
     // (While the pointer's held it isn't over anything: nothing there is clicked by it.)
     const bool held = impl_->pointer.locked != nullptr;
     if (held) target = impl_->pointer.locked;

@@ -972,6 +972,11 @@ public:
     void safePoint() {
         if ((cells_.size() >= gc_next_ || external_since_gc_ >= kExternalGrowth) && gc_inhibit == 0) collectMidScript();
     }
+    // Somebody waits for what the page does next (a click): the next collection that would
+    // stop a script comes half as late again, if the page's rest hasn't run one by then.
+    // (youtube.com's way home from a video stopped for 165 ms just before the page came.)
+    // Once for each collection, however many clicks.
+    void putOffGc() noexcept { gc_next_ = std::max(gc_next_, gc_due_ + gc_due_ / 2); }
     // Bytes held off the heap for a cell (an ArrayBuffer's), which the cell count doesn't
     // show: so many since the last collection start one too. (A video player's segments,
     // a few MB an ArrayBuffer, had piled up to a GB before the cells had doubled.)
@@ -1002,7 +1007,7 @@ public:
     size_t gc_min_growth = 500'000;
     void setGcGrowth(size_t cells) {
         gc_min_growth = cells ? cells : 1;
-        gc_next_ = cells_.size() + gc_min_growth;
+        gc_next_ = gc_due_ = cells_.size() + gc_min_growth;
     }
     // What each call in progress was given: kept alive while it runs, whoever holds it.
     struct CallRoots {
@@ -1092,6 +1097,7 @@ private:
     size_t allocations_ = 0;
     size_t live_after_gc_ = 0;
     size_t gc_next_ = firstGc();   // the heap size at which a safe point collects
+    size_t gc_due_ = gc_next_;     // as the last collection set it (see putOffGc)
     size_t external_since_gc_ = 0;
     void collectMidScript();
     void collect(bool mid_script);
