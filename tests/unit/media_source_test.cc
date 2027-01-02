@@ -176,6 +176,51 @@ TEST(MediaSource, ReaderFromATime) {
     EXPECT_EQ(readAll(s.readerFrom(9, cancel), head.size() + f2.size()), head + f2);
 }
 
+// A page changing the quality: what follows another initialization segment is a part of its
+// own, read from the time the last one came to (youtube.com's, a window made larger).
+TEST(MediaSource, PartsByInitializationSegment) {
+    MediaStream s("video/mp4");
+    const std::string low = init(1000, 100), high = init(2000, 100);
+    const std::string l0 = fragment(0, 10), l1 = fragment(1000, 10), l2 = fragment(2000, 10);   // a second each
+    const std::string h1 = fragment(2000, 20), h2 = fragment(4000, 20), h3 = fragment(6000, 20);
+    auto cancel = std::make_shared<std::atomic<bool>>(false);
+    auto parts = std::make_shared<MediaStream::Parts>();
+    const auto readAll = [](const MediaStream::StreamReader& r) {   // until it stops
+        std::string out;
+        char buf[50];
+        for (int64_t n; (n = r(static_cast<int64_t>(out.size()), reinterpret_cast<uint8_t*>(buf), sizeof buf)) > 0;) out.append(buf, static_cast<size_t>(n));
+        return out;
+    };
+    // The same initialization segment again isn't another part.
+    ASSERT_TRUE(s.append(low + l0 + low + l1 + l2));
+    // One that's only begun to come, and then one in its place: the last is the part's.
+    ASSERT_TRUE(s.append(high.substr(0, 12)));
+    std::string got;
+    std::thread reader([&] { got = readAll(s.firstPart(cancel, parts)); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    ASSERT_TRUE(s.append(high.substr(12)));
+    ASSERT_TRUE(s.append(high + h1 + h2));
+    reader.join();
+    EXPECT_EQ(got, low + l0 + low + l1 + l2);
+    // Going on at 3 s: not come in the new one yet, nor after; so from where that stopped.
+    auto next = s.nextPart(3, cancel, parts);
+    ASSERT_TRUE(next);
+    ASSERT_TRUE(s.append(h3));
+    s.end();
+    EXPECT_EQ(readAll(next), high + h1 + h2 + h3);
+    EXPECT_FALSE(s.nextPart(4, cancel, parts));   // (the end, not a part)
+    // From the fragment with the time, and the last appended of two.
+    EXPECT_EQ(readAll(s.partFrom(0.5, cancel, parts)), low + l0 + low + l1 + l2);
+    next = s.nextPart(2, cancel, parts);
+    ASSERT_TRUE(next);
+    EXPECT_EQ(readAll(next), high + h2 + h3);
+    // Nothing at that time: the soonest after it.
+    EXPECT_EQ(readAll(s.partFrom(0.5, cancel, parts)), low + l0 + low + l1 + l2);
+    EXPECT_EQ(readAll(s.nextPart(-0.5, cancel, parts)), low + l0 + low + l1 + l2);
+    // Asked for the same time again (what had it gave no picture): from where it stopped.
+    EXPECT_EQ(readAll(s.nextPart(-0.5, cancel, parts)), high + h1 + h2 + h3);
+}
+
 // Which buffer the pictures come from, and the sound when it's apart from them.
 TEST(MediaSource, StreamsForPicturesAndSound) {
     MediaSourceStreams both;

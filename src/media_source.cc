@@ -202,6 +202,11 @@ void MediaStream::remove(double start, double end) {
     ranges_ = std::move(out);
 }
 
+// A box of a media segment, not of an initialization segment.
+static bool ofMedia(std::string_view type) {
+    return type == "moof" || type == "mdat" || type == "styp" || type == "sidx" || type == "emsg" || type == "prft";
+}
+
 void MediaStream::parse() {
     for (;;) {
         const size_t at = static_cast<size_t>(parsed_ - base_);
@@ -222,8 +227,13 @@ void MediaStream::parse() {
         if (bytes_.size() - at < size) return;   // not all here yet
         const std::string_view content(bytes_.data() + at + r.at, size - r.at);
         // The boxes of an initialization segment (ftyp, moov...), kept for seeking.
-        if (type != "moof" && type != "mdat" && type != "styp" && type != "sidx" && type != "emsg" && type != "prft") {
-            if (!init_open_) inits_.emplace_back();
+        if (!ofMedia(type)) {
+            if (!init_open_) {
+                inits_.emplace_back();
+                inits_at_.push_back(parsed_);
+            } else if (type == "ftyp") {
+                inits_.back().clear();   // (another before any fragment: that one's for nothing)
+            }
             init_open_ = true;
             inits_.back().append(bytes_.data() + at, static_cast<size_t>(size));
         } else if (type == "moof") {
@@ -355,13 +365,20 @@ const MediaStream::Fragment* MediaStream::fragmentFor(double seconds) const {
 }
 
 MediaStream::StreamReader MediaStream::readerFrom(double seconds, std::shared_ptr<const std::atomic<bool>> cancel) {
+    return partFrom(seconds, std::move(cancel), nullptr);
+}
+
+// (Without `parts`: straight on through the stream.)
+MediaStream::StreamReader MediaStream::partFrom(double seconds, std::shared_ptr<const std::atomic<bool>> cancel, std::shared_ptr<Parts> parts) {
+    if (parts) *parts = {};
     struct State {
         bool resolved = false;
+        size_t at = 0;   // (which initialization segment)
         std::string init;
         int64_t from = 0;
     };
     auto state = std::make_shared<State>();
-    return [this, seconds, cancel, state](int64_t offset, uint8_t* out, int64_t size) -> int64_t {
+    return [this, seconds, cancel, state, parts](int64_t offset, uint8_t* out, int64_t size) -> int64_t {
         if (!state->resolved) {
             std::unique_lock<std::mutex> lock(mu_);
             for (;;) {
@@ -371,6 +388,7 @@ MediaStream::StreamReader MediaStream::readerFrom(double seconds, std::shared_pt
                         std::fprintf(stderr, "[mse] %s: from %.3f: the fragment %.3f-%.3f at %lld after init %zu (of %zu)\n", mime_.c_str(), seconds, f->start, f->end,
                                      static_cast<long long>(f->offset), f->init, inits_.size());
                     state->init = inits_[f->init];
+                    state->at = f->init;
                     state->from = f->offset;
                     break;
                 }
@@ -385,6 +403,7 @@ MediaStream::StreamReader MediaStream::readerFrom(double seconds, std::shared_pt
             std::memcpy(out, state->init.data() + offset, static_cast<size_t>(n));
             return n;
         }
+        if (parts) return readPart(state->at, state->from + (offset - init), out, size, *cancel, *parts);
         return read(state->from + (offset - init), out, size, *cancel);
     };
 }
@@ -395,23 +414,78 @@ int64_t MediaStream::read(int64_t offset, uint8_t* out, int64_t size, const std:
         if (cancel.load() || offset < base_) return -1;
         const int64_t have = base_ + static_cast<int64_t>(bytes_.size());
         if (offset < have) {
-            const int64_t n = std::min(size, have - offset);
-            std::memcpy(out, bytes_.data() + (offset - base_), static_cast<size_t>(n));
-            read_to_ = std::max(read_to_, offset + n);
-            // Far behind the reader (and the parsing): let go of, a stretch at a time.
-            constexpr int64_t kKeep = 8 << 20, kLetGo = 48 << 20;
-            if (static_cast<int64_t>(bytes_.size()) > kLetGo) {
-                const int64_t drop = std::min(read_to_ - kKeep, parsed_) - base_;
-                if (drop > kKeep) {
-                    bytes_.erase(0, static_cast<size_t>(drop));
-                    base_ += drop;
-                }
-            }
-            return n;
+            return give(offset, out, std::min(size, have - offset));
         }
         if (ended_) return 0;
         cv_.wait_for(lock, std::chrono::milliseconds(100));
     }
+}
+
+int64_t MediaStream::give(int64_t offset, uint8_t* out, int64_t n) {
+    std::memcpy(out, bytes_.data() + (offset - base_), static_cast<size_t>(n));
+    read_to_ = std::max(read_to_, offset + n);
+    // Far behind the reader (and the parsing): let go of, a stretch at a time.
+    constexpr int64_t kKeep = 8 << 20, kLetGo = 48 << 20;
+    if (static_cast<int64_t>(bytes_.size()) > kLetGo) {
+        const int64_t drop = std::min(read_to_ - kKeep, parsed_) - base_;
+        if (drop > kKeep) {
+            bytes_.erase(0, static_cast<size_t>(drop));
+            base_ += drop;
+        }
+    }
+    return n;
+}
+
+// As read(), in the part after initialization segment `init`: 0 where the next one begins.
+int64_t MediaStream::readPart(size_t init, int64_t offset, uint8_t* out, int64_t size, const std::atomic<bool>& cancel, Parts& parts) {
+    std::unique_lock<std::mutex> lock(mu_);
+    for (;;) {
+        if (cancel.load() || offset < base_) return -1;
+        const int64_t have = base_ + static_cast<int64_t>(bytes_.size());
+        int64_t upto = have;
+        // A box that hasn't all come: given as it comes if it's media, and not before that's known.
+        if (parsed_ < have && !ended_ && (have - parsed_ < 8 || !ofMedia(std::string_view(bytes_).substr(static_cast<size_t>(parsed_ - base_) + 4, 4)))) upto = parsed_;
+        for (size_t k = init + 1; k < inits_.size(); ++k) {
+            const bool whole = k + 1 < inits_.size() || !init_open_;
+            if (whole && inits_[k] == inits_[init]) continue;   // (the same again: no other part)
+            upto = std::min(upto, inits_at_[k]);
+            if (whole && offset >= inits_at_[k]) {
+                parts.next = k;
+                return 0;
+            }
+            break;
+        }
+        if (offset < upto) return give(offset, out, std::min(size, upto - offset));
+        if (ended_) return 0;
+        cv_.wait_for(lock, std::chrono::milliseconds(100));
+    }
+}
+
+MediaStream::StreamReader MediaStream::firstPart(std::shared_ptr<const std::atomic<bool>> cancel, std::shared_ptr<Parts> parts) {
+    return [this, cancel, parts](int64_t offset, uint8_t* out, int64_t size) { return readPart(0, offset, out, size, *cancel, *parts); };
+}
+
+MediaStream::StreamReader MediaStream::nextPart(double seconds, std::shared_ptr<const std::atomic<bool>> cancel, std::shared_ptr<Parts> parts) {
+    std::lock_guard<std::mutex> lock(mu_);
+    const size_t stopped_at = std::exchange(parts->next, 0);
+    if (!stopped_at) return nullptr;
+    const Fragment *has = nullptr, *after = nullptr, *there = nullptr;
+    for (const Fragment& f : fragments_) {
+        if (f.offset < base_) continue;   // let go of
+        if (f.start <= seconds + 0.001 && seconds + 0.001 < f.end) has = &f;
+        if (f.start > seconds && (!after || f.start <= after->start)) after = &f;
+        if (f.init == stopped_at && !there) there = &f;
+    }
+    // (Asked for the same time again: what has it had no picture there.)
+    const Fragment* f = std::exchange(parts->asked, seconds) == seconds ? there : has ? has : after ? after : there;
+    if (!f) return nullptr;
+    return [this, cancel, parts, from = f->offset, init = f->init, head = inits_[f->init]](int64_t offset, uint8_t* out, int64_t size) -> int64_t {
+        const auto before = static_cast<int64_t>(head.size());
+        if (offset >= before) return readPart(init, from + (offset - before), out, size, *cancel, *parts);
+        const int64_t n = std::min(size, before - offset);
+        std::memcpy(out, head.data() + offset, static_cast<size_t>(n));
+        return n;
+    };
 }
 
 bool mediaSourceSupports(std::string_view type) {

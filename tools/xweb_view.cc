@@ -10467,12 +10467,15 @@ private:
             giveKeys(*decoder, keys);
             if (audio)
                 decoder->setAudioSource([audio, cancel](int64_t offset, uint8_t* out, int64_t size) { return audio->read(offset, out, size, *cancel); });
+            // Its pictures a part at a time: each quality the page goes to is one.
+            auto parts = std::make_shared<web::MediaStream::Parts>();
+            decoder->setStreamNext([stream, cancel, parts](double t) -> fbx::xkit::VideoDecoder::Source { return stream->nextPart(t, cancel, parts); });
             // Sought: read again from where it's sought to (the page appends what's there).
             decoder->setStreamSeek(
-                [stream, cancel](double t) -> fbx::xkit::VideoDecoder::Source { return stream->readerFrom(t, cancel); },
+                [stream, cancel, parts](double t) -> fbx::xkit::VideoDecoder::Source { return stream->partFrom(t, cancel, parts); },
                 audio ? fbx::xkit::VideoDecoder::SeekSource([audio, cancel](double t) -> fbx::xkit::VideoDecoder::Source { return audio->readerFrom(t, cancel); })
                       : nullptr);
-            const bool opened = decoder->open([stream, cancel](int64_t offset, uint8_t* out, int64_t size) { return stream->read(offset, out, size, *cancel); },
+            const bool opened = decoder->open(stream->firstPart(cancel, parts),
                                               -1, stream->video() ? "media.mp4" : "media.m4a");
             if (std::getenv("XWEB_DEBUG_IMAGES"))
                 std::fprintf(stderr, "[video] MediaSource %s: %s (%ux%u)%s\n", stream->mime().c_str(), opened ? "playing" : "FAILED", decoder->width(), decoder->height(),

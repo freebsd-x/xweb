@@ -70,6 +70,22 @@ public:
     using StreamReader = std::function<int64_t(int64_t offset, uint8_t* out, int64_t size)>;
     [[nodiscard]] StreamReader readerFrom(double seconds, std::shared_ptr<const std::atomic<bool>> cancel);
 
+    // For a decoder that reads the stream a part at a time: each part is what follows an
+    // initialization segment other than the last one's (another quality, its parameters
+    // its own). Its readers stop (0) where the next part begins. One Parts for a decoder's
+    // readers, used on its thread only.
+    struct Parts {
+        size_t next = 0;        // the initialization segment the last reader stopped at (0: none)
+        double asked = -1;      // the time nextPart() was last asked for
+    };
+    [[nodiscard]] StreamReader partFrom(double seconds, std::shared_ptr<const std::atomic<bool>> cancel, std::shared_ptr<Parts> parts);
+    // (From the stream's beginning.)
+    [[nodiscard]] StreamReader firstPart(std::shared_ptr<const std::atomic<bool>> cancel, std::shared_ptr<Parts> parts);
+    // After a reader stopped: one from `seconds` on, in the last appended of what has that
+    // time, else in what comes soonest after it, else from where that one stopped. Nothing
+    // if it didn't stop for a part, but at the end. (Never waits to choose.)
+    [[nodiscard]] StreamReader nextPart(double seconds, std::shared_ptr<const std::atomic<bool>> cancel, std::shared_ptr<Parts> parts);
+
     // The key IDs its initialization segments say its samples are locked with (none: it
     // isn't protected).
     [[nodiscard]] std::vector<MediaKeyId> keyIds() const;
@@ -113,6 +129,7 @@ private:
     // Each initialization segment (its boxes up to the first fragment after it), and each
     // fragment: where its moof starts, its times, the init segment it follows.
     std::vector<std::string> inits_;
+    std::vector<int64_t> inits_at_;   // where each begins
     struct Fragment {
         int64_t offset;
         double start, end;
@@ -120,6 +137,9 @@ private:
     };
     std::vector<Fragment> fragments_;
     bool init_open_ = false;   // (boxes before a fragment, since the last: the init segment's)
+    // `n` bytes of bytes_ at `offset`, given to a reader (mu_ held).
+    int64_t give(int64_t offset, uint8_t* out, int64_t n);
+    int64_t readPart(size_t init, int64_t offset, uint8_t* out, int64_t size, const std::atomic<bool>& cancel, Parts& parts);
     // The fragment to read from for `seconds` (of those not let go of), if one has come.
     [[nodiscard]] const Fragment* fragmentFor(double seconds) const;
 };
